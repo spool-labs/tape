@@ -1,8 +1,7 @@
-use tape_core::types::{EpochNumber, SpoolIndex};
+use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
 use tape_crypto::address::Address;
 
 use crate::attempt::{Attempt, AttemptFailure, Method};
-use crate::time::WallTime;
 
 /// One track in a spool's missing_list
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

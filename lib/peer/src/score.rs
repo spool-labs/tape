@@ -1,11 +1,11 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use tape_core::types::{BasisPoints, StorageUnits};
+use tape_core::types::{BasisPoints, StorageUnits, WallTime};
 use tape_crypto::address::Address;
 
-use crate::limits::SpoolLimits;
-use crate::time::WallTime;
+use crate::limits::PeerLimits;
 
 /// Share of a peer's old speed a new measurement keeps
 const SPEED_KEPT: BasisPoints = BasisPoints(8_000);
@@ -16,13 +16,20 @@ const SPEED_NEW: BasisPoints = BasisPoints(2_000);
 /// Milliseconds in a second, for a rate in bytes per second
 const MILLIS_PER_SECOND: u64 = 1_000;
 
-/// Every peer_score this node keeps
+/// What one caller knows about each peer it calls
 #[derive(Debug, Default)]
 pub struct PeerScores {
+    limits: PeerLimits,
     scores: HashMap<Address, PeerScore>,
 }
 
-/// A peer as the turn sees it right now
+/// Anything a caller can call, by the peer behind it
+pub trait Candidate: Copy {
+    /// The peer this candidate calls
+    fn get_peer(&self) -> Address;
+}
+
+/// A peer as the caller sees it right now
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerStatus {
     /// Not resting, and serving fewer of our fetches than it may
@@ -51,17 +58,39 @@ pub enum PeerOutcome {
 }
 
 impl PeerScores {
+    /// An empty table that follows `limits`
+    pub fn new(limits: PeerLimits) -> Self {
+        Self {
+            limits,
+            scores: HashMap::new(),
+        }
+    }
+
     /// A peer's status now; a peer we know nothing of is free
-    pub fn get_peer_status(
-        &self,
-        peer: Address,
-        now: WallTime,
-        limits: &SpoolLimits,
-    ) -> PeerStatus {
+    pub fn get_peer_status(&self, peer: Address, now: WallTime) -> PeerStatus {
         match self.scores.get(&peer) {
-            Some(score) => score.get_status(now, limits),
+            Some(score) => score.get_status(now, &self.limits),
             None => PeerStatus::Free { speed: None },
         }
+    }
+
+    /// The candidates worth calling now, best first: free ones only, one
+    /// never measured first so it gets a try, then the fastest. Candidates
+    /// of equal rank keep the order given.
+    pub fn rank_peers<C: Candidate>(&self, candidates: &[C], now: WallTime) -> Vec<C> {
+        let mut free = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let status = self.get_peer_status(candidate.get_peer(), now);
+            if status.is_free() {
+                free.push(*candidate);
+            }
+        }
+        let get_rank = |candidate: &C| {
+            let status = self.get_peer_status(candidate.get_peer(), now);
+            Reverse(status.get_speed_rank())
+        };
+        free.sort_by_key(get_rank);
+        free
     }
 
     /// One of our fetches to the peer started
@@ -83,20 +112,20 @@ impl PeerScores {
         peer: Address,
         outcome: PeerOutcome,
         now: WallTime,
-        limits: &SpoolLimits,
     ) {
+        let limits = self.limits;
         let score = self.scores.entry(peer).or_insert_with(PeerScore::new);
         match outcome {
             PeerOutcome::Worked { bytes, elapsed } => {
                 score.record_worked(bytes, elapsed, now);
             }
             PeerOutcome::Down | PeerOutcome::TooSlow => {
-                score.record_failed(None, now, limits);
+                score.record_failed(None, now, &limits);
             }
             PeerOutcome::Refused { wait } => {
-                score.record_failed(wait, now, limits);
+                score.record_failed(wait, now, &limits);
             }
-            PeerOutcome::WrongData => score.record_wrong_data(now, limits),
+            PeerOutcome::WrongData => score.record_wrong_data(now, &limits),
         }
     }
 
@@ -104,6 +133,12 @@ impl PeerScores {
     pub fn forget_peers_except(&mut self, kept: &HashSet<Address>) {
         let is_kept = |peer: &Address, _: &mut PeerScore| kept.contains(peer);
         self.scores.retain(is_kept);
+    }
+}
+
+impl Candidate for Address {
+    fn get_peer(&self) -> Address {
+        *self
     }
 }
 
@@ -161,7 +196,7 @@ impl PeerScore {
         }
     }
 
-    fn get_status(&self, now: WallTime, limits: &SpoolLimits) -> PeerStatus {
+    fn get_status(&self, now: WallTime, limits: &PeerLimits) -> PeerStatus {
         let is_resting = now < self.resting_until;
         if self.is_gone(now, limits) {
             let can_probe = !is_resting && self.fetches_running == 0;
@@ -170,17 +205,17 @@ impl PeerScore {
         if is_resting {
             return PeerStatus::Resting;
         }
-        if self.fetches_running >= limits.max_peer_fetches {
+        if self.fetches_running >= limits.max_fetches {
             return PeerStatus::Busy;
         }
         PeerStatus::Free { speed: self.speed }
     }
 
-    fn is_gone(&self, now: WallTime, limits: &SpoolLimits) -> bool {
+    fn is_gone(&self, now: WallTime, limits: &PeerLimits) -> bool {
         let Some(since) = self.failing_since else {
             return false;
         };
-        now.get_time_since(since) >= limits.peer_gone
+        now.get_time_since(since) >= limits.gone_after
     }
 
     fn record_worked(
@@ -212,15 +247,15 @@ impl PeerScore {
         &mut self,
         wait: Option<Duration>,
         now: WallTime,
-        limits: &SpoolLimits,
+        limits: &PeerLimits,
     ) {
         self.failures_in_a_row = self.failures_in_a_row.saturating_add(1);
         self.failing_since.get_or_insert(now);
-        let rest = limits.get_peer_rest(self.failures_in_a_row);
+        let rest = limits.get_rest(self.failures_in_a_row);
         self.resting_until = now + rest.max(wait.unwrap_or_default());
     }
 
-    fn record_wrong_data(&mut self, now: WallTime, limits: &SpoolLimits) {
+    fn record_wrong_data(&mut self, now: WallTime, limits: &PeerLimits) {
         self.failing_since.get_or_insert(now);
         self.resting_until = now + limits.wrong_data_rest;
     }
@@ -255,19 +290,18 @@ mod tests {
     fn rest_doubles() {
         let mut scores = PeerScores::default();
         let peer = address(1);
-        let limits = SpoolLimits::default();
 
         for _ in 0..3 {
-            scores.record_peer_outcome(peer, PeerOutcome::Down, secs(0), &limits);
+            scores.record_peer_outcome(peer, PeerOutcome::Down, secs(0));
         }
-        let resting = scores.get_peer_status(peer, secs(7), &limits);
-        let rested = scores.get_peer_status(peer, secs(8), &limits);
-        scores.record_peer_outcome(peer, worked(1_000), secs(8), &limits);
+        let resting = scores.get_peer_status(peer, secs(7));
+        let rested = scores.get_peer_status(peer, secs(8));
+        scores.record_peer_outcome(peer, worked(1_000), secs(8));
 
         assert_eq!(resting, PeerStatus::Resting);
         assert!(rested.is_free());
         let free = PeerStatus::Free { speed: Some(1_000) };
-        assert_eq!(scores.get_peer_status(peer, secs(8), &limits), free);
+        assert_eq!(scores.get_peer_status(peer, secs(8)), free);
     }
 
     // a peer failing 2 min straight is gone, and takes a probe once rested
@@ -275,12 +309,11 @@ mod tests {
     fn gone_peer() {
         let mut scores = PeerScores::default();
         let peer = address(1);
-        let limits = SpoolLimits::default();
-        scores.record_peer_outcome(peer, PeerOutcome::TooSlow, secs(0), &limits);
+        scores.record_peer_outcome(peer, PeerOutcome::TooSlow, secs(0));
 
-        let probe = scores.get_peer_status(peer, secs(120), &limits);
+        let probe = scores.get_peer_status(peer, secs(120));
         scores.start_fetch(peer);
-        let serving = scores.get_peer_status(peer, secs(120), &limits);
+        let serving = scores.get_peer_status(peer, secs(120));
 
         assert_eq!(probe, PeerStatus::Gone { can_probe: true });
         assert_eq!(serving, PeerStatus::Gone { can_probe: false });
@@ -291,15 +324,13 @@ mod tests {
     fn long_rests() {
         let mut scores = PeerScores::default();
         let (wrong, refused) = (address(1), address(2));
-        let limits = SpoolLimits::default();
         let wait = Some(Duration::from_secs(60));
 
-        let wrong_data = PeerOutcome::WrongData;
-        scores.record_peer_outcome(wrong, wrong_data, secs(0), &limits);
+        scores.record_peer_outcome(wrong, PeerOutcome::WrongData, secs(0));
         let refusal = PeerOutcome::Refused { wait };
-        scores.record_peer_outcome(refused, refusal, secs(0), &limits);
+        scores.record_peer_outcome(refused, refusal, secs(0));
 
-        let status = |peer, at| scores.get_peer_status(peer, secs(at), &limits);
+        let status = |peer, at| scores.get_peer_status(peer, secs(at));
         assert_eq!(status(wrong, 299), PeerStatus::Gone { can_probe: false });
         assert_eq!(status(wrong, 300), PeerStatus::Gone { can_probe: true });
         assert_eq!(status(refused, 59), PeerStatus::Resting);
@@ -311,12 +342,11 @@ mod tests {
     fn speed_average() {
         let mut scores = PeerScores::default();
         let peer = address(1);
-        let limits = SpoolLimits::default();
 
-        scores.record_peer_outcome(peer, worked(1_000), secs(0), &limits);
-        scores.record_peer_outcome(peer, worked(6_000), secs(0), &limits);
+        scores.record_peer_outcome(peer, worked(1_000), secs(0));
+        scores.record_peer_outcome(peer, worked(6_000), secs(0));
 
-        let status = scores.get_peer_status(peer, secs(0), &limits);
+        let status = scores.get_peer_status(peer, secs(0));
         assert_eq!(status, PeerStatus::Free { speed: Some(2_000) });
     }
 
@@ -325,13 +355,12 @@ mod tests {
     fn empty_answer() {
         let mut scores = PeerScores::default();
         let peer = address(1);
-        let limits = SpoolLimits::default();
 
-        scores.record_peer_outcome(peer, worked(1_000), secs(0), &limits);
-        scores.record_peer_outcome(peer, PeerOutcome::Down, secs(0), &limits);
-        scores.record_peer_outcome(peer, worked(0), secs(1), &limits);
+        scores.record_peer_outcome(peer, worked(1_000), secs(0));
+        scores.record_peer_outcome(peer, PeerOutcome::Down, secs(0));
+        scores.record_peer_outcome(peer, worked(0), secs(1));
 
-        let status = scores.get_peer_status(peer, secs(1), &limits);
+        let status = scores.get_peer_status(peer, secs(1));
         assert_eq!(status, PeerStatus::Free { speed: Some(1_000) });
     }
 
@@ -340,15 +369,39 @@ mod tests {
     fn busy_peer() {
         let mut scores = PeerScores::default();
         let peer = address(1);
-        let limits = SpoolLimits::default();
 
-        let unseen = scores.get_peer_status(peer, secs(0), &limits);
-        for _ in 0..limits.max_peer_fetches {
+        let unseen = scores.get_peer_status(peer, secs(0));
+        for _ in 0..PeerLimits::default().max_fetches {
             scores.start_fetch(peer);
         }
 
         assert_eq!(unseen, PeerStatus::Free { speed: None });
-        let busy = scores.get_peer_status(peer, secs(0), &limits);
-        assert_eq!(busy, PeerStatus::Busy);
+        assert_eq!(scores.get_peer_status(peer, secs(0)), PeerStatus::Busy);
+    }
+
+    // never measured peers come first, then the fastest, and resting or
+    // busy peers are left out
+    #[test]
+    fn rank_order() {
+        let mut scores = PeerScores::new(PeerLimits { max_fetches: 1, ..PeerLimits::default() });
+        let (slow, fast, unseen, resting, busy) =
+            (address(1), address(2), address(3), address(4), address(5));
+        scores.record_peer_outcome(slow, worked(1_000), secs(0));
+        scores.record_peer_outcome(fast, worked(9_000), secs(0));
+        scores.record_peer_outcome(resting, PeerOutcome::Down, secs(0));
+        scores.start_fetch(busy);
+
+        let ranked = scores.rank_peers(&[slow, resting, fast, busy, unseen], secs(0));
+
+        assert_eq!(ranked, vec![unseen, fast, slow]);
+    }
+
+    // peers of equal rank keep the order given
+    #[test]
+    fn rank_ties() {
+        let scores = PeerScores::default();
+        let peers = [address(3), address(1), address(2)];
+
+        assert_eq!(scores.rank_peers(&peers, secs(0)), peers.to_vec());
     }
 }

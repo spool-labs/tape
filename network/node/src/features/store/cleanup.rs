@@ -160,10 +160,9 @@ mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::tape::TapeFlags;
     use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
-    use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
+    use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber, WallTime};
     use tape_crypto::Hash;
     use tape_recover::track::MissingTrack;
-    use tape_recover::time::WallTime;
     use tape_store::ops::SliceOps;
     use tape_store::types::TapeInfo;
 

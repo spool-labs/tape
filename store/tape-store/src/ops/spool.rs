@@ -406,7 +406,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
-    use tape_recover::time::WallTime;
+    use tape_core::types::WallTime;
     use tape_store_api::{Direction, KeyValue, StoreEngine, StoreIter, Value};
     use tape_store_memory::MemoryStore;
 

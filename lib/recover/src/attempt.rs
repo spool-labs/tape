@@ -1,14 +1,12 @@
-use std::cmp::Reverse;
-
 use tape_core::encoding::ErasureCode;
+use tape_core::types::WallTime;
 use tape_crypto::address::Address;
+use tape_peer::score::{PeerScores, PeerStatus};
 
 use std::time::Duration;
 
 use crate::history::{Holder, PositionPeer};
 use crate::limits::SpoolLimits;
-use crate::peer::{PeerScores, PeerStatus};
-use crate::time::WallTime;
 use crate::track::{MissingTrack, TrackOrigin};
 
 /// The ways to get what a track is missing, best first
@@ -129,14 +127,14 @@ pub fn choose_attempt(
     now: WallTime,
     limits: &SpoolLimits,
 ) -> NextAttempt {
-    if let Some(attempt) = can_transfer(missing, holders, scores, now, limits) {
+    if let Some(attempt) = can_transfer(missing, holders, scores, now) {
         return attempt;
     }
     let repair = can_repair(missing, group_peers, scores, profile, now, limits);
     if let Some(attempt) = repair {
         return attempt;
     }
-    can_recover(missing, group_peers, scores, profile, now, limits)
+    can_recover(missing, group_peers, scores, profile, now)
 }
 
 /// Ask the holders newest first, only those older than the last that said
@@ -147,16 +145,15 @@ pub fn can_transfer(
     holders: &[Holder],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
 ) -> Option<NextAttempt> {
     let candidates = get_candidates(missing, holders);
-    let newest = get_newest(&candidates, scores, now, limits);
+    let newest = get_newest(&candidates, scores, now);
     if let Some((holder, status)) = newest {
         if status.is_free() {
             return Some(NextAttempt::Transfer { holder });
         }
     }
-    if let Some(holder) = get_probe(&candidates, scores, now, limits) {
+    if let Some(holder) = get_probe(&candidates, scores, now) {
         return Some(NextAttempt::Transfer { holder });
     }
     let (_, status) = newest?;
@@ -182,17 +179,17 @@ pub fn can_repair(
     if has_failed || was_wrong_repair(missing) {
         return None;
     }
-    let usable = get_positions(group_peers, scores, now, limits, is_usable);
+    let usable = get_positions(group_peers, scores, now, is_usable);
     if usable.len() < helpers {
         return None;
     }
     let start = usize::from(missing.failures);
-    let mut free = get_free_helpers(group_peers, scores, now, limits, start);
+    let mut free = get_free_helpers(group_peers, scores, now, start);
     if free.len() >= helpers {
         free.truncate(helpers);
         return Some(NextAttempt::Repair { helpers: free });
     }
-    let awake = get_positions(group_peers, scores, now, limits, is_awake);
+    let awake = get_positions(group_peers, scores, now, is_awake);
     if awake.len() >= helpers {
         return Some(NextAttempt::Busy);
     }
@@ -207,20 +204,19 @@ pub fn can_recover(
     scores: &PeerScores,
     profile: ErasureCode,
     now: WallTime,
-    limits: &SpoolLimits,
 ) -> NextAttempt {
     let k = usize::from(profile.k());
-    let usable = get_positions(group_peers, scores, now, limits, is_usable);
+    let usable = get_positions(group_peers, scores, now, is_usable);
     if usable.len() < k {
         return NextAttempt::NotNow;
     }
     let start = usize::from(missing.failures);
-    let mut free = get_free_helpers(group_peers, scores, now, limits, start);
+    let mut free = get_free_helpers(group_peers, scores, now, start);
     if free.len() >= k {
         free.truncate(k);
         return NextAttempt::Recover { peers: free };
     }
-    let awake = get_positions(group_peers, scores, now, limits, is_awake);
+    let awake = get_positions(group_peers, scores, now, is_awake);
     if awake.len() >= k {
         return NextAttempt::Busy;
     }
@@ -261,13 +257,12 @@ pub fn pick_sync_peer(
     peers: &[Address],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
 ) -> NextAttempt {
     let mut statuses = Vec::with_capacity(peers.len());
     for peer in peers {
-        statuses.push(scores.get_peer_status(*peer, now, limits));
+        statuses.push(scores.get_peer_status(*peer, now));
     }
-    let free = get_free_peers(peers, scores, now, limits);
+    let free = scores.rank_peers(peers, now);
     if !free.is_empty() {
         let start = usize::from(missing.failures);
         return NextAttempt::Sync { peer: free[start % free.len()] };
@@ -300,10 +295,9 @@ fn get_newest(
     candidates: &[Holder],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
 ) -> Option<(Holder, PeerStatus)> {
     for holder in candidates {
-        let status = scores.get_peer_status(holder.node, now, limits);
+        let status = scores.get_peer_status(holder.node, now);
         if !status.is_gone() {
             return Some((*holder, status));
         }
@@ -316,10 +310,9 @@ fn get_probe(
     candidates: &[Holder],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
 ) -> Option<Holder> {
     for holder in candidates {
-        let status = scores.get_peer_status(holder.node, now, limits);
+        let status = scores.get_peer_status(holder.node, now);
         if status.can_probe() {
             return Some(*holder);
         }
@@ -354,12 +347,11 @@ fn get_positions(
     group_peers: &[PositionPeer],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
     wanted: fn(PeerStatus) -> bool,
 ) -> Vec<usize> {
     let mut positions = Vec::new();
     for helper in group_peers {
-        let status = scores.get_peer_status(helper.peer, now, limits);
+        let status = scores.get_peer_status(helper.peer, now);
         if wanted(status) && !positions.contains(&helper.position) {
             positions.push(helper.position);
         }
@@ -382,10 +374,9 @@ fn get_free_helpers(
     group_peers: &[PositionPeer],
     scores: &PeerScores,
     now: WallTime,
-    limits: &SpoolLimits,
     start: usize,
 ) -> Vec<PositionPeer> {
-    let free = get_free_by_speed(group_peers, scores, now, limits);
+    let free = scores.rank_peers(group_peers, now);
     let mut helpers: Vec<PositionPeer> = Vec::new();
     for offset in 0..free.len() {
         let helper = free[(start + offset) % free.len()];
@@ -394,29 +385,6 @@ fn get_free_helpers(
         }
     }
     helpers
-}
-
-/// Every free peer of the group, fastest first; one never measured counts
-/// as fastest
-fn get_free_by_speed(
-    group_peers: &[PositionPeer],
-    scores: &PeerScores,
-    now: WallTime,
-    limits: &SpoolLimits,
-) -> Vec<PositionPeer> {
-    let mut free = Vec::new();
-    for helper in group_peers {
-        let status = scores.get_peer_status(helper.peer, now, limits);
-        if status.is_free() {
-            free.push(*helper);
-        }
-    }
-    let get_rank = |helper: &PositionPeer| {
-        let status = scores.get_peer_status(helper.peer, now, limits);
-        Reverse(status.get_speed_rank())
-    };
-    free.sort_by_key(get_rank);
-    free
 }
 
 fn has_position(helpers: &[PositionPeer], position: usize) -> bool {
@@ -443,34 +411,15 @@ fn can_try_first(
     }
 }
 
-/// The free peers, fastest first; one never measured counts as fastest
-fn get_free_peers(
-    peers: &[Address],
-    scores: &PeerScores,
-    now: WallTime,
-    limits: &SpoolLimits,
-) -> Vec<Address> {
-    let mut free = Vec::new();
-    for peer in peers {
-        if scores.get_peer_status(*peer, now, limits).is_free() {
-            free.push(*peer);
-        }
-    }
-    let get_rank = |peer: &Address| {
-        let status = scores.get_peer_status(*peer, now, limits);
-        Reverse(status.get_speed_rank())
-    };
-    free.sort_by_key(get_rank);
-    free
-}
-
 #[cfg(test)]
 mod tests {
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
     use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits};
 
+    use tape_peer::limits::PeerLimits;
+    use tape_peer::score::PeerOutcome;
+
     use super::*;
-    use crate::peer::PeerOutcome;
 
     /// Three of four slices rebuild a track on this profile
     const SMALL: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
@@ -515,27 +464,25 @@ mod tests {
         let bytes = StorageUnits(speed);
         let elapsed = Duration::from_secs(1);
         let worked = PeerOutcome::Worked { bytes, elapsed };
-        scores.record_peer_outcome(peer, worked, secs(NOW), &limits());
+        scores.record_peer_outcome(peer, worked, secs(NOW));
     }
 
     /// A peer resting after a failure now
     fn rest(scores: &mut PeerScores, peer: Address) {
-        let down = PeerOutcome::Down;
-        scores.record_peer_outcome(peer, down, secs(NOW), &limits());
+        scores.record_peer_outcome(peer, PeerOutcome::Down, secs(NOW));
     }
 
     /// A peer serving as many of our fetches as it may
     fn occupy(scores: &mut PeerScores, peer: Address) {
-        for _ in 0..limits().max_peer_fetches {
+        for _ in 0..PeerLimits::default().max_fetches {
             scores.start_fetch(peer);
         }
     }
 
     /// A peer failing for 10 min, whose rest has ended
     fn lose(scores: &mut PeerScores, peer: Address) {
-        let down = PeerOutcome::Down;
         let gone = secs(NOW - 600);
-        scores.record_peer_outcome(peer, down, gone, &limits());
+        scores.record_peer_outcome(peer, PeerOutcome::Down, gone);
     }
 
     /// One peer at each of `count` positions, peer byte = position + 1
@@ -618,9 +565,9 @@ mod tests {
         let mut scores = PeerScores::default();
         let now = secs(NOW);
 
-        let free = can_transfer(&fresh(), &holders, &scores, now, &limits());
+        let free = can_transfer(&fresh(), &holders, &scores, now);
         rest(&mut scores, address(1));
-        let resting = can_transfer(&fresh(), &holders, &scores, now, &limits());
+        let resting = can_transfer(&fresh(), &holders, &scores, now);
 
         let transfer = NextAttempt::Transfer { holder: holders[0] };
         assert_eq!(free, Some(transfer));
@@ -637,9 +584,9 @@ mod tests {
         let mut missing = fresh();
 
         missing.owner_epoch_tried = EpochNumber(9);
-        let older = can_transfer(&missing, &holders, &scores, now, &limits());
+        let older = can_transfer(&missing, &holders, &scores, now);
         missing.owner_epoch_tried = EpochNumber(8);
-        let none = can_transfer(&missing, &holders, &scores, now, &limits());
+        let none = can_transfer(&missing, &holders, &scores, now);
 
         assert_eq!(older, Some(NextAttempt::Transfer { holder: holders[1] }));
         assert_eq!(none, None);
@@ -655,12 +602,12 @@ mod tests {
         occupy(&mut scores, address(1));
 
         let only = &holders[..1];
-        let passed = can_transfer(&fresh(), &holders, &scores, now, &limits());
-        let none = can_transfer(&fresh(), only, &scores, now, &limits());
-        for _ in 0..limits().max_peer_fetches {
+        let passed = can_transfer(&fresh(), &holders, &scores, now);
+        let none = can_transfer(&fresh(), only, &scores, now);
+        for _ in 0..PeerLimits::default().max_fetches {
             scores.finish_fetch(address(1));
         }
-        let probed = can_transfer(&fresh(), only, &scores, now, &limits());
+        let probed = can_transfer(&fresh(), only, &scores, now);
 
         let next = NextAttempt::Transfer { holder: holders[1] };
         assert_eq!(passed, Some(next));
@@ -785,7 +732,6 @@ mod tests {
     fn recovery_peers() {
         let mut scores = PeerScores::default();
         let now = secs(NOW);
-        let limits = limits();
         let fastest = group(4);
         measure(&mut scores, fastest[0].peer, 10);
         for helper in &fastest[1..] {
@@ -794,7 +740,7 @@ mod tests {
 
         let missing = fresh();
         let recover = |peers: &[PositionPeer], scores: &PeerScores| {
-            can_recover(&missing, peers, scores, SMALL, now, &limits)
+            can_recover(&missing, peers, scores, SMALL, now)
         };
 
         let quick = recover(&fastest, &scores);
@@ -816,7 +762,6 @@ mod tests {
     fn pick_fastest() {
         let mut scores = PeerScores::default();
         let now = secs(NOW);
-        let limits = limits();
         let (measured, unseen, busy, resting) =
             (address(1), address(2), address(3), address(4));
         measure(&mut scores, measured, 5);
@@ -824,7 +769,7 @@ mod tests {
         rest(&mut scores, resting);
         let missing = fresh();
         let pick = |peers: &[Address]| {
-            pick_sync_peer(&missing, peers, &scores, now, &limits)
+            pick_sync_peer(&missing, peers, &scores, now)
         };
 
         let first = pick(&[measured, unseen]);
@@ -842,14 +787,13 @@ mod tests {
     fn sync_moves_on() {
         let mut scores = PeerScores::default();
         let now = secs(NOW);
-        let limits = limits();
         let (fast, slow) = (address(1), address(2));
         measure(&mut scores, fast, 900);
         measure(&mut scores, slow, 10);
         let mut missing = tried(Method::Sync, AttemptFailure::NotHeld, now);
         let mut pick = |failures: u16| {
             missing.failures = failures;
-            pick_sync_peer(&missing, &[slow, fast], &scores, now, &limits)
+            pick_sync_peer(&missing, &[slow, fast], &scores, now)
         };
 
         assert_eq!(pick(0), NextAttempt::Sync { peer: fast });
@@ -863,16 +807,15 @@ mod tests {
     fn recovery_moves_on() {
         let scores = PeerScores::default();
         let now = secs(NOW);
-        let limits = limits();
         let at = |position: usize, byte: u8| {
             PositionPeer { position, peer: address(byte) }
         };
         let peers = [at(1, 1), at(1, 2), at(2, 3), at(3, 4)];
         let mut missing = tried(Method::Recover, AttemptFailure::NotHeld, now);
 
-        let first = can_recover(&missing, &peers, &scores, SMALL, now, &limits);
+        let first = can_recover(&missing, &peers, &scores, SMALL, now);
         missing.failures = 1;
-        let next = can_recover(&missing, &peers, &scores, SMALL, now, &limits);
+        let next = can_recover(&missing, &peers, &scores, SMALL, now);
 
         let owner = vec![peers[0], peers[2], peers[3]];
         assert_eq!(first, NextAttempt::Recover { peers: owner });

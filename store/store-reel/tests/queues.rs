@@ -5,10 +5,9 @@
 //! that order on the reel itself, before and after its appends reach disk.
 
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
-use tape_core::types::SpoolIndex;
+use tape_core::types::{SpoolIndex, WallTime};
 use tape_crypto::address::Address;
 use tape_recover::track::MissingTrack;
-use tape_recover::time::WallTime;
 use tape_store::ops::SpoolOps;
 use tape_store::TapeStore;
 use tape_store_reel::{open_harness_store, ReelStore};

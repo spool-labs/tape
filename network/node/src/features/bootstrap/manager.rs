@@ -13,7 +13,7 @@ use tape_rpc::{CommitmentLevel, Rpc};
 use tape_store_api::Store;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::Hash;
-use tape_protocol::{fetch::fetch_state_with_commitment, Api, ProtocolState};
+use tape_protocol::{fetch::fetch_state_with_commitment, Api, ProtocolState, ReaderScores};
 use tape_retry::{retry_if, RetryConfig};
 use tape_store::ops::MetaOps;
 
@@ -231,11 +231,13 @@ where
     };
 
     let mut last_snapshot: Option<(EpochNumber, SlotNumber)> = None;
+    let mut scores = ReaderScores::default();
     for epoch in snapshot_epochs {
         last_snapshot = Some(execute_snapshot_phase(
             context,
             &mut replay,
             BootstrapReplayPhase::SnapshotReplay { epoch },
+            &mut scores,
             cancel,
         )
         .await?);
@@ -324,11 +326,13 @@ where
     let snapshot_epochs =
         discovery::discover_missing_epochs(context.as_ref(), checkpoint.state.epoch()).await?;
     let mut last_snapshot = (applied, cursor.next());
+    let mut scores = ReaderScores::default();
     for epoch in snapshot_epochs {
         last_snapshot = execute_snapshot_phase(
             context,
             replay,
             BootstrapReplayPhase::SnapshotReplay { epoch },
+            &mut scores,
             cancel,
         )
         .await?;
@@ -503,6 +507,7 @@ async fn execute_snapshot_phase<Db, Cluster, Blockchain>(
     context: &Arc<NodeContext<Db, Cluster, Blockchain>>,
     replay: &mut ReplayEngine<'_, Db>,
     phase: BootstrapReplayPhase,
+    scores: &mut ReaderScores,
     cancel: &CancellationToken,
 ) -> Result<(EpochNumber, SlotNumber), NodeError>
 where
@@ -519,7 +524,7 @@ where
     }
 
     context.bootstrap.begin_snapshot_replay(epoch.0);
-    let decoded = fetch::fetch_and_decode_epoch(context, epoch, cancel).await?;
+    let decoded = fetch::fetch_and_decode_epoch(context, epoch, scores, cancel).await?;
     replay.apply_snapshot_log(&decoded.log)?;
     fetch::persist_snapshot_metadata(context.store.as_ref(), epoch, &decoded)?;
     advance_cursors(context, epoch, decoded.log.end_slot)?;

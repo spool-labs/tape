@@ -9,7 +9,7 @@ use tape_blocks::ParsedInstruction;
 use tape_core::system::{EpochPhase, VoteKind};
 use tape_core::types::{EpochNumber, TrackNumber};
 use tape_crypto::Hash;
-use tape_protocol::{Api, ProtocolState};
+use tape_protocol::{Api, ProtocolState, ReaderScores};
 use tape_store::ops::{EventLogOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps, VoteOps};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -364,7 +364,10 @@ where
             return Ok(());
         }
 
-        let decoded = fetch_and_decode_epoch(&self.context, epoch, &self.cancel).await?;
+        // One missing epoch now and then, so the read starts a table of its own
+        let mut scores = ReaderScores::default();
+        let decoded =
+            fetch_and_decode_epoch(&self.context, epoch, &mut scores, &self.cancel).await?;
         persist_snapshot_metadata(self.context.store.as_ref(), epoch, &decoded)?;
         info!(
             epoch = epoch.0,

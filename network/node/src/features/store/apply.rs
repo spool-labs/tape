@@ -9,10 +9,9 @@ use tape_core::tape::{
 };
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, TrackState};
-use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber};
+use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
-use tape_recover::time::WallTime;
 use tape_store::ops::{
     ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, TapeOps, TrackDataOps, TrackOps,
 };
@@ -766,14 +765,13 @@ mod tests {
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits, StripeCount,
-        TapeNumber, TrackNumber,
+        TapeNumber, TrackNumber, WallTime,
     };
     use tape_crypto::address::Address;
     use tape_crypto::hash::hash;
     use tape_crypto::Hash;
     use tape_recover::state::SpoolState;
     use tape_recover::track::{MissingTrack, TrackOrigin};
-    use tape_recover::time::WallTime;
     use tape_store::columns::ALL_COLUMN_FAMILIES;
     use tape_store::ops::{
         ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, SliceOps, SpoolOps,

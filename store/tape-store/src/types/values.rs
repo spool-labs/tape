@@ -6,10 +6,10 @@ use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
 use tape_core::track::blob::BlobEncoding;
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
+    WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
-use tape_recover::time::WallTime;
 use wincode::containers::{Pod, Vec as WincodeVec};
 use wincode::len::BincodeLen;
 use wincode_derive::{SchemaRead, SchemaWrite};

@@ -21,14 +21,14 @@ use tape_core::erasure::leaf_position;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
+use tape_peer::score::PeerOutcome;
 use tape_protocol::api::{
-    ApiError, RepairReq, RepairRes, StripeSubChunkRequest,
+    get_call_outcome, ApiError, RepairReq, RepairRes, StripeSubChunkRequest,
 };
 use tape_protocol::Api;
 use tape_recover::attempt::AttemptFailure;
 use tape_recover::fetch::{FetchReq, FetchRes, FetchTrack};
 use tape_recover::history::PositionPeer;
-use tape_recover::peer::PeerOutcome;
 use tape_rpc::Rpc;
 use tape_slicer::{
     ClayCoder, HelperData, HelperRequest, RepairError, RepairPlan,
@@ -40,8 +40,7 @@ use tracing::warn;
 
 use crate::context::NodeContext;
 use crate::features::spool::fetch::{
-    get_call_failure, get_call_outcome, is_slice_of, send_with_time_limit,
-    write_slice_once,
+    get_call_failure, is_slice_of, send_with_time_limit, write_slice_once,
 };
 
 /// Run one repair fetch for its one track

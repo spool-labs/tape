@@ -5,14 +5,13 @@ use std::time::Duration;
 use tape_core::encoding::ErasureCode;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits};
+use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits, WallTime};
 use tape_crypto::address::Address;
+use tape_peer::score::{PeerOutcome, PeerScores};
 
 use crate::attempt::{AttemptFailure, Method};
 use crate::history::PositionPeer;
 use crate::limits::SpoolLimits;
-use crate::peer::{PeerOutcome, PeerScores};
-use crate::time::WallTime;
 use crate::track::MissingTrack;
 
 /// Tracks that go by one method to the same peers
@@ -223,7 +222,7 @@ impl<Number: Copy + Eq + Hash> FetchPool<Number> {
             return false;
         }
         for peer in &req.peers {
-            let status = scores.get_peer_status(peer.peer, now, limits);
+            let status = scores.get_peer_status(peer.peer, now);
             if !status.is_free() && !status.can_probe() {
                 return false;
             }

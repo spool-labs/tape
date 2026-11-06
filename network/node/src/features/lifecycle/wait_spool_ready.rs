@@ -123,10 +123,10 @@ fn store_error(error: impl std::fmt::Display) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_core::types::WallTime;
     use tape_crypto::address::Address;
     use tape_recover::state::SpoolState;
     use tape_recover::track::MissingTrack;
-    use tape_recover::time::WallTime;
 
     use crate::harness::{NodeHarness, TestContext};
 

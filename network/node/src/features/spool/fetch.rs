@@ -18,14 +18,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tape_core::types::{SpoolIndex, StorageUnits};
+use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use tape_protocol::api::ApiError;
 use tape_protocol::Api;
 use tape_recover::attempt::{AttemptFailure, Method};
 use tape_recover::fetch::{get_time_limit, FetchReq, FetchRes, FetchTrack};
 use tape_recover::limits::SpoolLimits;
-use tape_recover::peer::PeerOutcome;
 use tape_rpc::Rpc;
 use tape_store::error::TapeStoreError;
 use tape_store::ops::SliceOps;
@@ -77,30 +76,6 @@ where
     (response, elapsed)
 }
 
-/// How a peer did in a call that failed: one that answered it doesn't hold
-/// the data worked; anything else is the peer down, too slow, or refusing
-pub fn get_call_outcome(error: &ApiError, elapsed: Duration) -> PeerOutcome {
-    let bytes = StorageUnits(0);
-    match error {
-        ApiError::NotFound | ApiError::NotResponsible => {
-            PeerOutcome::Worked { bytes, elapsed }
-        }
-        ApiError::ConnectionFailed(_) | ApiError::NodeUnresolved(_) => {
-            PeerOutcome::Down
-        }
-        ApiError::Timeout => PeerOutcome::TooSlow,
-        ApiError::RateLimited { retry_after } => {
-            PeerOutcome::Refused { wait: *retry_after }
-        }
-        ApiError::Serialization(_)
-        | ApiError::ServerError { .. }
-        | ApiError::BlacklistedObject
-        | ApiError::NotInCommittee
-        | ApiError::StaleTrackProof
-        | ApiError::Other(_) => PeerOutcome::Refused { wait: None },
-    }
-}
-
 /// What a call that failed counts as for the tracks it asked for
 pub fn get_call_failure(error: &ApiError) -> AttemptFailure {
     match error {
@@ -150,22 +125,13 @@ pub fn write_slice_once<Db: Store>(
 mod tests {
     use super::*;
 
-    // a peer that holds none of it worked and the tracks aren't held; a
-    // refusal keeps the wait it asked for
+    // a peer that holds none of it leaves the tracks not held, and a timeout
+    // is too slow
     #[test]
     fn failures_read() {
-        let elapsed = Duration::from_secs(1);
-        let wait = Some(Duration::from_secs(9));
-        let limited = ApiError::RateLimited { retry_after: wait };
         let lacking = ApiError::NotResponsible;
-        let worked = PeerOutcome::Worked { bytes: StorageUnits(0), elapsed };
 
-        assert_eq!(get_call_outcome(&lacking, elapsed), worked);
         assert_eq!(get_call_failure(&lacking), AttemptFailure::NotHeld);
-        let refused = PeerOutcome::Refused { wait };
-        assert_eq!(get_call_outcome(&limited, elapsed), refused);
-        let slow = get_call_outcome(&ApiError::Timeout, elapsed);
-        assert_eq!(slow, PeerOutcome::TooSlow);
         assert_eq!(get_call_failure(&ApiError::Timeout), AttemptFailure::TooSlow);
     }
 }

@@ -26,7 +26,7 @@ use tape_core::spooler::{GroupFold, VirtualGroup};
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits};
+use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits, WallTime};
 use tape_crypto::address::Address;
 use tape_protocol::Api;
 use tape_recover::attempt::{
@@ -37,7 +37,6 @@ use tape_recover::history::{
     get_group_peers, get_holders, get_sync_peers, OwnerHistory, PositionPeer,
 };
 use tape_recover::limits::SpoolLimits;
-use tape_recover::time::WallTime;
 use tape_recover::track::MissingTrack;
 use tape_rpc::Rpc;
 use tape_slicer::coded_slice_len;
@@ -206,7 +205,7 @@ where
 
         if live.track.is_inline() {
             let peers = get_sync_peers(history, position, me);
-            let peer = pick_sync_peer(missing, &peers, scores, now, limits);
+            let peer = pick_sync_peer(missing, &peers, scores, now);
             return Ok(peer);
         }
 

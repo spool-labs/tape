@@ -13,7 +13,7 @@ use tape_core::track::data::BlobData;
 use tape_core::types::{EpochNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
-use tape_protocol::{read_snapshot_epoch, Api, DecodedSnapshot};
+use tape_protocol::{read_snapshot_epoch, Api, DecodedSnapshot, ReaderScores};
 use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
 use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
 use tape_store::TapeStore;
@@ -24,9 +24,11 @@ use crate::core::error::NodeError;
 
 /// Fetch every chunk for an epoch's snapshot tape from peers, verify against the
 /// on-chain committed root, decode, and return the reconstructed `SnapshotLog`.
+/// `scores` picks the peers to ask and learns how they did.
 pub async fn fetch_and_decode_epoch<Db, Cluster, Blockchain>(
     context: &Arc<NodeContext<Db, Cluster, Blockchain>>,
     epoch: EpochNumber,
+    scores: &mut ReaderScores,
     cancel: &CancellationToken,
 ) -> Result<DecodedSnapshot, NodeError>
 where
@@ -48,11 +50,12 @@ where
     let state = context.state();
 
     read_snapshot_epoch(
-        &context.api, 
-        state.as_ref(), 
-        &committed.tracks, 
-        tape, 
-        epoch, 
+        &context.api,
+        state.as_ref(),
+        &committed.tracks,
+        tape,
+        epoch,
+        scores,
         cancel
     )
         .await

@@ -4,12 +4,13 @@
 
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
-use tape_core::types::{SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
+use tape_core::types::{
+    SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber, WallTime,
+};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use tape_recover::state::SpoolState;
 use tape_recover::track::MissingTrack;
-use tape_recover::time::WallTime;
 use tape_store::{error::Result, ops::*, TapeStore};
 
 fn sample_track(tape: Address, track_number: u64) -> CompressedTrack {

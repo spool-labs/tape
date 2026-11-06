@@ -16,7 +16,6 @@ tape-crypto = { workspace = true, features = ["wincode"] }
 tape-rpc.workspace = true
 tape-rpc-client.workspace = true
 arc-swap.workspace = true
-dashmap = { workspace = true }
 thiserror.workspace = true
 tracing = "0.1"
 

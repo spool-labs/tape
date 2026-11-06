@@ -16,7 +16,7 @@ use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash;
 use tape_protocol::api::{
-    SyncTrackDataEntry, SyncTrackDataReq, SyncTrackDataRes,
+    get_call_outcome, SyncTrackDataEntry, SyncTrackDataReq, SyncTrackDataRes,
 };
 use tape_protocol::Api;
 use tape_recover::attempt::AttemptFailure;
@@ -29,9 +29,7 @@ use tape_store_api::Store;
 use tracing::warn;
 
 use crate::context::NodeContext;
-use crate::features::spool::fetch::{
-    get_call_failure, get_call_outcome, send_with_time_limit,
-};
+use crate::features::spool::fetch::{get_call_failure, send_with_time_limit};
 
 /// Run one sync fetch to its one peer
 pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
@@ -165,8 +163,8 @@ mod tests {
     use tape_crypto::Hash;
     use tape_recover::attempt::Method;
     use tape_recover::fetch::FetchTrack;
+    use tape_core::types::WallTime;
     use tape_recover::track::MissingTrack;
-    use tape_recover::time::WallTime;
 
     use super::*;
 

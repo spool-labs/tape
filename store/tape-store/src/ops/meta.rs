@@ -366,8 +366,8 @@ mod tests {
     use super::*;
     use tape_store_memory::MemoryStore;
     use tape_core::bls::BlsSignature;
+    use tape_core::types::WallTime;
     use tape_crypto::bls12254::min_sig::G1CompressedPoint;
-    use tape_recover::time::WallTime;
 
     use crate::SCHEMA_VERSION;
 

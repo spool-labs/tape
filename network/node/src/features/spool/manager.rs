@@ -20,13 +20,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tape_core::spooler::GroupFold;
-use tape_core::types::{EpochNumber, SpoolIndex};
+use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
+use tape_peer::limits::PeerLimits;
+use tape_peer::score::PeerScores;
 use tape_protocol::{Api, ProtocolState};
 use tape_recover::attempt::{AttemptFailure, Method};
 use tape_recover::fetch::{FetchPool, FetchRes, FetchTrack};
 use tape_recover::limits::SpoolLimits;
-use tape_recover::peer::PeerScores;
-use tape_recover::time::WallTime;
 use tape_recover::track::MissingTrack;
 use tape_rpc::Rpc;
 use tape_store::ops::SpoolOps;
@@ -76,7 +76,7 @@ where
 
         let limits = SpoolLimits::from(&config);
         let upload_wait = get_upload_wait(&context);
-        let peer_scores = PeerScores::default();
+        let peer_scores = PeerScores::new(PeerLimits::from(&config));
         let fetch_pool = FetchPool::default();
         let tasks = JoinSet::new();
         let cursors = HashMap::new();
@@ -167,8 +167,7 @@ where
     pub fn record_fetch_result(&mut self, res: FetchRes) {
         let now = WallTime::now();
         for (peer, outcome) in &res.peers {
-            let scores = &mut self.peer_scores;
-            scores.record_peer_outcome(*peer, *outcome, now, &self.limits);
+            self.peer_scores.record_peer_outcome(*peer, *outcome, now);
         }
         let method = res.req.method;
         for (address, outcome) in &res.tracks {

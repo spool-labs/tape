@@ -398,7 +398,6 @@ where
             }
 
             let result = call_peer(
-                &self.context.peer_manager,
                 RetryConfig::three(),
                 node,
                 Some(&self.cancel),

@@ -14,3 +14,4 @@ documentation = "https://docs.rs/tape-recover"
 [dependencies]
 tape-core.workspace = true
 tape-crypto.workspace = true
+tape-peer.workspace = true

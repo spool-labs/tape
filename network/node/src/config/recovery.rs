@@ -2,10 +2,12 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tape_core::types::StorageUnits;
+use tape_peer::limits::PeerLimits;
 use tape_recover::limits::SpoolLimits;
 
 /// The spool manager's limits and waits, as node.yaml sets them. A field
-/// left out keeps the value of `SpoolLimits::default()`
+/// left out keeps the value of `SpoolLimits::default()` or
+/// `PeerLimits::default()`
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RecoveryConfig {
@@ -53,33 +55,29 @@ pub struct RecoveryConfig {
 
 impl Default for RecoveryConfig {
     fn default() -> Self {
-        Self::from(SpoolLimits::default())
-    }
-}
-
-impl From<SpoolLimits> for RecoveryConfig {
-    fn from(limits: SpoolLimits) -> Self {
+        let spool = SpoolLimits::default();
+        let peer = PeerLimits::default();
         Self {
-            max_fetches: limits.max_fetches,
-            max_fetch_bytes: limits.max_fetch_bytes,
-            max_recoveries: limits.max_recoveries,
-            max_peer_fetches: limits.max_peer_fetches,
-            fetch_tracks: limits.fetch_tracks,
-            fetch_bytes: limits.fetch_bytes,
-            fetch_timeout_secs: limits.fetch_timeout.as_secs(),
-            fetch_secs_per_mib: limits.fetch_time_per_mib.as_secs(),
-            turn_tracks: limits.turn_tracks,
-            scan_page: limits.scan_page,
-            turns_per_wake: limits.turns_per_wake,
-            wake_secs: limits.wake.as_secs(),
-            peer_rest_secs: limits.peer_rest.as_secs(),
-            peer_rest_max_secs: limits.peer_rest_max.as_secs(),
-            wrong_data_rest_secs: limits.wrong_data_rest.as_secs(),
-            peer_gone_secs: limits.peer_gone.as_secs(),
-            repair_failing_secs: limits.repair_failing.as_secs(),
-            track_wait_secs: limits.track_wait.as_secs(),
-            track_wait_max_secs: limits.track_wait_max.as_secs(),
-            keep_epochs: limits.keep_epochs,
+            max_fetches: spool.max_fetches,
+            max_fetch_bytes: spool.max_fetch_bytes,
+            max_recoveries: spool.max_recoveries,
+            max_peer_fetches: peer.max_fetches,
+            fetch_tracks: spool.fetch_tracks,
+            fetch_bytes: spool.fetch_bytes,
+            fetch_timeout_secs: spool.fetch_timeout.as_secs(),
+            fetch_secs_per_mib: spool.fetch_time_per_mib.as_secs(),
+            turn_tracks: spool.turn_tracks,
+            scan_page: spool.scan_page,
+            turns_per_wake: spool.turns_per_wake,
+            wake_secs: spool.wake.as_secs(),
+            peer_rest_secs: peer.rest.as_secs(),
+            peer_rest_max_secs: peer.rest_max.as_secs(),
+            wrong_data_rest_secs: peer.wrong_data_rest.as_secs(),
+            peer_gone_secs: peer.gone_after.as_secs(),
+            repair_failing_secs: spool.repair_failing.as_secs(),
+            track_wait_secs: spool.track_wait.as_secs(),
+            track_wait_max_secs: spool.track_wait_max.as_secs(),
+            keep_epochs: spool.keep_epochs,
         }
     }
 }
@@ -91,7 +89,6 @@ impl From<&RecoveryConfig> for SpoolLimits {
             max_fetches: config.max_fetches,
             max_fetch_bytes: config.max_fetch_bytes,
             max_recoveries: config.max_recoveries,
-            max_peer_fetches: config.max_peer_fetches,
             fetch_tracks: config.fetch_tracks,
             fetch_bytes: config.fetch_bytes,
             fetch_timeout: secs(config.fetch_timeout_secs),
@@ -100,14 +97,23 @@ impl From<&RecoveryConfig> for SpoolLimits {
             scan_page: config.scan_page,
             turns_per_wake: config.turns_per_wake,
             wake: secs(config.wake_secs),
-            peer_rest: secs(config.peer_rest_secs),
-            peer_rest_max: secs(config.peer_rest_max_secs),
-            wrong_data_rest: secs(config.wrong_data_rest_secs),
-            peer_gone: secs(config.peer_gone_secs),
             repair_failing: secs(config.repair_failing_secs),
             track_wait: secs(config.track_wait_secs),
             track_wait_max: secs(config.track_wait_max_secs),
             keep_epochs: config.keep_epochs,
+        }
+    }
+}
+
+impl From<&RecoveryConfig> for PeerLimits {
+    fn from(config: &RecoveryConfig) -> Self {
+        let secs = Duration::from_secs;
+        Self {
+            max_fetches: config.max_peer_fetches,
+            rest: secs(config.peer_rest_secs),
+            rest_max: secs(config.peer_rest_max_secs),
+            wrong_data_rest: secs(config.wrong_data_rest_secs),
+            gone_after: secs(config.peer_gone_secs),
         }
     }
 }
@@ -122,6 +128,7 @@ mod tests {
         let config: RecoveryConfig = serde_yaml::from_str("{}").expect("empty section");
         assert_eq!(config, RecoveryConfig::default());
         assert_eq!(SpoolLimits::from(&config), SpoolLimits::default());
+        assert_eq!(PeerLimits::from(&config), PeerLimits::default());
         assert_eq!(config.max_fetch_bytes, StorageUnits::mb(128));
         assert_eq!(config.repair_failing_secs, 300);
 

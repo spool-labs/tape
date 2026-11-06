@@ -1,13 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::RpcClient;
-use tape_core::spooler::VirtualGroup;
-use tape_core::types::SpoolIndex;
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
@@ -15,13 +11,6 @@ use tape_crypto::Address;
 use tape_protocol::{ProtocolState, fetch::fetch_state};
 
 use crate::PeerNode;
-
-#[derive(Debug, Clone)]
-pub enum PeerStatus {
-    Healthy,
-    Down { failures: u32, last_failure: Instant },
-    Hostile,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerManagerError {
@@ -37,7 +26,6 @@ pub enum PeerManagerError {
 
 pub struct PeerManager {
     peers: ArcSwap<HashMap<Address, PeerNode>>,
-    status: DashMap<Address, PeerStatus>,
 }
 
 impl Default for PeerManager {
@@ -50,7 +38,6 @@ impl PeerManager {
     pub fn new() -> Self {
         Self {
             peers: ArcSwap::from_pointee(HashMap::new()),
-            status: DashMap::new(),
         }
     }
 
@@ -188,92 +175,6 @@ impl PeerManager {
         let mut map = (**guard).clone();
         map.extend(peers);
         self.peers.store(Arc::new(map));
-    }
-
-    // Health tracking
-
-    pub fn report_failure(&self, node: Address) {
-        self.status
-            .entry(node)
-            .and_modify(|s| {
-                if let PeerStatus::Down {
-                    failures,
-                    last_failure,
-                } = s
-                {
-                    *failures += 1;
-                    *last_failure = Instant::now();
-                } else if matches!(s, PeerStatus::Healthy) {
-                    *s = PeerStatus::Down {
-                        failures: 1,
-                        last_failure: Instant::now(),
-                    };
-                }
-            })
-            .or_insert(PeerStatus::Down {
-                failures: 1,
-                last_failure: Instant::now(),
-            });
-    }
-
-    pub fn report_hostile(&self, node: Address) {
-        self.status.insert(node, PeerStatus::Hostile);
-    }
-
-    pub fn report_success(&self, node: Address) {
-        self.status.remove(&node);
-    }
-
-    pub fn is_healthy(&self, node: Address) -> bool {
-        match self.status.get(&node) {
-            None => true,
-            Some(ref s) => match **s {
-                PeerStatus::Healthy => true,
-                PeerStatus::Hostile => false,
-                PeerStatus::Down {
-                    failures,
-                    last_failure,
-                } => {
-                    tracing::warn!(
-                        node = %node,
-                        failures,
-                        "peer is down with {failures} consecutive failures"
-                    );
-
-                    let cooldown_secs = 1u64 << failures.min(6);
-                    last_failure.elapsed().as_secs() >= cooldown_secs
-                }
-            },
-        }
-    }
-
-    // Routing
-
-    /// Find a healthy peer that owns the given spool in the current committee.
-    pub fn healthy_peer_for_spool(
-        &self,
-        state: &ProtocolState,
-        spool: SpoolIndex,
-    ) -> Option<Address> {
-        let owner = state.spool_owner(spool)?;
-        if self.is_healthy(owner) {
-            Some(owner)
-        } else {
-            None
-        }
-    }
-
-    /// Return all healthy peers that hold a virtual group.
-    pub fn healthy_peers_for_group(
-        &self,
-        state: &ProtocolState,
-        group: VirtualGroup,
-    ) -> Vec<(SpoolIndex, Address)> {
-        state
-            .group_peers(group)
-            .into_iter()
-            .filter(|(_, node)| self.is_healthy(*node))
-            .collect()
     }
 
     fn committee_nodes(state: &ProtocolState) -> Vec<Address> {
@@ -580,18 +481,5 @@ mod tests {
             PeerManagerError::UnresolvedPeers(nodes) => assert_eq!(nodes, vec![node]),
             other => panic!("unexpected error: {other:?}"),
         }
-    }
-
-    #[test]
-    fn healthy_peer_for_spool_returns_owner_address() {
-        let pm = PeerManager::new();
-        let node = address(1);
-        let state = state_with_peer_set(vec![peer_entry(node, 8001)], vec![member(node)]);
-        pm.resolve_peers(&state).unwrap();
-
-        assert_eq!(
-            pm.healthy_peer_for_spool(&state, SpoolIndex(0)),
-            Some(node)
-        );
     }
 }

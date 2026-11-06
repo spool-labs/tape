@@ -10,14 +10,13 @@ use tape_core::track::blob::BlobEncoding;
 use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
 use tape_core::types::{
     ChunkNumber, ContentType, EpochNumber, SlotNumber, VirtualGroup, SpoolIndex, StorageUnits,
-    StripeCount, TapeNumber, TrackNumber,
+    StripeCount, TapeNumber, TrackNumber, WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::bls12254::min_sig::G1CompressedPoint;
 use tape_crypto::hash::{hash, Hash};
 use tape_recover::state::SpoolState;
 use tape_recover::track::MissingTrack;
-use tape_recover::time::WallTime;
 use tape_store::{ops::*, types::*, TapeStore};
 use tempfile::TempDir;
 

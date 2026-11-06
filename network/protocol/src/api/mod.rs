@@ -8,7 +8,7 @@ pub mod share;
 pub mod types;
 pub mod window;
 
-pub use error::ApiError;
+pub use error::{get_call_outcome, ApiError};
 pub use ops::*;
 pub use request_id::*;
 pub use routes::*;

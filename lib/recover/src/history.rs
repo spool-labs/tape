@@ -1,5 +1,6 @@
 use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
+use tape_peer::score::Candidate;
 
 /// Who owned one virtual group's positions over the kept epochs
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +37,12 @@ pub struct PositionPeer {
     pub position: usize,
     /// The peer's address
     pub peer: Address,
+}
+
+impl Candidate for PositionPeer {
+    fn get_peer(&self) -> Address {
+        self.peer
+    }
 }
 
 /// The holders of a position: its owners of the epochs before now, newest

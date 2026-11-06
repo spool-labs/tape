@@ -20,12 +20,12 @@ use tape_core::erasure::leaf_position;
 use tape_core::spooler::GroupIndex;
 use tape_core::types::{SpoolIndex, StorageUnits};
 use tape_crypto::address::Address;
-use tape_protocol::api::{ApiError, SyncSlicesReq, SyncSlicesRes};
+use tape_peer::score::PeerOutcome;
+use tape_protocol::api::{get_call_outcome, ApiError, SyncSlicesReq, SyncSlicesRes};
 use tape_protocol::Api;
 use tape_recover::attempt::AttemptFailure;
 use tape_recover::fetch::{FetchReq, FetchRes, FetchTrack};
 use tape_recover::history::PositionPeer;
-use tape_recover::peer::PeerOutcome;
 use tape_rpc::Rpc;
 use tape_slicer::{ErasureCoder, Slicer};
 use tape_store_api::Store;
@@ -35,8 +35,7 @@ use tracing::warn;
 use crate::context::NodeContext;
 use crate::features::spool::error::SpoolError;
 use crate::features::spool::fetch::{
-    get_call_failure, get_call_outcome, is_slice_of, send_with_time_limit,
-    write_slice_once,
+    get_call_failure, is_slice_of, send_with_time_limit, write_slice_once,
 };
 
 /// Run one recovery fetch across its peers

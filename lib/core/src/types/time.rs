@@ -1,5 +1,5 @@
-use std::ops::Add;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use core::ops::Add;
+use core::time::Duration;
 
 /// Wall time in milliseconds since the unix epoch, zero for never
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -7,9 +7,10 @@ pub struct WallTime(pub u64);
 
 impl WallTime {
     /// The wall clock now
+    #[cfg(not(target_os = "solana"))]
     pub fn now() -> Self {
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         Self(since.as_millis() as u64)
     }

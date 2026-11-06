@@ -446,13 +446,12 @@ mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
     use tape_core::types::{
-        EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
+        EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber, WallTime,
     };
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
     use tape_recover::state::SpoolState;
     use tape_recover::track::MissingTrack;
-    use tape_recover::time::WallTime;
     use tape_store::{
         ops::{
             ObjectInfoOps, RemovalOps, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,

@@ -19,13 +19,12 @@
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupFold, VirtualGroup};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::SpoolIndex;
+use tape_core::types::{SpoolIndex, WallTime};
 use tape_crypto::address::Address;
 use tape_recover::limits::SpoolLimits;
 use tape_recover::state::{
     get_groups_to_scan, get_scan_position, get_states_after_page,
 };
-use tape_recover::time::WallTime;
 use tape_recover::track::MissingTrack;
 use tape_store::ops::{
     track_has_left, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,

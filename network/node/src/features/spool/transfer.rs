@@ -15,7 +15,9 @@ use std::time::Duration;
 use tape_core::erasure::leaf_position;
 use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
-use tape_protocol::api::{SyncSliceEntry, SyncSlicesReq, SyncSlicesRes};
+use tape_protocol::api::{
+    get_call_outcome, SyncSliceEntry, SyncSlicesReq, SyncSlicesRes,
+};
 use tape_protocol::Api;
 use tape_recover::attempt::AttemptFailure;
 use tape_recover::fetch::{FetchReq, FetchRes};
@@ -26,8 +28,7 @@ use tracing::warn;
 
 use crate::context::NodeContext;
 use crate::features::spool::fetch::{
-    get_call_failure, get_call_outcome, is_slice_of, send_with_time_limit,
-    write_slice_once,
+    get_call_failure, is_slice_of, send_with_time_limit, write_slice_once,
 };
 
 /// Run one transfer fetch to its one holder

@@ -11289,6 +11289,7 @@ name = "tape-node"
 version = "0.5.5"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.13.1",
@@ -11325,6 +11326,7 @@ dependencies = [
  "tape-forwarded",
  "tape-metrics",
  "tape-observe-api",
+ "tape-peer",
  "tape-peer-http",
  "tape-peer-manager",
  "tape-peer-tls",
@@ -11369,6 +11371,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tape-peer"
+version = "0.5.5"
+dependencies = [
+ "tape-core",
+ "tape-crypto",
+]
+
+[[package]]
 name = "tape-peer-http"
 version = "0.5.5"
 dependencies = [
@@ -11397,7 +11407,6 @@ version = "0.5.5"
 dependencies = [
  "arc-swap",
  "bytemuck",
- "dashmap 6.1.0",
  "tape-api",
  "tape-core",
  "tape-crypto",
@@ -11441,6 +11450,7 @@ dependencies = [
  "tape-core",
  "tape-crypto",
  "tape-observe-api",
+ "tape-peer",
  "tape-retry",
  "tape-rpc",
  "tape-rpc-client",
@@ -11468,6 +11478,7 @@ version = "0.5.5"
 dependencies = [
  "tape-core",
  "tape-crypto",
+ "tape-peer",
 ]
 
 [[package]]

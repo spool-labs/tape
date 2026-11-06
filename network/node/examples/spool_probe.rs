@@ -29,7 +29,7 @@ use tape_core::encoding::ErasureCode;
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits};
+use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits, WallTime};
 use tape_crypto::address::Address;
 use tape_node::config::node::NodeConfig;
 use tape_node::config::recovery::RecoveryConfig;
@@ -40,6 +40,7 @@ use tape_node::features::spool::advance::get_owned_live_spools;
 use tape_node::features::spool::history::{load_owner_history, record_epoch_owners};
 use tape_node::features::spool::manager::SpoolManager;
 use tape_node::features::spool::{recover, repair};
+use tape_peer::score::{PeerOutcome, PeerScores};
 use tape_peer_http::{HttpApi, HttpApiBuilder, TRANSFER_CEILING};
 use tape_peer_manager::PeerManager;
 use tape_protocol::fetch::fetch_state_with_commitment;
@@ -48,8 +49,6 @@ use tape_recover::attempt::{can_recover, can_repair, Method, NextAttempt};
 use tape_recover::fetch::{get_time_limit, get_track_bytes, FetchReq, FetchRes, FetchTrack};
 use tape_recover::history::{get_group_peers, PositionPeer};
 use tape_recover::limits::SpoolLimits;
-use tape_recover::peer::{PeerOutcome, PeerScores};
-use tape_recover::time::WallTime;
 use tape_recover::track::MissingTrack;
 use tape_rpc::CommitmentLevel;
 use tape_rpc_client::RpcClient;
@@ -547,7 +546,7 @@ fn build_jobs(
         let attempt = match method {
             Method::Repair => can_repair(&missing, group_peers, &scores, profile, now, &limits)
                 .unwrap_or(NextAttempt::NotNow),
-            _ => can_recover(&missing, group_peers, &scores, profile, now, &limits),
+            _ => can_recover(&missing, group_peers, &scores, profile, now),
         };
         let peers = match attempt {
             NextAttempt::Repair { helpers } => helpers,
