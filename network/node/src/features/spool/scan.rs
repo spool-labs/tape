@@ -36,7 +36,8 @@ use tape_store_api::Store;
 use crate::features::spool::error::SpoolError;
 
 /// Add one page of a live spool's tracks to its missing_list, while any of
-/// the stored spools it carries is still scanning
+/// the stored spools it carries is still scanning, and say whether there was
+/// a page to read
 ///
 /// The page and the states it moves on go in one write, so a crash reads
 /// the page again.
@@ -45,11 +46,11 @@ pub fn scan_next_page<Db: Store>(
     spool: SpoolIndex,
     fold: GroupFold,
     limits: &SpoolLimits,
-) -> Result<(), SpoolError> {
+) -> Result<bool, SpoolError> {
     let states = store.get_live_spool_states(spool, fold)?;
     let groups = get_groups_to_scan(&states);
     if groups.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let after = get_scan_position(&states);
@@ -58,7 +59,8 @@ pub fn scan_next_page<Db: Store>(
     let now = WallTime::now();
     let missing = get_missing_on_page(store, position, &page, now)?;
     let moved = get_states_after_page(&states, &page, limits.scan_page);
-    Ok(store.put_scan_page(&missing, &moved)?)
+    store.put_scan_page(&missing, &moved)?;
+    Ok(true)
 }
 
 /// The certify hook: when we own the spool and lack the track's track_data
@@ -247,7 +249,9 @@ mod tests {
         scan_next_page(&store, live(), fold(), &limits()).expect("second page");
         assert!(is_scanning(&store));
         scan_next_page(&store, live(), fold(), &limits()).expect("last page");
+        let has_page = scan_next_page(&store, live(), fold(), &limits());
 
+        assert!(!has_page.expect("after the end"));
         assert!(!is_scanning(&store));
         let listed = listed(&store);
         assert_eq!(listed.len(), 3);

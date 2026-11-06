@@ -1,6 +1,6 @@
 //! Ranged reads in key order, for the columns read a page at a time
 
-use tape_store_api::{Direction, KeyValue, Store};
+use tape_store_api::{KeyValue, Store};
 
 use crate::error::Result;
 use crate::TapeStore;
@@ -25,10 +25,9 @@ pub fn read_range<S: Store>(
         return Ok(rows);
     }
 
-    for (key, value) in store.inner().inner().iter_from(cf, start, Direction::Asc)? {
-        if key.as_slice() >= range.end.as_slice() {
-            break;
-        }
+    // The bound stops the walk at the range's end, so a run of deleted rows
+    // past it is never stepped over
+    for (key, value) in store.inner().inner().iter_range(cf, start, &range.end)? {
         if key.as_slice() == after {
             continue;
         }

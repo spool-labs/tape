@@ -11,6 +11,8 @@
 //!   if a new epoch has started, note which spools we gained and lost
 //!   once we are caught up with the chain:
 //!     take a turn on each of the next few spools we own
+//!     a spool with nothing missing and nothing left to scan sits out until
+//!     the next wake
 //! ```
 
 use std::collections::{HashMap, HashSet};
@@ -228,22 +230,29 @@ where
     }
 
     /// Up to the most turns, round robin over the spools we own; none once
-    /// the fetch_pool is full
+    /// the fetch_pool is full. A spool with nothing to do sits out the rest
+    /// of the wake.
     pub fn take_turns(&mut self, state: &ProtocolState, fold: GroupFold) {
         self.upload_wait = get_upload_wait(&self.context);
         let me = self.context.node_address();
         let spools = get_owned_live_spools(state, me);
-        if spools.is_empty() {
-            return;
-        }
+        let mut idle = HashSet::new();
         for _ in 0..self.limits.turns_per_wake {
-            if self.fetch_pool.is_full(&self.limits) {
+            let is_full = self.fetch_pool.is_full(&self.limits);
+            if is_full || idle.len() == spools.len() {
                 return;
             }
             let spool = spools[self.next_spool % spools.len()];
             self.next_spool = self.next_spool.wrapping_add(1);
-            if let Err(error) = self.take_turn(state.epoch(), fold, spool) {
-                warn!(%spool, %error, "spool: turn failed");
+            if idle.contains(&spool) {
+                continue;
+            }
+            match self.take_turn(state.epoch(), fold, spool) {
+                Ok(true) => {
+                    idle.insert(spool);
+                }
+                Ok(false) => {}
+                Err(error) => warn!(%spool, %error, "spool: turn failed"),
             }
         }
     }
@@ -343,6 +352,24 @@ mod tests {
         assert!(lacking.has_slice());
         assert!(missing_of(&lacking).is_none());
         assert!(is_ready(&lacking));
+    }
+
+    // a spool is idle once its missing_list is empty and its scan is done
+    #[tokio::test]
+    async fn idle_when_done() {
+        let lacking = lacking(Peers::Serve).await;
+        let mut manager = manager(&lacking);
+        manager.wake();
+        hold_before(&lacking, HOLDER);
+        at_tip(&lacking.ctx);
+        let (epoch, fold) = (lacking.ctx.state().epoch(), lacking.fold);
+
+        let busy = manager.take_turn(epoch, fold, lacking.spool);
+        settle(&mut manager).await;
+        let idle = manager.take_turn(epoch, fold, lacking.spool);
+
+        assert!(!busy.expect("turn with a missing track"));
+        assert!(idle.expect("turn on an empty list"));
     }
 
     // a holder that lacks the slice passes the track to older holders, and

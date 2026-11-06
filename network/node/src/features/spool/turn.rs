@@ -60,28 +60,32 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    /// Take one turn over a spool, then start the fetch_reqs it built
+    /// Take one turn over a spool, then start the fetch_reqs it built. Says
+    /// whether the spool is idle: its missing_list is empty and its scan is
+    /// done, so another turn this wake would find nothing.
     pub fn take_turn(
         &mut self,
         epoch: EpochNumber,
         fold: GroupFold,
         spool: SpoolIndex,
-    ) -> Result<(), SpoolError> {
+    ) -> Result<bool, SpoolError> {
         let mut turn = Turn::new(spool, fold, epoch);
-        let visited = self.visit_missing_list(&mut turn);
+        let is_idle = self.visit_missing_list(&mut turn);
         self.start_turn_fetches(&mut turn);
-        visited
+        is_idle
     }
 
     /// Visit up to a turn's missing tracks from the cursor on; at the end of
-    /// the missing_list, scan one page and go round from the top
+    /// the missing_list, scan one page and go round from the top. Says
+    /// whether the list was empty with nothing left to scan.
     fn visit_missing_list(
         &mut self,
         turn: &mut Turn,
-    ) -> Result<(), SpoolError> {
+    ) -> Result<bool, SpoolError> {
         let mut cursor = self.cursors.get(&turn.spool).copied();
         let mut left = self.limits.turn_tracks;
         let mut has_wrapped = false;
+        let mut has_page = false;
         loop {
             let store = &self.context.store;
             let after = cursor.as_ref();
@@ -93,7 +97,8 @@ where
                 break;
             }
             let store = &self.context.store;
-            scan_next_page(store, turn.spool, turn.fold, &self.limits)?;
+            has_page =
+                scan_next_page(store, turn.spool, turn.fold, &self.limits)?;
             cursor = None;
             has_wrapped = true;
         }
@@ -101,7 +106,8 @@ where
             Some(missing) => self.cursors.insert(turn.spool, missing),
             None => self.cursors.remove(&turn.spool),
         };
-        Ok(())
+        let is_empty = left == self.limits.turn_tracks;
+        Ok(is_empty && !has_page)
     }
 
     fn visit_page(

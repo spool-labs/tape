@@ -55,7 +55,9 @@ use tape_rpc::CommitmentLevel;
 use tape_rpc_client::RpcClient;
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_slicer::coded_slice_len;
-use tape_store::ops::{SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
+use tape_core::erasure::leaf_position;
+use tape_node::features::assignment::size::is_active_track;
+use tape_store::ops::{ObjectInfoOps, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
 use tape_store::TapeStore;
 use tape_store_memory::MemoryStore;
 use tokio_util::sync::CancellationToken;
@@ -92,8 +94,122 @@ async fn main() -> Result<(), Failure> {
     match args.get("mode")?.as_str() {
         "fetch" => run_fetch_mode(&args).await,
         "loop" => run_loop_mode(&args).await,
-        other => Err(format!("mode {other}: fetch or loop").into()),
+        "check" => run_check_mode(&args).await,
+        other => Err(format!("mode {other}: fetch, loop or check").into()),
     }
+}
+
+/// Walk every track a challenge could pick on the node's live spools, as the
+/// challenge walks them, and count the ones the node can't prove
+async fn run_check_mode(args: &Args) -> Result<(), Failure> {
+    let config = NodeConfig::from_yaml_file(args.get("config")?)?;
+    let source = TapeStore::open_read_only(args.get("source")?)?;
+    let (context, state) = build_live_probe(&config).await?;
+    let fold = state.fold().ok_or("no live groups")?;
+    let epoch = state.epoch();
+    let spools = get_owned_live_spools(&state, context.node_address());
+    println!("epoch {epoch}, live spools {spools:?}");
+
+    let mut positions: HashMap<GroupIndex, SpoolIndex> = HashMap::new();
+    let mut ranges = Vec::new();
+    let mut listed: HashMap<Address, MissingTrack> = HashMap::new();
+    for spool in &spools {
+        let group = GroupIndex::containing(*spool);
+        positions.insert(group, leaf_position(*spool));
+        ranges.extend(fold.carried_ranges(group));
+        let mut after: Option<MissingTrack> = None;
+        loop {
+            let page = source.get_missing_tracks(*spool, fold, after.as_ref(), 4_096)?;
+            let Some(last) = page.last().copied() else {
+                break;
+            };
+            for missing in page {
+                listed.insert(missing.track, missing);
+            }
+            after = Some(last);
+        }
+    }
+    let indexed = read_indexed(&source, &ranges)?;
+    println!("missing_list rows {}, indexed tracks {}", listed.len(), indexed.len());
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut samples: HashMap<String, Vec<String>> = HashMap::new();
+    let mut active = 0;
+    let mut cursor = None;
+    loop {
+        let page = source.iter_tracks_from(cursor, 4_096)?;
+        let Some((last, _)) = page.last().copied() else {
+            break;
+        };
+        for (address, track) in &page {
+            let group = fold.live_group(track.group);
+            let Some(position) = positions.get(&group).copied() else {
+                continue;
+            };
+            let info = source.get_object_info(*address)?;
+            if !is_active_track(&source, *address, track, info, epoch, epoch.next())? {
+                continue;
+            }
+            active += 1;
+            let stored = track.group.spool_at(position.as_usize());
+            let lack = match source.get_track_data(*address)? {
+                None => "no track data",
+                Some(BlobData::Inline(_)) => continue,
+                Some(BlobData::Coded(_)) if source.has_slice(stored, *address)? => continue,
+                Some(BlobData::Coded(_)) => "no slice",
+            };
+            let is_listed = listed.contains_key(address);
+            let is_indexed = indexed.contains(address);
+            let is_system = track.tape_number.0 & SYSTEM_TAPE_BIT != 0;
+            let label = format!(
+                "{lack}, listed {is_listed}, indexed {is_indexed}, system {is_system}, \
+                 coded {}",
+                track.is_coded()
+            );
+            *counts.entry(label.clone()).or_default() += 1;
+            let kept = samples.entry(label).or_default();
+            if kept.len() < 3 {
+                let attempt = listed.get(address).and_then(|missing| missing.last_attempt);
+                kept.push(format!(
+                    "{address} stored spool {stored} tape number {} track number {} \
+                     size {} last attempt {attempt:?}",
+                    track.tape_number.0, track.track_number.0, track.size.as_u64()
+                ));
+            }
+        }
+        if page.len() < 4_096 {
+            break;
+        }
+        cursor = Some(last);
+    }
+    println!("active tracks a challenge could pick: {active}");
+    for (label, count) in &counts {
+        println!("  {count}: {label}");
+        for sample in &samples[label] {
+            println!("    {sample}");
+        }
+    }
+    Ok(())
+}
+
+/// Every track address in the track group index for these runs
+fn read_indexed<S: tape_store_api::Store>(
+    source: &TapeStore<S>,
+    ranges: &[std::ops::Range<VirtualGroup>],
+) -> Result<HashSet<Address>, Failure> {
+    let mut indexed = HashSet::new();
+    let mut after = None;
+    loop {
+        let page = source.get_group_tracks(ranges, after, 4_096)?;
+        let Some(last) = page.last().copied() else {
+            break;
+        };
+        for (_, address) in page {
+            indexed.insert(address);
+        }
+        after = Some(last);
+    }
+    Ok(indexed)
 }
 
 /// Run the spool manager on the node's own live spool once per

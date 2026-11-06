@@ -651,7 +651,11 @@ mod tests {
             start: &[u8],
             end: &[u8],
         ) -> tape_store_api::Result<StoreIter<'_>> {
-            self.inner.iter_range(cf, start, end)
+            let rows = self.inner.iter_range(cf, start, end)?;
+            let count = |_: &KeyValue| {
+                self.pulled.fetch_add(1, Ordering::Relaxed);
+            };
+            Ok(Box::new(rows.inspect(count)))
         }
         fn live_data_size_bytes(&self) -> tape_store_api::Result<Option<u64>> {
             self.inner.live_data_size_bytes()
