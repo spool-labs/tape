@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tracing::debug;
+use tracing::{debug, info};
 
 use tape_forwarded::caller::resolve_caller_ip;
 use tape_forwarded::cidr::CidrBlock;
@@ -23,14 +23,25 @@ use crate::config::PublicConfig;
 use crate::gate::{Gate, Refusal};
 use crate::key::CacheKey;
 use crate::meter::{Decision, Meter, Rate};
-use crate::server::{AppState, raw_reply, reshape_with_id, serve_cached_read, upstream_err};
+use crate::server::{AppState, raw_reply, reshape_with_id, serve_cached_read};
 use crate::submit_log;
-use crate::upstream::{RateLimitWait, RpcEnvelope, UpstreamError};
+use crate::upstream::pool::{RpcEnvelope, UpstreamError, Wait};
+use crate::upstream::route::Route;
 
-/// A public request waits out this much upstream cool-off before answering
+/// A public request sits out this much upstream cool-off, and spends this long upstream in all
 ///
-/// Short, so a throttled caller hears back and retries on its own clock.
-const PUBLIC_RATE_LIMIT_WAIT: RateLimitWait = RateLimitWait::Bounded(Duration::from_secs(2));
+/// A short cool-off, so a throttled caller hears back and retries on its own
+/// clock. The total stays under the CLI's 30 s request timeout and fits a
+/// full attempt on two upstreams.
+const PUBLIC_WAIT: Wait = Wait::Bounded {
+    cool_off: Duration::from_secs(2),
+    total: Duration::from_secs(20),
+};
+
+/// What a public caller hears when no upstream answered; the cause stays in the log
+const UPSTREAM_UNAVAILABLE_MESSAGE: &str = "upstream unavailable";
+/// The JSON-RPC code for a fault on the server side
+const INTERNAL_ERROR_CODE: i64 = -32603;
 
 /// The error code public devnet sends with a 429, which clients already expect
 const RATE_LIMITED_CODE: i64 = 429;
@@ -146,7 +157,7 @@ async fn read(
 
     let envelope = match forward(state, &call).await {
         Ok(envelope) => envelope,
-        Err(error) => return upstream_failure(state, call.id, &error),
+        Err(error) => return upstream_failure(state, &call, &error),
     };
     if let Some(result) = &envelope.result {
         if call.method == "getTransaction" {
@@ -181,31 +192,45 @@ async fn submit(
     }
     match forward(state, &call).await {
         Ok(envelope) => raw_reply(envelope),
-        Err(error) => upstream_failure(state, call.id, &error),
+        Err(error) => upstream_failure(state, &call, &error),
     }
 }
 
 /// Send a request upstream
 async fn forward(state: &AppState, call: &Call) -> Result<RpcEnvelope, UpstreamError> {
     state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
-    state.upstream.forward(&call.req, PUBLIC_RATE_LIMIT_WAIT).await
+    state.upstream.forward(&call.req, PUBLIC_WAIT).await
 }
 
 /// Answer a failed upstream call
 ///
-/// An upstream cool-off longer than a public request waits becomes a 429
-/// carrying the time left, so the caller waits it out and tries again.
-fn upstream_failure(state: &AppState, id: Value, error: &UpstreamError) -> Response {
+/// Upstream cool-offs longer than a public request waits become a 429
+/// carrying the time until an upstream that could take the call takes
+/// requests again, so the caller waits it out and tries again. Every other
+/// failure is a bare 502: its cause names upstreams and quotes their
+/// bodies, which stay in the log.
+fn upstream_failure(state: &AppState, call: &Call, error: &UpstreamError) -> Response {
+    let id = call.id.clone();
     match error {
         UpstreamError::RateLimited { .. } => {
             state.stats.public_upstream_limited.fetch_add(1, Ordering::Relaxed);
-            rate_limited(id, state.upstream.cool_off_remaining())
+            rate_limited(id, state.upstream.cool_off_remaining(Route::of(&call.req)))
         }
-        UpstreamError::Http(_)
-        | UpstreamError::Status { .. }
+        UpstreamError::Status { .. }
         | UpstreamError::BadResponse(_)
-        | UpstreamError::GaveUp { .. }
-        | UpstreamError::Closed => upstream_err(id, error).into_response(),
+        | UpstreamError::AllFailed { .. }
+        | UpstreamError::Closed => {
+            info!(method = %call.method, %error, "public request found no upstream");
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": INTERNAL_ERROR_CODE,
+                    "message": UPSTREAM_UNAVAILABLE_MESSAGE,
+                },
+            });
+            (StatusCode::BAD_GATEWAY, Json(body)).into_response()
+        }
     }
 }
 

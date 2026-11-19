@@ -52,7 +52,8 @@ fn default_ttls() -> HashMap<&'static str, Duration> {
     ])
 }
 
-const SUBMIT_METHODS: &[&str] = &[
+/// Methods that submit a transaction, forwarded uncached and on the sends route
+pub const SUBMIT_METHODS: &[&str] = &[
     "sendTransaction",
     "sendAndConfirmTransaction",
     "simulateTransaction",

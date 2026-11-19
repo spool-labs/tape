@@ -10,7 +10,9 @@
 # binary by hand, export CACHE_BIND / CACHE_UPSTREAM / CACHE_API_KEY /
 # CACHE_STORE first.
 listen: "${CACHE_BIND}"
-upstream: "${CACHE_UPSTREAM}"
+upstreams:
+  - name: local
+    url: "${CACHE_UPSTREAM}"
 api_key: "${CACHE_API_KEY}"
 
 min_429_delay: "10s"

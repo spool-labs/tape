@@ -24,6 +24,7 @@ use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -34,7 +35,10 @@ use crate::public::Public;
 use crate::server::{AppState, CacheStats};
 use crate::store::block::CachedBlock;
 use crate::store::slot_store::SlotStore;
-use crate::upstream::{RateLimitWait, Upstream, UpstreamError};
+use crate::upstream::pool::{UpstreamError, UpstreamPool, Wait};
+use crate::server::router;
+use crate::upstream::route::Route;
+use crate::upstream::tip::{MAX_TAIL_LAG_SLOTS, ProgressCheck, TailSample};
 
 /// A rooted skip: permanent, stored as a tombstone
 const SKIPPED_SLOT_CODE: i64 = -32007;
@@ -46,6 +50,10 @@ const LONG_TERM_STORAGE_SLOT_SKIPPED_CODE: i64 = -32009;
 const BOOTSTRAP_CONCURRENCY: usize = 16;
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const LIVE_TAIL_POLL: Duration = Duration::from_millis(100);
+/// How often the watcher reads the chain tip
+const TIP_POLL: Duration = Duration::from_secs(1);
+/// How far apart the progress check compares the cache with the chain tip
+const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 const LIVE_TAIL_CONCURRENCY: usize = 4;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 const FILL_WINDOW_SLOTS: u64 = 4096;
@@ -77,26 +85,37 @@ enum BlockOutcome {
 }
 
 pub async fn run_application(config: Config) -> Result<()> {
-    let upstream = build_upstream(&config);
+    let upstream = UpstreamPool::try_new(&config)?;
+    info!(upstreams = %upstream, "checking every upstream serves the same chain");
+    let genesis_hash = upstream.check_genesis().await;
     let program_ids = parse_program_ids(&config.filter_program_ids)?;
-    let slot_store = open_slot_store(&config, &upstream, &program_ids).await?;
+    let slot_store = open_slot_store(&config, &upstream, genesis_hash, &program_ids).await?;
     let state = build_state(&config, upstream, program_ids, slot_store);
     let cancel = CancellationToken::new();
+
+    let checks_state = state.clone();
+    let checks_cancel = cancel.clone();
+    let mut checks_task = tokio::spawn(async move {
+        checks_state.upstream.run_checks(checks_cancel).await;
+        Ok(())
+    });
+    let tip_state = state.clone();
+    let tip_cancel = cancel.clone();
+    let mut tip_task = tokio::spawn(async move { watch_tip(tip_state, TIP_POLL, tip_cancel).await });
 
     let listener = TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     info!(
         listen = %config.listen,
-        upstream = %config.upstream,
+        upstreams = %state.upstream,
         "rpc-cache accepting observability connections"
     );
 
     let server_state = state.clone();
     let server_cancel = cancel.clone();
     let mut http_task = tokio::spawn(async move {
-        let router = crate::server::router(server_state)
-            .into_make_service_with_connect_info::<SocketAddr>();
+        let router = router(server_state).into_make_service_with_connect_info::<SocketAddr>();
         axum::serve(listener, router)
             .with_graceful_shutdown(async move { server_cancel.cancelled().await })
             .await
@@ -108,7 +127,7 @@ pub async fn run_application(config: Config) -> Result<()> {
         state.stats.bootstrap_done.store(true, Ordering::Relaxed);
         info!(
             listen = %config.listen,
-            upstream = %config.upstream,
+            upstreams = %state.upstream,
             "rpc-cache accepting public connections"
         );
         tokio::select! {
@@ -119,6 +138,14 @@ pub async fn run_application(config: Config) -> Result<()> {
             r = &mut http_task => {
                 let r = join_result(r);
                 warn!(result = ?r, "http server exited before shutdown");
+                cancel.cancel();
+            }
+            r = &mut checks_task => {
+                warn!(result = ?join_result(r), "upstream checks exited before shutdown");
+                cancel.cancel();
+            }
+            r = &mut tip_task => {
+                warn!(result = ?join_result(r), "tip watcher exited before shutdown");
                 cancel.cancel();
             }
         }
@@ -152,6 +179,16 @@ pub async fn run_application(config: Config) -> Result<()> {
             cancel.cancel();
             return Ok(());
         }
+        r = &mut checks_task => {
+            warn!(result = ?join_result(r), "upstream checks exited before bootstrap completed");
+            cancel.cancel();
+            return Ok(());
+        }
+        r = &mut tip_task => {
+            warn!(result = ?join_result(r), "tip watcher exited before bootstrap completed");
+            cancel.cancel();
+            return Ok(());
+        }
         r = &mut bootstrap_task => {
             join_result(r).context("rpc-cache bootstrap")?;
         }
@@ -159,7 +196,7 @@ pub async fn run_application(config: Config) -> Result<()> {
 
     info!(
         listen = %config.listen,
-        upstream = %config.upstream,
+        upstreams = %state.upstream,
         epoch_start_slot = state.stats.epoch_start_slot.load(Ordering::Relaxed),
         bootstrap_target_slot = state.stats.bootstrap_target_slot.load(Ordering::Relaxed),
         "rpc-cache accepting warmed connections"
@@ -196,6 +233,14 @@ pub async fn run_application(config: Config) -> Result<()> {
             warn!(result = ?r, "prune loop exited before shutdown");
             signal_cancel.cancel();
         }
+        r = &mut checks_task => {
+            warn!(result = ?join_result(r), "upstream checks exited before shutdown");
+            signal_cancel.cancel();
+        }
+        r = &mut tip_task => {
+            warn!(result = ?join_result(r), "tip watcher exited before shutdown");
+            signal_cancel.cancel();
+        }
     }
 
     Ok(())
@@ -203,7 +248,7 @@ pub async fn run_application(config: Config) -> Result<()> {
 
 fn build_state(
     config: &Config,
-    upstream: Upstream,
+    upstream: UpstreamPool,
     program_ids: Vec<Address>,
     slot_store: SlotStore,
 ) -> Arc<AppState> {
@@ -220,25 +265,29 @@ fn build_state(
     })
 }
 
-fn build_upstream(config: &Config) -> Upstream {
-    Upstream::new(
-        config.upstream.clone(),
-        config.min_429_delay,
-        config.upstream_headers.clone(),
-        config.upstream_max_in_flight,
-    )
-}
-
-/// Open the block file for the chain upstream serves. A public instance
-/// serves no blocks, so its store stays empty in memory.
-async fn open_slot_store(config: &Config, upstream: &Upstream, program_ids: &[Address]) -> Result<SlotStore> {
+/// Open the block file for the chain the upstreams agreed on at startup. A
+/// public instance serves no blocks, so its store stays empty in memory.
+async fn open_slot_store(
+    config: &Config,
+    upstream: &UpstreamPool,
+    agreed: Option<String>,
+    program_ids: &[Address],
+) -> Result<SlotStore> {
     if config.public.is_some() {
         return SlotStore::try_in_memory(config.slot_store_max_bytes).context("opening the in-memory slot store");
     }
 
-    let genesis_hash = fetch_genesis_hash(upstream)
-        .await
-        .context("fetching the genesis hash for the slot store")?;
+    // No upstream answered the startup check, so ask again with retries.
+    let genesis_hash = match agreed {
+        Some(hash) => hash,
+        None => {
+            let hash = fetch_genesis_hash(upstream)
+                .await
+                .context("fetching the genesis hash for the slot store")?;
+            upstream.agree(hash.clone());
+            hash
+        }
+    };
     let fingerprint = block_fingerprint(&genesis_hash, program_ids);
     SlotStore::try_open(&config.slot_store_path, config.slot_store_max_bytes, fingerprint)
         .await
@@ -279,7 +328,7 @@ async fn bootstrap(
         .await
         .context("fetching live slot during bootstrap")?;
     state.stats.bootstrap_target_slot.store(live, Ordering::Relaxed);
-    state.stats.last_observed_live_slot.store(live, Ordering::Relaxed);
+    state.stats.record_chain_tip(live);
 
     info!(
         epoch_start_slot = epoch_start,
@@ -409,6 +458,10 @@ async fn lookback_floor(state: &AppState, lookback_epochs: u64) -> Result<Option
     Ok(bootstrap_floor(state, system.current_epoch, lookback_epochs, epoch.start_slot.0).await)
 }
 
+/// Fill up to the watcher's chain tip, again and again until shutdown
+///
+/// A stale chain tip holds the tail still, so its own reading ages out and a
+/// confirmed `getSlot` goes upstream while the tail is stuck.
 async fn live_tail(state: Arc<AppState>, cancel: CancellationToken) -> Result<()> {
     loop {
         if cancel.is_cancelled() {
@@ -419,25 +472,80 @@ async fn live_tail(state: Arc<AppState>, cancel: CancellationToken) -> Result<()
             _ = tokio::time::sleep(LIVE_TAIL_POLL) => {}
         }
 
-        let live = match fetch_live_slot(&state.upstream).await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(error = %e, "live tail: getSlot failed, will retry");
-                continue;
-            }
+        let Some(live) = state.stats.fresh_chain_tip() else {
+            continue;
         };
-        state.stats.last_observed_live_slot.store(live, Ordering::Relaxed);
-
         let newest = state.stats.newest_cached_slot.load(Ordering::Relaxed);
         if live <= newest {
             state.stats.record_tail(newest);
             continue;
         }
 
-        let covered = fill_range(&state, newest + 1, live, LIVE_TAIL_CONCURRENCY, &cancel).await;
+        // Behind far enough for the progress check to notice, the tail
+        // catches up as fast as a bootstrap does, so a slow but healthy
+        // upstream still outpaces the chain.
+        let concurrency = if live - newest > MAX_TAIL_LAG_SLOTS {
+            BOOTSTRAP_CONCURRENCY
+        } else {
+            LIVE_TAIL_CONCURRENCY
+        };
+        let covered = fill_range(&state, newest + 1, live, concurrency, &cancel).await;
         state.stats.newest_cached_slot.fetch_max(covered, Ordering::Relaxed);
         state.stats.record_tail(covered);
     }
+}
+
+/// Read the chain tip every `poll` until shutdown, and check the tail keeps up with it
+async fn watch_tip(state: Arc<AppState>, poll: Duration, cancel: CancellationToken) -> Result<()> {
+    let mut ticks = interval(poll);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut progress = ProgressCheck::new();
+    let mut round = 0u64;
+    loop {
+        tokio::select! {
+            // Safe: neither future holds partial state
+            _ = cancel.cancelled() => return Ok(()),
+            _ = ticks.tick() => {}
+        }
+        let tip = tokio::select! {
+            // Safe: a read dropped mid-flight records nothing
+            _ = cancel.cancelled() => return Ok(()),
+            tip = state.upstream.poll_tip(round) => tip,
+        };
+        round += 1;
+        match tip {
+            Some(tip) => state.stats.record_chain_tip(tip),
+            None => progress.tip_went_stale(),
+        }
+        check_progress(&state, &mut progress, Instant::now());
+    }
+}
+
+/// Feed the progress check a sample, and open blocks on the upstream serving them when the cache stalled
+///
+/// Catches what the upstream's own outcomes miss, such as fast answers that
+/// hold nothing the cache can store. Progress is the newest stored slot,
+/// which moves block by block, where the tail's slot moves only when a whole
+/// fill ends.
+fn check_progress(state: &AppState, progress: &mut ProgressCheck, now: Instant) {
+    // The bootstrap fills toward a fixed target before the tail starts, and a public instance has no tail.
+    if state.public.is_some() || !state.stats.bootstrap_done.load(Ordering::Relaxed) {
+        return;
+    }
+    let sample = TailSample {
+        tail: state.stats.newest_cached_slot.load(Ordering::Relaxed),
+        chain: state.stats.chain_tip_slot.load(Ordering::Relaxed),
+    };
+    let was_rate_limited = |since| state.upstream.was_rate_limited_since(Route::Blocks, since);
+    let Some(stall) = progress.observe(now, sample, PROGRESS_EVERY, was_rate_limited) else {
+        return;
+    };
+
+    let period = humantime::format_duration(PROGRESS_EVERY);
+    let (lag, gained) = (stall.lag, stall.gained);
+    let cause = format!("the cache is {lag} slots behind the chain tip and gained {gained} in {period}");
+    warn!(lag, gained, "cache falling behind; moving blocks off the upstream serving them");
+    state.upstream.trip_serving(Route::Blocks, &cause);
 }
 
 /// Fill `from..=to` window by window and return the last slot covered
@@ -494,7 +602,7 @@ async fn fill_window(
     cancel: &CancellationToken,
 ) -> Result<Option<u64>, String> {
     state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
-    let produced = fetch_produced(&state.upstream, from, to, RateLimitWait::Unbounded).await?;
+    let produced = fetch_produced(&state.upstream, from, to, Wait::Unbounded).await?;
     let Some(&last) = produced.last() else {
         return Ok(None);
     };
@@ -597,7 +705,7 @@ fn log_fill_progress(slot: u64, done: u64, total: u64, started: Instant) {
 }
 
 async fn fetch_and_store(state: &AppState, slot: u64) {
-    let cached = match fetch_slot_block(state, slot, RateLimitWait::Unbounded).await {
+    let cached = match fetch_slot_block(state, slot, Wait::Unbounded).await {
         Ok(cached) => cached,
         Err(msg) => {
             warn!(slot, error = %msg, "block fetch failed; leaving slot uncached");
@@ -614,21 +722,29 @@ async fn fetch_and_store(state: &AppState, slot: u64) {
 ///
 /// A first not-available answer is checked against the confirmed listing, and
 /// a short absent run settles as a skip. Anything else is retried like a late
-/// block, so every node waiting on the slot shares one fill window.
+/// block, so every node waiting on the slot shares one fill window. A bounded
+/// `wait` covers the whole fill, retries included.
 pub async fn fetch_slot_block(
     state: &AppState,
     slot: u64,
-    wait: RateLimitWait,
+    wait: Wait,
 ) -> Result<CachedBlock, String> {
+    let started = Instant::now();
     let mut attempt: u32 = 0;
     loop {
+        let Some(left) = wait.after(started.elapsed()) else {
+            return Err(format!("no time left to fetch slot {slot}"));
+        };
         state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
-        let mut outcome = fetch_block(&state.upstream, slot, wait).await;
-        if attempt == 0
-            && matches!(outcome, BlockOutcome::NotAvailable(_))
-            && is_confirmed_skip(state, slot, wait).await?
-        {
-            outcome = BlockOutcome::Skipped;
+        let mut outcome = fetch_block(&state.upstream, slot, left).await;
+        let is_unsettled = attempt == 0 && matches!(outcome, BlockOutcome::NotAvailable(_));
+        let skip_wait = wait
+            .after(started.elapsed())
+            .filter(|_| is_unsettled);
+        if let Some(skip_wait) = skip_wait {
+            if is_confirmed_skip(state, slot, skip_wait).await? {
+                outcome = BlockOutcome::Skipped;
+            }
         }
 
         let msg = match outcome {
@@ -647,10 +763,11 @@ pub async fn fetch_slot_block(
             BlockOutcome::Pruned(msg) => return Err(msg),
         };
 
-        if attempt >= MAX_BLOCK_FETCH_ATTEMPTS {
+        let delay = retry_delay(attempt);
+        let is_out_of_time = wait.after(started.elapsed() + delay).is_none();
+        if attempt >= MAX_BLOCK_FETCH_ATTEMPTS || is_out_of_time {
             return Err(msg);
         }
-        let delay = retry_delay(attempt);
         debug!(slot, attempt, delay_ms = delay.as_millis() as u64, error = %msg, "retrying block fetch");
         tokio::time::sleep(delay).await;
         attempt += 1;
@@ -658,7 +775,7 @@ pub async fn fetch_slot_block(
 }
 
 /// Whether getBlocks lists a later slot within reach, which settles the slot as skipped
-async fn is_confirmed_skip(state: &AppState, slot: u64, wait: RateLimitWait) -> Result<bool, String> {
+async fn is_confirmed_skip(state: &AppState, slot: u64, wait: Wait) -> Result<bool, String> {
     state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
     let produced = fetch_produced(&state.upstream, slot, slot + TRUSTED_SKIP_RUN, wait).await?;
     Ok(produced.first().is_some_and(|first| trusted_skip(slot, *first)))
@@ -695,7 +812,7 @@ fn retry_delay(attempt: u32) -> Duration {
     scaled.min(RETRY_CAP)
 }
 
-async fn fetch_block(upstream: &Upstream, slot: u64, wait: RateLimitWait) -> BlockOutcome {
+async fn fetch_block(upstream: &UpstreamPool, slot: u64, wait: Wait) -> BlockOutcome {
     let config_json = match serde_json::to_value(BLOCK_FETCH_CONFIG) {
         Ok(v) => v,
         Err(e) => return BlockOutcome::Retriable(format!("config encode: {e}")),
@@ -754,10 +871,10 @@ fn upstream_to_outcome(e: &UpstreamError) -> BlockOutcome {
 
 /// The slots getBlocks lists as produced on the confirmed chain in `start..=end`
 async fn fetch_produced(
-    upstream: &Upstream,
+    upstream: &UpstreamPool,
     start: u64,
     end: u64,
-    wait: RateLimitWait,
+    wait: Wait,
 ) -> Result<Vec<u64>, String> {
     let body = json!({
         "jsonrpc": "2.0",
@@ -778,7 +895,7 @@ async fn fetch_produced(
     }
 }
 
-async fn fetch_live_slot(upstream: &Upstream) -> Result<u64> {
+async fn fetch_live_slot(upstream: &UpstreamPool) -> Result<u64> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -786,7 +903,7 @@ async fn fetch_live_slot(upstream: &Upstream) -> Result<u64> {
         "params": [{"commitment": "confirmed"}],
     });
     let env = upstream
-        .forward(&body, RateLimitWait::Unbounded)
+        .forward(&body, Wait::Unbounded)
         .await
         .map_err(|e| anyhow!("getSlot upstream: {e}"))?;
     let result = env.result.ok_or_else(|| anyhow!("getSlot returned no result"))?;
@@ -795,7 +912,7 @@ async fn fetch_live_slot(upstream: &Upstream) -> Result<u64> {
         .ok_or_else(|| anyhow!("getSlot result not a number: {result}"))
 }
 
-async fn fetch_genesis_hash(upstream: &Upstream) -> Result<String> {
+async fn fetch_genesis_hash(upstream: &UpstreamPool) -> Result<String> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -803,7 +920,7 @@ async fn fetch_genesis_hash(upstream: &Upstream) -> Result<String> {
         "params": [],
     });
     let env = upstream
-        .forward(&body, RateLimitWait::Unbounded)
+        .forward(&body, Wait::Unbounded)
         .await
         .map_err(|e| anyhow!("getGenesisHash upstream: {e}"))?;
     let result = env.result.ok_or_else(|| anyhow!("getGenesisHash returned no result"))?;
@@ -813,7 +930,7 @@ async fn fetch_genesis_hash(upstream: &Upstream) -> Result<String> {
         .ok_or_else(|| anyhow!("getGenesisHash result not a string: {result}"))
 }
 
-async fn fetch_system_account(upstream: &Upstream) -> Result<System> {
+async fn fetch_system_account(upstream: &UpstreamPool) -> Result<System> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -829,7 +946,7 @@ async fn fetch_system_account(upstream: &Upstream) -> Result<System> {
     Ok(*system)
 }
 
-async fn fetch_epoch_account(upstream: &Upstream, epoch: EpochNumber) -> Result<Epoch> {
+async fn fetch_epoch_account(upstream: &UpstreamPool, epoch: EpochNumber) -> Result<Epoch> {
     let (epoch_address, _) = epoch_pda(epoch);
     let body = json!({
         "jsonrpc": "2.0",
@@ -847,13 +964,13 @@ async fn fetch_epoch_account(upstream: &Upstream, epoch: EpochNumber) -> Result<
 }
 
 async fn fetch_account_data(
-    upstream: &Upstream,
+    upstream: &UpstreamPool,
     body: &Value,
     label: &str,
     address: &str,
 ) -> Result<Vec<u8>> {
     let env = upstream
-        .forward(body, RateLimitWait::Unbounded)
+        .forward(body, Wait::Unbounded)
         .await
         .map_err(|e| anyhow!("getAccountInfo upstream: {e}"))?;
     let result = env
@@ -902,6 +1019,8 @@ fn join_result<T>(result: std::result::Result<Result<T>, tokio::task::JoinError>
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use crate::mock_upstream::{MockUpstream, Reply};
 
     use super::*;
@@ -915,10 +1034,13 @@ mod tests {
     }
 
     fn state_with(upstream: &str, slot_store: SlotStore) -> Arc<AppState> {
-        let yaml = format!("listen: \"127.0.0.1:0\"\nupstream: \"{upstream}\"\napi_key: \"key\"\n");
+        let yaml = format!(
+            "listen: \"127.0.0.1:0\"\napi_key: \"key\"\nupstreams:\n  - {{name: mock, url: \"{upstream}\"}}\n"
+        );
         let config: Config = serde_yaml::from_str(&yaml).expect("test config");
         let program_ids = parse_program_ids(&config.filter_program_ids).expect("program ids");
-        build_state(&config, build_upstream(&config), program_ids, slot_store)
+        let pool = UpstreamPool::try_new(&config).expect("upstream pool");
+        build_state(&config, pool, program_ids, slot_store)
     }
 
     /// Whether the store holds the slot, in memory or the file
@@ -934,17 +1056,6 @@ mod tests {
             Some(_) | None => Reply::status("400 Bad Request"),
         })
         .await
-    }
-
-    /// How many requests of this method the mock received
-    fn count(mock: &MockUpstream, method: &str) -> usize {
-        let mut matched = 0;
-        for body in mock.bodies() {
-            if body["method"] == method {
-                matched += 1;
-            }
-        }
-        matched
     }
 
     // a lookback epoch that can't be read gives no floor, so nothing is pruned
@@ -1025,10 +1136,10 @@ mod tests {
         let mock = upstream(BLOCK_NOT_AVAILABLE_CODE, "Block not available for slot 100", json!([SLOT + 2])).await;
         let state = state(&mock.url);
 
-        let filled = fetch_slot_block(&state, SLOT, RateLimitWait::Unbounded).await;
+        let filled = fetch_slot_block(&state, SLOT, Wait::Unbounded).await;
 
         assert!(matches!(filled, Ok(CachedBlock::Skipped)));
-        assert_eq!(count(&mock, "getBlock"), 1);
+        assert_eq!(mock.count("getBlock"), 1);
     }
 
     // an unsettled slot is checked against the listing once, then retried like a late block
@@ -1037,11 +1148,11 @@ mod tests {
         let mock = upstream(BLOCK_NOT_AVAILABLE_CODE, "Block not available for slot 100", json!([])).await;
         let state = state(&mock.url);
 
-        let filled = fetch_slot_block(&state, SLOT, RateLimitWait::Unbounded).await;
+        let filled = fetch_slot_block(&state, SLOT, Wait::Unbounded).await;
 
         assert!(matches!(&filled, Err(msg) if msg.contains("code=-32004")));
-        assert_eq!(count(&mock, "getBlocks"), 1);
-        assert_eq!(count(&mock, "getBlock"), MAX_BLOCK_FETCH_ATTEMPTS as usize + 1);
+        assert_eq!(mock.count("getBlocks"), 1);
+        assert_eq!(mock.count("getBlock"), MAX_BLOCK_FETCH_ATTEMPTS as usize + 1);
     }
 
     // -32009 on a slot the listing shows as produced is not a skip
@@ -1051,7 +1162,7 @@ mod tests {
         let mock = upstream(LONG_TERM_STORAGE_SLOT_SKIPPED_CODE, message, json!([SLOT, SLOT + 1])).await;
         let state = state(&mock.url);
 
-        let filled = fetch_slot_block(&state, SLOT, RateLimitWait::Unbounded).await;
+        let filled = fetch_slot_block(&state, SLOT, Wait::Unbounded).await;
 
         assert!(filled.is_err());
     }
@@ -1092,7 +1203,7 @@ mod tests {
         let store = SlotStore::try_open(&path, MAX_BYTES, "test".to_string()).await.expect("open");
         let first = state_with(&mock.url, store);
         fill_window(&first, 10, 40, LIVE_TAIL_CONCURRENCY, &cancel).await.expect("first fill");
-        let fetched = count(&mock, "getBlock");
+        let fetched = mock.count("getBlock");
         drop(first);
 
         let reopened = SlotStore::try_open(&path, MAX_BYTES, "test".to_string()).await.expect("reopen");
@@ -1100,15 +1211,101 @@ mod tests {
         let last = fill_window(&second, 10, 40, LIVE_TAIL_CONCURRENCY, &cancel).await;
 
         assert_eq!(last, Ok(Some(30)));
-        assert_eq!(count(&mock, "getBlock"), fetched);
+        assert_eq!(mock.count("getBlock"), fetched);
         assert!(is_stored(&second, 11).await);
         std::fs::remove_dir_all(&directory).ok();
     }
 
-    // the live tail fills the new slots, then reports the last one it holds
+    /// How often the watcher reads the tip in tests
+    const FAST_POLL: Duration = Duration::from_millis(20);
+    /// Slack for scheduling on a busy machine
+    const MARGIN: Duration = Duration::from_millis(300);
+    /// The test chain's genesis hash
+    const GENESIS: &str = "devnet";
+
+    // a stalled getBlock holds the tail, while the watcher's tip keeps rising and stats show the true lag
+    #[tokio::test]
+    async fn rising_tip() {
+        let reads = Arc::new(AtomicU64::new(0));
+        let counter = reads.clone();
+        let mock = MockUpstream::start(move |_, body| match body["method"].as_str() {
+            Some("getGenesisHash") => Reply::result(json!(GENESIS)),
+            Some("getSlot") => Reply::result(json!(SLOT + 2 + counter.fetch_add(1, Ordering::SeqCst))),
+            Some("getBlocks") => Reply::result(json!([SLOT + 1, SLOT + 2])),
+            Some("getBlock") => Reply {
+                delay: Duration::from_secs(5),
+                ..Reply::error(SKIPPED_SLOT_CODE, "Slot was skipped")
+            },
+            Some(_) | None => Reply::status("400 Bad Request"),
+        })
+        .await;
+        let state = state(&mock.url);
+        state.upstream.check_genesis().await;
+        state.stats.newest_cached_slot.store(SLOT, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let watcher = tokio::spawn(watch_tip(state.clone(), FAST_POLL, cancel.clone()));
+        let tail = tokio::spawn(live_tail(state.clone(), cancel.clone()));
+
+        tokio::time::sleep(FAST_POLL * 15).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/stats", listener.local_addr().expect("local address"));
+        let service = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, service).await });
+        let stats: Value = reqwest::get(&url).await.expect("stats").json().await.expect("stats body");
+        cancel.cancel();
+        watcher.await.expect("join watcher").expect("watcher");
+        tail.abort();
+        server.abort();
+
+        let chain_tip = stats["chain_tip_slot"].as_u64().expect("chain tip");
+        assert!(chain_tip > SLOT + 5, "{stats}");
+        assert_eq!(stats["lag_from_live_slot"].as_u64(), Some(chain_tip - SLOT));
+        assert_eq!(stats["newest_cached_slot"].as_u64(), Some(SLOT));
+        assert_eq!(stats["upstreams"][0]["tip_slot"].as_u64(), Some(chain_tip));
+    }
+
+    // a cache that fell further behind over a window opens blocks on the upstream serving them, and not before
+    #[tokio::test]
+    async fn stalled_tail() {
+        let mock = MockUpstream::start(|_, _| Reply::status("400 Bad Request")).await;
+        let state = state(&mock.url);
+        state.stats.bootstrap_done.store(true, Ordering::Relaxed);
+        state.stats.newest_cached_slot.store(SLOT, Ordering::Relaxed);
+        let start = Instant::now();
+        let mut progress = ProgressCheck::new();
+        let blocks = |state: &AppState| state.upstream.stats(true)[0].routes[Route::Blocks.name()].state;
+
+        state.stats.chain_tip_slot.store(SLOT + 200, Ordering::Relaxed);
+        check_progress(&state, &mut progress, start);
+        state.stats.chain_tip_slot.store(SLOT + 400, Ordering::Relaxed);
+        check_progress(&state, &mut progress, start + PROGRESS_EVERY / 2);
+        let early = blocks(&state);
+        check_progress(&state, &mut progress, start + PROGRESS_EVERY);
+
+        assert_eq!(early, "closed");
+        assert_eq!(blocks(&state), "open");
+    }
+
+    // a caller's block fill stops when its wait runs out, however many retries are left
+    #[tokio::test]
+    async fn fill_budget() {
+        let mock = MockUpstream::start(|_, _| Reply::status("503 Service Unavailable")).await;
+        let state = state(&mock.url);
+        let total = Duration::from_millis(700);
+        let wait = Wait::Bounded { cool_off: Duration::ZERO, total };
+
+        let started = Instant::now();
+        let filled = fetch_slot_block(&state, SLOT, wait).await;
+
+        assert!(filled.is_err());
+        assert!(started.elapsed() < total + MARGIN, "{:?}", started.elapsed());
+    }
+
+    // the live tail fills the new slots up to the watcher's tip, then reports the last one it holds
     #[tokio::test]
     async fn tail_slot() {
         let mock = MockUpstream::start(|_, body| match body["method"].as_str() {
+            Some("getGenesisHash") => Reply::result(json!(GENESIS)),
             Some("getSlot") => Reply::result(json!(SLOT + 2)),
             Some("getBlocks") => Reply::result(json!([SLOT + 1, SLOT + 2])),
             Some("getBlock") => Reply::error(SKIPPED_SLOT_CODE, "Slot was skipped"),
@@ -1116,10 +1313,12 @@ mod tests {
         })
         .await;
         let state = state(&mock.url);
+        state.upstream.check_genesis().await;
         state.stats.newest_cached_slot.store(SLOT, Ordering::Relaxed);
         assert_eq!(state.stats.fresh_tail_slot(), None);
 
         let cancel = CancellationToken::new();
+        let watcher = tokio::spawn(watch_tip(state.clone(), FAST_POLL, cancel.clone()));
         let tail = tokio::spawn(live_tail(state.clone(), cancel.clone()));
         let reported = tokio::time::timeout(Duration::from_secs(5), async {
             while state.stats.fresh_tail_slot() != Some(SLOT + 2) {
@@ -1129,6 +1328,7 @@ mod tests {
         .await;
         cancel.cancel();
         tail.await.expect("join tail").expect("tail");
+        watcher.await.expect("join watcher").expect("watcher");
 
         assert!(reported.is_ok());
         assert!(is_stored(&state, SLOT + 1).await);
@@ -1146,9 +1346,8 @@ mod tests {
         let state = state(&mock.url);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/?api=key", listener.local_addr().expect("local address"));
-        let router = crate::server::router(state.clone())
-            .into_make_service_with_connect_info::<SocketAddr>();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let service = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, service).await });
 
         let client = reqwest::Client::new();
         let mut tips = Vec::new();
@@ -1167,6 +1366,6 @@ mod tests {
         server.abort();
 
         assert_eq!(tips, [Some(SLOT + 9), Some(SLOT), Some(SLOT + 9)]);
-        assert_eq!(count(&mock, "getSlot"), 2);
+        assert_eq!(mock.count("getSlot"), 2);
     }
 }

@@ -43,7 +43,7 @@ use crate::runtime::fetch_slot_block;
 use crate::store::block::CachedBlock;
 use crate::store::slot_store::SlotStore;
 use crate::submit_log;
-use crate::upstream::{CALLER_RATE_LIMIT_WAIT, RpcEnvelope, Upstream, UpstreamError};
+use crate::upstream::pool::{CALLER_WAIT, RpcEnvelope, UpstreamError, UpstreamPool};
 
 /// Solana JSON-RPC error code for skipped or missing slots. Returned
 /// verbatim from upstream RPCs; we serve the same code from cached
@@ -56,8 +56,15 @@ const SKIPPED_SLOT_ERROR_CODE: i32 = -32007;
 /// goes upstream, so a tail that has stopped shows as an upstream fault.
 const TAIL_FRESH_FOR: Duration = Duration::from_secs(2);
 
-/// Held in `tail_read_ms` until the live tail records its first reading
+/// Held in `tail_read_ms` and `chain_tip_read_ms` until the first reading
 const NO_TAIL_READING: u64 = u64::MAX;
+
+/// The live tail follows the watcher's chain tip while it is this recent
+///
+/// The watcher reads every second, and one round can take a tip deadline
+/// longer. Past this the tail holds still, and its own reading ages out, so
+/// a confirmed `getSlot` goes upstream.
+const CHAIN_TIP_FRESH_FOR: Duration = Duration::from_secs(5);
 
 /// The transaction encodings the slot store can answer
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,7 +79,9 @@ pub struct CacheStats {
     pub bootstrap_fill_start_slot: AtomicU64,
     pub epoch_start_slot: AtomicU64,
     pub newest_cached_slot: AtomicU64,
-    pub last_observed_live_slot: AtomicU64,
+    /// The highest fresh tip the watcher has read
+    pub chain_tip_slot: AtomicU64,
+    chain_tip_read_ms: AtomicU64,
     pub tail_slot: AtomicU64,
     tail_read_ms: AtomicU64,
     pub slot_store_hits: AtomicU64,
@@ -99,7 +108,8 @@ impl CacheStats {
             bootstrap_fill_start_slot: AtomicU64::new(0),
             epoch_start_slot: AtomicU64::new(0),
             newest_cached_slot: AtomicU64::new(0),
-            last_observed_live_slot: AtomicU64::new(0),
+            chain_tip_slot: AtomicU64::new(0),
+            chain_tip_read_ms: AtomicU64::new(NO_TAIL_READING),
             tail_slot: AtomicU64::new(0),
             tail_read_ms: AtomicU64::new(NO_TAIL_READING),
             slot_store_hits: AtomicU64::new(0),
@@ -124,13 +134,34 @@ impl CacheStats {
     /// The live tail's slot while its reading is recent
     pub fn fresh_tail_slot(&self) -> Option<u64> {
         let read_ms = self.tail_read_ms.load(Ordering::Relaxed);
-        if read_ms == NO_TAIL_READING {
-            return None;
-        }
+        self.is_fresh(read_ms, TAIL_FRESH_FOR)
+            .then(|| self.tail_slot.load(Ordering::Relaxed))
+    }
 
+    /// Record a chain tip the watcher read
+    ///
+    /// The latest reading replaces the last one, even a lower one, so a
+    /// bogus high reading lasts only while it is fresh.
+    pub fn record_chain_tip(&self, slot: u64) {
+        self.chain_tip_slot.store(slot, Ordering::Relaxed);
+        self.chain_tip_read_ms
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The chain tip while the watcher's reading is recent
+    pub fn fresh_chain_tip(&self) -> Option<u64> {
+        let read_ms = self.chain_tip_read_ms.load(Ordering::Relaxed);
+        self.is_fresh(read_ms, CHAIN_TIP_FRESH_FOR)
+            .then(|| self.chain_tip_slot.load(Ordering::Relaxed))
+    }
+
+    /// Whether a reading taken at `read_ms` is no older than `fresh_for`
+    fn is_fresh(&self, read_ms: u64, fresh_for: Duration) -> bool {
+        if read_ms == NO_TAIL_READING {
+            return false;
+        }
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let is_fresh = now_ms.saturating_sub(read_ms) <= TAIL_FRESH_FOR.as_millis() as u64;
-        is_fresh.then(|| self.tail_slot.load(Ordering::Relaxed))
+        now_ms.saturating_sub(read_ms) <= fresh_for.as_millis() as u64
     }
 
     /// Backfill rate/ETA derived from progress since process start. Only
@@ -163,7 +194,7 @@ impl Default for CacheStats {
 pub struct AppState {
     pub policy: Policy,
     pub cache: CacheStore,
-    pub upstream: Upstream,
+    pub upstream: UpstreamPool,
     pub log_submits: bool,
     /// Required as `?api=<api_key>` on every fleet JSON-RPC request. Not a
     /// security boundary — a cheap filter to keep port scanners from
@@ -214,8 +245,12 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let s = &state.stats;
     let newest = s.newest_cached_slot.load(Ordering::Relaxed);
-    let live = s.last_observed_live_slot.load(Ordering::Relaxed);
-    let lag = live.saturating_sub(newest);
+    let chain_tip = s.chain_tip_slot.load(Ordering::Relaxed);
+    // A public instance stores no blocks, so it has no lag to show, and
+    // anyone can read its stats, so they leave out hosts and failure causes.
+    let is_fleet = state.public.is_none();
+    let lag = is_fleet.then(|| chain_tip.saturating_sub(newest));
+    let tail_lag = is_fleet.then(|| chain_tip.saturating_sub(s.tail_slot.load(Ordering::Relaxed)));
 
     let memory = state.slot_store.memory_usage().await;
 
@@ -232,8 +267,10 @@ async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "bootstrap_slots_per_sec": slots_per_sec,
         "bootstrap_eta_secs": eta_secs,
         "newest_cached_slot": newest,
-        "last_observed_live_slot": live,
+        "chain_tip_slot": chain_tip,
+        "is_chain_tip_fresh": s.fresh_chain_tip().is_some(),
         "lag_from_live_slot": lag,
+        "tail_lag_slots": tail_lag,
         "slot_store_entries": memory.entries,
         "slot_store_approximate_bytes": memory.bytes,
         "slot_store_hits": s.slot_store_hits.load(Ordering::Relaxed),
@@ -244,6 +281,8 @@ async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "public_refused": s.public_refused.load(Ordering::Relaxed),
         "public_callers_limited": s.public_callers_limited.load(Ordering::Relaxed),
         "public_upstream_limited": s.public_upstream_limited.load(Ordering::Relaxed),
+        "upstreams": state.upstream.stats(is_fleet),
+        "reference": state.upstream.reference_stats(is_fleet),
     });
     (StatusCode::OK, axum::Json(body)).into_response()
 }
@@ -341,7 +380,7 @@ async fn handle(
             // upstream call, which is cheap compared to the uncached
             // baseline. Keeps the error path straightforward.
             state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
-            match state.upstream.forward(&req, CALLER_RATE_LIMIT_WAIT).await {
+            match state.upstream.forward(&req, CALLER_WAIT).await {
                 Ok(envelope) => {
                     if let Some(result) = &envelope.result {
                         if let Ok(serialized) = serde_json::to_vec(result) {
@@ -411,7 +450,7 @@ async fn fill_and_serve_cached_block(
     slot: u64,
     encoding: BlockEncoding,
 ) -> Response {
-    let fetch = fetch_slot_block(state, slot, CALLER_RATE_LIMIT_WAIT);
+    let fetch = fetch_slot_block(state, slot, CALLER_WAIT);
     match state.slot_store.fill(slot, fetch).await {
         Ok(cached) => serve_cached_block(id, cached, encoding),
         Err(error) => slot_fill_err(id, error.as_str()).into_response(),
@@ -457,7 +496,7 @@ fn serve_skipped_envelope(id: Value) -> Response {
 /// non-confirmed `getBlock` requests and general passthrough paths.
 async fn forward_passthrough(state: &AppState, req: &Value, id: Value) -> Response {
     state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
-    match state.upstream.forward(req, CALLER_RATE_LIMIT_WAIT).await {
+    match state.upstream.forward(req, CALLER_WAIT).await {
         Ok(envelope) => (
             StatusCode::OK,
             axum::Json(reshape_with_id(envelope, id)),
@@ -471,7 +510,7 @@ async fn forward_raw(state: &AppState, req: &Value) -> Response {
     state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
     // For batch requests, `id` is per-sub-request; nothing for us to
     // preserve at the envelope level. Just forward and return verbatim.
-    match state.upstream.forward(req, CALLER_RATE_LIMIT_WAIT).await {
+    match state.upstream.forward(req, CALLER_WAIT).await {
         Ok(env) => raw_reply(env),
         Err(e) => {
             let id = req.get("id").cloned().unwrap_or(Value::Null);

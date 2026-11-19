@@ -40,6 +40,8 @@ impl Reply {
 /// A request as the mock received it
 pub struct Request {
     pub arrived: Instant,
+    /// The request line and headers
+    pub head: String,
     pub body: Value,
 }
 
@@ -96,6 +98,24 @@ impl MockUpstream {
         requests.iter().map(|request| request.body.clone()).collect()
     }
 
+    /// Request lines and headers of the requests received so far, in arrival order
+    pub fn heads(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        requests.iter().map(|request| request.head.clone()).collect()
+    }
+
+    /// How many requests of this method the mock received
+    pub fn count(&self, method: &str) -> usize {
+        let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut matched = 0;
+        for request in requests.iter() {
+            if request.body["method"] == method {
+                matched += 1;
+            }
+        }
+        matched
+    }
+
     /// Most requests the mock held at once
     pub fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(Ordering::SeqCst)
@@ -123,7 +143,7 @@ async fn answer<Respond>(mut socket: TcpStream, shared: Arc<Shared<Respond>>)
 where
     Respond: Fn(usize, &Value) -> Reply + Send + Sync + 'static,
 {
-    let Some(body) = read_body(&mut socket).await else {
+    let Some((head, body)) = read_request(&mut socket).await else {
         return;
     };
     let in_flight = shared.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -131,7 +151,7 @@ where
 
     let index = {
         let mut requests = shared.requests.lock().unwrap_or_else(PoisonError::into_inner);
-        requests.push(Request { arrived: Instant::now(), body: body.clone() });
+        requests.push(Request { arrived: Instant::now(), head, body: body.clone() });
         requests.len() - 1
     };
     let reply = (shared.respond)(index, &body);
@@ -148,8 +168,8 @@ where
     shared.in_flight.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// Read one HTTP request and parse its body as JSON
-async fn read_body(socket: &mut TcpStream) -> Option<Value> {
+/// Read one HTTP request: its head, and its body parsed as JSON
+async fn read_request(socket: &mut TcpStream) -> Option<(String, Value)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -162,15 +182,17 @@ async fn read_body(socket: &mut TcpStream) -> Option<Value> {
         let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
             continue;
         };
-        let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
-        let length = headers
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let length = head
+            .to_lowercase()
             .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
+            .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
         let body_start = header_end + 4;
         if buf.len() >= body_start + length {
-            return serde_json::from_slice(&buf[body_start..body_start + length]).ok();
+            let body = serde_json::from_slice(&buf[body_start..body_start + length]).ok()?;
+            return Some((head, body));
         }
     }
 }

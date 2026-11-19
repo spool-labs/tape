@@ -61,3 +61,5 @@ tower = { version = "0.5", features = ["util"] }
 [features]
 default = []
 metrics = ["tape-node/metrics", "tape-metrics/metrics"]
+# Serve the gateway's store on RocksDB
+rocks = ["tape-node/rocks"]

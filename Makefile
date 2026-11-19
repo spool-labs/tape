@@ -28,7 +28,7 @@
 #   make node-rocks-linux - Same, for the RocksDB node, as tape-node-rocks
 #   make migrate-linux - Same, for tape-migrate
 #   make cache-linux  - Same, for rpc-cache
-#   make gateway-linux - Same, for tape-gateway
+#   make gateway-linux - Same, for tape-gateway on RocksDB
 #   make explorer-linux - Same, for tapedrive-explorer
 #   make dashboard-linux - The live dashboard: server and browser app, by dx
 #   make moderation-linux - Same, for tape-moderation
@@ -254,8 +254,9 @@ tape-linux:
 cache-linux:
 	$(call linux-cargo,.,-p rpc-cache,rpc-cache)
 
+# The deployed gateway runs on RocksDB
 gateway-linux:
-	$(call linux-cargo,.,--features metrics -p tape-gateway,tape-gateway)
+	$(call linux-cargo,.,--features "metrics rocks" -p tape-gateway,tape-gateway)
 
 collector-linux:
 	$(call linux-cargo,.,-p tape-collector,tape-collector)

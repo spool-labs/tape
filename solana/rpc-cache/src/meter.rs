@@ -14,7 +14,7 @@ const PRUNE_INTERVAL: usize = 1024;
 /// Leading bits of an IPv6 address kept in a caller key
 const IPV6_PREFIX_BITS: u32 = 64;
 /// One request costs one token
-const REQUEST_COST: f64 = 1.0;
+pub const REQUEST_COST: f64 = 1.0;
 
 /// Whether a request may proceed
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,19 +30,21 @@ pub struct Rate {
     pub burst: f64,
 }
 
+/// Tokens for one caller, or for one upstream's request cap
 #[derive(Debug)]
-struct Bucket {
+pub struct Bucket {
     tokens: f64,
     refilled_at: Instant,
 }
 
 impl Bucket {
-    fn full(rate: Rate, now: Instant) -> Self {
+    /// A bucket holding its whole burst
+    pub fn full(rate: Rate, now: Instant) -> Self {
         Self { tokens: rate.burst, refilled_at: now }
     }
 
     /// Take one request's worth of tokens, or say how long until there are enough
-    fn take(&mut self, rate: Rate, now: Instant) -> Decision {
+    pub fn take(&mut self, rate: Rate, now: Instant) -> Decision {
         let elapsed = now.saturating_duration_since(self.refilled_at);
         self.tokens = (self.tokens + elapsed.as_secs_f64() * rate.per_second).min(rate.burst);
         self.refilled_at = now;
@@ -55,6 +57,16 @@ impl Bucket {
         Decision::Limited {
             retry_after: Duration::from_secs_f64(deficit / rate.per_second),
         }
+    }
+
+    /// How long until one request's worth of tokens is there, taking nothing
+    pub fn until_token(&self, rate: Rate, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.refilled_at);
+        let tokens = (self.tokens + elapsed.as_secs_f64() * rate.per_second).min(rate.burst);
+        if tokens >= REQUEST_COST {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64((REQUEST_COST - tokens) / rate.per_second)
     }
 
     /// Whether the bucket has refilled to its burst, which makes it the same as a fresh one

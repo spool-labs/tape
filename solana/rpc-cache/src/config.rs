@@ -1,46 +1,59 @@
 //! Config file + CLI-arg merging. YAML on disk, `${VAR}` substitution
 //! borrowed from `tape-network`'s settings loader.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
+use reqwest::Url;
 use serde::Deserialize;
 use tape_forwarded::cidr::CidrBlock;
+
+use crate::upstream::route::Route;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Address the proxy binds to (e.g. `0.0.0.0:8899`).
     pub listen: SocketAddr,
 
-    /// Upstream Solana RPC URL. Typically points at a paid provider.
-    pub upstream: String,
+    /// Upstream Solana RPC providers in preference order. The first serves
+    /// every request it can; the next takes what the first fails.
+    pub upstreams: Vec<UpstreamConfig>,
 
-    /// Extra HTTP headers attached to every upstream request. Used for
-    /// providers that authenticate via header (Triton One uses `x-token`)
-    /// rather than via URL query string (Helius). Empty map = no extra
-    /// headers, suitable for public endpoints.
+    /// Upstream requests allowed in flight at once, for each upstream and
+    /// route. Caps the burst when many fills land together, and keeps hung
+    /// block fetches from holding back reads and sends.
     #[serde(default)]
-    pub upstream_headers: HashMap<String, String>,
+    pub max_in_flight: RouteLimits,
+
+    /// How long one upstream attempt may take before the request moves on
+    /// to the next upstream, for each route.
+    #[serde(default)]
+    pub deadlines: RouteDeadlines,
+
+    /// When a route on one upstream stops serving, and how it is tested
+    /// until it serves again.
+    #[serde(default)]
+    pub failover: FailoverConfig,
+
+    /// A public RPC on the same chain, read only for its tip. An upstream
+    /// that falls far behind it counts as behind the cluster. Optional.
+    #[serde(default)]
+    pub reference: Option<String>,
 
     /// Per-method TTL overrides. Keys are canonical JSON-RPC method names
     /// (e.g. `getSlot`). Values are duration strings: `500ms`, `2s`, `5m`.
     #[serde(default, with = "humantime_map")]
     pub ttls: HashMap<String, Duration>,
 
-    /// How long every upstream request holds off after a 429, when the
-    /// server doesn't send a `Retry-After` header. Default 10 s.
+    /// How long requests to an upstream hold off after it answers 429, when
+    /// it doesn't send a `Retry-After` header. Default 10 s.
     #[serde(default = "default_min_429", with = "humantime_serde")]
     pub min_429_delay: Duration,
-
-    /// Upstream requests allowed in flight at once. Caps the burst when
-    /// many fills land together, such as nodes catching up after an
-    /// upstream outage. Default 32.
-    #[serde(default = "default_upstream_max_in_flight")]
-    pub upstream_max_in_flight: usize,
 
     /// Write a structured line to stderr for every transaction submit
     /// (`sendTransaction` etc). Used to identify which callers spam
@@ -90,6 +103,208 @@ pub struct Config {
     /// Defaults to the four tape-network programs.
     #[serde(default = "default_filter_program_ids")]
     pub filter_program_ids: Vec<String>,
+}
+
+/// One upstream provider
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpstreamConfig {
+    /// Short name for logs and stats, such as `triton`
+    pub name: String,
+
+    /// The endpoint, without its key
+    pub url: String,
+
+    /// Headers sent with every request, for providers that take their key
+    /// in a header (Triton's `x-token`)
+    #[serde(default)]
+    pub headers: HashMap<String, Secret>,
+
+    /// Query parameters sent with every request, for providers that take
+    /// their key in the url (Helius's `api-key`)
+    #[serde(default)]
+    pub query: HashMap<String, Secret>,
+
+    /// Requests per second this upstream may take, for a provider that bills
+    /// per request. Requests past it wait for the next free slot. Unlimited
+    /// when unset.
+    #[serde(default)]
+    pub max_per_second: Option<f64>,
+}
+
+/// A config value that carries a credential, which `Debug` never shows
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The credential itself, for the request that carries it
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// The longest a route's deadline may be
+///
+/// A request someone waits on has 20 s upstream in all (`CALLER_WAIT`), and
+/// it must fit one full attempt on two upstreams with time to spare.
+pub const MAX_ROUTE_DEADLINE: Duration = Duration::from_secs(9);
+
+/// Requests in flight at once on one upstream, for each route
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RouteLimits {
+    /// `getSlot`
+    pub tip: usize,
+    /// `getBlock` and `getBlocks`
+    pub blocks: usize,
+    /// `getProgramAccounts`
+    pub scans: usize,
+    /// Transaction submits
+    pub sends: usize,
+    /// Everything else
+    pub reads: usize,
+}
+
+impl RouteLimits {
+    /// The limit for one route
+    pub fn of(&self, route: Route) -> usize {
+        match route {
+            Route::Tip => self.tip,
+            Route::Blocks => self.blocks,
+            Route::Scans => self.scans,
+            Route::Sends => self.sends,
+            Route::Reads => self.reads,
+        }
+    }
+}
+
+impl Default for RouteLimits {
+    fn default() -> Self {
+        Self { tip: 2, blocks: 16, scans: 4, sends: 8, reads: 16 }
+    }
+}
+
+/// How long one attempt may take on one upstream, for each route
+///
+/// Healthy upstreams answer in well under a second; the slowest healthy
+/// Triton call measured took 166 ms. A filtered `getProgramAccounts` can
+/// take seconds, so scans get longer. None may pass `MAX_ROUTE_DEADLINE`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RouteDeadlines {
+    /// `getSlot`
+    #[serde(with = "humantime_serde")]
+    pub tip: Duration,
+    /// `getBlock` and `getBlocks`
+    #[serde(with = "humantime_serde")]
+    pub blocks: Duration,
+    /// `getProgramAccounts`
+    #[serde(with = "humantime_serde")]
+    pub scans: Duration,
+    /// Transaction submits
+    #[serde(with = "humantime_serde")]
+    pub sends: Duration,
+    /// Everything else
+    #[serde(with = "humantime_serde")]
+    pub reads: Duration,
+}
+
+impl RouteDeadlines {
+    /// The deadline for one route
+    pub fn of(&self, route: Route) -> Duration {
+        match route {
+            Route::Tip => self.tip,
+            Route::Blocks => self.blocks,
+            Route::Scans => self.scans,
+            Route::Sends => self.sends,
+            Route::Reads => self.reads,
+        }
+    }
+}
+
+impl Default for RouteDeadlines {
+    fn default() -> Self {
+        Self {
+            tip: Duration::from_secs(1),
+            blocks: Duration::from_secs(4),
+            scans: Duration::from_secs(8),
+            sends: Duration::from_secs(5),
+            reads: Duration::from_secs(5),
+        }
+    }
+}
+
+/// When one upstream's route stops serving, and how it comes back
+///
+/// A route opens on `bad_in_a_row` bad outcomes in a row that span at least
+/// `bad_run_span`, or when at least `min_samples` outcomes in `window` are
+/// `bad_share` bad. It stays open for `dwell`, doubled for each trip since
+/// `trips_reset` passed without one, up to `max_dwell`. Then it is
+/// half-open: it serves nothing, one in `shadow_every` requests another
+/// upstream answered is copied to it, and a probe goes to it every
+/// `probe_every`. `good_to_close` good outcomes in a row close it. An
+/// upstream that serves no route gets a check every `standby_every`, so a
+/// dead fallback shows before it is needed.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct FailoverConfig {
+    /// Bad outcomes in a row that open a route
+    pub bad_in_a_row: u32,
+    /// The least time a run of bad outcomes must span, so one stall that
+    /// fails every request in flight at once counts as one event
+    #[serde(with = "humantime_serde")]
+    pub bad_run_span: Duration,
+    /// How far back the share of bad outcomes looks
+    #[serde(with = "humantime_serde")]
+    pub window: Duration,
+    /// Outcomes the window needs before its share counts
+    pub min_samples: usize,
+    /// The share of bad outcomes in the window that opens a route
+    pub bad_share: f64,
+    /// How long the first trip keeps a route open
+    #[serde(with = "humantime_serde")]
+    pub dwell: Duration,
+    /// The longest a route stays open
+    #[serde(with = "humantime_serde")]
+    pub max_dwell: Duration,
+    /// A stretch this long without a trip resets the doubling
+    #[serde(with = "humantime_serde")]
+    pub trips_reset: Duration,
+    /// Good outcomes in a row that close a half-open route
+    pub good_to_close: u32,
+    /// One in this many requests another upstream answered is copied to a half-open route
+    pub shadow_every: u64,
+    /// How often half-open routes get a probe
+    #[serde(with = "humantime_serde")]
+    pub probe_every: Duration,
+    /// How often an upstream that serves no route gets a check
+    #[serde(with = "humantime_serde")]
+    pub standby_every: Duration,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            bad_in_a_row: 3,
+            bad_run_span: Duration::from_secs(1),
+            window: Duration::from_secs(30),
+            min_samples: 10,
+            bad_share: 0.5,
+            dwell: Duration::from_secs(120),
+            max_dwell: Duration::from_secs(30 * 60),
+            trips_reset: Duration::from_secs(3600),
+            good_to_close: 10,
+            shadow_every: 10,
+            probe_every: Duration::from_secs(5),
+            standby_every: Duration::from_secs(600),
+        }
+    }
 }
 
 /// Limits for a public instance.
@@ -148,10 +363,6 @@ fn default_min_429() -> Duration {
     Duration::from_secs(10)
 }
 
-fn default_upstream_max_in_flight() -> usize {
-    32
-}
-
 fn default_true() -> bool {
     true
 }
@@ -195,6 +406,68 @@ impl Config {
     fn validate(&self) -> Result<()> {
         if self.public.is_none() && self.api_key.is_none() {
             bail!("`api_key` is required unless `public` is set");
+        }
+        if self.upstreams.is_empty() {
+            bail!("`upstreams` needs at least one upstream");
+        }
+        let mut names = HashSet::new();
+        for upstream in &self.upstreams {
+            if upstream.name.is_empty() {
+                bail!("every upstream needs a `name`");
+            }
+            if !names.insert(upstream.name.as_str()) {
+                bail!("upstream name `{}` appears twice", upstream.name);
+            }
+            if upstream.max_per_second.is_some_and(|rate| rate.is_nan() || rate <= 0.0) {
+                bail!("upstream `{}`: `max_per_second` must be above zero", upstream.name);
+            }
+            check_keyless(&upstream.url, &format!("upstream `{}`", upstream.name))?;
+        }
+        if let Some(reference) = &self.reference {
+            check_keyless(reference, "`reference`")?;
+        }
+        for route in Route::ALL {
+            let deadline = self.deadlines.of(route);
+            if deadline.is_zero() || deadline > MAX_ROUTE_DEADLINE {
+                let most = humantime::format_duration(MAX_ROUTE_DEADLINE);
+                bail!("`deadlines.{}` must be above zero and at most {most}", route.name());
+            }
+        }
+        self.failover.validate()
+    }
+}
+
+/// Refuse a url that carries a query or credentials, which logs and stats would then show
+///
+/// The error leaves the url out, since that is where the key would be.
+fn check_keyless(url: &str, what: &str) -> Result<()> {
+    let parsed = Url::parse(url).map_err(|error| anyhow!("{what}: invalid url: {error}"))?;
+    let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+    if parsed.query().is_some() || has_credentials {
+        bail!("{what}: the url carries a query or credentials; put a key in `headers` or `query`");
+    }
+    Ok(())
+}
+
+impl FailoverConfig {
+    fn validate(&self) -> Result<()> {
+        let counts = [self.bad_in_a_row as u64, self.min_samples as u64, self.good_to_close as u64, self.shadow_every];
+        if counts.contains(&0) {
+            bail!("`failover` counts must be at least 1");
+        }
+        if self.bad_share.is_nan() || self.bad_share <= 0.0 || self.bad_share > 1.0 {
+            bail!("`failover.bad_share` must be above 0 and at most 1");
+        }
+        let periods = [
+            self.bad_run_span,
+            self.window,
+            self.dwell,
+            self.max_dwell,
+            self.probe_every,
+            self.standby_every,
+        ];
+        if periods.contains(&Duration::ZERO) {
+            bail!("`failover` durations must be above zero");
         }
         Ok(())
     }
@@ -243,27 +516,122 @@ mod humantime_map {
 mod tests {
     use super::*;
 
+    /// Set only by `env_keys`, so no other test reads it
+    const KEY_VARIABLE: &str = "RPC_CACHE_CONFIG_TEST_KEY";
+
     #[test]
     fn parses_minimal_config() {
         let yaml = r#"
 listen: "0.0.0.0:8899"
-upstream: "https://api.devnet.solana.com"
+upstreams:
+  - name: devnet
+    url: "https://api.devnet.solana.com"
 api_key: "deadbeef"
 "#;
         let config: Config = serde_yaml::from_str(&substitute_env(yaml).unwrap()).unwrap();
+        assert!(config.validate().is_ok());
         assert_eq!(config.listen.port(), 8899);
         assert_eq!(config.min_429_delay, Duration::from_secs(10));
-        assert_eq!(config.upstream_max_in_flight, 32);
+        assert_eq!(config.max_in_flight.blocks, 16);
+        assert_eq!(config.deadlines.of(Route::Tip), Duration::from_secs(1));
         assert!(config.log_submits);
         assert_eq!(config.api_key.as_deref(), Some("deadbeef"));
         assert!(config.public.is_none());
+    }
+
+    // upstreams keep their order, their keys, and any limits and deadlines given
+    #[test]
+    fn upstream_list() {
+        let yaml = r#"
+listen: "0.0.0.0:8899"
+api_key: "deadbeef"
+upstreams:
+  - name: triton
+    url: "https://triton.example"
+    headers: { x-token: "triton-key" }
+  - name: helius
+    url: "https://helius.example/"
+    query: { api-key: "helius-key" }
+max_in_flight: { blocks: 4 }
+deadlines: { blocks: 750ms }
+"#;
+        let config: Config = serde_yaml::from_str(yaml).expect("parse");
+
+        let names: Vec<&str> = config
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.name.as_str())
+            .collect();
+        assert_eq!(names, ["triton", "helius"]);
+        assert_eq!(config.upstreams[0].headers["x-token"].expose(), "triton-key");
+        assert_eq!(config.upstreams[1].query["api-key"].expose(), "helius-key");
+        assert_eq!(config.max_in_flight.of(Route::Blocks), 4);
+        assert_eq!(config.max_in_flight.of(Route::Reads), 16);
+        assert_eq!(config.deadlines.of(Route::Blocks), Duration::from_millis(750));
+        assert_eq!(config.deadlines.of(Route::Sends), Duration::from_secs(5));
+    }
+
+    // a key comes in from the environment and never shows in the config's Debug
+    #[test]
+    fn env_keys() {
+        std::env::set_var(KEY_VARIABLE, "key-from-env");
+        let yaml = format!(
+            "listen: \"0.0.0.0:8899\"\napi_key: \"deadbeef\"\nupstreams:\n  - name: helius\n    \
+             url: \"https://helius.example/\"\n    query: {{ api-key: \"${{{KEY_VARIABLE}}}\" }}\n"
+        );
+
+        let config: Config = serde_yaml::from_str(&substitute_env(&yaml).expect("substitute")).expect("parse");
+
+        assert_eq!(config.upstreams[0].query["api-key"].expose(), "key-from-env");
+        assert!(!format!("{config:?}").contains("key-from-env"));
+    }
+
+    // a deadline too long for two attempts in a caller's wait is refused
+    #[test]
+    fn long_deadline() {
+        let yaml = "listen: \"0.0.0.0:8899\"\napi_key: \"k\"\ndeadlines: {scans: 15s}\nupstreams:\n  \
+                    - {name: a, url: \"https://a.example\"}\n";
+
+        let config: Config = serde_yaml::from_str(yaml).expect("parse");
+
+        assert!(config.validate().is_err());
+    }
+
+    // a url carrying a key is refused, and the error leaves the key out
+    #[test]
+    fn keyed_url() {
+        let in_query = "listen: \"0.0.0.0:8899\"\napi_key: \"k\"\nupstreams:\n  \
+                        - {name: a, url: \"https://a.example/?api-key=hidden-key\"}\n";
+        let in_userinfo = "listen: \"0.0.0.0:8899\"\napi_key: \"k\"\nupstreams:\n  \
+                           - {name: a, url: \"https://user:hidden-key@a.example\"}\n";
+
+        for yaml in [in_query, in_userinfo] {
+            let config: Config = serde_yaml::from_str(yaml).expect("parse");
+            let error = config.validate().expect_err("a keyed url is refused");
+            assert!(!error.to_string().contains("hidden-key"), "{error}");
+        }
+    }
+
+    // a list with no upstreams, or with a name twice, is refused
+    #[test]
+    fn bad_upstreams() {
+        let empty = "listen: \"0.0.0.0:8899\"\napi_key: \"k\"\nupstreams: []\n";
+        let twice = "listen: \"0.0.0.0:8899\"\napi_key: \"k\"\nupstreams:\n  \
+                     - {name: a, url: \"https://a.example\"}\n  - {name: a, url: \"https://b.example\"}\n";
+
+        for yaml in [empty, twice] {
+            let config: Config = serde_yaml::from_str(yaml).expect("parse");
+            assert!(config.validate().is_err(), "{yaml}");
+        }
     }
 
     #[test]
     fn parses_ttls_and_override() {
         let yaml = r#"
 listen: "0.0.0.0:8899"
-upstream: "https://api.devnet.solana.com"
+upstreams:
+  - name: devnet
+    url: "https://api.devnet.solana.com"
 api_key: "deadbeef"
 min_429_delay: "5s"
 ttls:
@@ -286,7 +654,9 @@ ttls:
     fn public_defaults() {
         let yaml = r#"
 listen: "127.0.0.1:8899"
-upstream: "https://api.devnet.solana.com"
+upstreams:
+  - name: devnet
+    url: "https://api.devnet.solana.com"
 public: {}
 "#;
         let config: Config = serde_yaml::from_str(yaml).expect("parse");
@@ -302,7 +672,9 @@ public: {}
     fn public_overrides() {
         let yaml = r#"
 listen: "127.0.0.1:8899"
-upstream: "https://api.devnet.solana.com"
+upstreams:
+  - name: devnet
+    url: "https://api.devnet.solana.com"
 public:
   trusted_proxies: ["127.0.0.1", "173.245.48.0/20"]
   caller_per_second: 5
@@ -319,7 +691,9 @@ public:
     fn fleet_needs_key() {
         let yaml = r#"
 listen: "0.0.0.0:8899"
-upstream: "https://api.devnet.solana.com"
+upstreams:
+  - name: devnet
+    url: "https://api.devnet.solana.com"
 "#;
         let config: Config = serde_yaml::from_str(yaml).expect("parse");
         assert!(config.validate().is_err());

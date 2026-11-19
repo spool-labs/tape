@@ -1454,6 +1454,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+/// The inner client's reqwest timeout against an endpoint that never answers
+const HANG_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// A stand-in JSON-RPC endpoint, answering one reply per method until dropped.
 ///
 /// One request per connection, which is all reqwest needs to reach it.
@@ -1694,6 +1697,23 @@ async fn dead_url() -> String {
     format!("http://{}", listener.local_addr().expect("free port address"))
 }
 
+/// A url that takes every connection and never answers
+async fn hanging_url() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port binds");
+    let url = format!("http://{}", listener.local_addr().expect("free port address"));
+    let task = tokio::spawn(async move {
+        // A held stream keeps its connection open with nothing sent back.
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    (url, task)
+}
+
 /// A client over these urls that retries once, with almost no wait
 fn client_at(endpoints: Vec<String>) -> SolanaRpc {
     SolanaRpc::new(RpcConfig {
@@ -1760,6 +1780,20 @@ async fn a_dead_endpoint_is_a_failed_request() {
     assert!(matches!(failed, RpcError::Request(_)), "a refused connection is a failed request: {failed}");
     assert!(failed.is_retriable(), "a refused connection is a retry: {failed}");
     assert!(failed.should_failover(), "a refused connection moves to the next endpoint: {failed}");
+}
+
+// a call that reqwest's own timer cuts off moves to the next endpoint
+#[tokio::test]
+async fn hanging_endpoint() {
+    let (url, task) = hanging_url().await;
+    let inner = RpcClient::new_with_timeout(url, HANG_TIMEOUT);
+
+    let error = inner.get_slot().await.expect_err("nothing answers");
+    let converted = SolanaRpc::convert_error(error);
+
+    assert!(converted.to_string().contains("timed out"), "reqwest's timer fired: {converted}");
+    assert!(converted.should_failover(), "a timed out call moves to the next endpoint: {converted}");
+    task.abort();
 }
 
 // an account read moves on to the next endpoint when the first one is dead

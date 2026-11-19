@@ -220,6 +220,8 @@ fn is_retriable_message(msg: &str) -> bool {
 fn is_endpoint_error_message(msg: &str) -> bool {
     let msg = msg.to_lowercase();
     msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("error sending request")
         || msg.contains("node is behind")
         || msg.contains("too many requests")
         || msg.contains("rate limit")
@@ -364,6 +366,22 @@ mod tests {
         assert_eq!(unstructured.transaction_error(), None);
 
         assert!(!RpcError::BlockhashExpired.is_compute_budget_exceeded());
+    }
+
+    // a request that never got an answer moves to the next endpoint
+    #[test]
+    fn transport_failure() {
+        let messages = [
+            "error sending request for url (http://127.0.0.1:8899/): operation timed out",
+            "error sending request for url (https://rpc.example/): client error (Connect): dns error: failed to lookup address information",
+            "Operation timed out (os error 60)",
+        ];
+
+        for msg in messages {
+            let err = RpcError::Request(msg.into());
+            assert!(err.is_retriable(), "{msg}");
+            assert!(err.should_failover(), "{msg}");
+        }
     }
 
     // a pruned block is retried in place, since a skipped slot answers the same way
