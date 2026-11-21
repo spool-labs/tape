@@ -119,6 +119,7 @@ fn classify_rpc(error: &RpcError) -> Failure {
         RpcError::AccountNotFound(_) => Failure::Transient,
         RpcError::TransactionNotFound(_) => Failure::Transient,
         RpcError::BlockhashExpired => Failure::Transient,
+        RpcError::TransactionExpired(_) => Failure::Transient,
         RpcError::SlotSkipped => Failure::Permanent,
         RpcError::Deserialization(_) => Failure::Permanent,
     }
@@ -858,6 +859,7 @@ mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
+    use tape_crypto::tx::Txid;
     use tape_sdk::error::UploadError;
     use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
     use tape_store::types::TapeInfo;
@@ -1027,6 +1029,10 @@ mod tests {
         );
         assert_eq!(
             classify(&TapedriveError::Rpc(RpcError::BlockhashExpired)),
+            Failure::Transient
+        );
+        assert_eq!(
+            classify(&TapedriveError::Rpc(RpcError::TransactionExpired(Txid::default()))),
             Failure::Transient
         );
         assert_eq!(classify(&TapedriveError::NotFound), Failure::Transient);

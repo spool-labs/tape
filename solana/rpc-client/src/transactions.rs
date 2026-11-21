@@ -1,5 +1,5 @@
 use crate::client::RpcClient;
-use tape_rpc::{CommitmentLevel, Rpc, RpcError};
+use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction};
 use solana_hash::Hash;
 use solana_instruction::Instruction;
 use solana_message::v1::{Message, TransactionConfig, MAX_TRANSACTION_SIZE};
@@ -12,6 +12,7 @@ use tape_api::compute::{
     DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_LIMIT,
     MAX_LOADED_ACCOUNTS_DATA_SIZE, MEASURED_CU_HEADROOM_PERCENT,
 };
+use tape_core::types::BlockHeight;
 use tape_crypto::signer::Signer as TapeSigner;
 use tape_crypto::tx::Txid;
 
@@ -95,6 +96,7 @@ impl<R: Rpc> RpcClient<R> {
             SubmitOptions::new(self.rpc().commitment(), "send_instructions"),
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Send instructions under a fixed compute unit limit, and if the program
@@ -119,6 +121,7 @@ impl<R: Rpc> RpcClient<R> {
             SubmitOptions::new(self.rpc().commitment(), "send_instructions"),
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Send a transaction with custom signers
@@ -154,12 +157,16 @@ impl<R: Rpc> RpcClient<R> {
             SubmitOptions::new(self.rpc().commitment(), "send_instructions_with_signers"),
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Compute-unit-limited send. `commitment` and `skip_preflight` are
     /// per-call: hot write paths pass a fast commitment and skip preflight,
     /// other paths keep preflight. Routes through `send_capped`, which on
     /// budget exhaustion measures the real cost by simulation and resends once.
+    ///
+    /// Returns the sent transaction with its last valid block height, so a
+    /// caller that sends at processed can wait on it later.
     pub async fn send_instructions_with_signers_and_compute_unit_limit(
         &self,
         payer: &dyn TapeSigner,
@@ -168,7 +175,7 @@ impl<R: Rpc> RpcClient<R> {
         signers: &[&dyn TapeSigner],
         commitment: CommitmentLevel,
         skip_preflight: bool,
-    ) -> Result<Txid, RpcError> {
+    ) -> Result<SentTransaction, RpcError> {
         self.send_capped(
             payer,
             signers,
@@ -206,6 +213,7 @@ impl<R: Rpc> RpcClient<R> {
             },
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// `simulate_then_send` under a fixed compute unit limit. Budget
@@ -228,6 +236,7 @@ impl<R: Rpc> RpcClient<R> {
             },
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Send a transaction without waiting for confirmation
@@ -263,6 +272,7 @@ impl<R: Rpc> RpcClient<R> {
             },
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Send a transaction with custom signers without waiting for confirmation
@@ -299,6 +309,7 @@ impl<R: Rpc> RpcClient<R> {
             },
         )
         .await
+        .map(|sent| sent.txid)
     }
 
     /// Send the batch under a compute unit limit, and on budget exhaustion
@@ -310,7 +321,7 @@ impl<R: Rpc> RpcClient<R> {
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
         options: SubmitOptions,
-    ) -> Result<Txid, RpcError> {
+    ) -> Result<SentTransaction, RpcError> {
         let mut attempted = None;
         let result = self
             .submit_reporting(
@@ -451,7 +462,7 @@ impl<R: Rpc> RpcClient<R> {
         compute_unit_limit: u32,
         instructions: &[Instruction],
         options: SubmitOptions,
-    ) -> Result<Txid, RpcError> {
+    ) -> Result<SentTransaction, RpcError> {
         self.submit_reporting(
             payer,
             signers,
@@ -476,14 +487,14 @@ impl<R: Rpc> RpcClient<R> {
         instructions: &[Instruction],
         options: SubmitOptions,
         attempted: &mut Option<Txid>,
-    ) -> Result<Txid, RpcError> {
+    ) -> Result<SentTransaction, RpcError> {
         #[cfg(not(feature = "metrics"))]
         let _ = options.operation;
         #[cfg(feature = "metrics")]
         let timer = self.metrics.as_ref().map(|m| m.start_operation());
 
         let result = async {
-            let transaction = self
+            let (transaction, last_valid_block_height) = self
                 .build_signed_transaction(payer, signers, compute_unit_limit, instructions)
                 .await?;
             *attempted = transaction
@@ -497,17 +508,23 @@ impl<R: Rpc> RpcClient<R> {
                 }
             }
 
-            if options.confirm {
+            let txid = if options.confirm {
                 self.rpc()
                     .send_and_confirm_transaction(
                         &transaction,
+                        last_valid_block_height,
                         options.commitment,
                         options.skip_preflight,
                     )
-                    .await
+                    .await?
             } else {
-                self.rpc().send_transaction(&transaction).await
-            }
+                self.rpc().send_transaction(&transaction).await?
+            };
+
+            Ok(SentTransaction {
+                txid,
+                last_valid_block_height,
+            })
         }
         .await;
 
@@ -539,16 +556,19 @@ impl<R: Rpc> RpcClient<R> {
     }
 
     /// Sign instructions into a transaction against the latest blockhash,
-    /// with the payer as the first signer.
+    /// with the payer as the first signer, and return it with the last block
+    /// height it can land in.
     async fn build_signed_transaction(
         &self,
         payer: &dyn TapeSigner,
         signers: &[&dyn TapeSigner],
         compute_unit_limit: u32,
         instructions: &[Instruction],
-    ) -> Result<VersionedTransaction, RpcError> {
+    ) -> Result<(VersionedTransaction, BlockHeight), RpcError> {
         let blockhash = self.rpc().get_latest_blockhash().await?;
-        sign_transaction(payer, signers, compute_unit_limit, instructions, blockhash)
+        let transaction =
+            sign_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
+        Ok((transaction, blockhash.last_valid_block_height))
     }
 }
 
@@ -622,6 +642,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use rpc_litesvm::LiteSvmRpc;
     use tape_rpc_solana::RpcConfig;
     use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
     use solana_keypair::Keypair as SolanaKeypair;
@@ -640,6 +661,33 @@ mod tests {
             accounts: Vec::new(),
             data: vec![b'a'; len],
         }
+    }
+
+    // a processed send hands back the last valid height of the blockhash it signed with
+    #[tokio::test]
+    async fn sent_height() {
+        let solana_payer = SolanaKeypair::new();
+        let rpc = LiteSvmRpc::new();
+        rpc.airdrop(&solana_payer.pubkey(), 1_000_000_000).expect("airdrop");
+        let client = RpcClient::from_rpc(rpc);
+        let payer = Keypair::from_keypair_bytes(solana_payer.to_bytes()).expect("convert payer");
+        let recipient = Pubkey::new_unique();
+        let transfer = system_instruction::transfer(&payer.pubkey().into(), &recipient, 1_000_000);
+        let blockhash = client.rpc().get_latest_blockhash().await.expect("blockhash");
+
+        let sent = client
+            .send_instructions_with_signers_and_compute_unit_limit(
+                &payer,
+                MAX_COMPUTE_UNIT_LIMIT,
+                vec![transfer],
+                &[],
+                CommitmentLevel::Processed,
+                true,
+            )
+            .await
+            .expect("transfer lands");
+
+        assert_eq!(sent.last_valid_block_height, blockhash.last_valid_block_height);
     }
 
     // A delegate can also pay the fee, and repeated keys must produce only one signature each.
@@ -718,7 +766,7 @@ mod tests {
             .expect("a full-size v1 transaction should land");
 
         let blockhash = client.rpc().get_latest_blockhash().await.expect("blockhash");
-        let oversized = sign_unchecked(&payer, memo(largest + 1), blockhash);
+        let oversized = sign_unchecked(&payer, memo(largest + 1), blockhash.hash);
         assert_eq!(transaction_len(&oversized).expect("measure"), MAX_TRANSACTION_SIZE + 1);
         let refused = client
             .rpc()

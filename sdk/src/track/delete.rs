@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tape_rpc::Rpc;
+use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::parse_tape_error;
 use tape_api::errors::TapeError;
 use tape_api::instruction::build_delete_track_ix;
@@ -68,14 +68,17 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     }
 }
 
-/// A delete retries while proof visibility lags the chain or the transaction
-/// loses a proof race with another mutation of the same tape
+/// A delete retries while proof visibility lags the chain, and when its
+/// transaction loses a proof race with another mutation of the same tape or
+/// expires before it lands
 fn should_retry_delete(err: &TapedriveError) -> bool {
     match err {
         TapedriveError::Peer(err) => err.is_retryable(),
         TapedriveError::RateLimited { .. } => true,
         TapedriveError::Rpc(rpc) => {
-            matches!(parse_tape_error(rpc), Some(TapeError::BadProof)) || rpc.is_retriable()
+            matches!(parse_tape_error(rpc), Some(TapeError::BadProof))
+                || matches!(rpc, RpcError::TransactionExpired(_))
+                || rpc.is_retriable()
         }
         _ => false,
     }
@@ -91,7 +94,9 @@ fn delete_retry_config() -> RetryConfig {
 
 #[cfg(test)]
 mod tests {
+    use tape_crypto::tx::Txid;
     use tape_protocol::api::ApiError;
+    use tape_rpc::RpcError;
 
     use super::should_retry_delete;
     use crate::error::TapedriveError;
@@ -109,5 +114,13 @@ mod tests {
     #[test]
     fn immutable_no_retry() {
         assert!(!should_retry_delete(&TapedriveError::Immutable));
+    }
+
+    // an expired delete never landed, so a fresh one goes out
+    #[test]
+    fn expired_retry() {
+        let expired = TapedriveError::Rpc(RpcError::TransactionExpired(Txid::default()));
+
+        assert!(should_retry_delete(&expired));
     }
 }

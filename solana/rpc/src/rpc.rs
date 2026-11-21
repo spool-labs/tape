@@ -14,6 +14,7 @@ use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction::TransactionError;
 use solana_transaction_status::EncodedConfirmedTransactionWithStatusMeta;
 use tape_blocks::wire::Block;
+use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
 
@@ -27,6 +28,20 @@ pub struct SimulationResult {
 
     /// Compute units the transaction consumed.
     pub units_consumed: Option<u64>,
+}
+
+/// A recent blockhash and the last block height a transaction signed with it can land in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatestBlockhash {
+    pub hash: Hash,
+    pub last_valid_block_height: BlockHeight,
+}
+
+/// A sent transaction and the last block height it can land in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentTransaction {
+    pub txid: Txid,
+    pub last_valid_block_height: BlockHeight,
 }
 
 /// One window of produced slots, answered by one member.
@@ -85,8 +100,8 @@ pub trait Rpc: Send + Sync {
     /// Get the most recent slot a supermajority has voted on.
     async fn get_confirmed_slot(&self) -> Result<u64, RpcError>;
 
-    /// Get the latest blockhash for transaction signing
-    async fn get_latest_blockhash(&self) -> Result<Hash, RpcError>;
+    /// Get the latest blockhash for transaction signing, with its last valid block height
+    async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError>;
 
     /// Get the cluster's genesis hash.
     ///
@@ -211,10 +226,15 @@ pub trait Rpc: Send + Sync {
         transaction: &VersionedTransaction,
     ) -> Result<SimulationResult, RpcError>;
 
-    /// Send a transaction and wait until it reaches the commitment.
+    /// Send a transaction and wait until it reaches the commitment or expires
+    ///
+    /// `last_valid_block_height` comes with the blockhash the transaction was
+    /// signed with. Once the chain finalizes past it and the transaction never
+    /// landed, the wait ends with [`RpcError::TransactionExpired`].
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
+        last_valid_block_height: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError>;
@@ -230,9 +250,9 @@ pub trait Rpc: Send + Sync {
         txid: &Txid,
     ) -> Result<Option<Result<(), TransactionError>>, RpcError>;
 
-    /// Wait until a sent transaction reaches this client's commitment, returning how it executed
+    /// Wait until a sent transaction reaches this client's commitment or expires, returning how it executed
     async fn wait_for_signature(
         &self,
-        txid: &Txid,
+        sent: &SentTransaction,
     ) -> Result<Result<(), TransactionError>, RpcError>;
 }

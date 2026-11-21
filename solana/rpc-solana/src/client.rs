@@ -2,7 +2,7 @@
 
 use crate::config::RpcConfig;
 use crate::selector::{EndpointCursor, EndpointSelector};
-use crate::status::StatusBatch;
+use crate::status::{StatusBatch, Waited};
 use async_trait::async_trait;
 use solana_account::Account;
 use solana_account_decoder::{UiAccount, UiAccountEncoding};
@@ -24,10 +24,18 @@ use solana_transaction_status::{
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use tape_rpc::{BlockWindow, Rpc, RpcError, SimulationResult};
+use std::time::Duration;
+use tape_rpc::{BlockWindow, LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult};
+use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_blocks::wire::Block;
 use tape_crypto::tx::Txid;
+
+/// A confirmation wait gives up after this long, in case the chain stops finalizing
+///
+/// A transaction that can't land ends its wait sooner, once the finalized
+/// height passes its last valid block height.
+const CONFIRMATION_DEADLINE: Duration = Duration::from_secs(180);
 
 /// Production Solana RPC client with retry and failover capabilities.
 ///
@@ -156,7 +164,7 @@ impl SolanaRpc {
         let count = transactions.len();
 
         let (mut sent, endpoint) = self
-            .with_retry_where("sendTransaction:batch", |index| {
+            .with_retry_where("sendTransaction:batch", Some(self.config.timeout), |index| {
                 send_batch(
                     &self.http,
                     &self.config.endpoints[index],
@@ -265,6 +273,48 @@ impl SolanaRpc {
         }
     }
 
+    /// Wait until a sent transaction reaches `commitment` or expires, returning how it executed
+    ///
+    /// The RPC node rebroadcasts the transaction until its blockhash expires,
+    /// so the bytes go out once. Landing or expiring ends the wait, so no
+    /// attempt timeout applies, and `CONFIRMATION_DEADLINE` bounds the whole
+    /// wait. Status call errors still back off and fail over.
+    async fn confirm(
+        &self,
+        signature: Signature,
+        last_valid_block_height: BlockHeight,
+        commitment: CommitmentLevel,
+    ) -> Result<Result<(), TransactionError>, RpcError> {
+        // Probes before the steady cadence, aligned so the grid still lands on
+        // 200 ms. A chain that confirms in single-digit milliseconds is caught by
+        // the second probe instead of waiting out a full interval; a slot-paced
+        // chain is caught at 200 and 400 exactly as before, so the slow case pays
+        // four extra status calls and no extra latency.
+        let (ramp, steady) = confirm_cadence();
+        let commitment = CommitmentConfig { commitment };
+
+        let waiting = self.with_retry_where("waitForSignature", None, |index| {
+            let client = &self.clients[index];
+            async move {
+                let waited = self
+                    .statuses
+                    .wait(client, signature, last_valid_block_height, commitment, ramp, steady)
+                    .await
+                    .map_err(Self::convert_error)?;
+
+                match waited {
+                    Waited::Landed(executed) => Ok(executed),
+                    Waited::Expired => Err(RpcError::TransactionExpired(signature.into())),
+                }
+            }
+        });
+
+        match tokio::time::timeout(CONFIRMATION_DEADLINE, waiting).await {
+            Ok(waited) => waited.map(|(executed, _endpoint)| executed),
+            Err(_elapsed) => Err(RpcError::Timeout(CONFIRMATION_DEADLINE)),
+        }
+    }
+
     /// Get a reference to the configuration.
     pub fn config(&self) -> &RpcConfig {
         &self.config
@@ -355,15 +405,21 @@ impl SolanaRpc {
         Call: Fn(usize) -> CallFuture,
         CallFuture: Future<Output = Result<Value, RpcError>>,
     {
-        let (value, _endpoint) = self.with_retry_where(method, call).await?;
+        let (value, _endpoint) = self
+            .with_retry_where(method, Some(self.config.timeout), call)
+            .await?;
         Ok(value)
     }
 
     /// Same again, also reporting which endpoint answered, for a caller whose
     /// follow-up read only makes sense against that one.
+    ///
+    /// `attempt_timeout` limits each attempt. A confirmation wait passes none,
+    /// since the transaction landing or expiring ends it.
     async fn with_retry_where<Value, Call, CallFuture>(
         &self,
         method: &str,
+        attempt_timeout: Option<Duration>,
         call: Call,
     ) -> Result<(Value, usize), RpcError>
     where
@@ -377,7 +433,12 @@ impl SolanaRpc {
         let mut cursor = self.start_operation();
 
         loop {
-            match tokio::time::timeout(self.config.timeout, call(cursor.index())).await {
+            let attempt = call(cursor.index());
+            let outcome = match attempt_timeout {
+                Some(limit) => tokio::time::timeout(limit, attempt).await,
+                None => Ok(attempt.await),
+            };
+            match outcome {
                 Ok(Ok(value)) => {
                     #[cfg(feature = "metrics")]
                     if let Some(metrics) = &self.metrics {
@@ -940,39 +1001,6 @@ fn confirm_cadence() -> (&'static [u64], u64) {
     (ramp.as_slice(), *steady)
 }
 
-async fn send_and_poll(
-    client: &RpcClient,
-    statuses: &StatusBatch,
-    transaction: &VersionedTransaction,
-    commitment: CommitmentLevel,
-    skip_preflight: bool,
-) -> Result<Signature, ClientError> {
-    // Probes before the steady cadence, aligned so the grid still lands on
-    // 200 ms. A chain that confirms in single-digit milliseconds is caught by
-    // the second probe instead of waiting out a full interval; a slot-paced
-    // chain is caught at 200 and 400 exactly as before, so the slow case pays
-    // four extra status calls and no extra latency.
-    let (ramp, steady) = confirm_cadence();
-
-    let commitment = CommitmentConfig { commitment };
-    let signature = client
-        .send_transaction_with_config(
-            transaction,
-            RpcSendTransactionConfig {
-                // Hot write paths skip preflight (well-formed transactions,
-                // failures read from signature status); other paths keep it.
-                skip_preflight,
-                ..RpcSendTransactionConfig::default()
-            },
-        )
-        .await?;
-
-    statuses
-        .wait(client, signature, commitment, ramp, steady)
-        .await??;
-    Ok(signature)
-}
-
 // ============================================================================
 // Rpc trait implementation
 // ============================================================================
@@ -1034,12 +1062,17 @@ impl Rpc for SolanaRpc {
         .await
     }
 
-    async fn get_latest_blockhash(&self) -> Result<Hash, RpcError> {
+    async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError> {
         self.with_retry("getLatestBlockhash", |client| async move {
-            client
-                .get_latest_blockhash()
+            let (hash, last_valid_block_height) = client
+                .get_latest_blockhash_with_commitment(client.commitment())
                 .await
-                .map_err(Self::convert_error)
+                .map_err(Self::convert_error)?;
+
+            Ok(LatestBlockhash {
+                hash,
+                last_valid_block_height: BlockHeight(last_valid_block_height),
+            })
         })
         .await
     }
@@ -1328,23 +1361,29 @@ impl Rpc for SolanaRpc {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
+        last_valid_block_height: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
-        let transaction = Arc::new(transaction.clone());
-        let statuses = self.statuses.clone();
+        let config = RpcSendTransactionConfig {
+            // Hot write paths skip preflight (well-formed transactions,
+            // failures read from signature status); other paths keep it.
+            skip_preflight,
+            ..RpcSendTransactionConfig::default()
+        };
 
         let signature = self
-            .with_retry("sendAndConfirmTransaction", move |client| {
-                let transaction = transaction.clone();
-                let statuses = statuses.clone();
-                async move {
-                    send_and_poll(&client, &statuses, &transaction, commitment, skip_preflight)
-                        .await
-                        .map_err(Self::convert_error)
-                }
+            .with_retry("sendAndConfirmTransaction", |client| async move {
+                client
+                    .send_transaction_with_config(transaction, config)
+                    .await
+                    .map_err(Self::convert_error)
             })
             .await?;
+
+        self.confirm(signature, last_valid_block_height, commitment)
+            .await?
+            .map_err(|error| Self::convert_error(error.into()))?;
 
         Ok(signature.into())
     }
@@ -1366,25 +1405,10 @@ impl Rpc for SolanaRpc {
 
     async fn wait_for_signature(
         &self,
-        txid: &Txid,
+        sent: &SentTransaction,
     ) -> Result<Result<(), TransactionError>, RpcError> {
-        let signature: Signature = (*txid).into();
-        let commitment = CommitmentConfig {
-            commitment: self.config.commitment,
-        };
-        let (ramp, steady) = confirm_cadence();
-        let statuses = self.statuses.clone();
-
-        self.with_retry("waitForSignature", move |client| {
-            let statuses = statuses.clone();
-            async move {
-                statuses
-                    .wait(&client, signature, commitment, ramp, steady)
-                    .await
-                    .map_err(Self::convert_error)
-            }
-        })
-        .await
+        self.confirm(sent.txid.into(), sent.last_valid_block_height, self.config.commitment)
+            .await
     }
 }
 
@@ -1452,7 +1476,7 @@ mod tests {
     use solana_transaction::TransactionError;
     use crate::selector::EndpointStrategy;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
 /// The inner client's reqwest timeout against an endpoint that never answers
 const HANG_TIMEOUT: Duration = Duration::from_millis(200);
@@ -1623,6 +1647,88 @@ async fn agave_answer_reads_as_agave() {
     let client = client_for(&[&mock], EndpointStrategy::PreferPrimary);
 
     assert!(!client.is_tapesvm().await);
+}
+
+/// The last block height the dropped transactions in these tests can land in
+const LAST_VALID: BlockHeight = BlockHeight(1_000);
+
+/// Each attempt's limit in these tests, far shorter than a confirmation wait
+const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// A chain that never sees `signature` land, finalized at its last valid
+/// height on the first height read and one block past it after that
+fn dropping_member(signature: Signature) -> impl Fn(&str) -> serde_json::Value + Send + Sync + 'static {
+    let reads = AtomicUsize::new(0);
+    move |method: &str| match method {
+        "sendTransaction" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": signature.to_string(),
+        }),
+        "getSignatureStatuses" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "context": { "slot": 1 }, "value": [serde_json::Value::Null] },
+        }),
+        "getBlockHeight" => {
+            let height = match reads.fetch_add(1, Ordering::Relaxed) {
+                0 => LAST_VALID,
+                _ => LAST_VALID.next(),
+            };
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": height.as_u64() })
+        }
+        _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+    }
+}
+
+/// A client over this url whose attempts time out fast and never retry
+fn short_attempts(url: String) -> SolanaRpc {
+    SolanaRpc::new(RpcConfig {
+        endpoints: vec![url],
+        timeout: ATTEMPT_TIMEOUT,
+        retry: crate::config::RpcRetryConfig {
+            max_retries: 0,
+            ..crate::config::RpcRetryConfig::default()
+        },
+        ..RpcConfig::default()
+    })
+    .expect("client builds")
+}
+
+// a dropped send goes out once and expires, its wait outlasting the attempt timeout
+#[tokio::test]
+async fn dropped_send() {
+    let transaction = signed_transaction(21);
+    let txid: Txid = transaction.signatures[0].into();
+    let member = MockEndpoint::start(dropping_member(transaction.signatures[0])).await;
+    let client = short_attempts(member.url.clone());
+    let started = Instant::now();
+
+    let sent = client
+        .send_and_confirm_transaction(&transaction, LAST_VALID, CommitmentLevel::Confirmed, true)
+        .await;
+
+    assert!(matches!(sent, Err(RpcError::TransactionExpired(expired)) if expired == txid), "{sent:?}");
+    assert!(started.elapsed() > ATTEMPT_TIMEOUT);
+    let served = member.served();
+    let sends = served.iter().filter(|method| *method == "sendTransaction").count();
+    assert_eq!(sends, 1);
+}
+
+// a wait on a signature the chain never saw land ends expired
+#[tokio::test]
+async fn dropped_wait() {
+    let signature = Signature::from([23; 64]);
+    let member = MockEndpoint::start(dropping_member(signature)).await;
+    let client = short_attempts(member.url.clone());
+    let sent = SentTransaction {
+        txid: signature.into(),
+        last_valid_block_height: LAST_VALID,
+    };
+
+    let waited = client.wait_for_signature(&sent).await;
+
+    assert!(matches!(waited, Err(RpcError::TransactionExpired(expired)) if expired == sent.txid), "{waited:?}");
 }
 
 /// A stand-in endpoint that answers every post with one raw HTTP response

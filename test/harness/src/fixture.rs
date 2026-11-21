@@ -234,7 +234,7 @@ impl ChainFixture {
             let _ = self.advance_slots(slot_advance_per_tx).await?;
         }
 
-        Ok(sig.into())
+        Ok(sig.txid.into())
     }
 }
 

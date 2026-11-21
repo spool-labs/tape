@@ -23,6 +23,7 @@ solana-transaction.workspace = true
 solana-transaction-context.workspace = true
 solana-transaction-error.workspace = true
 tokio = { version = "1.37", features = ["rt", "time"] }
+tape-core.workspace = true
 tape-crypto.workspace = true
 
 [dev-dependencies]

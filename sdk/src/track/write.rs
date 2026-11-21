@@ -6,7 +6,8 @@ use tracing::{debug, info, warn};
 use std::future::Future;
 
 use tape_rpc::{
-    CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError, TransactionError,
+    CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError, SentTransaction,
+    TransactionError,
 };
 use tape_rpc_client::{parse_tape_error, sign_transaction};
 use tape_api::compute::{CERTIFY_TRACK_CU, MAX_COMPUTE_UNIT_LIMIT, TRACK_WRITE_CU};
@@ -36,13 +37,12 @@ use tape_core::types::{ContentType, TapeNumber};
 use tape_crypto::hash::hash;
 use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
-use tape_crypto::tx::Txid;
 use tape_protocol::api::CertifyRes;
 use tape_protocol::Api;
 use tape_protocol::api::GetTrackDataReq;
 use tape_protocol::api::GetTrackReq;
 use futures::stream::StreamExt;
-use tape_retry::{retry_if, Backoff, RetryConfig, Retryable};
+use tape_retry::{retry, retry_if, Backoff, RetryConfig, Retryable};
 use tape_slicer::num_stripes;
 use tokio::time::sleep;
 
@@ -609,7 +609,7 @@ enum TrackCompletionError {
 /// been resolved. Batch writers submit these at processed commitment so later
 /// registrations can overlap the confirmation wait without losing track order.
 pub(crate) struct SentRaw {
-    signature: Txid,
+    signature: SentTransaction,
     event: usize,
     key: Hash,
     kind: u64,
@@ -621,7 +621,7 @@ pub(crate) struct SentRaw {
 /// A registered blob whose transaction has been sent but whose TrackWritten
 /// event has not been resolved yet.
 pub(crate) struct SentBlob {
-    signature: Txid,
+    signature: SentTransaction,
     event: usize,
     blob: BlobEncoding,
     key: Hash,
@@ -674,7 +674,7 @@ pub(crate) enum SentRegister {
 
 impl SentRegister {
     /// The transaction this register went out in
-    pub(crate) fn signature(&self) -> Txid {
+    pub(crate) fn signature(&self) -> SentTransaction {
         match self {
             SentRegister::Raw(raw) => raw.signature,
             SentRegister::Blob(blob) => blob.signature,
@@ -689,7 +689,7 @@ pub(crate) enum ResolvedRegister {
 }
 
 impl RegisterPayload {
-    fn into_sent(self, signature: Txid, event: usize) -> SentRegister {
+    fn into_sent(self, signature: SentTransaction, event: usize) -> SentRegister {
         match self {
             RegisterPayload::Raw { key, kind, state, size, value_hash } => {
                 SentRegister::Raw(SentRaw {
@@ -1092,7 +1092,7 @@ async fn submit_registers<Blockchain: Rpc, Cluster: Api>(
     tape_key: &impl TapeOperator,
     transactions: Vec<Vec<Instruction>>,
     units: &[Vec<Option<usize>>],
-) -> Result<Vec<Txid>, TapedriveError> {
+) -> Result<Vec<SentTransaction>, TapedriveError> {
     if client.rpc().rpc().is_tapesvm().await {
         return tapesvm_submit_registers(client, tape_key, transactions, units).await;
     }
@@ -1130,7 +1130,7 @@ async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
     tape_key: &impl TapeOperator,
     transactions: Vec<Vec<Instruction>>,
     units: &[Vec<Option<usize>>],
-) -> Result<Vec<Txid>, TapedriveError> {
+) -> Result<Vec<SentTransaction>, TapedriveError> {
     let payer = client.payer()?;
     let tape_signer = tape_key.keypair();
     let mut signatures = Vec::with_capacity(transactions.len());
@@ -1145,7 +1145,7 @@ async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
             &[tape_signer],
             register_units(instructions.len()),
             &instructions,
-            blockhash,
+            blockhash.hash,
         )?);
     }
     let transactions = signed;
@@ -1159,7 +1159,10 @@ async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
         .enumerate()
     {
         match sent {
-            Ok(signature) => signatures.push(signature),
+            Ok(txid) => signatures.push(SentTransaction {
+                txid,
+                last_valid_block_height: blockhash.last_valid_block_height,
+            }),
             Err(err) => {
                 warn!(
                     index,
@@ -1673,6 +1676,7 @@ pub(crate) fn should_retry_certification(err: &TapedriveError) -> bool {
                 parse_tape_error(rpc),
                 Some(TapeError::BadSignature | TapeError::BadProof | TapeError::EpochChanged)
             )
+                || matches!(rpc, RpcError::TransactionExpired(_))
                 || rpc.is_retriable()
         }
         _ => false,
@@ -1765,7 +1769,7 @@ pub(crate) async fn submit_certification_with_proof<Blockchain: Rpc, Cluster: Ap
     collected: &CollectedSignatures,
     commitment: CommitmentLevel,
     operation: Operation,
-) -> Result<Option<Txid>, TapedriveError> {
+) -> Result<Option<SentTransaction>, TapedriveError> {
     let payer = client.payer()?;
     let tape_signer = tape_key.keypair();
 
@@ -1811,7 +1815,7 @@ pub(crate) async fn submit_certification_with_proof<Blockchain: Rpc, Cluster: Ap
 /// Wait for certifies sent at processed to reach the client's commitment
 pub(crate) async fn confirm_certifies<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    signatures: &[Txid],
+    signatures: &[SentTransaction],
     operation: Operation,
 ) -> Result<(), TapedriveError> {
     let confirm = client
@@ -2454,7 +2458,7 @@ pub(crate) async fn certify_with_retry<Blockchain: Rpc, Cluster: Api>(
 
 async fn fetch_track_written_event<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    signature: &Txid,
+    signature: &SentTransaction,
 ) -> Result<TrackWritten, TapedriveError> {
     fetch_track_written_events(client, signature)
         .await?
@@ -2466,11 +2470,11 @@ async fn fetch_track_written_event<Blockchain: Rpc, Cluster: Api>(
 /// Every track a confirmed transaction wrote, in instruction order
 async fn fetch_track_written_events<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    signature: &Txid,
+    signature: &SentTransaction,
 ) -> Result<Vec<TrackWritten>, TapedriveError> {
     let transaction = read_after_confirmation(
-        || client.rpc().rpc().wait_for_signature(signature),
-        || client.rpc().get_transaction(signature),
+        client.rpc().rpc().wait_for_signature(signature),
+        || client.rpc().get_transaction(&signature.txid),
     )
     .await
     .map_err(TapedriveError::Rpc)?;
@@ -2479,31 +2483,26 @@ async fn fetch_track_written_events<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Read a sent transaction once it has confirmed
-async fn read_after_confirmation<Output, Wait, WaitFuture, Read, ReadFuture>(
+///
+/// The wait runs once: it fails over on its own, and it ends when the
+/// transaction lands, fails, expires or reaches its deadline. Only the read
+/// is retried, since it can lag the confirmation for a moment.
+async fn read_after_confirmation<Output, Wait, Read, ReadFuture>(
     wait: Wait,
     read: Read,
 ) -> Result<Output, RpcError>
 where
-    Wait: Fn() -> WaitFuture,
-    WaitFuture: Future<Output = Result<Result<(), TransactionError>, RpcError>>,
+    Wait: Future<Output = Result<Result<(), TransactionError>, RpcError>>,
     Read: Fn() -> ReadFuture,
     ReadFuture: Future<Output = Result<Output, RpcError>>,
 {
-    retry_if(
-        write_retry_config(),
-        None,
-        || async {
-            wait().await?.map_err(|error| RpcError::Transaction {
-                message: error.to_string(),
-                err: Some(error),
-                simulated: false,
-            })?;
-            read().await
-        },
-        // A transaction that failed never gains the event.
-        |error: &RpcError| !matches!(error, RpcError::Transaction { .. }),
-    )
-    .await
+    wait.await?.map_err(|error| RpcError::Transaction {
+        message: error.to_string(),
+        err: Some(error),
+        simulated: false,
+    })?;
+
+    retry(read_retry_config(), None, read).await
 }
 
 fn write_retry_config() -> RetryConfig {
@@ -2511,6 +2510,15 @@ fn write_retry_config() -> RetryConfig {
         base_delay: Duration::from_secs(1),
         max_delay: Duration::from_secs(60),
         max_retries: None,
+    }
+}
+
+/// A confirmed transaction's read retries for about 10 to 20 seconds
+fn read_retry_config() -> RetryConfig {
+    RetryConfig {
+        base_delay: Duration::from_secs(1),
+        max_delay: Duration::from_secs(4),
+        max_retries: Some(6),
     }
 }
 
@@ -2555,6 +2563,7 @@ mod tests {
 
     use crate::error::TapedriveError;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{
@@ -2571,6 +2580,7 @@ mod tests {
     use tape_api::instruction::build_track_write_ix;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::tx::Txid;
     use tape_peer_http::HttpApi;
     use tape_rpc_client::sign_transaction;
 
@@ -2679,7 +2689,7 @@ mod tests {
         let started = Instant::now();
 
         let read = read_after_confirmation(
-            || async move {
+            async move {
                 tokio::time::sleep_until(confirmed_at.into()).await;
                 Ok(Ok(()))
             },
@@ -2694,6 +2704,39 @@ mod tests {
 
         assert_eq!(read.expect("read"), 7);
         assert!(started.elapsed() < Duration::from_millis(600));
+    }
+
+    // an expired register is never read
+    #[tokio::test]
+    async fn expired_read() {
+        let reads = AtomicUsize::new(0);
+
+        let read = read_after_confirmation(
+            async { Err(RpcError::TransactionExpired(Txid::default())) },
+            || async {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok(7u64)
+            },
+        )
+        .await;
+
+        assert!(matches!(read, Err(RpcError::TransactionExpired(_))));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    // a read that keeps failing gives up once its retries run out
+    #[tokio::test(start_paused = true)]
+    async fn read_gives_up() {
+        let reads = AtomicUsize::new(0);
+
+        let read = read_after_confirmation(async { Ok(Ok(())) }, || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err::<u64, _>(RpcError::TransactionNotFound(Txid::default()))
+        })
+        .await;
+
+        assert!(matches!(read, Err(RpcError::TransactionNotFound(_))));
+        assert_eq!(reads.load(Ordering::SeqCst), 7, "one read and six retries");
     }
 
     // a plan from a plain encode skipped the content hash, so it cannot pass as a checked reuse
@@ -2845,6 +2888,15 @@ mod tests {
         // both still retry, so the run only changes which way it retries
         assert!(should_retry_certification(&turned));
         assert!(should_retry_certification(&bad_proof));
+    }
+
+    // an expired certify never landed, so a fresh one goes out on the signatures already collected
+    #[test]
+    fn expired_certify() {
+        let expired = TapedriveError::Rpc(RpcError::TransactionExpired(Txid::default()));
+
+        assert!(should_retry_certification(&expired));
+        assert!(!needs_fresh_signatures(&expired));
     }
 
     fn packing_client() -> Tapedrive<LiteSvmRpc, HttpApi> {

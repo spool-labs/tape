@@ -63,6 +63,10 @@ pub enum RpcError {
     #[error("Blockhash expired")]
     BlockhashExpired,
 
+    /// The chain finalized past the transaction's last valid block height and the transaction never landed
+    #[error("Transaction expired before it landed: {0}")]
+    TransactionExpired(Txid),
+
     /// The rooted chain has no block at the slot asked for
     #[error("slot skipped")]
     SlotSkipped,
@@ -94,6 +98,7 @@ impl RpcError {
             RpcError::TransactionNotFound(_) => false,
             RpcError::Deserialization(_) => false,
             RpcError::Transaction { .. } => false,
+            RpcError::TransactionExpired(_) => false,
             RpcError::AllEndpointsFailed { .. } => false,
             RpcError::Internal(_) => false,
         }
@@ -114,6 +119,7 @@ impl RpcError {
             RpcError::Deserialization(_) => false,
             RpcError::Transaction { .. } => false,
             RpcError::BlockhashExpired => false,
+            RpcError::TransactionExpired(_) => false,
             RpcError::AllEndpointsFailed { .. } => false,
             RpcError::Internal(_) => false,
         }
@@ -132,6 +138,7 @@ impl RpcError {
             RpcError::Deserialization(_) => "deser_error",
             RpcError::Transaction { .. } => "tx_error",
             RpcError::BlockhashExpired => "blockhash_expired",
+            RpcError::TransactionExpired(_) => "transaction_expired",
             RpcError::AllEndpointsFailed { .. } => "exhausted",
             RpcError::Internal(_) => "internal",
         }
@@ -391,6 +398,15 @@ mod tests {
         assert!(!RpcError::BlockPruned.should_failover());
         assert!(!RpcError::BlockPruned.is_skipped_slot());
         assert_eq!(RpcError::BlockPruned.category(), "block_pruned");
+    }
+
+    // an expired transaction is final, so it is never retried and never a failover
+    #[test]
+    fn transaction_expired() {
+        let expired = RpcError::TransactionExpired(Txid::default());
+
+        assert!(!expired.is_retriable());
+        assert!(!expired.should_failover());
     }
 
     // a skip is a typed answer, never retried and never a failover

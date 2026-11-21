@@ -31,12 +31,12 @@ async fn fetched_block_is_parseable_by_tape_blocks() {
     let config = TransactionConfig::empty()
         .with_compute_unit_limit(DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT)
         .with_loaded_accounts_data_size_limit(MAX_LOADED_ACCOUNTS_DATA_SIZE);
-    let message = Message::try_compile_with_config(&payer.pubkey(), &[ix], blockhash, config)
+    let message = Message::try_compile_with_config(&payer.pubkey(), &[ix], blockhash.hash, config)
         .expect("compile transfer");
     let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer])
         .expect("sign transfer");
 
-    rpc.send_and_confirm_transaction(&tx, rpc.commitment(), false)
+    rpc.send_and_confirm_transaction(&tx, blockhash.last_valid_block_height, rpc.commitment(), false)
         .await
         .expect("transfer should succeed");
 

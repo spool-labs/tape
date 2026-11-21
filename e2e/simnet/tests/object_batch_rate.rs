@@ -8,15 +8,15 @@ use solana_transaction::versioned::VersionedTransaction;
 use rpc_litesvm::LiteSvmRpc;
 use tape_blocks::wire::Block;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::types::{BasisPoints, ContentType, StorageUnits};
+use tape_core::types::{BasisPoints, BlockHeight, ContentType, StorageUnits};
 use tape_crypto::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::tx::Txid;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
 use tape_peer_http::HttpApi;
 use tape_rpc::{
-    CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError,
-    RpcProgramAccountsConfig, SimulationResult, TransactionError, async_trait,
+    CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, LatestBlockhash, Rpc, RpcError,
+    RpcProgramAccountsConfig, SentTransaction, SimulationResult, TransactionError, async_trait,
 };
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::metrics::{InMemory, Operation, Outcome};
@@ -91,7 +91,7 @@ impl Rpc for RemoteChain {
         self.inner.get_confirmed_slot().await
     }
 
-    async fn get_latest_blockhash(&self) -> Result<Hash, RpcError> {
+    async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError> {
         sleep(ROUND_TRIP).await;
         self.inner.get_latest_blockhash().await
     }
@@ -182,13 +182,14 @@ impl Rpc for RemoteChain {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
+        last_valid_block_height: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
         sleep(ROUND_TRIP).await;
         let txid = self
             .inner
-            .send_and_confirm_transaction(transaction, commitment, skip_preflight)
+            .send_and_confirm_transaction(transaction, last_valid_block_height, commitment, skip_preflight)
             .await?;
         self.mark_sent(txid);
         match commitment {
@@ -208,11 +209,11 @@ impl Rpc for RemoteChain {
 
     async fn wait_for_signature(
         &self,
-        txid: &Txid,
+        sent: &SentTransaction,
     ) -> Result<Result<(), TransactionError>, RpcError> {
-        self.wait_confirmed(txid).await;
+        self.wait_confirmed(&sent.txid).await;
         sleep(ROUND_TRIP).await;
-        self.inner.wait_for_signature(txid).await
+        self.inner.wait_for_signature(sent).await
     }
 }
 

@@ -6909,6 +6909,7 @@ dependencies = [
  "solana-transaction-status",
  "tape-api",
  "tape-blocks",
+ "tape-core",
  "tape-crypto",
  "tape-rpc",
  "tape-rpc-client",
@@ -11570,6 +11571,7 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "tape-blocks",
+ "tape-core",
  "tape-crypto",
  "thiserror 2.0.20",
 ]
@@ -11629,6 +11631,7 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "tape-blocks",
+ "tape-core",
  "tape-crypto",
  "tape-metrics",
  "tape-retry",

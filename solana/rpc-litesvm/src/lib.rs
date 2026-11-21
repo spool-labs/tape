@@ -13,11 +13,11 @@ use block::{RecordedTransaction, SlotData};
 use convert::{tx_result_to_status_result, tx_result_to_transaction_status};
 use litesvm::types::TransactionResult;
 use litesvm::LiteSVM;
-use tape_rpc::{Rpc, RpcError, SimulationResult};
+use tape_rpc::{LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult};
 use solana_account::{Account, ReadableAccount as SvmReadableAccount};
 use solana_client::rpc_config::RpcProgramAccountsConfig;
 use solana_client::rpc_filter::RpcFilterType;
-use solana_clock::{Clock as SvmClock, Slot};
+use solana_clock::{Clock as SvmClock, Slot, MAX_PROCESSING_AGE};
 use solana_commitment_config::CommitmentLevel;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
@@ -28,6 +28,7 @@ use solana_transaction_status::{
     TransactionWithStatusMeta, UiTransactionEncoding,
     VersionedTransactionWithStatusMeta,
 };
+use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
 use tokio::task::JoinHandle;
@@ -470,12 +471,16 @@ impl Rpc for LiteSvmRpc {
         Ok(inner.slots.keys().min().copied().unwrap_or(0))
     }
 
-    async fn get_latest_blockhash(&self) -> Result<Hash, RpcError> {
+    async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError> {
         let inner = self
             .inner
             .lock()
             .map_err(|e| RpcError::Internal(format!("mutex poisoned: {e}")))?;
-        Ok(inner.svm.latest_blockhash())
+        let last_valid = inner.current_block_height.saturating_add(MAX_PROCESSING_AGE as u64);
+        Ok(LatestBlockhash {
+            hash: inner.svm.latest_blockhash(),
+            last_valid_block_height: BlockHeight(last_valid),
+        })
     }
 
     /// An in-memory chain has no genesis block, so this is a fixed synthetic
@@ -701,11 +706,12 @@ impl Rpc for LiteSvmRpc {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
+        _last_valid_block_height: BlockHeight,
         _commitment: CommitmentLevel,
         _skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
         // LiteSVM executes immediately, so send == send_and_confirm, and
-        // commitment/preflight are meaningless against the in-memory bank.
+        // expiry, commitment and preflight are meaningless against the in-memory bank.
         self.send_transaction(transaction).await
     }
 
@@ -757,12 +763,12 @@ impl Rpc for LiteSvmRpc {
 
     async fn wait_for_signature(
         &self,
-        txid: &Txid,
+        sent: &SentTransaction,
     ) -> Result<Result<(), solana_transaction::TransactionError>, RpcError> {
         // A sent transaction executes at once, so an unknown one was never sent.
-        self.get_signature_status(txid)
+        self.get_signature_status(&sent.txid)
             .await?
-            .ok_or(RpcError::TransactionNotFound(*txid))
+            .ok_or(RpcError::TransactionNotFound(sent.txid))
     }
 }
 

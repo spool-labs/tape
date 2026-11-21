@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
-use tape_rpc::{CommitmentLevel, Rpc, RpcError};
+use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction};
 use tape_rpc_client::{parse_tape_error, sign_transaction};
 use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
@@ -982,7 +982,7 @@ pub(crate) async fn certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
     mirror: &Mutex<ArchiveMirror>,
     pending: Vec<ChunkCertification>,
     operation: Operation,
-) -> Result<Vec<Txid>, TapedriveError> {
+) -> Result<Vec<SentTransaction>, TapedriveError> {
     if client.rpc().rpc().is_tapesvm().await {
         return tapesvm_certify_chunk_run(client, tape_key, mirror, pending, operation).await;
     }
@@ -1003,7 +1003,7 @@ async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
     mirror: &Mutex<ArchiveMirror>,
     pending: Vec<ChunkCertification>,
     operation: Operation,
-) -> Result<Vec<Txid>, TapedriveError> {
+) -> Result<Vec<SentTransaction>, TapedriveError> {
     let mut pending = pending;
     let mut recollects = 0;
     let mut signatures = Vec::with_capacity(pending.len());
@@ -1071,7 +1071,7 @@ fn submit_outcome<Failure>(verdicts: &Result<Vec<Result<Txid, RpcError>>, Failur
 struct TapesvmRunOutcome {
     landed: usize,
     is_epoch_changed: bool,
-    signatures: Vec<Txid>,
+    signatures: Vec<SentTransaction>,
 }
 
 /// Sign every entry of a run again under the epoch the chain has now.
@@ -1158,7 +1158,7 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
             &[tape_signer],
             CERTIFY_TRACK_CU,
             &[certify_ix],
-            blockhash,
+            blockhash.hash,
         )?);
     }
 
@@ -1176,7 +1176,10 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
     let mut signatures = Vec::with_capacity(built.len());
     for (index, (verdict, build)) in verdicts.into_iter().zip(&built).enumerate() {
         match verdict {
-            Ok(signature) => signatures.push(signature),
+            Ok(txid) => signatures.push(SentTransaction {
+                txid,
+                last_valid_block_height: blockhash.last_valid_block_height,
+            }),
             Err(err) => {
                 let verdict = parse_tape_error(&err);
                 // A track certified before the run reached it leaves the chain
@@ -1217,7 +1220,7 @@ async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
     mirror: &Mutex<ArchiveMirror>,
     pending: Vec<ChunkCertification>,
     operation: Operation,
-) -> Result<Vec<Txid>, TapedriveError> {
+) -> Result<Vec<SentTransaction>, TapedriveError> {
     let mut signatures = Vec::with_capacity(pending.len());
     let mut pending: VecDeque<ChunkCertification> = pending.into();
     let mut recollects = 0;
@@ -1352,7 +1355,7 @@ pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
     collected: CollectedSignatures,
     banked: &[CertifyRes],
     operation: Operation,
-) -> Result<Option<Txid>, TapedriveError> {
+) -> Result<Option<SentTransaction>, TapedriveError> {
     let track_number = written.track.track_number;
     let certified = certified_track(&written.track);
     let mut has_valid_signatures = true;
@@ -1410,7 +1413,7 @@ pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
 /// How a conflicted certify ended
 enum ConflictRetry {
     /// Landed at processed, with the signature when a transaction was sent
-    Certified(Option<Txid>),
+    Certified(Option<SentTransaction>),
     /// The mirror lost step with the chain, so the peer-proof path takes over
     Fallback,
 }
@@ -1844,6 +1847,7 @@ mod tests {
             .get_latest_blockhash()
             .await
             .expect("litesvm blockhash")
+            .hash
             .to_string()
     }
 

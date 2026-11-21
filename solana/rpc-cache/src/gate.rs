@@ -87,7 +87,8 @@ impl Gate {
     /// Check one request against the allowlist
     pub fn check_request(&self, method: &str, params: &Value) -> Result<(), Refusal> {
         match method {
-            "getAccountInfo" | "getLatestBlockhash" | "getGenesisHash" | "getTransaction" => Ok(()),
+            "getAccountInfo" | "getLatestBlockhash" | "getBlockHeight" | "getGenesisHash"
+            | "getTransaction" => Ok(()),
             "getMultipleAccounts" => check_list_len(params, MAX_ACCOUNTS, Refusal::Accounts),
             "getSignatureStatuses" => check_list_len(params, MAX_SIGNATURES, Refusal::Signatures),
             "sendTransaction" | "simulateTransaction" => self.check_submit(params),
@@ -324,7 +325,14 @@ mod tests {
     fn cli_reads() {
         let gate = Gate::new();
 
-        for method in ["getAccountInfo", "getLatestBlockhash", "getGenesisHash", "getTransaction"] {
+        let methods = [
+            "getAccountInfo",
+            "getLatestBlockhash",
+            "getBlockHeight",
+            "getGenesisHash",
+            "getTransaction",
+        ];
+        for method in methods {
             assert_eq!(gate.check_request(method, &json!([])), Ok(()), "{method}");
         }
     }
