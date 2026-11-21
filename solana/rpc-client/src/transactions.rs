@@ -164,9 +164,6 @@ impl<R: Rpc> RpcClient<R> {
     /// per-call: hot write paths pass a fast commitment and skip preflight,
     /// other paths keep preflight. Routes through `send_capped`, which on
     /// budget exhaustion measures the real cost by simulation and resends once.
-    ///
-    /// Returns the sent transaction with its last valid block height, so a
-    /// caller that sends at processed can wait on it later.
     pub async fn send_instructions_with_signers_and_compute_unit_limit(
         &self,
         payer: &dyn TapeSigner,
@@ -556,8 +553,7 @@ impl<R: Rpc> RpcClient<R> {
     }
 
     /// Sign instructions into a transaction against the latest blockhash,
-    /// with the payer as the first signer, and return it with the last block
-    /// height it can land in.
+    /// with the payer as the first signer.
     async fn build_signed_transaction(
         &self,
         payer: &dyn TapeSigner,

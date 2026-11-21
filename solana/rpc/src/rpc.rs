@@ -227,10 +227,6 @@ pub trait Rpc: Send + Sync {
     ) -> Result<SimulationResult, RpcError>;
 
     /// Send a transaction and wait until it reaches the commitment or expires
-    ///
-    /// `last_valid_block_height` comes with the blockhash the transaction was
-    /// signed with. Once the chain finalizes past it and the transaction never
-    /// landed, the wait ends with [`RpcError::TransactionExpired`].
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,

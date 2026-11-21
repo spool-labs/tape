@@ -2483,10 +2483,6 @@ async fn fetch_track_written_events<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Read a sent transaction once it has confirmed
-///
-/// The wait runs once: it fails over on its own, and it ends when the
-/// transaction lands, fails, expires or reaches its deadline. Only the read
-/// is retried, since it can lag the confirmation for a moment.
 async fn read_after_confirmation<Output, Wait, Read, ReadFuture>(
     wait: Wait,
     read: Read,
@@ -2513,7 +2509,6 @@ fn write_retry_config() -> RetryConfig {
     }
 }
 
-/// A confirmed transaction's read retries for about 10 to 20 seconds
 fn read_retry_config() -> RetryConfig {
     RetryConfig {
         base_delay: Duration::from_secs(1),

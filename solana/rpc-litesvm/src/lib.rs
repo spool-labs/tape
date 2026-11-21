@@ -711,7 +711,7 @@ impl Rpc for LiteSvmRpc {
         _skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
         // LiteSVM executes immediately, so send == send_and_confirm, and
-        // expiry, commitment and preflight are meaningless against the in-memory bank.
+        // commitment/preflight are meaningless against the in-memory bank.
         self.send_transaction(transaction).await
     }
 

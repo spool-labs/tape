@@ -24,9 +24,7 @@ const HEIGHT_EVERY: u64 = 10;
 /// How a waited transaction ended
 #[derive(Debug, PartialEq, Eq)]
 pub enum Waited {
-    /// It reached the commitment, and this is how it executed
     Landed(Result<(), TransactionError>),
-    /// The chain finalized past its last valid block height and it never landed
     Expired,
 }
 
@@ -47,7 +45,6 @@ struct Answer {
 /// Polls every signature in flight on one client with a single call per tick
 pub struct StatusBatch {
     waiters: Mutex<HashMap<Signature, Waiter>>,
-    /// Polls take turns and count themselves
     poll: tokio::sync::Mutex<u64>,
     origin: Instant,
 }
@@ -132,9 +129,6 @@ impl StatusBatch {
         let reads_height = *polls % HEIGHT_EVERY == 0;
         *polls += 1;
         let started = Instant::now();
-        // The height is read before the statuses on the same client, so an
-        // empty status paired with it proves that every block that could hold
-        // the transaction was final. A failed read only holds a wait open.
         let mut finalized = None;
         if reads_height {
             let read = client
@@ -150,7 +144,6 @@ impl StatusBatch {
         }
 
         let mut waiters = self.lock();
-        // A signature the reply left out gets no height, so it never expires
         let mut own = Answer {
             started,
             status: None,
@@ -197,9 +190,6 @@ impl Default for StatusBatch {
 
 impl Answer {
     /// How the wait ends on this answer, or None while it goes on
-    ///
-    /// Only an empty status expires a wait. A status below the commitment
-    /// means the transaction landed, however far the chain has moved on.
     fn outcome(
         &self,
         commitment: CommitmentConfig,
@@ -243,16 +233,13 @@ mod tests {
     const IN_FLIGHT: usize = 16;
     const ROUND_TRIP: Duration = Duration::from_millis(2);
     const LAST_VALID: BlockHeight = BlockHeight(1_000);
-    /// Several polls run in this long
     const OPEN: Duration = Duration::from_millis(600);
-    /// Never, for the length of a test
     const NEVER: Duration = Duration::from_secs(3_600);
 
     /// Answers every height read with `height`, and every status call with `pending` until `confirm_at`
     struct CountingSender {
         polls: Arc<AtomicUsize>,
         reads: Arc<AtomicUsize>,
-        /// None fails every height read
         height: Option<BlockHeight>,
         pending: Value,
         confirm_at: Instant,
@@ -288,7 +275,6 @@ mod tests {
         }
     }
 
-    /// A clean status at this confirmation level
     fn status(confirmation: &str) -> Value {
         json!({
             "slot": 1,
@@ -299,7 +285,6 @@ mod tests {
         })
     }
 
-    /// A chain finalized at `height` that holds `pending` for `confirm_after`
     fn chain(height: Option<BlockHeight>, pending: Value, confirm_after: Duration) -> CountingSender {
         CountingSender {
             polls: Arc::new(AtomicUsize::new(0)),
@@ -315,7 +300,6 @@ mod tests {
         Arc::new(RpcClient::new_sender(sender, config))
     }
 
-    /// Wait at confirmed on a transaction whose last valid height is `LAST_VALID`
     async fn wait(batch: &StatusBatch, client: &RpcClient, signature: Signature) -> ClientResult<Waited> {
         let commitment = CommitmentConfig::confirmed();
         batch
@@ -323,7 +307,6 @@ mod tests {
             .await
     }
 
-    /// Whether a lone wait on this chain is still going after `OPEN`
     async fn is_open(height: Option<BlockHeight>, pending: Value) -> bool {
         let client = client(chain(height, pending, NEVER));
         let batch = StatusBatch::new();

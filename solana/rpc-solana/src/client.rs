@@ -32,9 +32,6 @@ use tape_blocks::wire::Block;
 use tape_crypto::tx::Txid;
 
 /// A confirmation wait gives up after this long, in case the chain stops finalizing
-///
-/// A transaction that can't land ends its wait sooner, once the finalized
-/// height passes its last valid block height.
 const CONFIRMATION_DEADLINE: Duration = Duration::from_secs(180);
 
 /// Production Solana RPC client with retry and failover capabilities.
@@ -274,11 +271,6 @@ impl SolanaRpc {
     }
 
     /// Wait until a sent transaction reaches `commitment` or expires, returning how it executed
-    ///
-    /// The RPC node rebroadcasts the transaction until its blockhash expires,
-    /// so the bytes go out once. Landing or expiring ends the wait, so no
-    /// attempt timeout applies, and `CONFIRMATION_DEADLINE` bounds the whole
-    /// wait. Status call errors still back off and fail over.
     async fn confirm(
         &self,
         signature: Signature,
@@ -413,9 +405,6 @@ impl SolanaRpc {
 
     /// Same again, also reporting which endpoint answered, for a caller whose
     /// follow-up read only makes sense against that one.
-    ///
-    /// `attempt_timeout` limits each attempt. A confirmation wait passes none,
-    /// since the transaction landing or expiring ends it.
     async fn with_retry_where<Value, Call, CallFuture>(
         &self,
         method: &str,
