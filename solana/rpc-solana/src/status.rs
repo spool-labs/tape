@@ -70,7 +70,7 @@ impl StatusBatch {
         &self,
         client: &RpcClient,
         signature: Signature,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
         commitment: CommitmentConfig,
         ramp: &[u64],
         steady: u64,
@@ -80,7 +80,7 @@ impl StatusBatch {
         let mut probe = 0usize;
         loop {
             let answer = self.probe(client, signature, due).await?;
-            if let Some(waited) = answer.outcome(commitment, last_valid_block_height) {
+            if let Some(waited) = answer.outcome(commitment, last_valid) {
                 return Ok(waited);
             }
             // Waiters past the ramp share one grid, so one of them polls for all.
@@ -193,7 +193,7 @@ impl Answer {
     fn outcome(
         &self,
         commitment: CommitmentConfig,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
     ) -> Option<Waited> {
         match &self.status {
             Some(status) => status
@@ -201,7 +201,7 @@ impl Answer {
                 .then(|| Waited::Landed(status.status.clone())),
             None => self
                 .finalized
-                .is_some_and(|height| height > last_valid_block_height)
+                .is_some_and(|height| height > last_valid)
                 .then_some(Waited::Expired),
         }
     }

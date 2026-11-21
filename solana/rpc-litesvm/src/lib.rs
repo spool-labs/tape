@@ -706,7 +706,7 @@ impl Rpc for LiteSvmRpc {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
-        _last_valid_block_height: BlockHeight,
+        _last_valid: BlockHeight,
         _commitment: CommitmentLevel,
         _skip_preflight: bool,
     ) -> Result<Txid, RpcError> {

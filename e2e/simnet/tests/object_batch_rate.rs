@@ -182,14 +182,14 @@ impl Rpc for RemoteChain {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
         sleep(ROUND_TRIP).await;
         let txid = self
             .inner
-            .send_and_confirm_transaction(transaction, last_valid_block_height, commitment, skip_preflight)
+            .send_and_confirm_transaction(transaction, last_valid, commitment, skip_preflight)
             .await?;
         self.mark_sent(txid);
         match commitment {

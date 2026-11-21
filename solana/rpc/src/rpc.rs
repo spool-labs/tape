@@ -230,7 +230,7 @@ pub trait Rpc: Send + Sync {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError>;

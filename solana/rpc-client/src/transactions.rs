@@ -491,7 +491,7 @@ impl<R: Rpc> RpcClient<R> {
         let timer = self.metrics.as_ref().map(|m| m.start_operation());
 
         let result = async {
-            let (transaction, last_valid_block_height) = self
+            let (transaction, last_valid) = self
                 .build_signed_transaction(payer, signers, compute_unit_limit, instructions)
                 .await?;
             *attempted = transaction
@@ -509,7 +509,7 @@ impl<R: Rpc> RpcClient<R> {
                 self.rpc()
                     .send_and_confirm_transaction(
                         &transaction,
-                        last_valid_block_height,
+                        last_valid,
                         options.commitment,
                         options.skip_preflight,
                     )
@@ -520,7 +520,7 @@ impl<R: Rpc> RpcClient<R> {
 
             Ok(SentTransaction {
                 txid,
-                last_valid: last_valid_block_height,
+                last_valid,
             })
         }
         .await;

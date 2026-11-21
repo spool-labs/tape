@@ -274,7 +274,7 @@ impl SolanaRpc {
     async fn confirm(
         &self,
         signature: Signature,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
         commitment: CommitmentLevel,
     ) -> Result<Result<(), TransactionError>, RpcError> {
         // Probes before the steady cadence, aligned so the grid still lands on
@@ -290,7 +290,7 @@ impl SolanaRpc {
             async move {
                 let waited = self
                     .statuses
-                    .wait(client, signature, last_valid_block_height, commitment, ramp, steady)
+                    .wait(client, signature, last_valid, commitment, ramp, steady)
                     .await
                     .map_err(Self::convert_error)?;
 
@@ -1053,14 +1053,14 @@ impl Rpc for SolanaRpc {
 
     async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError> {
         self.with_retry("getLatestBlockhash", |client| async move {
-            let (hash, last_valid_block_height) = client
+            let (hash, last_valid) = client
                 .get_latest_blockhash_with_commitment(client.commitment())
                 .await
                 .map_err(Self::convert_error)?;
 
             Ok(LatestBlockhash {
                 hash,
-                last_valid: BlockHeight(last_valid_block_height),
+                last_valid: BlockHeight(last_valid),
             })
         })
         .await
@@ -1350,7 +1350,7 @@ impl Rpc for SolanaRpc {
     async fn send_and_confirm_transaction(
         &self,
         transaction: &VersionedTransaction,
-        last_valid_block_height: BlockHeight,
+        last_valid: BlockHeight,
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError> {
@@ -1370,7 +1370,7 @@ impl Rpc for SolanaRpc {
             })
             .await?;
 
-        self.confirm(signature, last_valid_block_height, commitment)
+        self.confirm(signature, last_valid, commitment)
             .await?
             .map_err(|error| Self::convert_error(error.into()))?;
 
