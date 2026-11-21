@@ -1178,7 +1178,7 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
         match verdict {
             Ok(txid) => signatures.push(SentTransaction {
                 txid,
-                last_valid_block_height: blockhash.last_valid_block_height,
+                last_valid: blockhash.last_valid,
             }),
             Err(err) => {
                 let verdict = parse_tape_error(&err);

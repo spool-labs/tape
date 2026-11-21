@@ -1060,7 +1060,7 @@ impl Rpc for SolanaRpc {
 
             Ok(LatestBlockhash {
                 hash,
-                last_valid_block_height: BlockHeight(last_valid_block_height),
+                last_valid: BlockHeight(last_valid_block_height),
             })
         })
         .await
@@ -1396,7 +1396,7 @@ impl Rpc for SolanaRpc {
         &self,
         sent: &SentTransaction,
     ) -> Result<Result<(), TransactionError>, RpcError> {
-        self.confirm(sent.txid.into(), sent.last_valid_block_height, self.config.commitment)
+        self.confirm(sent.txid.into(), sent.last_valid, self.config.commitment)
             .await
     }
 }
@@ -1712,7 +1712,7 @@ async fn dropped_wait() {
     let client = short_attempts(member.url.clone());
     let sent = SentTransaction {
         txid: signature.into(),
-        last_valid_block_height: LAST_VALID,
+        last_valid: LAST_VALID,
     };
 
     let waited = client.wait_for_signature(&sent).await;

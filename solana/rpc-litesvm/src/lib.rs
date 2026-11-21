@@ -479,7 +479,7 @@ impl Rpc for LiteSvmRpc {
         let last_valid = inner.current_block_height.saturating_add(MAX_PROCESSING_AGE as u64);
         Ok(LatestBlockhash {
             hash: inner.svm.latest_blockhash(),
-            last_valid_block_height: BlockHeight(last_valid),
+            last_valid: BlockHeight(last_valid),
         })
     }
 

@@ -1161,7 +1161,7 @@ async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
         match sent {
             Ok(txid) => signatures.push(SentTransaction {
                 txid,
-                last_valid_block_height: blockhash.last_valid_block_height,
+                last_valid: blockhash.last_valid,
             }),
             Err(err) => {
                 warn!(

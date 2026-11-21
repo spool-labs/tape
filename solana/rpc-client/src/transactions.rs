@@ -520,7 +520,7 @@ impl<R: Rpc> RpcClient<R> {
 
             Ok(SentTransaction {
                 txid,
-                last_valid_block_height,
+                last_valid: last_valid_block_height,
             })
         }
         .await;
@@ -564,7 +564,7 @@ impl<R: Rpc> RpcClient<R> {
         let blockhash = self.rpc().get_latest_blockhash().await?;
         let transaction =
             sign_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
-        Ok((transaction, blockhash.last_valid_block_height))
+        Ok((transaction, blockhash.last_valid))
     }
 }
 
@@ -683,7 +683,7 @@ mod tests {
             .await
             .expect("transfer lands");
 
-        assert_eq!(sent.last_valid_block_height, blockhash.last_valid_block_height);
+        assert_eq!(sent.last_valid, blockhash.last_valid);
     }
 
     // A delegate can also pay the fee, and repeated keys must produce only one signature each.

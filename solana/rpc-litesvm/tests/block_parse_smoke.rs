@@ -36,7 +36,7 @@ async fn fetched_block_is_parseable_by_tape_blocks() {
     let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer])
         .expect("sign transfer");
 
-    rpc.send_and_confirm_transaction(&tx, blockhash.last_valid_block_height, rpc.commitment(), false)
+    rpc.send_and_confirm_transaction(&tx, blockhash.last_valid, rpc.commitment(), false)
         .await
         .expect("transfer should succeed");
 

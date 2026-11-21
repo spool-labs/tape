@@ -51,7 +51,7 @@ async fn send_transfer_records_block_and_status() {
         .expect("sign transfer");
 
     let sig = rpc
-        .send_and_confirm_transaction(&tx, blockhash.last_valid_block_height, rpc.commitment(), false)
+        .send_and_confirm_transaction(&tx, blockhash.last_valid, rpc.commitment(), false)
         .await
         .expect("transfer should succeed");
 

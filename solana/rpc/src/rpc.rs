@@ -34,14 +34,14 @@ pub struct SimulationResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatestBlockhash {
     pub hash: Hash,
-    pub last_valid_block_height: BlockHeight,
+    pub last_valid: BlockHeight,
 }
 
 /// A sent transaction and the last block height it can land in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentTransaction {
     pub txid: Txid,
-    pub last_valid_block_height: BlockHeight,
+    pub last_valid: BlockHeight,
 }
 
 /// One window of produced slots, answered by one member.
