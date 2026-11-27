@@ -1,0 +1,37 @@
+[package]
+name = "tape-privacy"
+description = "Client-side encryption for tapedrive: an encrypted file format, key derivation, name encryption and share files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+# Browser backend for getrandom, for a wasm build that has no shim of its own.
+# The tree holds getrandom 0.2 and, through tape-crypto, 0.3.
+wasm-js = ["getrandom/js", "getrandom-03/wasm_js"]
+
+[dependencies]
+tape-crypto = { workspace = true }
+
+aes-gcm = { workspace = true }
+aes-gcm-siv = { workspace = true }
+aes-siv = { workspace = true }
+base64 = { workspace = true }
+curve25519-dalek = { workspace = true }
+getrandom = { workspace = true, optional = true }
+getrandom-03 = { workspace = true, optional = true }
+hkdf = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+hex = { workspace = true }
+serde_json = { workspace = true }

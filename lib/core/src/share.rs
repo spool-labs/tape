@@ -1,4 +1,4 @@
-//! Owner-signed token that lets one reader fetch hidden tracks on a tape
+//! Owner-signed token that lets one reader fetch private tracks on a tape
 
 use core::mem::size_of;
 
@@ -8,7 +8,7 @@ use tape_crypto::ed25519::consts::ED25519_SIG_LEN;
 use tape_crypto::ed25519::sig_verify;
 #[cfg(not(target_os = "solana"))]
 use tape_crypto::ed25519::{Keypair, Signature};
-use tape_crypto::hash::{Hash, HASH_BYTES};
+use tape_crypto::hash::{hash, hashv, Hash, HASH_BYTES};
 
 use crate::types::tls::NetworkTlsPubkey;
 
@@ -27,6 +27,12 @@ const READ_FIELD_SEPARATOR: u8 = 0x00;
 
 /// Track key that opens every track on the tape
 pub const ALL_TRACKS: Hash = Hash([0u8; HASH_BYTES]);
+
+/// A fragment's marker name starts with this byte, ahead of its file's stored name
+pub const FRAGMENT_MARKER: u8 = 0x00;
+
+/// A folder path ends with this byte
+pub const FOLDER_END: u8 = b'/';
 
 /// The signature covers the domain tag and every field ahead of it
 pub const SHARE_MESSAGE_BYTES: usize = SHARE_V1.len() + size_of::<ShareToken>() - ED25519_SIG_LEN;
@@ -65,6 +71,7 @@ pub enum ShareError {
     Expired,
     WrongReader,
     WrongKey,
+    WrongName,
     BadSignature,
     Malformed,
     RequestExpired,
@@ -82,6 +89,7 @@ impl ShareError {
             ShareError::Expired => "share token has expired",
             ShareError::WrongReader => "share token is for another reader",
             ShareError::WrongKey => "share token is for another track",
+            ShareError::WrongName => "file name is for another track",
             ShareError::BadSignature => "share token signature is invalid",
             ShareError::Malformed => "share token is malformed",
             ShareError::RequestExpired => "read request has expired",
@@ -126,8 +134,8 @@ impl ShareToken {
         out
     }
 
-    /// Verify the token against the tape and connection before a node serves a hidden track
-    pub fn verify(&self, context: &ShareContext) -> Result<(), ShareError> {
+    /// Verify the token against the tape, connection and presented file name before a node serves a private track
+    pub fn verify(&self, context: &ShareContext, name: Option<&[u8]>) -> Result<(), ShareError> {
         if self.tape != context.tape {
             return Err(ShareError::WrongTape);
         }
@@ -151,12 +159,27 @@ impl ShareToken {
             return Err(ShareError::WrongReader);
         }
 
-        if self.track_key != context.track_key && self.track_key != ALL_TRACKS {
-            return Err(ShareError::WrongKey);
-        }
+        self.verify_track_key(context.track_key, name)?;
 
         sig_verify(&self.signer.to_bytes(), &self.signature, &self.signing_message())
             .map_err(|_| ShareError::BadSignature)
+    }
+
+    /// Check that the token opens a track, by the track's own key or by the path of the named file
+    fn verify_track_key(&self, track_key: Hash, name: Option<&[u8]>) -> Result<(), ShareError> {
+        if self.track_key == track_key || self.track_key == ALL_TRACKS {
+            return Ok(());
+        }
+
+        let name = name.ok_or(ShareError::WrongKey)?;
+        if !is_file_track(track_key, name) {
+            return Err(ShareError::WrongName);
+        }
+        if !is_path_covering(self.track_key, name) {
+            return Err(ShareError::WrongKey);
+        }
+
+        Ok(())
     }
 
     /// Serialize for the wire
@@ -235,6 +258,41 @@ impl ReadRequest {
     }
 }
 
+/// Whether a track is a file's own named track or one of its fragments
+pub fn is_file_track(track_key: Hash, name: &[u8]) -> bool {
+    track_key == hash(name) || track_key == hashv(&[&[FRAGMENT_MARKER], name])
+}
+
+/// Whether a path covers a file: the path is the file's stored name or a folder above it
+pub fn is_path_covering(path_key: Hash, name: &[u8]) -> bool {
+    if path_key == hash(name) {
+        return true;
+    }
+
+    for (position, byte) in name.iter().enumerate() {
+        if *byte == FOLDER_END && path_key == hash(&name[..=position]) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Whether a name is a fragment's marker name
+pub fn is_marker_name(name: &[u8]) -> bool {
+    name.first() == Some(&FRAGMENT_MARKER)
+}
+
+/// Build the marker name of a file's fragments from the file's stored name
+#[cfg(not(target_os = "solana"))]
+pub fn to_marker_name(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + 1);
+    out.push(FRAGMENT_MARKER);
+    out.extend_from_slice(name);
+
+    out
+}
+
 /// Current unix time in seconds; token expiry is judged by the local clock
 #[cfg(not(target_os = "solana"))]
 pub fn unix_now() -> i64 {
@@ -284,12 +342,19 @@ mod tests {
         )
     }
 
+    fn verify_named(token: &ShareToken, track_key: Hash, name: &[u8]) -> Result<(), ShareError> {
+        let mut context = context(token);
+        context.track_key = track_key;
+
+        token.verify(&context, Some(name))
+    }
+
     // a freshly issued token passes every check
     #[test]
     fn accepts_valid() {
         let token = sample(Hash([0x42; 32]));
 
-        assert_eq!(token.verify(&context(&token)), Ok(()));
+        assert_eq!(token.verify(&context(&token), None), Ok(()));
     }
 
     // a token round-trips through its packed form
@@ -309,7 +374,7 @@ mod tests {
         context.tape_authority = Address::new_unique();
         context.tape_delegate = token.signer;
 
-        assert_eq!(token.verify(&context), Ok(()));
+        assert_eq!(token.verify(&context, None), Ok(()));
     }
 
     // advancing the tape's nonce revokes outstanding tokens
@@ -319,7 +384,7 @@ mod tests {
         let mut context = context(&token);
         context.nonce = Hash([0x08; 32]);
 
-        assert_eq!(token.verify(&context), Err(ShareError::Revoked));
+        assert_eq!(token.verify(&context, None), Err(ShareError::Revoked));
     }
 
     // an expired token is refused
@@ -329,7 +394,7 @@ mod tests {
         let mut context = context(&token);
         context.now = token.expiry;
 
-        assert_eq!(token.verify(&context), Err(ShareError::Expired));
+        assert_eq!(token.verify(&context, None), Err(ShareError::Expired));
     }
 
     // a token is refused for any other reader
@@ -339,7 +404,7 @@ mod tests {
         let mut context = context(&token);
         context.reader = NetworkTlsPubkey::new([0x99; 32]);
 
-        assert_eq!(token.verify(&context), Err(ShareError::WrongReader));
+        assert_eq!(token.verify(&context, None), Err(ShareError::WrongReader));
     }
 
     // a token does not open a different track on the same tape
@@ -349,7 +414,7 @@ mod tests {
         let mut context = context(&token);
         context.track_key = Hash([0x01; 32]);
 
-        assert_eq!(token.verify(&context), Err(ShareError::WrongKey));
+        assert_eq!(token.verify(&context, None), Err(ShareError::WrongKey));
     }
 
     // a signer who does not operate the tape is refused
@@ -359,7 +424,7 @@ mod tests {
         let mut context = context(&token);
         context.tape_authority = Address::new_unique();
 
-        assert_eq!(token.verify(&context), Err(ShareError::SignerNotOperator));
+        assert_eq!(token.verify(&context, None), Err(ShareError::SignerNotOperator));
     }
 
     // tampering with a signed field breaks the signature
@@ -369,7 +434,7 @@ mod tests {
         let context = context(&token);
         token.expiry += 1;
 
-        assert_eq!(token.verify(&context), Err(ShareError::BadSignature));
+        assert_eq!(token.verify(&context, None), Err(ShareError::BadSignature));
     }
 
     // an all-tracks token opens every track on its tape
@@ -379,7 +444,98 @@ mod tests {
         let mut context = context(&token);
         context.track_key = Hash([0x66; 32]);
 
-        assert_eq!(token.verify(&context), Ok(()));
+        assert_eq!(token.verify(&context, None), Ok(()));
+    }
+
+    // a token for a track's own key opens it whether or not a name is presented
+    #[test]
+    fn own_key() {
+        let key = hash(b"notes.txt");
+        let token = sample(key);
+
+        assert_eq!(token.verify(&context(&token), None), Ok(()));
+        assert_eq!(verify_named(&token, key, b"other.txt"), Ok(()));
+    }
+
+    // a file token opens the file's own track and its fragment, and no other file
+    #[test]
+    fn file_token() {
+        let name = b"photos/a.jpg";
+        let other = b"photos/b.jpg";
+        let token = sample(hash(name));
+
+        assert_eq!(verify_named(&token, hash(name), name), Ok(()));
+        assert_eq!(verify_named(&token, hash(&to_marker_name(name)), name), Ok(()));
+        assert_eq!(verify_named(&token, hash(other), other), Err(ShareError::WrongKey));
+    }
+
+    // a folder token opens a file in the folder, a file in a subfolder and a fragment
+    #[test]
+    fn folder_token() {
+        let name = b"photos/a.jpg";
+        let nested = b"photos/2024/b.jpg";
+        let token = sample(hash(b"photos/"));
+
+        assert_eq!(verify_named(&token, hash(name), name), Ok(()));
+        assert_eq!(verify_named(&token, hash(nested), nested), Ok(()));
+        assert_eq!(verify_named(&token, hash(&to_marker_name(nested)), nested), Ok(()));
+    }
+
+    // a folder token stops at its slash, so `photos/` leaves `photos2/a` closed
+    #[test]
+    fn sibling_folder() {
+        let name = b"photos2/a";
+        let token = sample(hash(b"photos/"));
+
+        assert_eq!(verify_named(&token, hash(name), name), Err(ShareError::WrongKey));
+    }
+
+    // a path with no closing slash is one file, so `photos` leaves `photos/a` closed
+    #[test]
+    fn slashless_path() {
+        let name = b"photos/a";
+        let token = sample(hash(b"photos"));
+
+        assert_eq!(verify_named(&token, hash(name), name), Err(ShareError::WrongKey));
+    }
+
+    // a folder token opens nothing until the reader presents a name
+    #[test]
+    fn folder_unnamed() {
+        let token = sample(hash(b"photos/"));
+        let mut context = context(&token);
+        context.track_key = hash(b"photos/a.jpg");
+
+        assert_eq!(token.verify(&context, None), Err(ShareError::WrongKey));
+    }
+
+    // a name the track was never written under is refused
+    #[test]
+    fn wrong_name() {
+        let token = sample(hash(b"photos/"));
+
+        let checked = verify_named(&token, hash(b"notes/b.txt"), b"photos/a.jpg");
+
+        assert_eq!(checked, Err(ShareError::WrongName));
+    }
+
+    // an all-tracks token opens a track under any presented name
+    #[test]
+    fn all_tracks_named() {
+        let token = sample(ALL_TRACKS);
+
+        assert_eq!(verify_named(&token, Hash([0x66; 32]), b"photos/a.jpg"), Ok(()));
+    }
+
+    // a marker name is the marker byte and then the file's stored name
+    #[test]
+    fn marker_name() {
+        let marked = to_marker_name(b"photos/a.jpg");
+
+        assert_eq!(marked, b"\0photos/a.jpg");
+        assert!(is_marker_name(&marked));
+        assert!(!is_marker_name(b"photos/a.jpg"));
+        assert!(!is_marker_name(b""));
     }
 
     // a signed request passes at a clock inside its window

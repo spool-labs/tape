@@ -19,18 +19,25 @@ use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::Hash;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
+use tape_privacy::file::content_digest::ContentDigest;
+use tape_privacy::keys::encryption_key::EncryptionKey;
 use tape_protocol::Api;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::load_ed25519_keypair;
-use tape_sdk::keys::operator::TapeDelegate;
+use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
+use tape_sdk::privacy::errors::PrivacyError;
+use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::stream::manifest::max_track_size;
 use tape_sdk::bootstrap::Reputation;
 use tape_sdk::object::{ObjectBatchItem, ObjectBatchReceipt};
 use tape_sdk::track::write::UploadPlan;
 use tape_sdk::write_options::WriteOptions;
 use tape_sdk::Tapedrive;
+use tape_store::ops::TapeOps;
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;
+
+use crate::http::handlers::share::with_tape_privacy;
 
 /// Delegate signing context for the S3 write path.
 pub struct S3WriteContext {
@@ -119,6 +126,54 @@ impl S3WriteContext {
         Ok(TapeDelegate::new(self.delegate_keypair()?, tape))
     }
 
+    /// Build the delegate operator of `tape` that holds the tape's encryption key, so the SDK seals what it writes
+    fn sealing_operator(
+        &self,
+        tape: Address,
+        encryption_key: &EncryptionKey,
+    ) -> Result<TapeDelegate, TapedriveError> {
+        let mut operator = self.operator(tape)?;
+        operator.set_encryption_key(EncryptionKey::new(*encryption_key.as_bytes()));
+
+        Ok(operator)
+    }
+
+    /// Derive the read key of a whole tape from the tape's encryption key
+    pub fn derive_read_key(
+        &self,
+        tape: Address,
+        encryption_key: &EncryptionKey,
+    ) -> Result<ReadKey, TapedriveError> {
+        let operator = self.sealing_operator(tape, encryption_key)?;
+        let read_key = operator.derive_read_key()?;
+
+        Ok(read_key.ok_or(PrivacyError::MissingKey)?)
+    }
+
+    /// The options of one write to `tape`: its own `flags`, and the private flag when the store shows the tape as private
+    fn write_options<Db, Cluster, Blockchain>(
+        &self,
+        context: &NodeContext<Db, Cluster, Blockchain>,
+        tape: Address,
+        flags: u64,
+    ) -> Result<WriteOptions, TapedriveError>
+    where
+        Db: Store,
+        Cluster: Api,
+        Blockchain: Rpc,
+    {
+        let in_store = context
+            .store
+            .get_tape(tape)
+            .map_err(|error| TapedriveError::InvalidArgument(format!("get tape: {error}")))?;
+        let info = context.pending.apply_to_tape(tape, in_store);
+
+        Ok(WriteOptions {
+            flags: with_tape_privacy(info.as_ref(), flags),
+            ..WriteOptions::default()
+        })
+    }
+
     /// Write an in-memory object to `tape` as the delegate, returning its ETag and track.
     ///
     /// `existing` is the object's current track address, if the caller resolved
@@ -126,6 +181,7 @@ impl S3WriteContext {
     /// incomplete track, skips a matching complete one, or overwrites and
     /// deletes a differing one, instead of always appending a duplicate.
     /// `plan` is the PUT's encode of these bytes, when it is still held.
+    /// Every track the write registers gets `flags` added to its tape's flags.
     pub async fn write_object<Db, Cluster, Blockchain>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
@@ -135,13 +191,15 @@ impl S3WriteContext {
         data: &[u8],
         existing: Option<Address>,
         plan: Option<UploadPlan>,
+        flags: u64,
     ) -> Result<(Hash, Address), TapedriveError>
     where
         Db: Store,
         Cluster: Api,
         Blockchain: Rpc,
     {
-        let client = self.client(context)?;
+        let options = self.write_options(context, tape, flags)?;
+        let client = self.client(context)?.with_write_options(options);
         let operator = self.operator(tape)?;
 
         if data.len() <= max_track_size(context.params().profile) {
@@ -174,18 +232,22 @@ impl S3WriteContext {
     }
 
     /// Write a run of in-memory objects to `tape` as the delegate in one batch, one receipt per object in order
+    ///
+    /// Every object's track gets `flags` added to its tape's flags.
     pub async fn write_objects<Db, Cluster, Blockchain>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
         tape: Address,
         objects: Vec<ObjectBatchItem>,
+        flags: u64,
     ) -> Result<Vec<ObjectBatchReceipt>, TapedriveError>
     where
         Db: Store,
         Cluster: Api,
         Blockchain: Rpc,
     {
-        let client = self.client(context)?;
+        let options = self.write_options(context, tape, flags)?;
+        let client = self.client(context)?.with_write_options(options);
         let operator = self.operator(tape)?;
         client.put_objects_batch(&operator, objects).await
     }
@@ -194,6 +256,7 @@ impl S3WriteContext {
     ///
     /// With `resume`, the write lists the tape first and finishes or reuses the
     /// tracks that already hold this content, segment by segment.
+    /// The manifest track and every chunk track get `flags` added to the tape's flags.
     pub async fn write_object_stream<Db, Cluster, Blockchain, Reader>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
@@ -203,6 +266,7 @@ impl S3WriteContext {
         size: StorageUnits,
         reader: Reader,
         resume: bool,
+        flags: u64,
     ) -> Result<(Hash, Address), TapedriveError>
     where
         Db: Store,
@@ -212,12 +276,78 @@ impl S3WriteContext {
     {
         let options = WriteOptions {
             resume,
-            ..WriteOptions::default()
+            ..self.write_options(context, tape, flags)?
         };
         let client = self.client(context)?.with_write_options(options);
         let operator = self.operator(tape)?;
         let receipt = client
             .write_named_stream_as(&operator, name, content_type, size, reader)
+            .await?;
+        Ok((receipt.etag, receipt.manifest))
+    }
+
+    /// Stream a large private object as the delegate, sealed by the SDK under the tape's encryption key
+    ///
+    /// `name` is the plain name and `size` the plain size. The object lands
+    /// under its encrypted name at its sealed size. The seal draws a random
+    /// number, since the reader can be read once, so a repeat stores other bytes.
+    pub async fn write_sealed_stream<Db, Cluster, Blockchain, Reader>(
+        &self,
+        context: &NodeContext<Db, Cluster, Blockchain>,
+        tape: Address,
+        encryption_key: &EncryptionKey,
+        name: &[u8],
+        content_type: ContentType,
+        size: StorageUnits,
+        reader: Reader,
+        flags: u64,
+    ) -> Result<(Hash, Address), TapedriveError>
+    where
+        Db: Store,
+        Cluster: Api,
+        Blockchain: Rpc,
+        Reader: AsyncRead + Unpin,
+    {
+        let options = self.write_options(context, tape, flags)?;
+        let client = self.client(context)?.with_write_options(options);
+        let operator = self.sealing_operator(tape, encryption_key)?;
+        let receipt = client
+            .write_named_stream_as(&operator, name, content_type, size, reader)
+            .await?;
+        Ok((receipt.etag, receipt.manifest))
+    }
+
+    /// Stream a large private object as the delegate, sealed from its content so a repeat stores the same bytes
+    ///
+    /// `digest` is the hash pass over the bytes `reader` gives, and `name` is
+    /// the plain name. With `resume`, the write finishes or reuses the tracks
+    /// an earlier write of the same bytes left on the tape.
+    pub async fn write_repeatable_stream<Db, Cluster, Blockchain, Reader>(
+        &self,
+        context: &NodeContext<Db, Cluster, Blockchain>,
+        tape: Address,
+        encryption_key: &EncryptionKey,
+        name: &[u8],
+        content_type: ContentType,
+        digest: ContentDigest,
+        reader: Reader,
+        resume: bool,
+        flags: u64,
+    ) -> Result<(Hash, Address), TapedriveError>
+    where
+        Db: Store,
+        Cluster: Api,
+        Blockchain: Rpc,
+        Reader: AsyncRead + Unpin,
+    {
+        let options = WriteOptions {
+            resume,
+            ..self.write_options(context, tape, flags)?
+        };
+        let client = self.client(context)?.with_write_options(options);
+        let operator = self.sealing_operator(tape, encryption_key)?;
+        let receipt = client
+            .write_named_stream_with_digest(&operator, name, content_type, digest, reader)
             .await?;
         Ok((receipt.etag, receipt.manifest))
     }

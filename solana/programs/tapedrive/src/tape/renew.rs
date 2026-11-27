@@ -314,7 +314,7 @@ mod tests {
     fn immutable_tape() {
         let authority = Pubkey::new_unique();
         let tape = Tape {
-            flags: TapeFlags::HIDDEN | TapeFlags::IMMUTABLE,
+            flags: TapeFlags::PRIVATE | TapeFlags::IMMUTABLE,
             ..expired_tape(authority)
         };
 

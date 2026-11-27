@@ -18,6 +18,7 @@ tape-core = { workspace = true, features = ["wincode"] }
 tape-api = { workspace = true, features = ["wincode"] }
 tape-crypto = { workspace = true }
 tape-node = { workspace = true }
+tape-privacy = { workspace = true }
 tape-protocol = { workspace = true }
 tape-sdk = { workspace = true }
 tape-slicer = { workspace = true }
@@ -56,6 +57,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
 tape-store-memory = { workspace = true }
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [features]

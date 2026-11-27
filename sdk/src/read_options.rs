@@ -5,7 +5,7 @@ use tape_core::share::ShareToken;
 /// Peers asked at once before a metadata query widens.
 pub const DEFAULT_QUERY_FAN_OUT: usize = 3;
 
-/// Read pacing knobs and the share token for hidden tracks; defaults are the tuned fast path.
+/// Read pacing knobs and the share token for private tracks; defaults are the tuned fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
     /// In-flight slice downloads per track read. Anything above `k` is a hedge

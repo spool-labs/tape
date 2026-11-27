@@ -1,13 +1,8 @@
-//! S3 `(bucket, key)` to backing object-track resolution, with errors mapped into the S3 domain
+//! S3 bucket label to tape address resolution, with errors mapped into the S3 domain
 
-use tape_rpc::Rpc;
-use tape_store_api::Store;
 use tape_crypto::address::Address;
-use tape_protocol::Api;
 
 use super::error::S3Error;
-use crate::http::handlers::resolve::{self, ResolvedObject};
-use crate::http::state::AppState;
 
 /// Parse an S3 bucket label as a tape Address, base58 or the lowercase label
 pub fn parse_bucket(bucket: &str) -> Result<Address, S3Error> {
@@ -21,21 +16,6 @@ pub fn parse_bucket(bucket: &str) -> Result<Address, S3Error> {
 /// The bucket name a client is handed: lowercase, so every S3 client's name check passes
 pub fn bucket_name(tape: Address) -> String {
     tape.to_subdomain_label()
-}
-
-/// Resolve an S3 `(bucket, key)` pair to its backing object track
-pub fn resolve_object<Db: Store, Cluster: Api, Blockchain: Rpc>(
-    state: &AppState<Db, Cluster, Blockchain>,
-    bucket: Address,
-    key: &str,
-) -> Result<Option<ResolvedObject>, S3Error> {
-    resolve::resolve_object_with_pending(
-        state.context.store.as_ref(),
-        state.context.pending.as_ref(),
-        bucket,
-        key.as_bytes(),
-    )
-    .map_err(|error| S3Error::Internal(format!("object index lookup: {error}")))
 }
 
 #[cfg(test)]

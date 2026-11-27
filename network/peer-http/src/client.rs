@@ -850,8 +850,8 @@ impl Api for HttpApi {
 
 }
 
-/// Stamp the in-scope correlation id and share token on an outbound request, so
-/// the node's logs tie back to the originating request and a hidden track serves.
+/// Stamp the in-scope correlation id, share token and file name on an outbound request, so
+/// the node's logs tie back to the originating request and a private track serves.
 /// A no-op outside a request scope (background sync, repair, votes).
 fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     let request = match current_request_id() {
@@ -859,8 +859,13 @@ fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuil
         None => request,
     };
 
-    match current_share_token() {
+    let request = match current_share_token() {
         Some(token) => request.header(SHARE_TOKEN_HEADER, encode_share_token(&token)),
+        None => request,
+    };
+
+    match current_file_name() {
+        Some(name) => request.header(FILE_NAME_HEADER, encode_file_name(&name)),
         None => request,
     }
 }

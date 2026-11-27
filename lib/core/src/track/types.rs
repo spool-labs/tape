@@ -44,10 +44,10 @@ pub struct TrackFlags;
 
 impl TrackFlags {
     pub const NONE: u64 = 0;
-    pub const HIDDEN: u64 = 1;
+    pub const PRIVATE: u64 = 1;
     pub const IMMUTABLE: u64 = 1 << 1;
 
-    const KNOWN: u64 = Self::HIDDEN | Self::IMMUTABLE;
+    const KNOWN: u64 = Self::PRIVATE | Self::IMMUTABLE;
 
     #[inline(always)]
     pub fn is_known(flags: u64) -> bool {
@@ -55,8 +55,8 @@ impl TrackFlags {
     }
 
     #[inline(always)]
-    pub fn is_hidden(flags: u64) -> bool {
-        flags & Self::HIDDEN != 0
+    pub fn is_private(flags: u64) -> bool {
+        flags & Self::PRIVATE != 0
     }
 
     #[inline(always)]
@@ -118,8 +118,8 @@ impl CompressedTrack {
     }
 
     #[inline(always)]
-    pub fn is_hidden(&self) -> bool {
-        TrackFlags::is_hidden(self.flags)
+    pub fn is_private(&self) -> bool {
+        TrackFlags::is_private(self.flags)
     }
 
     #[inline(always)]
@@ -263,18 +263,18 @@ mod tests {
         let track = CompressedTrack::zeroed();
 
         assert_eq!(track.flags, TrackFlags::NONE);
-        assert!(!track.is_hidden());
+        assert!(!track.is_private());
     }
 
     // flags are committed by the leaf hash
     #[test]
     fn flags_in_hash() {
         let public = public_track();
-        let mut hidden = public;
-        hidden.flags = TrackFlags::HIDDEN;
+        let mut private = public;
+        private.flags = TrackFlags::PRIVATE;
 
-        assert_ne!(public.get_hash(), hidden.get_hash());
-        assert!(hidden.is_hidden());
+        assert_ne!(public.get_hash(), private.get_hash());
+        assert!(private.is_private());
     }
 
     // a certify signs the leaf hash, so two tracks with the same content differ in it
@@ -287,14 +287,14 @@ mod tests {
         assert_ne!(track.get_hash(), rewritten.get_hash());
     }
 
-    // only the hidden flag hides a track
+    // only the private flag makes a track private
     #[test]
     fn unknown_flag_stays_public() {
         let mut track = public_track();
         track.flags = 1 << 40;
 
         assert!(!TrackFlags::is_known(track.flags));
-        assert!(!track.is_hidden());
+        assert!(!track.is_private());
         assert!(!track.is_immutable());
     }
 
@@ -304,9 +304,9 @@ mod tests {
         let mut track = public_track();
         track.flags = TrackFlags::IMMUTABLE;
 
-        assert!(TrackFlags::is_known(TrackFlags::HIDDEN | TrackFlags::IMMUTABLE));
+        assert!(TrackFlags::is_known(TrackFlags::PRIVATE | TrackFlags::IMMUTABLE));
         assert!(track.is_immutable());
-        assert!(!track.is_hidden());
+        assert!(!track.is_private());
         assert!(!public_track().is_immutable());
     }
 
@@ -334,7 +334,7 @@ mod tests {
             CompressedTrack { tape_number: TapeNumber(6), ..track },
             CompressedTrack { key: Hash::new_unique(), ..track },
             CompressedTrack { kind: TrackKind::Inline as u64, ..track },
-            CompressedTrack { flags: TrackFlags::HIDDEN, ..track },
+            CompressedTrack { flags: TrackFlags::PRIVATE, ..track },
             CompressedTrack { flags: TrackFlags::IMMUTABLE, ..track },
             CompressedTrack { size: StorageUnits::from_bytes(4097), ..track },
             CompressedTrack { value_hash: Hash::new_unique(), ..track },
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn pack_roundtrip() {
         let mut track = public_track();
-        track.flags = TrackFlags::HIDDEN;
+        track.flags = TrackFlags::PRIVATE;
 
         let restored = CompressedTrack::unpack(track.pack());
 

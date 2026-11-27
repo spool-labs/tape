@@ -57,7 +57,7 @@ pub async fn get_track_data<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
     // This gateway's own store serves the blob metadata, so an admitted caller needs no node token.
-    authorize_signed_read(&state, &headers, &method, uri.path(), &track)?;
+    authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     let data = track_data_with_pending(&state, track_addr, track.tape)?.ok_or(RouteError::NotFound)?;
 

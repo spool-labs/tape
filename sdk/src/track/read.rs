@@ -22,9 +22,6 @@ use crate::track::{bootstrap_network_state, network_params, params_of};
 use crate::transfer::downloader::ParallelDownloader;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
-    /// Read a track's data by address.
-    ///
-    /// A hidden track needs a share token on the client's read options.
     pub async fn read(&self, track: &Address) -> Result<Vec<u8>, TapedriveError> {
         self.read_as(track, Operation::ReadTrack).await
     }
@@ -291,7 +288,7 @@ async fn previous_group_peers<Blockchain: Rpc, Cluster: Api>(
     (!peers.is_empty()).then_some(peers)
 }
 
-async fn fetch_track_data<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn fetch_track_data<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     track: Address,
     group: VirtualGroup,

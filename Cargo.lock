@@ -40,6 +40,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ghash",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "aes-gcm-siv"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -51,6 +66,22 @@ dependencies = [
  "ctr",
  "polyval",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "aes-siv"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e08d0cdb774acd1e4dac11478b1a0c0d203134b2aab0ba25eb430de9b18f8b9"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "cmac",
+ "ctr",
+ "dbl",
+ "digest 0.10.7",
  "zeroize",
 ]
 
@@ -1492,6 +1523,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmac"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8543454e3c3f5126effff9cd44d562af4e31fb8ce1cc0d3dcd8f084515dbc1aa"
+dependencies = [
+ "cipher",
+ "dbl",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2249,6 +2291,15 @@ name = "data-encoding"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
+
+[[package]]
+name = "dbl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd2735a791158376708f9347fe8faba9667589d82427ef3aed6794a8981de3d9"
+dependencies = [
+ "generic-array",
+]
 
 [[package]]
 name = "defmt"
@@ -3990,6 +4041,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
+dependencies = [
+ "opaque-debug",
+ "polyval",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4280,6 +4341,15 @@ name = "histogram"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12cb882ccb290b8646e554b157ab0b71e64e8d5bef775cd66b6531e52d302669"
+
+[[package]]
+name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac",
+]
 
 [[package]]
 name = "hmac"
@@ -10702,6 +10772,7 @@ dependencies = [
  "tape-core",
  "tape-crypto",
  "tape-peer-http",
+ "tape-privacy",
  "tape-protocol",
  "tape-rpc",
  "tape-rpc-client",
@@ -11080,6 +11151,7 @@ dependencies = [
  "tape-peer-http",
  "tape-peer-manager",
  "tape-peer-tls",
+ "tape-privacy",
  "tape-protocol",
  "tape-rack",
  "tape-recover",
@@ -11130,6 +11202,7 @@ dependencies = [
  "tape-forwarded",
  "tape-metrics",
  "tape-node",
+ "tape-privacy",
  "tape-protocol",
  "tape-rack",
  "tape-retry",
@@ -11139,6 +11212,7 @@ dependencies = [
  "tape-store",
  "tape-store-api",
  "tape-store-memory",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower",
@@ -11216,6 +11290,8 @@ dependencies = [
  "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",
+ "wincode 0.1.2",
+ "wincode-derive 0.1.1",
 ]
 
 [[package]]
@@ -11434,6 +11510,28 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots 0.26.11",
  "x509-parser 0.16.0",
+]
+
+[[package]]
+name = "tape-privacy"
+version = "0.5.7"
+dependencies = [
+ "aes-gcm",
+ "aes-gcm-siv",
+ "aes-siv",
+ "base64 0.13.1",
+ "curve25519-dalek",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "hex",
+ "hkdf",
+ "rand 0.8.5",
+ "serde_json",
+ "sha2 0.10.9",
+ "tape-crypto",
+ "thiserror 2.0.20",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -11672,6 +11770,7 @@ dependencies = [
  "tape-peer-http",
  "tape-peer-manager",
  "tape-peer-tls",
+ "tape-privacy",
  "tape-protocol",
  "tape-retry",
  "tape-rpc",
@@ -13482,6 +13581,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core 0.6.4",
+ "serde",
+ "zeroize",
 ]
 
 [[package]]

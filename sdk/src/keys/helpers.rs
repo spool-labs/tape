@@ -6,6 +6,12 @@
 //! - Committee operations
 //! - RPC client creation
 
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use thiserror::Error;
@@ -20,6 +26,11 @@ use tape_crypto::Address;
 use tape_crypto::ed25519::errors::KeypairFileError;
 use tape_crypto::ed25519::Keypair;
 use tape_crypto::Hash;
+use tape_privacy::keys::encryption_key::{EncryptionKey, ENCRYPTION_KEY_BYTES};
+
+/// Only its owner reads or writes an encryption key file
+#[cfg(unix)]
+const ENCRYPTION_KEY_FILE_MODE: u32 = 0o600;
 
 /// Errors from helper functions.
 #[derive(Debug, Error)]
@@ -159,6 +170,49 @@ pub fn ensure_ed25519_keypair(path: &Path) -> Result<Keypair, HelperError> {
     }
 
     Ok(keypair)
+}
+
+/// Load an encryption key from a JSON file.
+///
+/// The file should contain a JSON array of 32 bytes.
+pub fn load_encryption_key(path: &Path) -> Result<EncryptionKey, HelperError> {
+    let contents = std::fs::read(path).map_err(|e| HelperError::FileRead {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+
+    let bytes: Vec<u8> = serde_json::from_slice(&contents).map_err(|e| HelperError::JsonParse {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+
+    let bytes: [u8; ENCRYPTION_KEY_BYTES] =
+        bytes.try_into().map_err(|bytes: Vec<u8>| HelperError::InvalidLength {
+            name: "encryption key".to_string(),
+            expected: ENCRYPTION_KEY_BYTES,
+            actual: bytes.len(),
+        })?;
+
+    Ok(EncryptionKey::new(bytes))
+}
+
+/// Save an encryption key as a JSON array of 32 bytes.
+///
+/// The file is written with mode 0600 on Unix.
+pub fn save_encryption_key(key: &EncryptionKey, path: &Path) -> io::Result<()> {
+    let json = serde_json::to_vec(key.as_bytes().as_slice()).map_err(io::Error::other)?;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(ENCRYPTION_KEY_FILE_MODE);
+    let mut file = options.open(path)?;
+
+    // a file that was already there keeps its mode through the open
+    #[cfg(unix)]
+    file.set_permissions(Permissions::from_mode(ENCRYPTION_KEY_FILE_MODE))?;
+
+    file.write_all(&json)
 }
 
 // ============================================================================
@@ -360,5 +414,37 @@ mod tests {
             result,
             Err(HelperError::KeypairFile(KeypairFileError::InvalidKeypair(_)))
         ));
+    }
+
+    // a saved encryption key loads back, from a JSON array of 32 bytes only its owner reads
+    #[test]
+    fn encryption_key_file() {
+        let file = NamedTempFile::new().expect("temp file");
+        let key = EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES]);
+
+        save_encryption_key(&key, file.path()).expect("save key");
+        let loaded = load_encryption_key(file.path()).expect("load key");
+        let stored: Vec<u8> =
+            serde_json::from_slice(&std::fs::read(file.path()).expect("read key")).expect("json");
+
+        assert_eq!(loaded.as_bytes(), key.as_bytes());
+        assert_eq!(stored, key.as_bytes());
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(file.path()).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, ENCRYPTION_KEY_FILE_MODE);
+        }
+    }
+
+    // an encryption key file of another length is refused
+    #[test]
+    fn encryption_key_length() {
+        let file = NamedTempFile::new().expect("temp file");
+        let bytes = vec![0u8; ENCRYPTION_KEY_BYTES + 1];
+        std::fs::write(file.path(), serde_json::to_vec(&bytes).expect("json")).expect("write key");
+
+        let result = load_encryption_key(file.path());
+
+        assert!(matches!(result, Err(HelperError::InvalidLength { .. })));
     }
 }

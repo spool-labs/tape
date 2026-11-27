@@ -29,6 +29,7 @@ use crate::admission::{AdmitAll, Admission};
 use crate::blacklist::denials::GatewayBlacklists;
 use crate::cache::GatewaySliceCache;
 use crate::drain::{DrainStatus, WriteDrain};
+use crate::encryption_keys::EncryptionKeys;
 use crate::http::handlers::s3::accounting::Accounting;
 use crate::http::server::{load_delegate, GatewayHttpServer, GatewayS3AdminServer, GatewayS3Server};
 use crate::meter::GatewayMeter;
@@ -44,6 +45,7 @@ async fn supervise_with_context<Db, Cluster, Blockchain>(
     meter: Arc<GatewayMeter>,
     staging: Arc<StagingStore<Db>>,
     blacklists: Arc<GatewayBlacklists>,
+    encryption_keys: Arc<EncryptionKeys>,
     start: LiveStart,
     cancel: CancellationToken,
     http_server: JoinHandle<Result<(), NodeError>>,
@@ -104,6 +106,7 @@ where
             staging.clone(),
             blacklists.clone(),
             write_ctx.clone(),
+            encryption_keys,
             accounting.clone(),
             admission,
             config.gateway.s3.clone(),
@@ -225,6 +228,8 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
+    // A key file that can't be loaded stops the gateway here, before a listener binds.
+    let encryption_keys = Arc::new(EncryptionKeys::try_load(&config.gateway.s3)?);
 
     // The slice cache and per-IP meter are built once and shared by the native
     // read listener and the S3 listener, so the disk-cache budget and the rate
@@ -272,6 +277,7 @@ where
         meter,
         staging,
         blacklists,
+        encryption_keys,
         start,
         cancel,
         http_server,

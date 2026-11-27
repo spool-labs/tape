@@ -148,10 +148,10 @@ mod tests {
         reserve_case(TapeFlags::NONE, None);
     }
 
-    // a tape keeps the hidden and immutable flags it was reserved with
+    // a tape keeps the private and immutable flags it was reserved with
     #[test]
     fn reserve_flagged() {
-        reserve_case(TapeFlags::HIDDEN | TapeFlags::IMMUTABLE, None);
+        reserve_case(TapeFlags::PRIVATE | TapeFlags::IMMUTABLE, None);
     }
 
     // a user can't reserve a system tape or set a flag the program does not define
@@ -322,7 +322,7 @@ mod tests {
     fn flags_stay() {
         let authority = Pubkey::new_unique();
         let tape = Tape {
-            flags: TapeFlags::HIDDEN | TapeFlags::IMMUTABLE,
+            flags: TapeFlags::PRIVATE | TapeFlags::IMMUTABLE,
             ..expired_tape(authority)
         };
 

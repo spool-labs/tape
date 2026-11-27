@@ -26,6 +26,7 @@ tape-peer-manager = { workspace = true }
 tape-retry = { workspace = true }
 tape-peer-http = { workspace = true }
 tape-peer-tls = { workspace = true }
+tape-privacy = { workspace = true }
 tape-rpc.workspace = true
 tape-rpc-solana.workspace = true
 tape-rpc-client = { workspace = true }

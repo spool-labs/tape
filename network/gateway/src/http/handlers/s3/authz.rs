@@ -7,6 +7,7 @@ use tape_store_api::Store;
 use tape_crypto::address::Address;
 use tape_node::config::gateway::WriteDefault;
 use tape_protocol::Api;
+use tape_sdk::privacy::read_key::ReadKey;
 use tape_store::ops::{
     AuditOps, AuthStateOps, CredentialOps, PolicyDecision, PolicyOps, ReserveOutcome, ReserveRequest,
 };
@@ -687,10 +688,10 @@ where
     }
 }
 
-/// Admit a hidden object read for a caller the operator's policy maps to the bucket
+/// Admit a private object read for a caller the operator's policy maps to the bucket
 ///
 /// A read check, so it neither reserves budget nor consults the write kill switch.
-pub fn authorize_hidden_read<Db, Cluster, Blockchain>(
+pub fn authorize_private_read<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     auth: &Auth,
     bucket: Address,
@@ -700,7 +701,7 @@ where
     Cluster: Api,
     Blockchain: Rpc,
 {
-    decide_hidden_read(
+    decide_private_read(
         state.context.store.as_ref(),
         bootstrap_access_key_id(state),
         auth,
@@ -708,8 +709,46 @@ where
     )
 }
 
-/// The hidden-read decision over the durable reads
-fn decide_hidden_read<Reads: AuthzReads>(
+/// Get the read key that opens a bucket's private objects for this caller
+///
+/// Only a caller that passes the private-read check gets the key, and only
+/// when this gateway holds the tape's encryption key. Every other caller gets
+/// none, and is served what a gateway with no key for the tape serves.
+pub fn get_opening_key<'state, Db, Cluster, Blockchain>(
+    state: &'state AppState<Db, Cluster, Blockchain>,
+    auth: &Auth,
+    bucket: Address,
+) -> Option<&'state ReadKey>
+where
+    Db: Store,
+    Cluster: Api,
+    Blockchain: Rpc,
+{
+    decide_opening_key(
+        state.context.store.as_ref(),
+        bootstrap_access_key_id(state),
+        auth,
+        bucket,
+        state.encryption_keys.read_key(bucket),
+    )
+}
+
+/// Hand a tape's read key to a caller the private-read decision admits
+fn decide_opening_key<'key, Reads: AuthzReads>(
+    reads: &Reads,
+    bootstrap_id: Option<&str>,
+    auth: &Auth,
+    bucket: Address,
+    read_key: Option<&'key ReadKey>,
+) -> Option<&'key ReadKey> {
+    let read_key = read_key?;
+    let decision = decide_private_read(reads, bootstrap_id, auth, bucket);
+
+    decision.is_ok().then_some(read_key)
+}
+
+/// The private-read decision over the durable reads
+fn decide_private_read<Reads: AuthzReads>(
     reads: &Reads,
     bootstrap_id: Option<&str>,
     auth: &Auth,
@@ -719,7 +758,7 @@ fn decide_hidden_read<Reads: AuthzReads>(
         Auth::Verified(principal) => principal.access_key_id.as_str(),
         Auth::Anonymous => {
             return Err(S3Error::AccessDenied(
-                "this object is hidden and requires authentication".to_string(),
+                "this object is private and requires authentication".to_string(),
             ));
         }
     };
@@ -733,7 +772,7 @@ fn decide_hidden_read<Reads: AuthzReads>(
             }
             if !credential.caps.can_read {
                 return Err(S3Error::AccessDenied(
-                    "credential is not permitted to read hidden objects".to_string(),
+                    "credential is not permitted to read private objects".to_string(),
                 ));
             }
             if !credential.allows_bucket(&bucket) {
@@ -746,7 +785,7 @@ fn decide_hidden_read<Reads: AuthzReads>(
         // The bootstrap credential carries no owner of its own, so it resolves
         // to the default principal and leaves the decision to policy. Resolving
         // it to the bucket instead would make it every bucket's owner, and one
-        // dev key would open every hidden object on the gateway.
+        // dev key would open every private object on the gateway.
         Ok(None) => match bootstrap_id {
             Some(bootstrap) if bootstrap == access_key_id => Address::default(),
             Some(_) | None => {
@@ -756,7 +795,7 @@ fn decide_hidden_read<Reads: AuthzReads>(
             }
         },
         Err(error) => {
-            tracing::warn!(%error, "s3 hidden read authz: credential store unavailable");
+            tracing::warn!(%error, "s3 private read authz: credential store unavailable");
             return Err(S3Error::Internal(
                 "credential store is unavailable".to_string(),
             ));
@@ -767,7 +806,7 @@ fn decide_hidden_read<Reads: AuthzReads>(
         Ok(decision) if decision.is_allowed => Ok(()),
         Ok(decision) => Err(S3Error::AccessDenied(decision.reason)),
         Err(error) => {
-            tracing::warn!(%error, "s3 hidden read authz: policy store unavailable");
+            tracing::warn!(%error, "s3 private read authz: policy store unavailable");
             Err(S3Error::Internal("policy store is unavailable".to_string()))
         }
     }
@@ -776,6 +815,8 @@ fn decide_hidden_read<Reads: AuthzReads>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_sdk::keys::operator::TapeOperator;
+    use tape_sdk::keys::tape_key::TapeKey;
     use tape_store_memory::MemoryStore;
     use tape_store::types::{
         CredentialScope, CredentialStatus, PolicyEffect, PolicyRule, PolicyRuleKey,
@@ -1514,5 +1555,115 @@ mod tests {
             deny_error("x".to_string(), None),
             S3Error::AccessDenied(_)
         ));
+    }
+
+    const READER_ID: &str = "AKIDREADER";
+
+    fn tape_read_key() -> ReadKey {
+        TapeKey::generate()
+            .derive_read_key()
+            .expect("derive the read key")
+            .expect("a cassette gives a read key")
+    }
+
+    /// The durable reads when `READER_ID` holds this credential and policy allows
+    fn reads_with(credential: Credential) -> FakeReads {
+        FakeReads {
+            credential: Ok(Some(credential)),
+            ..FakeReads::default()
+        }
+    }
+
+    /// Ask for the opening key of `bucket` as `READER_ID`, on a gateway that holds the tape's key
+    fn opening_key<'key>(
+        reads: &FakeReads,
+        bucket: Address,
+        read_key: &'key ReadKey,
+    ) -> Option<&'key ReadKey> {
+        decide_opening_key(reads, None, &verified(READER_ID), bucket, Some(read_key))
+    }
+
+    // a caller the private-read check admits gets the tape's read key: a reader scoped to the bucket, and the bootstrap credential
+    #[test]
+    fn opening_key_admitted() {
+        let bucket = Address::new_unique();
+        let read_key = tape_read_key();
+        let scope = CredentialScope::Buckets(vec![bucket]);
+        let reader = active_credential(Address::new_unique(), CredentialCaps::all(), scope);
+        let bootstrap = Some(READER_ID);
+        let caller = verified(READER_ID);
+
+        let scoped = opening_key(&reads_with(reader), bucket, &read_key);
+        let dev = decide_opening_key(
+            &FakeReads::default(),
+            bootstrap,
+            &caller,
+            bucket,
+            Some(&read_key),
+        );
+
+        assert!(scoped.is_some());
+        assert!(dev.is_some());
+    }
+
+    // a caller the private-read check refuses gets no read key, whatever the refusal
+    #[test]
+    fn opening_key_refused() {
+        let bucket = Address::new_unique();
+        let read_key = tape_read_key();
+        let owner = Address::new_unique();
+        let scope = CredentialScope::Buckets(vec![bucket]);
+        let elsewhere = CredentialScope::Buckets(vec![Address::new_unique()]);
+        let unread = active_credential(owner, CredentialCaps::none(), scope.clone());
+        let other_bucket = active_credential(owner, CredentialCaps::all(), elsewhere);
+        let revoked = Credential {
+            status: CredentialStatus::Revoked,
+            ..active_credential(owner, CredentialCaps::all(), scope.clone())
+        };
+        let allowed = active_credential(owner, CredentialCaps::all(), scope);
+        let denied_by_policy = FakeReads {
+            policy: Ok(PolicyDecision {
+                is_allowed: false,
+                reason: "blocked by rule".to_string(),
+            }),
+            ..reads_with(allowed)
+        };
+        let broken_store = FakeReads {
+            credential: Err("store offline".to_string()),
+            ..FakeReads::default()
+        };
+        let unknown = FakeReads::default();
+        let anonymous = decide_opening_key(
+            &FakeReads::default(),
+            None,
+            &Auth::Anonymous,
+            bucket,
+            Some(&read_key),
+        );
+
+        assert!(anonymous.is_none());
+        assert!(opening_key(&unknown, bucket, &read_key).is_none());
+        assert!(opening_key(&reads_with(unread), bucket, &read_key).is_none());
+        assert!(opening_key(&reads_with(other_bucket), bucket, &read_key).is_none());
+        assert!(opening_key(&reads_with(revoked), bucket, &read_key).is_none());
+        assert!(opening_key(&denied_by_policy, bucket, &read_key).is_none());
+        assert!(opening_key(&broken_store, bucket, &read_key).is_none());
+    }
+
+    // an admitted caller gets no read key for a tape this gateway holds no key for
+    #[test]
+    fn opening_key_unheld() {
+        let bucket = Address::new_unique();
+        let caller = verified(READER_ID);
+
+        let unheld = decide_opening_key(
+            &FakeReads::default(),
+            Some(READER_ID),
+            &caller,
+            bucket,
+            None,
+        );
+
+        assert!(unheld.is_none());
     }
 }

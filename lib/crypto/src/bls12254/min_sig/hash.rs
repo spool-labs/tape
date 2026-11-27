@@ -33,11 +33,11 @@ pub fn hash_to_curve<T: AsRef<[u8]>>(message: T) -> Result<G1Point, BLSError> {
 
             let hash_ubig = UBig::from_be_bytes(&hash);
 
-            if hash_ubig >= NORMALIZE_MODULUS {
+            if hash_ubig >= *NORMALIZE_MODULUS {
                 return None;
             }
 
-            let modulus_ubig = hash_ubig % &MODULUS;
+            let modulus_ubig = hash_ubig % MODULUS;
             let compressed = to_be_32(&modulus_ubig)?;
             if compressed == [0u8; 32] {
                 return None;

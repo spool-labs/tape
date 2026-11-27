@@ -277,6 +277,7 @@ where
 #[cfg(test)]
 mod tests {
     use tape_store_memory::MemoryStore;
+    use tape_core::track::types::TrackFlags;
     use tape_core::types::ContentType;
     use tape_crypto::address::Address;
     use tape_crypto::hash::hash;
@@ -295,6 +296,7 @@ mod tests {
             initiated: 1_000,
             principal: Address::new_unique(),
             has_write_attempt: false,
+            flags: TrackFlags::NONE,
         }
     }
 

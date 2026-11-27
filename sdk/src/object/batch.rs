@@ -6,6 +6,7 @@ use tokio::sync::{Mutex, mpsc};
 use tape_rpc::Rpc;
 use tape_core::encoding::ErasureCode;
 use tape_core::track::mirror::ArchiveMirror;
+use tape_core::track::types::CompressedTrack;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::prelude::Address;
 use tape_crypto::Hash;
@@ -14,6 +15,9 @@ use tape_protocol::{Api, api::CertifyRes};
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
+use crate::privacy::seal::{
+    check_landed_as, check_sent, is_encrypted_file, plan_seal, seal_owned, sent_content_type,
+};
 use crate::progress::{Step, UnitKind};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::{ChunkCertification, append_to_mirror, certify_chunk_run};
@@ -22,7 +26,7 @@ use crate::track::write::{
     PreparedRegister, ResolvedRegister, SentRegister, UploadPlan, WrittenTrack,
     collect_certification, confirm_certifies, encode_blob, inline_write_fits, pack_registers,
     prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
-    upload_with_retry,
+    upload_with_retry, UNTYPED_TRACK,
 };
 use crate::transfer::certify::CollectedSignatures;
 
@@ -48,6 +52,22 @@ pub struct ObjectBatchReceipt {
     pub address: Address,
     pub bytes_written: u64,
     pub etag: Hash,
+}
+
+/// A batch as it goes on chain, past the private write's seal
+struct OutgoingBatch {
+    objects: Vec<ObjectBatchItem>,
+    labels: Vec<ItemLabel>,
+}
+
+/// What one object's receipt reports, and how its bytes left the SDK
+struct ItemLabel {
+    /// The name the caller gave
+    name: String,
+    /// The size of the stored bytes
+    bytes_written: u64,
+    /// The bytes were sealed here, or were already an encrypted file
+    is_encrypted: bool,
 }
 
 /// One object encoded and ready to register.
@@ -77,6 +97,7 @@ struct ResolvedItem {
 /// One object stored on peers. A coded object keeps what its certify needs.
 struct StoredItem {
     index: usize,
+    track: CompressedTrack,
     address: Address,
     etag: Hash,
     certification: Option<StoredCertification>,
@@ -126,18 +147,18 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         bucket: &impl TapeOperator,
         objects: Vec<ObjectBatchItem>,
     ) -> Result<Vec<ObjectBatchReceipt>, TapedriveError> {
-        validate_batch(&objects, self.params().await?.profile)?;
-        if objects.is_empty() {
+        let batch = self.prepare_batch(bucket, objects).await?;
+        if batch.objects.is_empty() {
             return Ok(Vec::new());
         }
 
-        let total_bytes = objects.iter().map(|object| object.data.len() as u64).sum();
+        let total_bytes = batch.objects.iter().map(|object| object.data.len() as u64).sum();
         let timer = self
             .timer(Operation::WriteBatch, Phase::Total)
             .bytes(total_bytes)
-            .chunks(objects.len() as u64);
+            .chunks(batch.objects.len() as u64);
         let result = async {
-            let stored = self.store_objects_batch_inner(bucket, objects, true).await?;
+            let stored = self.store_objects_batch_inner(bucket, batch, true).await?;
             // Store and certify share this call; a rare outside write still lands on the conflict fallback.
             self.certify_objects_batch_inner(bucket, stored.verification, false)
                 .await?;
@@ -156,16 +177,69 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         bucket: &impl TapeOperator,
         objects: Vec<ObjectBatchItem>,
     ) -> Result<StoredObjectBatch, TapedriveError> {
-        validate_batch(&objects, self.params().await?.profile)?;
+        let batch = self.prepare_batch(bucket, objects).await?;
 
-        let total_bytes = objects.iter().map(|object| object.data.len() as u64).sum();
+        let total_bytes = batch.objects.iter().map(|object| object.data.len() as u64).sum();
         let timer = self
             .timer(Operation::WriteBatch, Phase::Total)
             .bytes(total_bytes)
-            .chunks(objects.len() as u64);
-        let result = self.store_objects_batch_inner(bucket, objects, false).await;
+            .chunks(batch.objects.len() as u64);
+        let result = self.store_objects_batch_inner(bucket, batch, false).await;
         timer.finish_result(&result);
         result
+    }
+
+    /// Check a batch, seal its objects when the write is private and the operator gives a read key, and check what goes on chain
+    ///
+    /// A private batch with no read key is refused unless every object is
+    /// already an encrypted file. The batch limits hold for the stored bytes.
+    async fn prepare_batch(
+        &self,
+        bucket: &impl TapeOperator,
+        objects: Vec<ObjectBatchItem>,
+    ) -> Result<OutgoingBatch, TapedriveError> {
+        let profile = self.params().await?.profile;
+        validate_batch(&objects, profile)?;
+
+        let flags = self.write_options.flags;
+        let mut stored = Vec::with_capacity(objects.len());
+        let mut labels = Vec::with_capacity(objects.len());
+        for object in objects {
+            let Some(sealing) = plan_seal(bucket, flags, object.name.as_bytes())? else {
+                let is_encrypted = is_encrypted_file(&object.data);
+                check_sent(flags, is_encrypted)?;
+                labels.push(ItemLabel {
+                    name: object.name.clone(),
+                    bytes_written: object.data.len() as u64,
+                    is_encrypted,
+                });
+                stored.push(ObjectBatchItem {
+                    content_type: sent_content_type(flags, object.content_type),
+                    ..object
+                });
+                continue;
+            };
+
+            // a plan of the plain bytes has no use for the sealed ones
+            let data = seal_owned(sealing.key, object.content_type, object.data).await?;
+            labels.push(ItemLabel {
+                name: object.name,
+                bytes_written: data.len() as u64,
+                is_encrypted: true,
+            });
+            stored.push(ObjectBatchItem {
+                name: sealing.name,
+                data,
+                content_type: UNTYPED_TRACK,
+                plan: None,
+            });
+        }
+        validate_batch(&stored, profile)?;
+
+        Ok(OutgoingBatch {
+            objects: stored,
+            labels,
+        })
     }
 
     /// Certify every coded object represented by a stored batch handle.
@@ -186,9 +260,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     async fn store_objects_batch_inner(
         &self,
         bucket: &impl TapeOperator,
-        objects: Vec<ObjectBatchItem>,
+        batch: OutgoingBatch,
         should_collect: bool,
     ) -> Result<StoredObjectBatch, TapedriveError> {
+        let OutgoingBatch { objects, labels } = batch;
         if self.progress.is_some() {
             let sizes = objects
                 .iter()
@@ -205,10 +280,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .min(MAX_ENCODE_WORKERS);
         let store_depth = self.write_options.store_depth.unwrap_or(BATCH_STORE_DEPTH).max(1);
         let count = objects.len();
-        let labels: Vec<(String, u64)> = objects
-            .iter()
-            .map(|object| (object.name.clone(), object.data.len() as u64))
-            .collect();
 
         // Every channel holds the whole batch, so no stage waits on a slower one to send.
         let (prepared_sender, prepared_receiver) = mpsc::channel(count.max(1));
@@ -236,14 +307,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let mut receipts = vec![None; count];
         let mut pending = Vec::new();
         for item in stored {
-            let (name, bytes_written) = labels
+            let label = labels
                 .get(item.index)
                 .ok_or_else(|| TapedriveError::InvalidArgument("batch receipt was lost".into()))?;
+            check_landed_as(self.write_options.flags, &item.track, label.is_encrypted)?;
             if let Some(slot) = receipts.get_mut(item.index) {
                 *slot = Some(ObjectBatchReceipt {
-                    name: name.clone(),
+                    name: label.name.clone(),
                     address: item.address,
-                    bytes_written: *bytes_written,
+                    bytes_written: label.bytes_written,
                     etag: item.etag,
                 });
             }
@@ -461,9 +533,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         should_collect: bool,
     ) -> Result<StoredItem, TapedriveError> {
         let ResolvedItem { index, written, plan } = item;
+        let track = written.track;
+        let address = written.address;
         let Some(plan) = plan else {
-            let etag = written.track.value_hash;
-            return Ok(StoredItem { index, address: written.address, etag, certification: None });
+            let etag = track.value_hash;
+            return Ok(StoredItem { index, track, address, etag, certification: None });
         };
 
         let receipts = upload_with_retry(self, &written, &plan, Operation::WriteBatch).await?;
@@ -475,7 +549,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         };
         Ok(StoredItem {
             index,
-            address: written.address,
+            track,
+            address,
             etag: plan.commitment_hash,
             certification: Some(StoredCertification { written, receipts, collected }),
         })

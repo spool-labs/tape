@@ -33,7 +33,7 @@ pub async fn get_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
     // Authorize ahead of the slice cache, whose entries are shared across callers.
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track)?;
+    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     let read = with_share_token(token, read_cached_slice(&state, track_addr, track.tape, spool_id)).await?;
     let data = read.data;

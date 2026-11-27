@@ -1,4 +1,4 @@
-//! Operator-configured share tokens for the gateway's own fetches of hidden tracks
+//! Operator-configured share tokens for the gateway's own fetches of private tracks
 
 use std::collections::HashMap;
 

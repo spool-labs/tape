@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(parsed_payload, payload.as_slice());
     }
 
-    // a hidden write carries its flags through the wire header
+    // a private write carries its flags through the wire header
     #[test]
     fn carries_flags() {
         let ix = build_track_write_ix(
@@ -421,13 +421,13 @@ mod tests {
                 object: None,
                 data: BlobData::Inline(b"secret".to_vec()),
             },
-            TrackFlags::HIDDEN,
+            TrackFlags::PRIVATE,
         )
         .expect("track write instruction");
 
         let (header, _parsed) = parse_track_write(&ix.data[1..]).expect("parse track write");
 
-        assert_eq!(header.flags(), TrackFlags::HIDDEN);
+        assert_eq!(header.flags(), TrackFlags::PRIVATE);
     }
 
     #[test]

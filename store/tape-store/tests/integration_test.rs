@@ -531,6 +531,7 @@ async fn pending_write_roundtrip() {
             size: data.len() as u64,
             block_time: 1_700_000_000,
             old_track: None,
+            flags: TrackFlags::NONE,
         },
         state: PendingState::Queued,
     };

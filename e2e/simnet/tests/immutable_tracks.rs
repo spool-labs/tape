@@ -1,7 +1,8 @@
 // An immutable track can't be deleted by its tape's owner. The flag comes from
 // the write, or from a tape reserved immutable, which puts it on every track
-// written there. The second half reserves a hidden, immutable tape and writes
-// to it with a client that sets no flag.
+// written there. The second half reserves a private, immutable tape and writes
+// to it with a client that sets the private flag alone, as every write to a
+// private tape does. Its writes are sealed, and the tape adds the immutable flag.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +26,9 @@ use rpc_litesvm::LiteSvmRpc;
 use tape_rpc::RpcError;
 use tape_rpc_client::parse_tape_error;
 use tape_sdk::error::TapedriveError;
+use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
+use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
@@ -165,32 +168,41 @@ async fn immutable_tracks_inner() {
     assert_eq!(read_object(&owner, &tape, "ledger/page.bin").await, page);
     assert_eq!(read_stream(&owner, &stream.manifest).await, book);
 
-    // A hidden, immutable tape: the writer sets no flag and the tape adds both.
+    // A private, immutable tape: the writer sets the private flag, which seals its writes, and the tape adds the immutable one.
     let vault = TapeKey::generate();
     let vault_tape = vault.address();
-    let tape_flags = TapeFlags::HIDDEN | TapeFlags::IMMUTABLE;
+    let tape_flags = TapeFlags::PRIVATE | TapeFlags::IMMUTABLE;
     let reserved = owner
         .reserve_with_flags(&vault, StorageUnits::mb(8), EPOCHS, tape_flags)
         .await
-        .expect("reserve hidden immutable tape");
+        .expect("reserve private immutable tape");
     assert_eq!(reserved.flags, tape_flags);
+    let vault_key = vault
+        .derive_read_key()
+        .expect("derive the read key")
+        .expect("a cassette gives a read key");
+    let stored_page = vault_key.encrypt_name(b"vault/page.bin").expect("encrypt the name");
+    let vault_writer = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
+        flags: TrackFlags::PRIVATE,
+        ..WriteOptions::default()
+    });
 
-    let vault_page = owner
+    let vault_page = vault_writer
         .put_object(&vault, "vault/page.bin", &page, None)
         .await
         .expect("coded write to the vault");
-    let vault_line = owner
+    let vault_line = vault_writer
         .put_object(&vault, "vault/line.txt", &tiny, Some("text/plain"))
         .await
         .expect("inline write to the vault");
-    let vault_book = owner
+    let vault_book = vault_writer
         .write_named_bytes(&vault, "vault/book.bin", ContentType::Unknown, &book)
         .await
         .expect("stream write to the vault");
     // coded, inline, one stream chunk and the stream's manifest
     let vault_tracks = wait_tracks(&owner, &vault_tape, 4).await;
     for track in &vault_tracks {
-        assert!(track.is_hidden() && track.is_immutable() && track.is_certified(), "{track:?}");
+        assert!(track.is_private() && track.is_immutable() && track.is_certified(), "{track:?}");
     }
 
     for track in [vault_page, vault_line, vault_book.manifest] {
@@ -200,8 +212,8 @@ async fn immutable_tracks_inner() {
         assert_eq!(parse_tape_error(&refused), Some(TapeError::TrackImmutable), "{refused}");
     }
 
-    // The tape's hidden flag gates the bytes the way a hidden write does.
-    assert!(owner.get_object(&vault_tape, "vault/page.bin").await.is_err());
+    // The tape's private flag gates the bytes the way a private write does.
+    assert!(owner.get_object(&vault_tape, &stored_page).await.is_err());
     let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader_tls = NetworkTlsPubkey::new(reader_identity.pubkey().to_bytes());
     let token = owner
@@ -215,13 +227,16 @@ async fn immutable_tracks_inner() {
             share_token: Some(token),
             ..ReadOptions::default()
         });
-    assert_eq!(read_object(&reader, &vault_tape, "vault/page.bin").await, page);
-    assert_eq!(read_object(&reader, &vault_tape, "vault/line.txt").await, tiny);
-    assert_eq!(read_stream(&reader, &vault_book.manifest).await, book);
+    assert_eq!(read_private(&reader, &vault_key, "vault/page.bin").await, page);
+    assert_eq!(read_private(&reader, &vault_key, "vault/line.txt").await, tiny);
+    let read_book =
+        read_private_stream(&reader, &vault_key, &vault_book.manifest, "vault/book.bin").await;
+    assert_eq!(read_book, book);
 
-    // A resumed write computes its content address with the tape's flags, so it
-    // finds the track the tape already holds.
+    // A resumed write seals the same bytes again and computes its content
+    // address with the tape's flags, so it finds the track the tape already holds.
     let resuming = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
+        flags: TrackFlags::PRIVATE,
         resume: true,
         ..WriteOptions::default()
     });
@@ -240,7 +255,7 @@ async fn immutable_tracks_inner() {
     // An immutable upload that stopped after its register can't be deleted, and
     // a resumed write finishes it.
     let late = vec![0x3Cu8; 48 * 1024];
-    let (registered, _plan) = owner
+    let (registered, _plan) = vault_writer
         .write_named_blob(&vault, "vault/late.bin", ContentType::Unknown, &late)
         .await
         .expect("register only");
@@ -256,12 +271,12 @@ async fn immutable_tracks_inner() {
     assert!(finished.is_certified());
     assert_eq!(finished.address(), registered.address);
     wait_tracks(&owner, &vault_tape, 5).await;
-    assert_eq!(read_object(&reader, &vault_tape, "vault/late.bin").await, late);
+    assert_eq!(read_private(&reader, &vault_key, "vault/late.bin").await, late);
 
     // A write under a name the tape holds lands as a new track, the name moves
     // to it, and the old track stays where it was.
     let second = vec![0xC3u8; 40 * 1024];
-    let moved = owner
+    let moved = vault_writer
         .put_object(&vault, "vault/page.bin", &second, None)
         .await
         .expect("write over the name");
@@ -272,13 +287,13 @@ async fn immutable_tracks_inner() {
         .await
         .expect("nodes ingested the second write");
     let latest = owner
-        .find_track(&vault_tape, hash(b"vault/page.bin"), FindTrackVersion::Latest)
+        .find_track(&vault_tape, hash(stored_page.as_bytes()), FindTrackVersion::Latest)
         .await
         .expect("name resolves");
     assert_eq!(latest.address(), moved);
     let old = owner.get_track(&vault_page).await.expect("old track stays");
     assert!(old.is_immutable() && old.is_certified());
-    assert_eq!(read_object(&reader, &vault_tape, "vault/page.bin").await, second);
+    assert_eq!(read_private(&reader, &vault_key, "vault/page.bin").await, second);
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -320,6 +335,43 @@ async fn read_object(client: &Client, tape: &Address, name: &str) -> Vec<u8> {
         match client.get_object(tape, name).await {
             Ok(data) => return data,
             Err(error) => assert!(Instant::now() < deadline, "read {name} timed out: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Open a private object by its plain name, retrying while its track and slices reach the nodes
+async fn read_private(client: &Client, read_key: &ReadKey, name: &str) -> Vec<u8> {
+    let deadline = Instant::now() + VISIBILITY_TIMEOUT;
+    loop {
+        let mut plain = Vec::new();
+        let opened = client
+            .get_private_object_into(read_key, name.as_bytes(), &mut plain)
+            .await;
+        match opened {
+            Ok(_) => return plain,
+            Err(error) => assert!(Instant::now() < deadline, "read {name} timed out: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Open a private stream by its manifest, retrying while its slices reach the nodes
+async fn read_private_stream(
+    client: &Client,
+    read_key: &ReadKey,
+    manifest: &Address,
+    name: &str,
+) -> Vec<u8> {
+    let deadline = Instant::now() + VISIBILITY_TIMEOUT;
+    loop {
+        let mut plain = Vec::new();
+        let opened = client
+            .read_private_into(read_key, manifest, name.as_bytes(), &mut plain)
+            .await;
+        match opened {
+            Ok(_) => return plain,
+            Err(error) => assert!(Instant::now() < deadline, "read {manifest} timed out: {error:?}"),
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }

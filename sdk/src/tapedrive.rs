@@ -13,6 +13,7 @@ use tape_core::thresholds::NetworkParams;
 use tape_core::types::coin::{SOL, TAPE};
 use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Keypair};
+use tape_privacy::file::content_digest::ContentDigest;
 use tape_protocol::{Api, ProtocolState};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -23,13 +24,17 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Metrics, Noop, Operation, Phase, Timer};
+use crate::privacy::seal::{check_landed, seal_bytes, sent_content_type};
 use crate::progress::{Progress, Step};
 use crate::read_options::ReadOptions;
 use crate::write_options::WriteOptions;
 use crate::stream::{
     read::{read_bytes, read_into},
     receipt::StreamReceipt,
-    write::{write_bytes as write_stream_bytes, write_stream as write_reader_stream},
+    write::{
+        write_bytes as write_stream_bytes, write_digest_stream,
+        write_stream as write_reader_stream,
+    },
 };
 use crate::track::network_params;
 use crate::track::write::{write_or_resume, UNNAMED_TRACK, UNTYPED_TRACK};
@@ -62,8 +67,6 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HttpApi> {
     }
 
     /// Create a read-only client that presents a reader identity over mTLS.
-    ///
-    /// Nodes match a hidden track's share token against this identity's pubkey.
     pub fn new_with_identity(
         rpc: Blockchain,
         identity: Arc<Keypair>,
@@ -262,20 +265,42 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .timer(Operation::Write, Phase::Total)
             .bytes(data.len() as u64);
 
-        let result =
-            write_or_resume(
-                self,
-                tape_key,
-                name.as_ref(),
-                content_type,
-                data,
-                epochs,
-                self.write_options.flags,
-            )
+        let result = self
+            .write_sealed_or_sent(tape_key, name.as_ref(), content_type, data, epochs)
             .await;
         total.finish_result(&result);
 
         result
+    }
+
+    /// Seal a private one-call write when the tape key gives a read key, else write the bytes as sent
+    async fn write_sealed_or_sent(
+        &self,
+        tape_key: &TapeKey,
+        name: &[u8],
+        content_type: ContentType,
+        data: &[u8],
+        epochs: u64,
+    ) -> Result<CompressedTrack, TapedriveError> {
+        let flags = self.write_options.flags;
+        let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
+            let content_type = sent_content_type(flags, content_type);
+            let track =
+                write_or_resume(self, tape_key, name, content_type, data, epochs, flags).await?;
+            check_landed(flags, &track, data)?;
+            return Ok(track);
+        };
+
+        write_or_resume(
+            self,
+            tape_key,
+            sealed.name.as_bytes(),
+            UNTYPED_TRACK,
+            &sealed.data,
+            epochs,
+            flags,
+        )
+        .await
     }
 
     /// Write unnamed in-memory bytes to an existing tape as a logical stream.
@@ -378,6 +403,36 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .bytes(size.to_bytes());
         let result =
             write_reader_stream(self, operator, name.as_ref(), content_type, size, reader).await;
+        timer.finish_result(&result);
+        result
+    }
+
+    /// Write a private byte stream that seals to the same bytes every time.
+    ///
+    /// `digest` is `tape_privacy`'s hash pass over the same payload, and the
+    /// stream's size comes from it. The same payload under the same name and
+    /// content type gives the same tracks, so `WriteOptions.resume` finds the
+    /// chunks an earlier write of it landed. A payload that changed since the
+    /// hash pass fails with `PrivacyError::File`.
+    ///
+    /// A digest only seals, so the write must carry the private flag and the
+    /// operator must give a read key. A write with no private flag is refused
+    /// with `TapedriveError::InvalidArgument`, and an operator with no read
+    /// key fails with `PrivacyError::MissingKey`. Both fail before any
+    /// transaction is sent.
+    pub async fn write_named_stream_with_digest<Reader: AsyncRead + Unpin>(
+        &self,
+        operator: &impl TapeOperator,
+        name: impl AsRef<[u8]>,
+        content_type: ContentType,
+        digest: ContentDigest,
+        reader: Reader,
+    ) -> Result<StreamReceipt, TapedriveError> {
+        let timer = self
+            .timer(Operation::WriteStream, Phase::Total)
+            .bytes(digest.plaintext_length().0);
+        let result =
+            write_digest_stream(self, operator, name.as_ref(), content_type, digest, reader).await;
         timer.finish_result(&result);
         result
     }

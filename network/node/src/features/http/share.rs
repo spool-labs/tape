@@ -1,4 +1,4 @@
-//! Share token check for hidden tracks
+//! Share token check for private tracks
 
 use axum::http::HeaderMap;
 
@@ -7,7 +7,9 @@ use tape_store_api::Store;
 use tape_core::share::{unix_now, ShareContext};
 use tape_core::track::types::CompressedTrack;
 use tape_protocol::Api;
-use tape_protocol::api::{decode_share_token, SHARE_TOKEN_HEADER};
+use tape_protocol::api::{
+    decode_file_name, decode_share_token, FILE_NAME_HEADER, SHARE_TOKEN_HEADER,
+};
 use tape_store::ops::TapeOps;
 
 use crate::context::NodeContext;
@@ -16,7 +18,7 @@ use crate::features::http::error::RouteError;
 use crate::features::http::peer_identity::PeerIdentity;
 use crate::features::http::state::AppState;
 
-/// Refuse a hidden track's bytes unless the caller holds a spool in its group or a valid share token
+/// Refuse a private track's bytes unless the caller holds a spool in its group or a valid share token
 pub fn check_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     track: &CompressedTrack,
@@ -24,7 +26,7 @@ pub fn check_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
     active_peer: Option<ActivePeer>,
     headers: &HeaderMap,
 ) -> Result<(), RouteError> {
-    if !track.is_hidden() {
+    if !track.is_private() {
         return Ok(());
     }
 
@@ -34,14 +36,21 @@ pub fn check_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     let reader = identity
         .pubkey()
-        .ok_or_else(|| RouteError::Forbidden("hidden track requires an mTLS identity".into()))?;
+        .ok_or_else(|| RouteError::Forbidden("private track requires an mTLS identity".into()))?;
 
     let encoded = headers
         .get(SHARE_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| RouteError::Forbidden("hidden track requires a share token".into()))?;
+        .ok_or_else(|| RouteError::Forbidden("private track requires a share token".into()))?;
 
     let token = decode_share_token(encoded)
+        .map_err(|error| RouteError::Forbidden(error.reason().into()))?;
+
+    let name = headers
+        .get(FILE_NAME_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(decode_file_name)
+        .transpose()
         .map_err(|error| RouteError::Forbidden(error.reason().into()))?;
 
     let in_store = state
@@ -66,7 +75,7 @@ pub fn check_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
     };
 
     token
-        .verify(&context)
+        .verify(&context, name.as_deref())
         .map_err(|error| RouteError::Forbidden(error.reason().into()))
 }
 

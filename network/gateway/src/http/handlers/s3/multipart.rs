@@ -1,7 +1,7 @@
 //! Durable S3 multipart upload state machine
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::mem::take;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -13,12 +13,16 @@ use futures::stream;
 use hex::encode;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::spawn_blocking;
 use tokio_util::io::StreamReader;
 
 use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_crypto::hash::{hashv, Sha256};
 use tape_crypto::Hash;
+use tape_privacy::file::content_digest::{hash_content, ContentDigest};
+use tape_privacy::file::types::PlaintextLength;
+use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
 use tape_store::ops::MultipartOps;
 use tape_store::types::{MULTIPART_CHUNK_BYTES, MultipartPart, MultipartUpload};
 use tape_store_api::DiskVolume;
@@ -63,6 +67,8 @@ pub struct ValidatedUpload {
     pub size: u64,
     /// Whether an earlier Complete began streaming this object
     pub has_write_attempt: bool,
+    /// Track flags captured when the upload was created
+    pub flags: u64,
 }
 
 /// A snapshot of one persisted part, for ListParts rendering
@@ -114,11 +120,14 @@ pub struct UploadSummary {
 
 /// Begin a multipart upload to `(bucket, key)` and return its opaque upload id
 /// (CreateMultipartUpload)
+///
+/// The upload keeps `flags`, the track flags its object's write adds to the tape's.
 pub fn create_upload(
     store: &impl MultipartOps,
     bucket: Address,
     key: String,
     content_type: ContentType,
+    flags: u64,
     principal: Address,
 ) -> Result<String, S3Error> {
     let upload_id = mint_upload_id(&bucket, &key);
@@ -129,6 +138,7 @@ pub fn create_upload(
         initiated: now_unix(),
         principal,
         has_write_attempt: false,
+        flags,
     };
     store
         .put_multipart_upload(&upload_id, &upload)
@@ -387,6 +397,7 @@ pub fn validate(
         parts: ordered,
         size: total,
         has_write_attempt: upload.has_write_attempt,
+        flags: upload.flags,
     })
 }
 
@@ -435,6 +446,35 @@ where
     StreamReader::new(stream::iter(chunks))
 }
 
+/// Run the hash pass of a repeatable seal over a validated upload's object, on a blocking thread
+///
+/// The parts are read in order as `part_reader` reads them, each checked
+/// against its ETag. The same parts always give the same digest, so a seal
+/// made from it stores the same bytes on every Complete.
+pub async fn hash_object<PartStore>(
+    store: Arc<PartStore>,
+    upload_id: String,
+    upload: &ValidatedUpload,
+) -> Result<ContentDigest, S3Error>
+where
+    PartStore: MultipartOps + Send + Sync + 'static,
+{
+    let length = PlaintextLength(upload.size);
+    let object = PartBytes {
+        chunks: PartChunks {
+            store,
+            cursor: PartCursor::new(upload_id, upload.parts.clone()),
+        },
+        chunk: Bytes::new(),
+    };
+    let hash = move || hash_content(object, DEFAULT_SEGMENT_BYTES, length);
+    match spawn_blocking(hash).await {
+        Ok(Ok(digest)) => Ok(digest),
+        Ok(Err(error)) => Err(S3Error::Internal(format!("hash pass over the parts: {error}"))),
+        Err(join) => Err(S3Error::Internal(format!("hash task failed: {join}"))),
+    }
+}
+
 /// Drop a completed upload and its parts (called after the assembled object is
 /// written)
 pub fn remove(store: &impl MultipartOps, upload_id: &str) -> Result<(), S3Error> {
@@ -481,6 +521,12 @@ struct PartChunks<PartStore> {
     cursor: PartCursor,
 }
 
+/// The stored chunks of an upload's parts as one run of bytes, for a reader on a blocking thread
+struct PartBytes<PartStore> {
+    chunks: PartChunks<PartStore>,
+    chunk: Bytes,
+}
+
 /// Read progress through an upload's parts, each part checked against the
 /// ETag the client completed it with
 struct PartCursor {
@@ -512,6 +558,21 @@ impl<PartStore: MultipartOps> Iterator for PartChunks<PartStore> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.cursor.next(self.store.as_ref())
+    }
+}
+
+impl<PartStore: MultipartOps> Read for PartBytes<PartStore> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.chunk.is_empty() {
+            match self.chunks.next() {
+                Some(chunk) => self.chunk = chunk?,
+                None => return Ok(0),
+            }
+        }
+
+        let taken = self.chunk.split_to(buf.len().min(self.chunk.len()));
+        buf[..taken.len()].copy_from_slice(&taken);
+        Ok(taken.len())
     }
 }
 
@@ -729,6 +790,7 @@ fn store_error(error: impl std::fmt::Display) -> S3Error {
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
+    use tape_core::track::types::TrackFlags;
     use tape_crypto::hash::hash;
     use tape_store_api::StoreVolume;
     use tape_store_memory::MemoryStore;
@@ -861,7 +923,8 @@ mod tests {
         key: &str,
         content_type: ContentType,
     ) -> String {
-        create_upload(store, bucket, key.into(), content_type, owner()).expect("create upload")
+        create_upload(store, bucket, key.into(), content_type, TrackFlags::NONE, owner())
+            .expect("create upload")
     }
 
     // create, upload parts, then assemble round-trips the bytes
@@ -899,7 +962,7 @@ mod tests {
         let store = store();
         let bucket = bucket();
         let upload_id =
-            create_upload(&store, bucket, "obj".into(), ContentType::Unknown, owner()).expect("create");
+            create(&store, bucket, "obj", ContentType::Unknown);
         let mut part = Vec::with_capacity(MULTIPART_CHUNK_BYTES + 7);
         for index in 0..MULTIPART_CHUNK_BYTES + 7 {
             part.push((index % 251) as u8);
@@ -918,7 +981,7 @@ mod tests {
         let store = store();
         let bucket = bucket();
         let upload_id =
-            create_upload(&store, bucket, "obj".into(), ContentType::Unknown, owner()).expect("create");
+            create(&store, bucket, "obj", ContentType::Unknown);
         put_part(&store, &upload_id, bucket, "obj", 1, vec![7; MULTIPART_CHUNK_BYTES + 7])
             .expect("p1");
 
@@ -937,7 +1000,7 @@ mod tests {
         let store = store();
         let bucket = bucket();
         let upload_id =
-            create_upload(&store, bucket, "obj".into(), ContentType::Unknown, owner()).expect("create");
+            create(&store, bucket, "obj", ContentType::Unknown);
 
         assert!(matches!(
             put_part_as(&store, &upload_id, bucket, "obj", 1, vec![0; 9], 8, owner()),
@@ -1169,7 +1232,7 @@ mod tests {
         let bucket = bucket();
         let stranger = principal();
         create(&store, bucket, "mine", ContentType::Unknown);
-        create_upload(&store, bucket, "theirs".into(), ContentType::Unknown, stranger)
+        create_upload(&store, bucket, "theirs".into(), ContentType::Unknown, TrackFlags::NONE, stranger)
             .expect("create");
 
         let mine = list_uploads(&store, bucket, owner()).expect("list");
@@ -1187,10 +1250,11 @@ mod tests {
         let store = store();
         let alice = principal();
         let bob = principal();
+        let none = TrackFlags::NONE;
         let alice_first =
-            create_upload(&store, bucket(), "a1".into(), ContentType::Unknown, alice).expect("create");
-        create_upload(&store, bucket(), "a2".into(), ContentType::Unknown, alice).expect("create");
-        create_upload(&store, bucket(), "b1".into(), ContentType::Unknown, bob).expect("create");
+            create_upload(&store, bucket(), "a1".into(), ContentType::Unknown, none, alice).expect("create");
+        create_upload(&store, bucket(), "a2".into(), ContentType::Unknown, none, alice).expect("create");
+        create_upload(&store, bucket(), "b1".into(), ContentType::Unknown, none, bob).expect("create");
 
         assert_eq!(count_open_uploads(&store, alice).expect("count"), 2);
         assert_eq!(count_open_uploads(&store, bob).expect("count"), 1);
@@ -1257,6 +1321,37 @@ mod tests {
         );
 
         assert_eq!(read_object(store.as_ref(), &upload_id, &upload).expect("read"), object);
+    }
+
+    // the hash pass over staged parts gives the digest of the whole object, the same on every pass
+    #[tokio::test]
+    async fn object_digest() {
+        let store = Arc::new(store());
+        let bucket = bucket();
+        let (upload_id, upload, object) = staged_upload(&store, bucket);
+        let length = PlaintextLength(object.len() as u64);
+        let expected =
+            hash_content(object.as_slice(), DEFAULT_SEGMENT_BYTES, length).expect("digest");
+
+        let first = hash_object(store.clone(), upload_id.clone(), &upload).await;
+        let again = hash_object(store.clone(), upload_id.clone(), &upload).await;
+
+        assert_eq!(first.expect("first pass"), expected);
+        assert_eq!(again.expect("second pass"), expected);
+    }
+
+    // a part replaced after validation fails the hash pass
+    #[tokio::test]
+    async fn replaced_part_digest() {
+        let store = Arc::new(store());
+        let bucket = bucket();
+        let (upload_id, upload, _) = staged_upload(&store, bucket);
+        put_part(&store, &upload_id, bucket, "obj", 2, pattern(MULTIPART_CHUNK_BYTES + 7, 9))
+            .expect("replace part 2");
+
+        let refused = hash_object(store.clone(), upload_id.clone(), &upload).await;
+
+        assert!(matches!(refused, Err(S3Error::Internal(_))));
     }
 
     // a part replaced after validation fails the read before the object ends,
@@ -1425,6 +1520,25 @@ mod tests {
         mark_write_attempt(&store, &upload_id).expect("mark");
         assert!(validate(&store, &upload_id, bucket, "obj", &requested).expect("validate").has_write_attempt);
         assert!(matches!(mark_write_attempt(&store, "missing"), Err(S3Error::NoSuchUpload)));
+    }
+
+    // an upload keeps the flags it was created with through to its Complete, a write attempt included
+    #[test]
+    fn upload_flags() {
+        let store = store();
+        let bucket = bucket();
+        let flags = TrackFlags::PRIVATE;
+        let upload_id = create_upload(&store, bucket, "obj".into(), ContentType::Unknown, flags, owner())
+            .expect("create upload");
+        let etag = put_part(&store, &upload_id, bucket, "obj", 1, b"tail".to_vec()).expect("p1");
+        let requested = [completed(1, etag)];
+
+        let validated = validate(&store, &upload_id, bucket, "obj", &requested).expect("validate");
+        mark_write_attempt(&store, &upload_id).expect("mark");
+        let retried = validate(&store, &upload_id, bucket, "obj", &requested).expect("validate");
+
+        assert_eq!(validated.flags, TrackFlags::PRIVATE);
+        assert_eq!(retried.flags, TrackFlags::PRIVATE);
     }
 
     // the room is the least free space across volumes less the floor

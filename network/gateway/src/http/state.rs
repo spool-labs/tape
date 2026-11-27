@@ -8,6 +8,7 @@ use tape_sdk::bootstrap::Reputation;
 
 use crate::admission::{AdmitAll, Admission};
 use crate::blacklist::denials::GatewayBlacklists;
+use crate::encryption_keys::EncryptionKeys;
 use crate::staging::StagingStore;
 use crate::cache::GatewaySliceCache;
 use crate::share_tokens::ConfiguredShareTokens;
@@ -27,6 +28,9 @@ pub struct AppState<Db: Store, Cluster: Api, Blockchain: Rpc> {
     pub write_ctx: Option<Arc<S3WriteContext>>,
     /// Address the S3 write path signs with, which tape owners delegate to; None without a delegate key
     pub s3_delegate: Option<Address>,
+    /// Holds the encryption key of each tape listed in `gateway.s3.encryption_keys`. The S3
+    /// listener seals and opens with them, and the native read listener holds none
+    pub encryption_keys: Arc<EncryptionKeys>,
     /// Write-authorization accounting state: the ledger RMW lock and the on-chain
     /// precondition cache (see [`Accounting`]). Shared (Arc) across listeners.
     pub accounting: Arc<Accounting>,
@@ -38,7 +42,7 @@ pub struct AppState<Db: Store, Cluster: Api, Blockchain: Rpc> {
     pub site_hosts: Option<Arc<SiteHostBindings>>,
     /// Writes acknowledged to the client but not yet applied on chain; reads serve from here first.
     pub staging: Arc<StagingStore<Db>>,
-    /// Operator-configured share tokens, presented when fetching a hidden track's slices
+    /// Operator-configured share tokens, presented when fetching a private track's slices
     pub share_tokens: Arc<ConfiguredShareTokens>,
     /// Blacklists this gateway follows; reads of what they deny are refused.
     pub blacklists: Arc<GatewayBlacklists>,
@@ -62,6 +66,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> AppState<Db, Cluster, Blockchain>
             meter,
             write_ctx: None,
             s3_delegate: None,
+            encryption_keys: Arc::new(EncryptionKeys::default()),
             accounting: Arc::new(Accounting::new()),
             admission: Arc::new(AdmitAll),
             site_hosts: None,
@@ -81,6 +86,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> Clone for AppState<Db, Cluster, B
             meter: self.meter.clone(),
             write_ctx: self.write_ctx.clone(),
             s3_delegate: self.s3_delegate,
+            encryption_keys: self.encryption_keys.clone(),
             accounting: self.accounting.clone(),
             admission: self.admission.clone(),
             site_hosts: self.site_hosts.clone(),

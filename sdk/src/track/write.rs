@@ -52,6 +52,7 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Phase};
+use crate::privacy::seal::{check_landed, seal_bytes, sent_content_type};
 use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::stream::read::read_manifest;
 use crate::tapedrive::Tapedrive;
@@ -179,15 +180,35 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         existing: Option<Address>,
         plan: Option<UploadPlan>,
     ) -> Result<ObjectWrite, TapedriveError> {
+        let name = name.as_ref();
+        let flags = self.write_options.flags;
+        let Some(sealed) = seal_bytes(operator, flags, name, content_type, data).await? else {
+            let content_type = sent_content_type(flags, content_type);
+            let written = resume_or_write_track(
+                self,
+                operator,
+                name,
+                content_type,
+                data,
+                existing,
+                plan,
+                flags,
+            )
+            .await?;
+            check_landed(flags, &written.track, data)?;
+            return Ok(written);
+        };
+
+        // `existing` and `plan` describe the plain bytes, so a sealed write takes neither
         resume_or_write_track(
             self,
             operator,
-            name.as_ref(),
-            content_type,
-            data,
-            existing,
-            plan,
-            self.write_options.flags,
+            sealed.name.as_bytes(),
+            UNTYPED_TRACK,
+            &sealed.data,
+            None,
+            None,
+            flags,
         )
         .await
     }
@@ -249,6 +270,26 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         raw: &[u8],
     ) -> Result<CompressedTrack, TapedriveError> {
         let name = name.as_ref();
+        let flags = self.write_options.flags;
+        let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, raw).await? else {
+            let content_type = sent_content_type(flags, content_type);
+            let track = self.write_stored_raw(tape_key, name, content_type, raw).await?;
+            check_landed(flags, &track, raw)?;
+            return Ok(track);
+        };
+
+        self.write_stored_raw(tape_key, sealed.name.as_bytes(), UNTYPED_TRACK, &sealed.data)
+            .await
+    }
+
+    /// Write named raw bytes as they are, past the private write's seal
+    pub(crate) async fn write_stored_raw(
+        &self,
+        tape_key: &TapeKey,
+        name: &[u8],
+        content_type: ContentType,
+        raw: &[u8],
+    ) -> Result<CompressedTrack, TapedriveError> {
         if !inline_write_fits(name, raw.len()) {
             return Err(TapedriveError::InvalidArgument("raw inline write exceeds SDK transaction limit; use write_track() or write_blob()".to_string()));
         }
@@ -298,11 +339,22 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         data: &[u8],
     ) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-        self.write_owned_blob(tape_key, name.as_ref(), content_type, data.to_vec())
+        let name = name.as_ref();
+        let flags = self.write_options.flags;
+        let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
+            let content_type = sent_content_type(flags, content_type);
+            let (written, plan) = self
+                .write_owned_blob(tape_key, name, content_type, data.to_vec())
+                .await?;
+            check_landed(flags, &written.track, data)?;
+            return Ok((written, plan));
+        };
+
+        self.write_owned_blob(tape_key, sealed.name.as_bytes(), UNTYPED_TRACK, sealed.data)
             .await
     }
 
-    /// Register a named blob track, moving its bytes into the encode
+    /// Register a named blob track as it is, moving its bytes into the encode
     pub(crate) async fn write_owned_blob(
         &self,
         tape_key: &TapeKey,
@@ -482,7 +534,33 @@ pub async fn write_track_only<Blockchain: Rpc, Cluster: Api>(
 /// what is written. `prepare_plan` is a pure function of the profile and the
 /// bytes, so a plan from `content_etag` with this network's profile is
 /// identical to the one this would otherwise build; an unpaired plan is refused.
+///
+/// A write that carries the private flag is sealed when the operator gives a
+/// read key, and then takes no plan. With no read key its bytes must already
+/// be an encrypted file.
 pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    data: &[u8],
+    plan: Option<UploadPlan>,
+    flags: u64,
+) -> Result<ObjectWrite, TapedriveError> {
+    let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
+        let content_type = sent_content_type(flags, content_type);
+        let written =
+            write_stored_track(client, tape_key, name, content_type, data, plan, flags).await?;
+        check_landed(flags, &written.track, data)?;
+        return Ok(written);
+    };
+
+    let name = sealed.name.as_bytes();
+    write_stored_track(client, tape_key, name, UNTYPED_TRACK, &sealed.data, None, flags).await
+}
+
+/// Write a single track as it is, past the private write's seal
+pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     name: &[u8],
@@ -2084,10 +2162,14 @@ pub(crate) async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
             reserve.finish_result(&reserved);
             reserved?;
 
-            write_track_only(client, tape_key, name, content_type, data, None, flags).await
+            write_stored_track(client, tape_key, name, content_type, data, None, flags)
+                .await
+                .map(|written| written.track)
         }
         Ok(_) if !client.write_options.resume => {
-            write_track_only(client, tape_key, name, content_type, data, None, flags).await
+            write_stored_track(client, tape_key, name, content_type, data, None, flags)
+                .await
+                .map(|written| written.track)
         }
         Ok(_) => resume_track(client, tape_key, name, content_type, data, flags).await,
         Err(other) => Err(other),
@@ -2096,9 +2178,9 @@ pub(crate) async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
 
 /// Write a track unless the tape already holds this content, which is then
 /// finished or returned as it is.
-async fn resume_track<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &TapeKey,
+    tape_key: &impl TapeOperator,
     name: &[u8],
     content_type: ContentType,
     data: &[u8],
@@ -2113,7 +2195,9 @@ async fn resume_track<Blockchain: Rpc, Cluster: Api>(
         let content = inline_content_address(tape, contents.tape_number(), name, data, flags);
         return match contents.find(&content) {
             Some(existing) => Ok(existing),
-            None => write_track_only(client, tape_key, name, content_type, data, None, flags).await,
+            None => write_stored_track(client, tape_key, name, content_type, data, None, flags)
+                .await
+                .map(|written| written.track),
         };
     }
 
@@ -2150,14 +2234,15 @@ pub(crate) async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     flags: u64,
 ) -> Result<ObjectWrite, TapedriveError> {
     let Some(track_address) = existing else {
-        return write_track(client, operator, name, content_type, data, plan, flags).await;
+        return write_stored_track(client, operator, name, content_type, data, plan, flags).await;
     };
 
     let existing_track = match client.get_track(&track_address).await {
         Ok(track) => track,
         // The located track is gone or never landed: write fresh.
         Err(TapedriveError::NotFound) => {
-            return write_track(client, operator, name, content_type, data, plan, flags).await;
+            return write_stored_track(client, operator, name, content_type, data, plan, flags)
+                .await;
         }
         Err(other) => return Err(other),
     };

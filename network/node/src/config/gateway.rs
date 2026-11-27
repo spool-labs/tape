@@ -10,7 +10,7 @@ use tape_blacklist::subscription::{Subscription, validate as validate_subscripti
 use tape_forwarded::cidr::CidrBlock;
 use super::helpers::{
     deserialize_domain_map, deserialize_option_pathbuf, deserialize_socket_addr,
-    deserialize_subdomain_suffix,
+    deserialize_subdomain_suffix, deserialize_tape_file_map,
 };
 
 /// Gateway-only runtime settings.
@@ -33,7 +33,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub site: GatewaySiteConfig,
 
-    /// This gateway presents these base64 share tokens when fetching hidden tracks.
+    /// This gateway presents these base64 share tokens when fetching private tracks.
     #[serde(default)]
     pub share_tokens: Vec<String>,
 
@@ -160,6 +160,12 @@ pub struct S3Config {
     #[serde(default, deserialize_with = "deserialize_option_pathbuf")]
     pub delegate_key: Option<PathBuf>,
 
+    /// Maps a tape address to the tape's encryption key file. A private S3
+    /// write to a listed tape arrives plain and is sealed before it is
+    /// stored. Needs `delegate_key`.
+    #[serde(default, deserialize_with = "deserialize_tape_file_map")]
+    pub encryption_keys: BTreeMap<Address, PathBuf>,
+
     /// SigV4 access key id that signed requests must present.
     #[serde(default)]
     pub access_key_id: Option<String>,
@@ -200,6 +206,7 @@ impl Default for S3Config {
             enabled: false,
             listen: default_s3_listen(),
             delegate_key: None,
+            encryption_keys: BTreeMap::new(),
             access_key_id: None,
             secret_access_key: None,
             write: S3WriteConfig::default(),
@@ -219,6 +226,7 @@ impl std::fmt::Debug for S3Config {
             .field("enabled", &self.enabled)
             .field("listen", &self.listen)
             .field("delegate_key", &self.delegate_key)
+            .field("encryption_keys", &self.encryption_keys)
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| "<redacted>"))
             .field("write", &self.write)

@@ -5,8 +5,10 @@ use std::path::Path;
 use tape_api::program::tapedrive::tape_pda;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
+use tape_privacy::keys::encryption_key::EncryptionKey;
 
 use crate::keys::helpers::{load_ed25519_keypair, load_ed25519_keypair_bytes, HelperError};
+use crate::privacy::errors::PrivacyError;
 
 /// A key that controls a tape on the Tapedrive network.
 ///
@@ -28,7 +30,8 @@ use crate::keys::helpers::{load_ed25519_keypair, load_ed25519_keypair_bytes, Hel
 /// println!("tape address: {}", key.address());
 /// ```
 pub struct TapeKey {
-    keypair: Keypair,
+    signing_key: Keypair,
+    encryption_key: Option<EncryptionKey>,
 }
 
 impl TapeKey {
@@ -36,20 +39,35 @@ impl TapeKey {
     pub fn generate() -> Self {
         let mut rng = rand::thread_rng();
         Self {
-            keypair: Keypair::new(&mut rng),
+            signing_key: Keypair::new(&mut rng),
+            encryption_key: None,
         }
     }
 
     /// Load from a Solana-compatible JSON keypair file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, HelperError> {
-        let keypair = load_ed25519_keypair(path.as_ref())?;
-        Ok(Self { keypair })
+        let signing_key = load_ed25519_keypair(path.as_ref())?;
+        Ok(Self { signing_key, encryption_key: None })
     }
 
     /// Load from Solana-compatible JSON keypair bytes without filesystem IO.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, HelperError> {
-        let keypair = load_ed25519_keypair_bytes(bytes)?;
-        Ok(Self { keypair })
+        let signing_key = load_ed25519_keypair_bytes(bytes)?;
+        Ok(Self { signing_key, encryption_key: None })
+    }
+
+    /// Use a supplied encryption key in place of the one made from this cassette
+    pub fn set_encryption_key(&mut self, key: EncryptionKey) {
+        self.encryption_key = Some(key);
+    }
+
+    /// The tape's encryption key is the supplied one, else the one made from the signing key
+    pub fn get_encryption_key(&self) -> Result<EncryptionKey, PrivacyError> {
+        if let Some(supplied) = &self.encryption_key {
+            return Ok(EncryptionKey::new(*supplied.as_bytes()));
+        }
+
+        Ok(EncryptionKey::from_cassette(self.signing_key.secret_key())?)
     }
 
     /// Save to a JSON keypair file. Creates parent directories if needed.
@@ -61,29 +79,31 @@ impl TapeKey {
             }
         }
         let file = std::fs::File::create(path)?;
-        serde_json::to_writer(file, &self.keypair.to_keypair_bytes().to_vec())
+        serde_json::to_writer(file, &self.signing_key.to_keypair_bytes().to_vec())
             .map_err(std::io::Error::other)
     }
 
     /// The on-chain address of the tape this key controls.
     /// This is a PDA derived from the key, safe to share publicly.
     pub fn address(&self) -> Address {
-        tape_pda(self.keypair.address()).0
+        tape_pda(self.signing_key.address()).0
     }
 
     /// The underlying public key (the authority). Rarely needed directly.
     pub fn pubkey(&self) -> Pubkey {
-        self.keypair.pubkey()
+        self.signing_key.pubkey()
     }
 
     /// Access the underlying Tapedrive keypair.
     pub fn keypair(&self) -> &Keypair {
-        &self.keypair
+        &self.signing_key
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tape_privacy::keys::encryption_key::ENCRYPTION_KEY_BYTES;
+
     use super::*;
 
     #[test]
@@ -111,9 +131,32 @@ mod tests {
     #[test]
     fn loads_from_json_bytes() {
         let original = TapeKey::generate();
-        let json = serde_json::to_vec(&original.keypair.to_keypair_bytes().to_vec()).unwrap();
+        let json = serde_json::to_vec(&original.signing_key.to_keypair_bytes().to_vec()).unwrap();
         let loaded = TapeKey::from_json_bytes(&json).unwrap();
         assert_eq!(original.pubkey(), loaded.pubkey());
         assert_eq!(original.address(), loaded.address());
+    }
+
+    // with no supplied key, the encryption key comes from the signing key
+    #[test]
+    fn derived_key() {
+        let key = TapeKey::generate();
+        let derived = EncryptionKey::from_cassette(key.signing_key.secret_key()).unwrap();
+
+        let found = key.get_encryption_key().unwrap();
+
+        assert_eq!(found.as_bytes(), derived.as_bytes());
+    }
+
+    // a supplied key takes the place of the derived one
+    #[test]
+    fn supplied_key() {
+        let supplied = [0x42; ENCRYPTION_KEY_BYTES];
+        let mut key = TapeKey::generate();
+        key.set_encryption_key(EncryptionKey::new(supplied));
+
+        let found = key.get_encryption_key().unwrap();
+
+        assert_eq!(found.as_bytes(), &supplied);
     }
 }

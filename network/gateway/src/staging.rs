@@ -202,6 +202,8 @@ impl<Db: Store> StagingStore<Db> {
     }
 
     /// Queue a written object with its bytes, superseding whatever the key held.
+    ///
+    /// The entry keeps `flags`, the track flags the write adds to its tape's.
     pub async fn enqueue_put(
         &self,
         tape: Address,
@@ -210,12 +212,13 @@ impl<Db: Store> StagingStore<Db> {
         content_type: ContentType,
         etag: Hash,
         block_time: i64,
+        flags: u64,
     ) -> Result<(), TapeStoreError> {
         let size = data.len() as u64;
         let old_track = self.landed_put_track(tape, key)?;
         let write = PendingWrite {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
-            op: PendingOp::Put { content_type, etag, size, block_time, old_track },
+            op: PendingOp::Put { content_type, etag, size, block_time, old_track, flags },
             state: PendingState::Queued,
         };
         let replaced = self.counted(tape, key);
@@ -227,6 +230,8 @@ impl<Db: Store> StagingStore<Db> {
     }
 
     /// Queue an object whose bytes already reached the chain, readable through `track`.
+    ///
+    /// The entry keeps `flags`, the track flags the write added to its tape's.
     pub async fn enqueue_landed_put(
         &self,
         tape: Address,
@@ -236,10 +241,11 @@ impl<Db: Store> StagingStore<Db> {
         etag: Hash,
         block_time: i64,
         track: Address,
+        flags: u64,
     ) -> Result<(), TapeStoreError> {
         let write = PendingWrite {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
-            op: PendingOp::Put { content_type, etag, size, block_time, old_track: None },
+            op: PendingOp::Put { content_type, etag, size, block_time, old_track: None, flags },
             state: PendingState::Landed { track },
         };
         let replaced = self.counted(tape, key);
@@ -402,6 +408,7 @@ impl<Db: Store> StagingStore<Db> {
 mod tests {
     use tape_store_memory::MemoryStore;
     use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::track::types::TrackFlags;
     use tape_sdk::track::write::content_etag;
     use tape_store::types::PENDING_WRITE_CHUNK_BYTES;
 
@@ -441,7 +448,15 @@ mod tests {
         // Without the lock both racers would enqueue over this suspension point.
         tokio::task::yield_now().await;
         staging
-            .enqueue_put(tape, &key, data, ContentType::Unknown, Hash([1u8; 32]), 1_700_000_000)
+            .enqueue_put(
+                tape,
+                &key,
+                data,
+                ContentType::Unknown,
+                Hash([1u8; 32]),
+                1_700_000_000,
+                TrackFlags::NONE,
+            )
             .await
             .expect("enqueue put");
         true
@@ -465,6 +480,7 @@ mod tests {
                 ContentType::Unknown,
                 Hash([1u8; 32]),
                 1_700_000_000,
+                TrackFlags::NONE,
             )
             .await
             .expect("enqueue put");
@@ -732,6 +748,7 @@ mod tests {
                 Hash([2u8; 32]),
                 1_700_000_000,
                 Address::new([0xAB; 32]),
+                TrackFlags::NONE,
             )
             .await
             .expect("enqueue landed put");
@@ -869,6 +886,7 @@ mod tests {
                 Hash([2u8; 32]),
                 1_700_000_000,
                 Address::new_unique(),
+                TrackFlags::NONE,
             )
             .await
             .expect("enqueue landed put");

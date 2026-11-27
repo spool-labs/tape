@@ -23,6 +23,7 @@ members = [
   "lib/recover",
   "lib/snapshot",
   "sdk",
+  "privacy",
   "store/store-api",
   "store/store-memory",
   "store/store-reel",
@@ -152,6 +153,7 @@ tape-store-memory = { version = "0.5.7", path = "./store/store-memory" }
 tape-store-rocks = { version = "0.5.7", path = "./store/store-rocks" }
 tape-store-reel = { version = "0.5.7", path = "./store/store-reel" }
 tape-sdk = { version = "0.5.7", path = "./sdk" }
+tape-privacy = { version = "0.5.7", path = "./privacy" }
 tape-test = { version = "0.5.7", path = "./test" }
 tape-chain-harness = { version = "0.5.7", path = "./test/harness" }
 tape-metrics = { version = "0.5.7", path = "./lib/metrics" }
@@ -238,6 +240,16 @@ thiserror = "2.0.12"
 tape-base58 = "0.1.0"
 hex = "0.4"
 uuid = { version = "1.11", features = ["v4"] }
+
+# encryption-specific
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "zeroize"] }
+aes-gcm-siv = { version = "0.11.1", default-features = false, features = ["aes"] }
+aes-siv = { version = "0.7.0", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"] }
+getrandom = "0.2"
+getrandom-03 = { package = "getrandom", version = "0.3" }
+hkdf = "0.12.4"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 
 # async
 async-trait = "0.1"

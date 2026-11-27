@@ -148,6 +148,7 @@ mod tests {
     use std::sync::Arc;
 
     use tape_store_memory::MemoryStore;
+    use tape_core::track::types::TrackFlags;
     use tape_core::types::ContentType;
     use tape_crypto::Hash;
 
@@ -167,6 +168,7 @@ mod tests {
                 ContentType::Unknown,
                 Hash([9u8; 32]),
                 1_700_000_000,
+                TrackFlags::NONE,
             )
             .await
             .expect("enqueue policy");

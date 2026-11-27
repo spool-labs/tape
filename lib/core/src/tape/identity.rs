@@ -6,10 +6,10 @@ pub struct TapeFlags;
 impl TapeFlags {
     pub const NONE: u64 = 0;
     pub const SYSTEM: u64 = 1;
-    pub const HIDDEN: u64 = 1 << 1;
+    pub const PRIVATE: u64 = 1 << 1;
     pub const IMMUTABLE: u64 = 1 << 2;
 
-    const RESERVABLE: u64 = Self::HIDDEN | Self::IMMUTABLE;
+    const RESERVABLE: u64 = Self::PRIVATE | Self::IMMUTABLE;
 
     #[inline(always)]
     pub fn is_system(flags: u64) -> bool {
@@ -17,8 +17,8 @@ impl TapeFlags {
     }
 
     #[inline(always)]
-    pub fn is_hidden(flags: u64) -> bool {
-        flags & Self::HIDDEN != 0
+    pub fn is_private(flags: u64) -> bool {
+        flags & Self::PRIVATE != 0
     }
 
     #[inline(always)]
@@ -35,8 +35,8 @@ impl TapeFlags {
     #[inline(always)]
     pub fn track_flags(flags: u64) -> u64 {
         let mut track_flags = TrackFlags::NONE;
-        if Self::is_hidden(flags) {
-            track_flags |= TrackFlags::HIDDEN;
+        if Self::is_private(flags) {
+            track_flags |= TrackFlags::PRIVATE;
         }
         if Self::is_immutable(flags) {
             track_flags |= TrackFlags::IMMUTABLE;
@@ -144,25 +144,25 @@ mod tests {
         assert_ne!(history, blacklist);
     }
 
-    // a user can reserve a hidden or immutable tape; system and unknown bits are refused
+    // a user can reserve a private or immutable tape; system and unknown bits are refused
     #[test]
     fn reservable_flags() {
         assert!(TapeFlags::is_reservable(TapeFlags::NONE));
-        assert!(TapeFlags::is_reservable(TapeFlags::HIDDEN | TapeFlags::IMMUTABLE));
+        assert!(TapeFlags::is_reservable(TapeFlags::PRIVATE | TapeFlags::IMMUTABLE));
         assert!(!TapeFlags::is_reservable(TapeFlags::SYSTEM));
         assert!(!TapeFlags::is_reservable(1 << 40));
     }
 
-    // a tape hands its tracks its hidden and immutable flags only
+    // a tape hands its tracks its private and immutable flags only
     #[test]
     fn tape_track_flags() {
         assert_eq!(TapeFlags::track_flags(TapeFlags::NONE), TrackFlags::NONE);
         assert_eq!(TapeFlags::track_flags(TapeFlags::SYSTEM), TrackFlags::NONE);
-        assert_eq!(TapeFlags::track_flags(TapeFlags::HIDDEN), TrackFlags::HIDDEN);
+        assert_eq!(TapeFlags::track_flags(TapeFlags::PRIVATE), TrackFlags::PRIVATE);
         assert_eq!(TapeFlags::track_flags(TapeFlags::IMMUTABLE), TrackFlags::IMMUTABLE);
         assert_eq!(
-            TapeFlags::track_flags(TapeFlags::SYSTEM | TapeFlags::HIDDEN | TapeFlags::IMMUTABLE),
-            TrackFlags::HIDDEN | TrackFlags::IMMUTABLE,
+            TapeFlags::track_flags(TapeFlags::SYSTEM | TapeFlags::PRIVATE | TapeFlags::IMMUTABLE),
+            TrackFlags::PRIVATE | TrackFlags::IMMUTABLE,
         );
     }
 

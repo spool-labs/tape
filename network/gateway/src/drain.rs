@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures::future::join_all;
 use tape_rpc::{Rpc, RpcError};
 use tape_store_api::Store;
+use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -19,12 +20,13 @@ use tape_sdk::object::{MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBat
 use tape_sdk::stream::manifest::max_track_size;
 use tape_store::TapeStore;
 use tape_store::ops::{TapeOps, TrackOps, track_has_left};
-use tape_store::types::{PendingOp, PendingState, PendingWrite};
+use tape_store::types::{PendingOp, PendingState, PendingWrite, TapeInfo};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::http::handlers::resolve::{ResolvedObject, resolve_object};
 use crate::http::handlers::s3::write::S3WriteContext;
+use crate::http::handlers::share::is_private_queued;
 use crate::metrics;
 use crate::staging::StagingStore;
 
@@ -103,6 +105,7 @@ fn classify(error: &TapedriveError) -> Failure {
         TapedriveError::Encoding(_) => Failure::Permanent,
         TapedriveError::InvalidArgument(_) => Failure::Permanent,
         TapedriveError::Stream(_) => Failure::Permanent,
+        TapedriveError::Privacy(_) => Failure::Permanent,
     }
 }
 
@@ -455,21 +458,24 @@ where
         })
     }
 
-    /// Write consecutive batchable puts in runs within the batch limits
+    /// Write consecutive batchable puts in runs within the batch limits, each run with one set of flags
     async fn write_run(&self, tape: Address, candidates: Vec<Candidate>) {
         let mut sizes = Vec::with_capacity(candidates.len());
+        let mut flags = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
             sizes.push(candidate.size());
+            flags.push(candidate.flags());
         }
         let mut candidates = candidates.into_iter();
-        for run in split_runs(&sizes) {
+        for run in split_runs(&sizes, &flags) {
+            let run_flags = flags.get(run.start).copied().unwrap_or(TrackFlags::NONE);
             let batch: Vec<Candidate> = candidates.by_ref().take(run.len()).collect();
-            self.write_batch(tape, batch).await;
+            self.write_batch(tape, batch, run_flags).await;
         }
     }
 
-    /// One batch through the SDK pipeline; a rejected batch retries its entries one by one
-    async fn write_batch(&self, tape: Address, candidates: Vec<Candidate>) {
+    /// One batch through the SDK pipeline, every track with `flags`; a rejected batch retries its entries one by one
+    async fn write_batch(&self, tape: Address, candidates: Vec<Candidate>, flags: u64) {
         let mut items = Vec::with_capacity(candidates.len());
         let mut entries = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -494,7 +500,11 @@ where
             return;
         }
 
-        match self.write_ctx.write_objects(self.context.as_ref(), tape, items).await {
+        let written = self
+            .write_ctx
+            .write_objects(self.context.as_ref(), tape, items, flags)
+            .await;
+        match written {
             Ok(receipts) => {
                 for ((key, write, old_track), receipt) in entries.iter().zip(receipts) {
                     self.landed(tape, key, write, receipt.address);
@@ -540,28 +550,53 @@ where
                 return false;
             }
         };
-        let certified = indexed.as_ref().is_some_and(|resolved| self.is_certified(resolved.track_address));
+        let flags = get_flags(write);
+        let is_served = match &indexed {
+            Some(resolved) => self.is_serving(tape, resolved.track_address, flags),
+            None => false,
+        };
         let store = self.context.store.as_ref();
-        if !reap_landed(&self.staging, store, tape, key, write, indexed.as_ref(), certified) {
+        if !reap_landed(&self.staging, store, tape, key, write, indexed.as_ref(), is_served) {
             return false;
         }
         self.retries.clear(tape, key);
         true
     }
 
-    /// Whether readers can be served this track, which the read path checks the same way
-    fn is_certified(&self, track: Address) -> bool {
-        match self.context.store.get_track(track) {
-            Ok(in_store) => self
-                .context
-                .pending
-                .apply_to_track(track, in_store)
-                .is_some_and(|track| track.is_certified()),
+    /// Whether readers get a write with `flags` from this track
+    ///
+    /// The track is certified, which the read path checks the same way, and it is as
+    /// private as the write lands. A put of the same bytes with other flags goes to a
+    /// new track, and the old one would answer for it until the index moves on.
+    fn is_serving(&self, tape: Address, track: Address, flags: u64) -> bool {
+        let (serving, tape_row) = match self.get_track_and_tape(tape, track) {
+            Ok(rows) => rows,
             Err(error) => {
                 warn!(%error, %track, "s3 drain: track lookup failed");
-                false
+                return false;
             }
-        }
+        };
+        let is_certified = serving.as_ref().is_some_and(CompressedTrack::is_certified);
+        is_certified && is_same_privacy(serving.as_ref(), tape_row.as_ref(), flags)
+    }
+
+    /// A track and its tape as the store and the confirmed blocks have them
+    fn get_track_and_tape(
+        &self,
+        tape: Address,
+        track: Address,
+    ) -> Result<(Option<CompressedTrack>, Option<TapeInfo>), TapedriveError> {
+        let store = self.context.store.as_ref();
+        let track_row = store
+            .get_track(track)
+            .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?;
+        let tape_row = store
+            .get_tape(tape)
+            .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?;
+        Ok((
+            self.context.pending.apply_to_track(track, track_row),
+            self.context.pending.apply_to_tape(tape, tape_row),
+        ))
     }
 
     /// Try the chain write for one entry, honouring its backoff.
@@ -633,14 +668,14 @@ where
         write: &PendingWrite,
     ) -> Result<Address, TapedriveError> {
         match write.op {
-            PendingOp::Put { content_type, old_track, etag, .. } => {
-                self.put(tape, key, content_type, old_track, etag).await
+            PendingOp::Put { content_type, old_track, etag, flags, .. } => {
+                self.put(tape, key, content_type, old_track, etag, flags).await
             }
             PendingOp::Delete { track } => self.delete(tape, key, track).await,
         }
     }
 
-    /// Write a queued object, overwriting the track it supersedes.
+    /// Write a queued object with its `flags`, overwriting the track it supersedes.
     async fn put(
         &self,
         tape: Address,
@@ -648,6 +683,7 @@ where
         content_type: ContentType,
         old_track: Option<Address>,
         etag: Hash,
+        flags: u64,
     ) -> Result<Address, TapedriveError> {
         // A queued Put with no payload is a corrupt row, not an outage.
         let bytes = self
@@ -665,12 +701,31 @@ where
             Some(track) => Some(track),
             None => self.indexed_track(tape, key)?,
         };
+        let mut reused = None;
+        if let Some(track) = existing {
+            if self.can_reuse(tape, track, flags)? {
+                reused = Some(track);
+            }
+        }
         let plan = self.staging.take_plan(&etag);
         let (_etag, track) = self
             .write_ctx
-            .write_object(self.context.as_ref(), tape, key, content_type, &bytes, existing, plan)
+            .write_object(self.context.as_ref(), tape, key, content_type, &bytes, reused, plan, flags)
             .await?;
+        // The write replaced a track it could not reuse, which goes now the new one has landed.
+        if reused.is_none() {
+            self.delete_old_track(tape, existing, track).await;
+        }
         Ok(track)
+    }
+
+    /// Whether a put with `flags` may finish or keep the track its key holds
+    ///
+    /// The SDK reuses a track that holds the same bytes whatever its flags, so a put
+    /// marked private would stay on a public track.
+    fn can_reuse(&self, tape: Address, track: Address, flags: u64) -> Result<bool, TapedriveError> {
+        let (existing, tape_row) = self.get_track_and_tape(tape, track)?;
+        Ok(is_same_privacy(existing.as_ref(), tape_row.as_ref(), flags))
     }
 
     /// Delete the track a queued delete names; an already-gone key is a success.
@@ -773,6 +828,30 @@ impl Candidate {
             PendingOp::Delete { .. } => 0,
         }
     }
+
+    fn flags(&self) -> u64 {
+        get_flags(&self.write)
+    }
+}
+
+/// The track flags a queued write adds to its tape's; a delete adds none
+fn get_flags(write: &PendingWrite) -> u64 {
+    match write.op {
+        PendingOp::Put { flags, .. } => flags,
+        PendingOp::Delete { .. } => TrackFlags::NONE,
+    }
+}
+
+/// Whether a write with `flags` lands with the privacy the `existing` track has
+///
+/// The write lands private when its tape is private or its flags say so. A track
+/// this gateway has yet to see counts as different, so the write goes to a new track.
+fn is_same_privacy(
+    existing: Option<&CompressedTrack>,
+    tape: Option<&TapeInfo>,
+    flags: u64,
+) -> bool {
+    existing.is_some_and(|existing| existing.is_private() == is_private_queued(tape, flags))
 }
 
 /// Whether a landed entry's track has left its tape: the tape was rewound,
@@ -790,7 +869,8 @@ fn is_stranded<Db: Store>(store: &TapeStore<Db>, tape: Address, write: &PendingW
 
 /// Drop a landed entry from the queue once the object index agrees with it, which frees its bytes
 ///
-/// A put stays until its indexed track is certified, since reads serve the staged copy until then.
+/// A put stays until its indexed track serves it, certified and as private as the put lands,
+/// since reads serve the staged copy until then.
 /// An entry whose track left its tape goes too, since the index will never show it.
 fn reap_landed<Db: Store>(
     staging: &StagingStore<Db>,
@@ -799,7 +879,7 @@ fn reap_landed<Db: Store>(
     key: &[u8],
     write: &PendingWrite,
     indexed: Option<&ResolvedObject>,
-    certified: bool,
+    is_served: bool,
 ) -> bool {
     // A stream's index ETag is its manifest's, so a put also shows once the index binds the key to the track it landed on.
     let landed = match write.state {
@@ -807,7 +887,7 @@ fn reap_landed<Db: Store>(
         PendingState::Queued | PendingState::Failed { .. } => None,
     };
     let is_visible = match write.op {
-        PendingOp::Put { etag, .. } => certified && indexed.is_some_and(|resolved| {
+        PendingOp::Put { etag, .. } => is_served && indexed.is_some_and(|resolved| {
             resolved.etag == etag || landed == Some(resolved.track_address)
         }),
         PendingOp::Delete { .. } => indexed.is_none(),
@@ -824,14 +904,17 @@ fn reap_landed<Db: Store>(
 }
 
 /// Cut consecutive puts into runs within the batch's item and byte limits, in queue order
-fn split_runs(sizes: &[u64]) -> Vec<Range<usize>> {
+///
+/// A run also ends where the flags change, since one batch writes every track with one set.
+fn split_runs(sizes: &[u64], flags: &[u64]) -> Vec<Range<usize>> {
     let mut runs = Vec::new();
     let mut start = 0;
     let mut bytes = 0u64;
     for (index, size) in sizes.iter().enumerate() {
         let is_full = index - start == MAX_OBJECT_BATCH_ITEMS
             || bytes + size > MAX_OBJECT_BATCH_BYTES;
-        if is_full && index > start {
+        let is_flagged_apart = flags.get(index) != flags.get(start);
+        if (is_full || is_flagged_apart) && index > start {
             runs.push(start..index);
             start = index;
             bytes = 0;
@@ -857,15 +940,32 @@ fn retry_delay(steps: u32, is_parked: bool) -> Duration {
 mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::tape::TapeFlags;
+    use tape_core::track::types::{TrackKind, TrackState};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::tx::Txid;
     use tape_sdk::error::UploadError;
+    use tape_sdk::privacy::errors::PrivacyError;
     use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
-    use tape_store::types::TapeInfo;
     use tape_store_memory::MemoryStore;
 
     use super::*;
+
+    /// A certified track on `tape` with `flags`
+    fn track_with(tape: Address, flags: u64) -> CompressedTrack {
+        CompressedTrack {
+            tape,
+            tape_number: TapeNumber(1),
+            key: Hash::new_unique(),
+            track_number: TrackNumber(0),
+            kind: TrackKind::Coded as u64,
+            state: TrackState::Certified as u64,
+            flags,
+            size: StorageUnits::from_bytes(1024),
+            group: VirtualGroup(0),
+            value_hash: Hash::new_unique(),
+        }
+    }
 
     // a landed write is stranded once its tape is rewound past its track or
     // closed, and a queued write never is
@@ -877,18 +977,7 @@ mod tests {
         let row = TapeInfo::new(tape_number, 0, EpochNumber(100), TrackNumber(1));
         store.put_tape(tape, row.clone()).expect("tape row");
 
-        let written = CompressedTrack {
-            tape,
-            tape_number,
-            key: Hash::new_unique(),
-            track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
-            size: StorageUnits::from_bytes(1024),
-            group: VirtualGroup(0),
-            value_hash: Hash::new_unique(),
-        };
+        let written = track_with(tape, TrackFlags::NONE);
         let track = written.address();
         store.put_track(track, written).expect("track");
 
@@ -898,6 +987,7 @@ mod tests {
             size: 1024,
             block_time: 1_700_000_000,
             old_track: None,
+            flags: TrackFlags::NONE,
         };
         let landed = PendingWrite { seq: 1, op: put.clone(), state: PendingState::Landed { track } };
         let queued = PendingWrite { seq: 2, op: put, state: PendingState::Queued };
@@ -919,8 +1009,10 @@ mod tests {
         let staging = StagingStore::try_new(store.clone()).expect("open queue");
         let tape = Address::new([5u8; 32]);
         let manifest = Address::new([6u8; 32]);
+        let etag = Hash([1u8; 32]);
+        let flags = TrackFlags::NONE;
         staging
-            .enqueue_put(tape, b"big", vec![7u8; 16], ContentType::Unknown, Hash([1u8; 32]), 1_700_000_000)
+            .enqueue_put(tape, b"big", vec![7u8; 16], ContentType::Unknown, etag, 1_700_000_000, flags)
             .await
             .expect("enqueue put");
         let seq = staging.entry(tape, b"big").expect("entry").expect("queued").seq;
@@ -949,8 +1041,9 @@ mod tests {
         let tape = Address::new([5u8; 32]);
         let track = Address::new([6u8; 32]);
         let etag = Hash([1u8; 32]);
+        let flags = TrackFlags::NONE;
         staging
-            .enqueue_put(tape, b"key", vec![7u8; 16], ContentType::Unknown, etag, 1_700_000_000)
+            .enqueue_put(tape, b"key", vec![7u8; 16], ContentType::Unknown, etag, 1_700_000_000, flags)
             .await
             .expect("enqueue put");
         let seq = staging.entry(tape, b"key").expect("entry").expect("queued").seq;
@@ -977,8 +1070,9 @@ mod tests {
     #[test]
     fn item_runs() {
         let sizes = vec![4096; 40];
+        let flags = vec![TrackFlags::NONE; 40];
 
-        assert_eq!(split_runs(&sizes), vec![0..32, 32..40]);
+        assert_eq!(split_runs(&sizes, &flags), vec![0..32, 32..40]);
     }
 
     // large puts cut a run at the batch's byte limit
@@ -986,9 +1080,47 @@ mod tests {
     fn byte_runs() {
         let chunk = MAX_TRACK_SIZE as u64;
         let sizes = vec![chunk, chunk, chunk, chunk, chunk, 1];
+        let flags = vec![TrackFlags::NONE; 6];
 
-        assert_eq!(split_runs(&sizes), vec![0..4, 4..6]);
-        assert!(split_runs(&[]).is_empty());
+        assert_eq!(split_runs(&sizes, &flags), vec![0..4, 4..6]);
+        assert!(split_runs(&[], &[]).is_empty());
+    }
+
+    // a run ends where the flags change, so no batch mixes marked and unmarked puts
+    #[test]
+    fn flag_runs() {
+        let private = TrackFlags::PRIVATE;
+        let none = TrackFlags::NONE;
+        let sizes = vec![4096; 5];
+        let flags = vec![none, none, private, private, none];
+
+        assert_eq!(split_runs(&sizes, &flags), vec![0..2, 2..4, 4..5]);
+    }
+
+    // a put reuses the track its key holds only when it lands as private, or as public, as that track
+    #[test]
+    fn reuse_privacy() {
+        let tape = Address::new_unique();
+        let ordinary = TapeInfo::new(TapeNumber(1), TapeFlags::NONE, EpochNumber(100), TrackNumber(1));
+        let public = track_with(tape, TrackFlags::NONE);
+        let private = track_with(tape, TrackFlags::PRIVATE);
+
+        assert!(is_same_privacy(Some(&public), Some(&ordinary), TrackFlags::NONE));
+        assert!(is_same_privacy(Some(&private), Some(&ordinary), TrackFlags::PRIVATE));
+        assert!(!is_same_privacy(Some(&public), Some(&ordinary), TrackFlags::PRIVATE));
+        assert!(!is_same_privacy(Some(&private), Some(&ordinary), TrackFlags::NONE));
+        assert!(!is_same_privacy(None, Some(&ordinary), TrackFlags::NONE));
+    }
+
+    // on a private tape a put reuses its key's track whether or not the upload marked it
+    #[test]
+    fn private_tape_reuse() {
+        let tape = Address::new_unique();
+        let private_tape = TapeInfo::new(TapeNumber(1), TapeFlags::PRIVATE, EpochNumber(100), TrackNumber(1));
+        let private = track_with(tape, TrackFlags::PRIVATE);
+
+        assert!(is_same_privacy(Some(&private), Some(&private_tape), TrackFlags::NONE));
+        assert!(is_same_privacy(Some(&private), Some(&private_tape), TrackFlags::PRIVATE));
     }
 
     #[test]
@@ -1063,6 +1195,10 @@ mod tests {
         assert_eq!(classify(&TapedriveError::MissingPayer), Failure::Permanent);
         assert_eq!(classify(&TapedriveError::Immutable), Failure::Permanent);
         assert_eq!(classify(&TapedriveError::TrackLeftTape), Failure::Permanent);
+        assert_eq!(
+            classify(&TapedriveError::Privacy(PrivacyError::PlainBytes)),
+            Failure::Permanent
+        );
         assert_eq!(
             classify(&TapedriveError::Rpc(RpcError::SlotSkipped)),
             Failure::Permanent

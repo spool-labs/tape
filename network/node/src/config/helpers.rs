@@ -67,6 +67,26 @@ where
     Ok(domains)
 }
 
+/// Deserialize a tape-to-file map: keys parse to addresses so a typo fails at
+/// load, and each path expands a leading `~`
+pub fn deserialize_tape_file_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<Address, PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+    let mut files = BTreeMap::new();
+    for (tape, file) in raw {
+        let parsed: Result<Address, _> = tape.parse();
+        let Ok(address) = parsed else {
+            return Err(serde::de::Error::custom(format!("`{tape}` is no tape address")));
+        };
+        files.insert(address, expand_path(file));
+    }
+    Ok(files)
+}
+
 /// Deserialize the site subdomain suffix in its canonical form: lowercase
 /// with no leading dot, so request hosts compare against it directly
 pub fn deserialize_subdomain_suffix<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>

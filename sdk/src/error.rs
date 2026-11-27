@@ -7,6 +7,7 @@ use tape_protocol::ApiError;
 use thiserror::Error;
 use tape_rpc::RpcError;
 
+use crate::privacy::errors::PrivacyError;
 use crate::transfer::certify::CertificationError;
 use tape_peer_manager::PeerManagerError;
 
@@ -153,6 +154,9 @@ pub enum TapedriveError {
 
     #[error("stream error: {0}")]
     Stream(String),
+
+    #[error("privacy error: {0}")]
+    Privacy(#[from] PrivacyError),
 }
 
 /// Rate limiting gets its own variant so callers can back off without string matching.

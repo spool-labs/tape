@@ -53,7 +53,7 @@ pub async fn get_object<
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track)?;
+    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     let metadata = object_response_metadata(&state, track_addr)?;
     with_share_token(
@@ -101,7 +101,8 @@ pub async fn get_bucket_object<
 
     let resolved = match readable {
         Readable::Queued(object) => {
-            authorize_signed_queued_read(&state, &headers, &method, uri.path(), tape, key.as_bytes())?;
+            let name = key.as_bytes();
+            authorize_signed_queued_read(&state, &headers, &method, uri.path(), tape, name, object.flags)?;
             let bytes = state
                 .staging
                 .bytes(tape, key.as_bytes())
@@ -124,7 +125,8 @@ pub async fn get_bucket_object<
         return Err(RouteError::NotFound);
     }
 
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track)?;
+    let name = Some(key.as_bytes());
+    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, name)?;
     let metadata = object_response_metadata(&state, track_addr)?;
     with_share_token(
         token,
@@ -260,7 +262,7 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track)?;
+    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     match state
         .meter

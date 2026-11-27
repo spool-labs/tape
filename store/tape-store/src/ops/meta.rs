@@ -12,7 +12,7 @@
 use crate::columns::{GcCol, MetaCol, SyncCursor, SyncCursorCol};
 use crate::error::{Result, TapeStoreError};
 use crate::TapeStore;
-use tape_store_api::Store;
+use tape_store_api::{Column, Store, WriteBatch};
 use tape_core::types::{EpochNumber, NodeId, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -84,12 +84,14 @@ pub trait MetaOps {
     fn get_schema_version(&self) -> Result<Option<u64>>;
     fn set_schema_version(&self, version: u64) -> Result<()>;
 
-    // tape-migrate keeps a record for each migration it applied
+    // tape-migrate keeps a record for each migration it applied. The record,
+    // the schema version and the migration's rows land in one batch.
     fn get_applied_migration(&self, number: u64) -> Result<Option<AppliedMigration>>;
     fn set_applied_migration(
         &self,
         number: u64,
         applied: &AppliedMigration,
+        rows: WriteBatch,
     ) -> Result<()>;
 }
 
@@ -354,11 +356,25 @@ impl<S: Store> MetaOps for TapeStore<S> {
         &self,
         number: u64,
         applied: &AppliedMigration,
+        mut rows: WriteBatch,
     ) -> Result<()> {
-        let key = format!("migration:{number}");
-        self.put::<MetaCol>(&key, &applied.pack())?;
+        let record_key = format!("migration:{number}");
+        let version_key = SCHEMA_VERSION_KEY.to_string();
+        put_meta_row(&mut rows, record_key, applied.pack())?;
+        put_meta_row(&mut rows, version_key, number.to_le_bytes().to_vec())?;
+        self.inner().inner().write_batch(rows)?;
         Ok(())
     }
+}
+
+/// Add one meta row to a write batch, encoded as the typed store writes it
+fn put_meta_row(rows: &mut WriteBatch, key: String, value: Vec<u8>) -> Result<()> {
+    let key = wincode::serialize(&key)
+        .map_err(|error| TapeStoreError::Serialization(format!("meta key: {error}")))?;
+    let value = wincode::serialize(&value)
+        .map_err(|error| TapeStoreError::Serialization(format!("meta value: {error}")))?;
+    rows.put_owned(MetaCol::CF_NAME, key, value);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -487,7 +503,8 @@ mod tests {
         assert_eq!(store.get_schema_version().unwrap(), Some(SCHEMA_VERSION));
     }
 
-    // each migration's record reads back under its own number
+    // each migration's record reads back under its own number, and lands with
+    // the schema version and the migration's rows
     #[test]
     fn applied_migration() {
         let store = test_store();
@@ -495,11 +512,16 @@ mod tests {
             build_sha: "fe26288f-dirty".to_string(),
             applied_at: WallTime(1_700_000_000_000),
         };
+        let mut rows = WriteBatch::new();
+        rows.put(GcCol::CF_NAME, b"row", b"value");
 
-        store.set_applied_migration(1, &applied).unwrap();
+        store.set_applied_migration(1, &applied, rows).unwrap();
 
         assert_eq!(store.get_applied_migration(1).unwrap(), Some(applied));
         assert!(store.get_applied_migration(2).unwrap().is_none());
+        assert_eq!(store.get_schema_version().unwrap(), Some(1));
+        let row = store.inner().inner().get(GcCol::CF_NAME, b"row").unwrap();
+        assert_eq!(row.as_deref(), Some(b"value".as_slice()));
     }
 
     #[test]

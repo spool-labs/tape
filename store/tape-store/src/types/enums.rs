@@ -118,7 +118,7 @@ pub enum PolicyAction {
     Delete,
     /// Matches the multipart-upload lifecycle (create / upload-part / complete)
     Multipart,
-    /// Matches reading a hidden object
+    /// Matches reading a private object
     Read,
 }
 

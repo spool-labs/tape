@@ -24,7 +24,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .await
     }
 
-    /// Reserve a new tape with `TapeFlags` bits. A hidden or immutable tape
+    /// Reserve a new tape with `TapeFlags` bits. A private or immutable tape
     /// makes every track written to it the same, and the flags can't change later.
     ///
     /// The expiry is rounded up to the next row of the archive schedule, which
@@ -39,7 +39,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<Tape, TapedriveError> {
         if !TapeFlags::is_reservable(flags) {
             return Err(TapedriveError::InvalidArgument(
-                "a tape can be reserved hidden or immutable only".into(),
+                "a tape can be reserved private or immutable only".into(),
             ));
         }
 

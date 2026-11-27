@@ -33,7 +33,7 @@ impl PrivKey {
         }
 
         let num = dashu::integer::UBig::from_be_bytes(&bytes);
-        if num >= SCALAR_MODULUS {
+        if num >= *SCALAR_MODULUS {
             return Err(BLSError::SecretKeyError);
         }
 

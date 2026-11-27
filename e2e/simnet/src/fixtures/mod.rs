@@ -6,3 +6,4 @@ pub mod diagnostics;
 pub mod epoch;
 pub mod err;
 pub mod state;
+pub mod store_scan;

@@ -1,5 +1,5 @@
-//! Share token header, which the peer client stamps from the token in scope, and the
-//! signed headers for gateway calls
+//! Share token and file name headers, which the peer client stamps from the values in scope,
+//! and the signed headers for gateway calls
 
 use std::future::Future;
 use std::time::Duration;
@@ -10,10 +10,14 @@ use tape_crypto::ed25519::{Keypair, Signature};
 
 tokio::task_local! {
     static SHARE_TOKEN: ShareToken;
+    static FILE_NAME: Vec<u8>;
 }
 
 /// Header carrying the base64 share token to the node that serves the bytes
 pub const SHARE_TOKEN_HEADER: &str = "x-tape-share-token";
+
+/// Header carrying the base64 stored name of the file a fetch belongs to
+pub const FILE_NAME_HEADER: &str = "x-tape-file-name";
 
 /// Header carrying the unix second when the reader's signature expires
 pub const READ_EXPIRY_HEADER: &str = "x-tape-read-expiry";
@@ -34,6 +38,19 @@ pub fn current_share_token() -> Option<ShareToken> {
     SHARE_TOKEN.try_with(|token| *token).ok()
 }
 
+/// Run a future with a file name in scope, so peer requests inside it present the name
+pub async fn with_file_name<F: Future>(name: Option<Vec<u8>>, future: F) -> F::Output {
+    match name {
+        Some(name) => FILE_NAME.scope(name, future).await,
+        None => future.await,
+    }
+}
+
+/// The file name in scope, if any
+pub fn current_file_name() -> Option<Vec<u8>> {
+    FILE_NAME.try_with(|name| name.clone()).ok()
+}
+
 /// Encode a share token for the header
 pub fn encode_share_token(token: &ShareToken) -> String {
     base64::encode(token.pack())
@@ -44,6 +61,16 @@ pub fn decode_share_token(value: &str) -> Result<ShareToken, ShareError> {
     let bytes = base64::decode(value).map_err(|_| ShareError::Malformed)?;
 
     ShareToken::unpack(&bytes)
+}
+
+/// Encode a file name for the header
+pub fn encode_file_name(name: &[u8]) -> String {
+    base64::encode(name)
+}
+
+/// Decode a file name from the header
+pub fn decode_file_name(value: &str) -> Result<Vec<u8>, ShareError> {
+    base64::decode(value).map_err(|_| ShareError::Malformed)
 }
 
 /// Encode the expiry for the header
@@ -69,7 +96,7 @@ pub fn decode_read_signature(value: &str) -> Result<Signature, ShareError> {
     Signature::from_bytes(bytes).map_err(|_| ShareError::Malformed)
 }
 
-/// Build the three headers for one hidden-track call to the gateway
+/// Build the three headers for one private-track call to the gateway
 ///
 /// The signature covers the method and path, so each set opens only the call it was made for, and expires within `ttl`.
 pub fn read_request_headers(
@@ -123,6 +150,26 @@ mod tests {
         let seen = with_share_token(Some(token), async { current_share_token() }).await;
         assert_eq!(seen, Some(token));
         assert_eq!(current_share_token(), None);
+    }
+
+    // a file name round-trips through its header encoding, zero bytes included
+    #[test]
+    fn name_roundtrip() {
+        let name = b"\0photos/a.jpg".to_vec();
+
+        assert_eq!(decode_file_name(&encode_file_name(&name)), Ok(name));
+        assert_eq!(decode_file_name("not base64!"), Err(ShareError::Malformed));
+    }
+
+    // the file name is visible inside its scope and absent outside one
+    #[tokio::test]
+    async fn name_scope() {
+        let name = b"photos/a.jpg".to_vec();
+
+        assert_eq!(current_file_name(), None);
+        let seen = with_file_name(Some(name.clone()), async { current_file_name() }).await;
+        assert_eq!(seen, Some(name));
+        assert_eq!(current_file_name(), None);
     }
 
     // a reader's headers verify against their token

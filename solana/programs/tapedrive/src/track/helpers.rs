@@ -32,7 +32,7 @@ pub fn append_track(
         slot_hash_seed(slot_hashes_info)?,
     )?;
 
-    // A hidden or immutable tape makes every track written to it the same.
+    // A private or immutable tape makes every track written to it the same.
     let flags = flags | TapeFlags::track_flags(tape.flags);
 
     let track = CompressedTrack {

@@ -323,12 +323,15 @@ mod tests {
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
     };
-    use tape_core::share::{unix_now, ShareToken};
+    use tape_core::share::{to_marker_name, unix_now, ShareToken};
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_crypto::Hash;
+    use tape_crypto::hash::hash;
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes};
-    use tape_protocol::api::{encode_share_token, SlicePayload, SHARE_TOKEN_HEADER};
+    use tape_protocol::api::{
+        encode_file_name, encode_share_token, SlicePayload, FILE_NAME_HEADER, SHARE_TOKEN_HEADER,
+    };
     use tape_store::ops::{ObjectInfoOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
     use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
 
@@ -430,7 +433,9 @@ mod tests {
     }
 
 
-    const HIDDEN_SLICE: &[u8] = &[0xCD; 96];
+    const PRIVATE_SLICE: &[u8] = &[0xCD; 96];
+    const FOLDER: &[u8] = b"photos/";
+    const FOLDER_FILE: &[u8] = b"photos/a.jpg";
 
     fn signing_key() -> Keypair {
         Keypair::from_secret(SecretKey::from_bytes([0x31; 32]))
@@ -448,12 +453,18 @@ mod tests {
         }))
     }
 
-    fn seed_hidden_track(ctx: &TestContext, authority: Address) -> (Address, SpoolIndex, Address, Hash) {
+    fn seed_private_track(ctx: &TestContext, authority: Address) -> (Address, SpoolIndex, Address, Hash) {
+        let key = Hash::from([0x6C; 32]);
+        let (track_address, owned_spool, tape) = seed_private_keyed(ctx, authority, key);
+
+        (track_address, owned_spool, tape, key)
+    }
+
+    fn seed_private_keyed(ctx: &TestContext, authority: Address, key: Hash) -> (Address, SpoolIndex, Address) {
         let group = VirtualGroup(2);
         let track_number = TrackNumber(3);
         let owned_spool = group.spool_at(4);
         let tape = Address::new_unique();
-        let key = Hash::from([0x6C; 32]);
 
         ctx.store
             .put_tape(
@@ -488,7 +499,7 @@ mod tests {
             track_number,
             kind: TrackKind::Coded as u64,
             state: TrackState::Certified as u64,
-            flags: TrackFlags::HIDDEN,
+            flags: TrackFlags::PRIVATE,
             size: blob.size,
             group,
             value_hash: blob.get_hash(),
@@ -502,13 +513,13 @@ mod tests {
             .put_track_data(track_address, BlobData::Coded(blob))
             .expect("seed track data");
         ctx.store
-            .put_slice(owned_spool, track_address, HIDDEN_SLICE.to_vec())
+            .put_slice(owned_spool, track_address, PRIVATE_SLICE.to_vec())
             .expect("seed slice");
         ctx.store
             .put_spool_states(&[(owned_spool, SpoolState::new_scanning())])
             .expect("set spool row");
 
-        (track_address, owned_spool, tape, key)
+        (track_address, owned_spool, tape)
     }
 
     fn token_headers(token: &ShareToken) -> HeaderMap {
@@ -521,7 +532,17 @@ mod tests {
         headers
     }
 
-    async fn hidden_read(
+    fn named_headers(token: &ShareToken, name: &[u8]) -> HeaderMap {
+        let mut headers = token_headers(token);
+        headers.insert(
+            FILE_NAME_HEADER,
+            encode_file_name(name).parse().expect("header value"),
+        );
+
+        headers
+    }
+
+    async fn private_read(
         ctx: &TestContext,
         track_address: Address,
         spool: SpoolIndex,
@@ -542,14 +563,42 @@ mod tests {
         .map(IntoResponse::into_response)
     }
 
-    // a hidden track is refused when the caller presents no share token
+    /// Read a private track written under `key` as a reader with a token for the folder
+    async fn folder_read(key: Hash, name: Option<&[u8]>) -> Result<Response, RouteError> {
+        let ctx = test_context().await;
+        let signer = signing_key();
+        let (track_address, spool, tape) = seed_private_keyed(&ctx, signer.pubkey().address(), key);
+        let token = ShareToken::issue(
+            &signer,
+            tape,
+            hash(FOLDER),
+            reader_identity(),
+            Hash::default(),
+            unix_now() + 3_600,
+        );
+        let headers = match name {
+            Some(name) => named_headers(&token, name),
+            None => token_headers(&token),
+        };
+
+        private_read(
+            &ctx,
+            track_address,
+            spool,
+            PeerIdentity::authenticated(reader_identity()),
+            headers,
+        )
+        .await
+    }
+
+    // a private track is refused when the caller presents no share token
     #[tokio::test]
     async fn needs_token() {
         let ctx = test_context().await;
         let (track_address, spool, _tape, _key) =
-            seed_hidden_track(&ctx, signing_key().pubkey().address());
+            seed_private_track(&ctx, signing_key().pubkey().address());
 
-        let result = hidden_read(
+        let result = private_read(
             &ctx,
             track_address,
             spool,
@@ -561,12 +610,12 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a hidden track serves to the reader of an unexpired share token
+    // a private track serves to the reader of an unexpired share token
     #[tokio::test]
     async fn valid_token() {
         let ctx = test_context().await;
         let signer = signing_key();
-        let (track_address, spool, tape, key) = seed_hidden_track(&ctx, signer.pubkey().address());
+        let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
         let token = ShareToken::issue(
             &signer,
             tape,
@@ -576,7 +625,7 @@ mod tests {
             unix_now() + 3_600,
         );
 
-        let response = hidden_read(
+        let response = private_read(
             &ctx,
             track_address,
             spool,
@@ -591,7 +640,7 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read response body");
-        assert_eq!(body.as_ref(), HIDDEN_SLICE);
+        assert_eq!(body.as_ref(), PRIVATE_SLICE);
     }
 
     // an expired share token is refused
@@ -599,10 +648,10 @@ mod tests {
     async fn expired_token() {
         let ctx = test_context().await;
         let signer = signing_key();
-        let (track_address, spool, tape, key) = seed_hidden_track(&ctx, signer.pubkey().address());
+        let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
         let token = ShareToken::issue(&signer, tape, key, reader_identity(), Hash::default(), 1);
 
-        let result = hidden_read(
+        let result = private_read(
             &ctx,
             track_address,
             spool,
@@ -619,7 +668,7 @@ mod tests {
     async fn revoked_token() {
         let ctx = test_context().await;
         let signer = signing_key();
-        let (track_address, spool, tape, key) = seed_hidden_track(&ctx, signer.pubkey().address());
+        let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
         let token = ShareToken::issue(
             &signer,
             tape,
@@ -633,7 +682,7 @@ mod tests {
         info.nonce = Hash::new_unique();
         ctx.store.put_tape(tape, info).expect("advance tape nonce");
 
-        let result = hidden_read(
+        let result = private_read(
             &ctx,
             track_address,
             spool,
@@ -650,7 +699,7 @@ mod tests {
     async fn wrong_reader() {
         let ctx = test_context().await;
         let signer = signing_key();
-        let (track_address, spool, tape, key) = seed_hidden_track(&ctx, signer.pubkey().address());
+        let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
         let token = ShareToken::issue(
             &signer,
             tape,
@@ -660,7 +709,7 @@ mod tests {
             unix_now() + 3_600,
         );
 
-        let result = hidden_read(
+        let result = private_read(
             &ctx,
             track_address,
             spool,
@@ -668,6 +717,54 @@ mod tests {
             token_headers(&token),
         )
         .await;
+
+        assert!(matches!(result, Err(RouteError::Forbidden(_))));
+    }
+
+    // a folder token serves a file in the folder once the reader presents its name
+    #[tokio::test]
+    async fn folder_token() {
+        let response = folder_read(hash(FOLDER_FILE), Some(FOLDER_FILE))
+            .await
+            .expect("folder read");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // a folder token serves a fragment written under the file's marker name
+    #[tokio::test]
+    async fn folder_fragment() {
+        let key = hash(&to_marker_name(FOLDER_FILE));
+
+        let response = folder_read(key, Some(FOLDER_FILE))
+            .await
+            .expect("fragment read");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // a folder token with no name presented is refused
+    #[tokio::test]
+    async fn folder_unnamed() {
+        let result = folder_read(hash(FOLDER_FILE), None).await;
+
+        assert!(matches!(result, Err(RouteError::Forbidden(_))));
+    }
+
+    // a folder token is refused for a file in a sibling folder
+    #[tokio::test]
+    async fn folder_sibling() {
+        let name = b"photos2/a.jpg";
+
+        let result = folder_read(hash(name), Some(name)).await;
+
+        assert!(matches!(result, Err(RouteError::Forbidden(_))));
+    }
+
+    // a presented name the track was never written under is refused
+    #[tokio::test]
+    async fn folder_wrong_name() {
+        let result = folder_read(hash(b"notes/b.txt"), Some(FOLDER_FILE)).await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }

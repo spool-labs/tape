@@ -119,10 +119,10 @@ mod tests {
         write_case(permissionless_system(), blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE), TrackFlags::NONE, None);
     }
 
-    // a hidden write lands with the hidden flag on its leaf
+    // a private write lands with the private flag on its leaf
     #[test]
-    fn hidden_track() {
-        write_case(permissionless_system(), blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE), TrackFlags::HIDDEN, None);
+    fn private_track() {
+        write_case(permissionless_system(), blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE), TrackFlags::PRIVATE, None);
     }
 
     // an immutable write lands with the immutable flag on its leaf
@@ -131,10 +131,10 @@ mod tests {
         write_case(permissionless_system(), blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE), TrackFlags::IMMUTABLE, None);
     }
 
-    // a plain write to a hidden, immutable tape lands with both flags on its leaf
+    // a plain write to a private, immutable tape lands with both flags on its leaf
     #[test]
     fn tape_flags() {
-        let tape_flags = TapeFlags::HIDDEN | TapeFlags::IMMUTABLE;
+        let tape_flags = TapeFlags::PRIVATE | TapeFlags::IMMUTABLE;
 
         tape_write_case(
             fifty_groups(permissionless_system()),

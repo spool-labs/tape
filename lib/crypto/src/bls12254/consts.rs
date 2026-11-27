@@ -1,40 +1,23 @@
 #![allow(unexpected_cfgs)]
 
 use dashu::integer::UBig;
+use dashu::static_ubig;
 
 /// MODULUS: The BN254 base-field modulus Fq.
 /// 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47
-pub static MODULUS: UBig = unsafe {
-    UBig::from_static_words(&[
-        0x3c208c16d87cfd47,
-        0x97816a916871ca8d,
-        0xb85045b68181585d,
-        0x30644e72e131a029,
-    ])
-};
+pub static MODULUS: &UBig =
+    static_ubig!(0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47);
 
 /// BN254 scalar-field modulus Fr.
 /// 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001
-pub static SCALAR_MODULUS: UBig = unsafe {
-    UBig::from_static_words(&[
-        0x43e1f593f0000001,
-        0x2833e84879b97091,
-        0xb85045b68181585d,
-        0x30644e72e131a029,
-    ])
-};
+pub static SCALAR_MODULUS: &UBig =
+    static_ubig!(0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001);
 
 /// The last multiple of the modulus before 2^256 used to normalize
 /// hash values for our signing scheme.
 /// 0xf1f5883e65f820d099915c908786b9d3f58714d70a38f4c22ca2bc723a70f263
-pub static NORMALIZE_MODULUS: UBig = unsafe {
-    UBig::from_static_words(&[
-        0x2ca2bc723a70f263,
-        0xf58714d70a38f4c2,
-        0x99915c908786b9d3,
-        0xf1f5883e65f820d0,
-    ])
-};
+pub static NORMALIZE_MODULUS: &UBig =
+    static_ubig!(0xf1f5883e65f820d099915c908786b9d3f58714d70a38f4c22ca2bc723a70f263);
 
 pub const G1_MINUS_ONE: [u8; 64] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -58,10 +41,26 @@ pub const G2_MINUS_ONE: [u8; 128] = [
 
 #[cfg(all(test, not(target_os = "solana")))]
 mod tests {
-    use super::{G1_MINUS_ONE, G2_MINUS_ONE};
+    use super::{G1_MINUS_ONE, G2_MINUS_ONE, MODULUS, NORMALIZE_MODULUS, SCALAR_MODULUS};
     use ark_bn254::{G1Affine, G2Affine};
     use ark_ec::AffineRepr;
     use ark_serialize::CanonicalSerialize;
+
+    // the hex of each constant's doc comment
+    const MODULUS_HEX: &str =
+        "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47";
+    const SCALAR_MODULUS_HEX: &str =
+        "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
+    const NORMALIZE_MODULUS_HEX: &str =
+        "f1f5883e65f820d099915c908786b9d3f58714d70a38f4c22ca2bc723a70f263";
+
+    // each constant holds the number its doc comment gives in hex
+    #[test]
+    fn hex_values() {
+        assert_eq!(hex::encode(MODULUS.to_be_bytes()), MODULUS_HEX);
+        assert_eq!(hex::encode(SCALAR_MODULUS.to_be_bytes()), SCALAR_MODULUS_HEX);
+        assert_eq!(hex::encode(NORMALIZE_MODULUS.to_be_bytes()), NORMALIZE_MODULUS_HEX);
+    }
 
     #[test]
     fn test_g1_minus_one() {

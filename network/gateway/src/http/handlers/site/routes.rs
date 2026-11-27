@@ -261,9 +261,10 @@ async fn serve_site<
             ensure_readable(&state, resolved.track_address, track.tape)?;
             Some(track)
         }
-        Readable::Queued(_) => {
+        Readable::Queued(object) => {
             let name = served_name.as_bytes();
-            authorize_signed_queued_read(&state, headers, &call.method, &call.path, tape, name)?;
+            let flags = object.flags;
+            authorize_signed_queued_read(&state, headers, &call.method, &call.path, tape, name, flags)?;
             None
         }
     };
@@ -297,7 +298,8 @@ async fn serve_site<
     if !track.is_certified() {
         return Err(RouteError::NotFound);
     }
-    let token = authorize_signed_read(&state, headers, &call.method, &call.path, &track)?;
+    let served = Some(served_name.as_bytes());
+    let token = authorize_signed_read(&state, headers, &call.method, &call.path, &track, served)?;
 
     with_share_token(
         token,

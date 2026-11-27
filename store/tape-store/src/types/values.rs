@@ -188,7 +188,7 @@ pub struct CredentialCaps {
     pub can_delete: bool,
     /// May perform the multipart-upload lifecycle
     pub can_multipart: bool,
-    /// May read a hidden object
+    /// May read a private object
     pub can_read: bool,
 }
 
@@ -418,6 +418,8 @@ pub struct MultipartUpload {
     /// Whether a Complete began streaming this upload's object, so a later
     /// Complete resumes the chunk tracks that attempt left on the tape
     pub has_write_attempt: bool,
+    /// Track flags captured at CreateMultipartUpload, added to the tape's on the object's tracks
+    pub flags: u64,
 }
 
 /// One uploaded multipart part's metadata, kept apart from its payload so
@@ -466,6 +468,8 @@ pub enum PendingOp {
         block_time: i64,
         /// The track a superseded write landed, deleted on overwrite; `None` reads the index
         old_track: Option<Address>,
+        /// Track flags the write adds to its tape's
+        flags: u64,
     },
     /// Delete the object's track
     Delete {

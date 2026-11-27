@@ -273,7 +273,7 @@ impl TestGateway {
         format!("http://{}:{}", self.public_host, self.public_port)
     }
 
-    /// Set the share tokens this gateway presents when fetching hidden tracks, before the runtime starts
+    /// Set the share tokens this gateway presents when fetching private tracks, before the runtime starts
     pub fn set_share_tokens(&mut self, share_tokens: Vec<String>) {
         self.app_config.gateway.share_tokens = share_tokens;
     }

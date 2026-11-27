@@ -118,6 +118,8 @@ pub struct QueuedObject {
     pub etag: Hash,
     /// Last-modified time in unix seconds
     pub block_time: i64,
+    /// Track flags the write adds to its tape's
+    pub flags: u64,
 }
 
 /// What a read serves for a name.
@@ -129,6 +131,14 @@ pub enum Readable {
 }
 
 impl Readable {
+    /// The stored size in bytes, whichever copy serves.
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Queued(object) => object.size,
+            Self::Track(resolved) => resolved.size,
+        }
+    }
+
     /// The ETag to answer with, whichever copy serves.
     pub fn etag(&self) -> Hash {
         match self {
@@ -188,7 +198,7 @@ fn resolve_readable_or<Db: Store>(
     };
 
     // A queued delete hides the name even while the index still lists it.
-    let PendingOp::Put { content_type, etag, size, block_time, .. } = entry.op else {
+    let PendingOp::Put { content_type, etag, size, block_time, flags, .. } = entry.op else {
         return Ok(None);
     };
     if staging.has_bytes(tape, name)? {
@@ -197,6 +207,7 @@ fn resolve_readable_or<Db: Store>(
             content_type,
             etag,
             block_time,
+            flags,
         })));
     }
 
@@ -219,7 +230,7 @@ mod tests {
     use std::sync::Arc;
 
     use tape_store_memory::MemoryStore;
-    use tape_core::track::types::TrackKind;
+    use tape_core::track::types::{TrackFlags, TrackKind};
     use tape_core::types::{EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_store::types::{ObjectListEntry, TapeInfo};
 
@@ -318,6 +329,16 @@ mod tests {
     }
 
     async fn queue(staging: &StagingStore<MemoryStore>, tape: Address, name: &[u8], body: &[u8]) {
+        queue_flagged(staging, tape, name, body, TrackFlags::NONE).await;
+    }
+
+    async fn queue_flagged(
+        staging: &StagingStore<MemoryStore>,
+        tape: Address,
+        name: &[u8],
+        body: &[u8],
+        flags: u64,
+    ) {
         staging
             .enqueue_put(
                 tape,
@@ -326,9 +347,31 @@ mod tests {
                 ContentType::TextHtml,
                 Hash([9u8; 32]),
                 1_700_000_000,
+                flags,
             )
             .await
             .expect("enqueue put");
+    }
+
+    // a queued object resolves with the flags its upload asked for, and an unmarked one with none
+    #[tokio::test]
+    async fn queued_flags() {
+        let (store, staging) = parts();
+        let tape = Address::new([6u8; 32]);
+        queue_flagged(&staging, tape, b"private.html", b"<html>", TrackFlags::PRIVATE).await;
+        queue(&staging, tape, b"public.html", b"<html>").await;
+
+        let marked = resolve_readable(&store, &staging, tape, b"private.html").expect("resolve");
+        let unmarked = resolve_readable(&store, &staging, tape, b"public.html").expect("resolve");
+
+        let Some(Readable::Queued(marked)) = marked else {
+            panic!("the marked object should resolve from the queue");
+        };
+        let Some(Readable::Queued(unmarked)) = unmarked else {
+            panic!("the unmarked object should resolve from the queue");
+        };
+        assert_eq!(marked.flags, TrackFlags::PRIVATE);
+        assert_eq!(unmarked.flags, TrackFlags::NONE);
     }
 
     // an overwrite serves its queued size and etag, not the older indexed row

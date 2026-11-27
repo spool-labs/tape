@@ -33,6 +33,7 @@ use std::sync::RwLock;
 use tape_blocks::ParsedInstruction;
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
+use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::ReplayTrackObject;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, TrackState};
@@ -153,6 +154,8 @@ impl PendingTracks {
         object: Option<ReplayTrackObject>,
         block_time: Option<i64>,
     ) {
+        let object = object.filter(|object| !is_marker_name(&object.name));
+
         self.append(
             track,
             Event {
@@ -613,6 +616,7 @@ impl PendingTracks {
 #[cfg(test)]
 mod tests {
     use tape_core::erasure::MAX_GROUP_SIZE;
+    use tape_core::share::to_marker_name;
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::types::{TrackFlags, TrackKind};
@@ -951,6 +955,28 @@ mod tests {
         assert_eq!(object.track_address, track);
         assert_eq!(object.size, bytes.len() as u64);
         assert_eq!(object.etag, object_etag(&state, None));
+    }
+
+    // a registration under a fragment's marker name resolves to no object
+    #[test]
+    fn marker_unnamed() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let track = Address::new_unique();
+        let name = to_marker_name(b"assets/app.js");
+
+        pending.apply_register_with_object(
+            SlotNumber(20),
+            track,
+            registered_blob(tape),
+            BlobData::Coded(sample_blob()),
+            Some(named(&name, 10, ContentType::Unknown)),
+            None,
+        );
+        pending.apply_certify(SlotNumber(21), track);
+
+        assert!(pending.named_object(tape, &name).is_none());
+        assert!(pending.apply_to_track(track, None).is_some());
     }
 
     // a pending registration is found by its tape and number

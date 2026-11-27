@@ -2,6 +2,7 @@
 
 use reel::sync::tension::block_on;
 use tape_store_reel::open_harness_store;
+use tape_core::track::types::TrackFlags;
 use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -203,6 +204,7 @@ fn queued_object() {
             size: QUEUED_OBJECT_BYTES as u64,
             block_time: 0,
             old_track: None,
+            flags: TrackFlags::NONE,
         },
         state: PendingState::Queued,
     };

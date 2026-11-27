@@ -5,6 +5,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
+use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
 use tape_core::track::data::BlobData;
 use tape_core::types::SlotNumber;
@@ -177,6 +178,9 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> StoreManager<Db, Cluste
             let Some(object) = replay.object.as_ref() else {
                 continue;
             };
+            if is_marker_name(&object.name) {
+                continue;
+            }
             let track = replay.state.address();
             self.context.atlas.push_object(
                 short_label(&track.to_string()),

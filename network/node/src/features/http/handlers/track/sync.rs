@@ -111,10 +111,10 @@ fn answer<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
         let is_refused = refused.contains(&BlacklistEntry::track(*track_address))
             || refused.contains(&BlacklistEntry::tape(track.tape));
-        // A hidden track's slice goes only to a holder in its group
-        let is_hidden_from_caller = track.is_hidden() && !holds_group_spool(ctx, &track, Some(caller));
+        // A private track's slice goes only to a holder in its group
+        let is_private_from_caller = track.is_private() && !holds_group_spool(ctx, &track, Some(caller));
 
-        if !has_row || is_refused || is_hidden_from_caller {
+        if !has_row || is_refused || is_private_from_caller {
             missing.push(*track_address);
             continue;
         }
@@ -248,14 +248,14 @@ fn answer_track_data<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
         let is_refused = refused.contains(&BlacklistEntry::track(*track_address))
             || refused.contains(&BlacklistEntry::tape(track.tape));
-        // A hidden track's payload goes only to a holder in its group
-        let is_hidden_from_caller = track.is_hidden() && !holds_group_spool(ctx, &track, Some(caller));
+        // A private track's payload goes only to a holder in its group
+        let is_private_from_caller = track.is_private() && !holds_group_spool(ctx, &track, Some(caller));
 
         let Some(BlobData::Inline(payload)) = data else {
             missing.push(*track_address);
             continue;
         };
-        if !is_responsible || is_refused || is_hidden_from_caller {
+        if !is_responsible || is_refused || is_private_from_caller {
             missing.push(*track_address);
             continue;
         }
@@ -515,13 +515,13 @@ mod tests {
         assert_eq!(missing(&response), HashSet::from([addr(2), addr(3)]));
     }
 
-    // a hidden track's slice goes to a holder in its group and to no one else
+    // a private track's slice goes to a holder in its group and to no one else
     #[tokio::test]
-    async fn hidden_for_group_only() {
+    async fn private_for_group_only() {
         let ctx = test_context().await;
         hold(&ctx, SPOOL);
         seed(&ctx, addr(1), CompressedTrack {
-            flags: TrackFlags::HIDDEN,
+            flags: TrackFlags::PRIVATE,
             ..track(own_group())
         });
         let tracks = vec![addr(1)];
@@ -604,13 +604,13 @@ mod tests {
         assert_eq!(inline_missing(&response), HashSet::from([addr(3), addr(9)]));
     }
 
-    // a blacklisted inline track, or one hidden from a caller outside its group, is missing
+    // a blacklisted inline track, or a private one for a caller outside its group, is missing
     #[tokio::test]
     async fn inline_refusals() {
         let ctx = test_context().await;
         hold(&ctx, SPOOL);
         seed_inline(&ctx, addr(1), track(own_group()), &[1; 4]);
-        seed_inline(&ctx, addr(2), CompressedTrack { flags: TrackFlags::HIDDEN, ..track(own_group()) }, &[2; 4]);
+        seed_inline(&ctx, addr(2), CompressedTrack { flags: TrackFlags::PRIVATE, ..track(own_group()) }, &[2; 4]);
         seed_entry(&ctx.store, ctx.node_address(), TrackNumber(0), BlacklistEntry::track(addr(1)));
         let tracks = vec![addr(1), addr(2)];
 

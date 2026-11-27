@@ -295,6 +295,7 @@ impl<Backend: Store> PendingWriteOps for TapeStore<Backend> {
 #[cfg(test)]
 mod tests {
     use tape_store_memory::MemoryStore;
+    use tape_core::track::types::TrackFlags;
     use tape_core::types::ContentType;
     use tape_crypto::hash::hash;
 
@@ -315,6 +316,7 @@ mod tests {
                 size: data.len() as u64,
                 block_time: 1_700_000_000,
                 old_track: None,
+                flags: TrackFlags::NONE,
             },
             state: PendingState::Queued,
         }

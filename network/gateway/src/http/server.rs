@@ -30,6 +30,7 @@ use crate::admission::Admission;
 use crate::blacklist::denials::GatewayBlacklists;
 use crate::drain::DrainStatus;
 use crate::cache::GatewaySliceCache;
+use crate::encryption_keys::EncryptionKeys;
 use crate::http::AppState;
 use crate::http::handlers::site::hosts::SiteHostBindings;
 use crate::http::request_id;
@@ -86,7 +87,7 @@ where
 
     fn build_router(&self) -> Router {
         // No route on this listener writes. The delegate key lets the gateway sign its own
-        // share token for hidden reads on tapes that delegate to it.
+        // share token for private reads on tapes that delegate to it.
         let write_ctx = load_delegate(&self.context.config.gateway.s3);
         let state = AppState {
             s3_delegate: write_ctx.as_ref().map(|ctx| ctx.delegate_address()),
@@ -278,6 +279,7 @@ pub struct GatewayS3Server<Db: Store, Cluster: Api, Blockchain: Rpc> {
     staging: Arc<StagingStore<Db>>,
     blacklists: Arc<GatewayBlacklists>,
     write_ctx: Option<Arc<S3WriteContext>>,
+    encryption_keys: Arc<EncryptionKeys>,
     accounting: Arc<Accounting>,
     admission: Arc<dyn Admission>,
     s3_config: S3Config,
@@ -300,6 +302,7 @@ where
         staging: Arc<StagingStore<Db>>,
         blacklists: Arc<GatewayBlacklists>,
         write_ctx: Option<Arc<S3WriteContext>>,
+        encryption_keys: Arc<EncryptionKeys>,
         accounting: Arc<Accounting>,
         admission: Arc<dyn Admission>,
         s3_config: S3Config,
@@ -312,6 +315,7 @@ where
             staging,
             blacklists,
             write_ctx,
+            encryption_keys,
             accounting,
             admission,
             s3_config,
@@ -326,6 +330,7 @@ where
             meter: self.meter.clone(),
             write_ctx: self.write_ctx.clone(),
             s3_delegate: self.write_ctx.as_ref().map(|ctx| ctx.delegate_address()),
+            encryption_keys: self.encryption_keys.clone(),
             accounting: self.accounting.clone(),
             admission: self.admission.clone(),
             // The S3 listener never serves site hosts.

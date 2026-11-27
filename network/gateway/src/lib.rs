@@ -2,6 +2,7 @@ pub mod admission;
 pub mod blacklist;
 pub mod cache;
 pub mod drain;
+pub mod encryption_keys;
 pub mod http;
 mod meter;
 pub(crate) mod metrics;

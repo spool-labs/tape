@@ -5,11 +5,14 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::tape::TapeFlags;
+use tape_core::track::types::TrackFlags;
 use tape_core::types::{BasisPoints, StorageUnits};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, TestGateway, run_simnet_test,
 };
+use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
+use tape_sdk::write_options::WriteOptions;
 
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 
@@ -17,7 +20,7 @@ mod common;
 
 const TARGET_GROUPS: u64 = 1;
 const GATEWAY_HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
-const HIDDEN_KEY: &str = "private/ledger.txt";
+const PRIVATE_KEY: &str = "private/ledger.txt";
 const PUBLIC_KEY: &str = "public/readme.txt";
 const ACCESS_KEY_ID: &str = "AKIAEXAMPLES3GATEWAY";
 const SECRET_ACCESS_KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -25,13 +28,13 @@ const SIGV4_REGION: &str = "us-east-1";
 const SIGV4_SERVICE: &str = "s3";
 const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
-// the gateway lists a hidden bucket only to a signed caller, and a public bucket to anyone
+// the gateway lists a private bucket only to a signed caller, and a public bucket to anyone
 #[test]
-fn hidden_listing() {
-    run_simnet_test(hidden_listing_inner);
+fn private_listing() {
+    run_simnet_test(private_listing_inner);
 }
 
-async fn hidden_listing_inner() {
+async fn private_listing_inner() {
     tape_peer_tls::install_default_provider();
 
     let node_count = TAPENET_GROUP_SIZE;
@@ -87,19 +90,30 @@ async fn hidden_listing_inner() {
             .expect("advance to epoch 2");
     }
 
-    let hidden = TapeKey::generate();
+    let private = TapeKey::generate();
     let public = TapeKey::generate();
+    // A write to a private tape carries the private flag, so the owner's client seals it under an encrypted name.
+    let stored_key = private
+        .derive_read_key()
+        .expect("derive the read key")
+        .expect("a cassette gives a read key")
+        .encrypt_name(PRIVATE_KEY.as_bytes())
+        .expect("encrypt the name");
     {
         let scenario = harness.scenario();
         let owner = scenario.sdk(harness.admin());
         owner
-            .reserve_with_flags(&hidden, StorageUnits::mb(1), 4, TapeFlags::HIDDEN)
+            .reserve_with_flags(&private, StorageUnits::mb(1), 4, TapeFlags::PRIVATE)
             .await
-            .expect("reserve hidden bucket");
-        owner
-            .put_object(&hidden, HIDDEN_KEY, b"hidden ledger", Some("text/plain"))
+            .expect("reserve private bucket");
+        let writer = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
+            flags: TrackFlags::PRIVATE,
+            ..WriteOptions::default()
+        });
+        writer
+            .put_object(&private, PRIVATE_KEY, b"private ledger", Some("text/plain"))
             .await
-            .expect("write to the hidden bucket");
+            .expect("write to the private bucket");
         owner
             .reserve(&public, StorageUnits::mb(1), 4)
             .await
@@ -141,23 +155,26 @@ async fn hidden_listing_inner() {
     let s3_base = gateway.s3_base_url();
     let host = s3_base.trim_start_matches("http://").to_string();
     let client = reqwest::Client::new();
-    let hidden_path = format!("/{}", hidden.address());
+    let private_path = format!("/{}", private.address());
     let public_path = format!("/{}", public.address());
 
-    let signed = wait_listed(&client, &s3_base, &host, &hidden_path, HIDDEN_KEY).await;
-    assert_eq!(signed, StatusCode::OK, "a signed caller should list the hidden bucket");
+    let (signed, listing) = wait_listed(&client, &s3_base, &host, &private_path, &stored_key).await;
+    assert_eq!(signed, StatusCode::OK, "a signed caller should list the private bucket");
+    // The gateway holds no encryption key, so its listing shows the encrypted name alone.
+    assert!(listing.contains(&stored_key), "the listing should hold the encrypted name");
+    assert!(!listing.contains(PRIVATE_KEY), "the listing should hold no plain name");
 
     for query in ["?list-type=2", ""] {
-        let url = format!("{s3_base}{hidden_path}{query}");
+        let url = format!("{s3_base}{private_path}{query}");
         let anonymous = client.get(&url).send().await.expect("anonymous list");
         let status = anonymous.status();
         let body = anonymous.text().await.expect("list body");
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "an unsigned list{query} of a hidden bucket should be refused"
+            "an unsigned list{query} of a private bucket should be refused"
         );
-        assert!(!body.contains(HIDDEN_KEY), "a refused list should hold no keys");
+        assert!(!body.contains(&stored_key), "a refused list should hold no keys");
     }
 
     let url = format!("{s3_base}{public_path}?list-type=2");
@@ -176,14 +193,14 @@ async fn hidden_listing_inner() {
     harness.stop_all().await.expect("stop runtimes");
 }
 
-/// Poll a signed ListObjectsV2 until the gateway has ingested the key, then report its answer
+/// Poll a signed ListObjectsV2 until the gateway has ingested the key, then report its answer and its body
 async fn wait_listed(
     client: &reqwest::Client,
     s3_base: &str,
     host: &str,
     path: &str,
     key: &str,
-) -> StatusCode {
+) -> (StatusCode, String) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let response = client
@@ -195,7 +212,7 @@ async fn wait_listed(
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if status != StatusCode::OK || body.contains(key) || Instant::now() >= deadline {
-            return status;
+            return (status, body);
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,19 +18,25 @@ use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
 use tape_api::compute::{CERTIFY_TRACK_CU, MAX_COMPUTE_UNIT_LIMIT};
 use tape_api::errors::TapeError;
-use tape_api::instruction::build_certify_track_ix;
+use tape_api::instruction::{build_certify_track_ix, MAX_NAME_LEN};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_api::state::Tape;
 use tape_core::object::object_etag;
 use tape_core::prelude::{CompressedTrack, EpochNumber, ErasureCode};
+use tape_core::share::to_marker_name;
 use tape_core::track::mirror::ArchiveMirror;
-use tape_core::track::types::CompressedTrackProof;
+use tape_core::track::types::{CompressedTrackProof, TrackFlags};
 use tape_core::types::ContentType;
 use tape_core::types::{StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash;
 use tape_crypto::tx::Txid;
 use tape_crypto::Hash;
+use tape_privacy::file::content_digest::ContentDigest;
+use tape_privacy::file::header::{is_well_formed, FIXED_HEADER_BYTES};
+use tape_privacy::file::types::{PlaintextLength, StoredLength};
+use tape_privacy::segment::sealer::SegmentSealer;
+use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
 use tape_protocol::Api;
 use tape_protocol::api::CertifyRes;
 
@@ -37,6 +44,13 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Outcome, Phase};
+use crate::privacy::errors::{restore_file_error, PrivacyError};
+use crate::privacy::seal::{
+    check_landed, check_landed_as, check_sent, plan_seal, seal_bytes, sent_content_type,
+    to_metadata, Sealing,
+};
+use crate::privacy::sealed_object::SealedObject;
+use crate::privacy::sealing_reader::SealingReader;
 use crate::progress::{Step, UnitKind};
 use crate::tapedrive::Tapedrive;
 use crate::track::network_params;
@@ -131,7 +145,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let timer = self
             .timer(Operation::WriteStream, Phase::Total)
             .bytes(size.to_bytes());
-        let result = store_stream(
+        let result = store_sealed_or_sent(
             self,
             operator,
             name.as_ref(),
@@ -146,6 +160,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 }
 
 /// Write in-memory bytes as a multi-track stream.
+///
+/// A write that carries the private flag is sealed when the operator gives a
+/// read key. With no read key its bytes must already be an encrypted file.
 pub async fn write_bytes<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -153,12 +170,19 @@ pub async fn write_bytes<Blockchain: Rpc, Cluster: Api>(
     content_type: ContentType,
     data: &[u8],
 ) -> Result<StreamReceipt, TapedriveError> {
-    let manifest =
-        store_bytes(client, tape_key, name, content_type, data).await?;
-    complete_stream(client, tape_key, &manifest).await
+    let flags = client.write_options.flags;
+    let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
+        return write_sent_bytes(client, tape_key, name, content_type, data).await;
+    };
+
+    write_sealed_bytes(client, tape_key, &sealed).await
 }
 
 /// Write bytes from an async reader as a multi-track stream.
+///
+/// A write that carries the private flag is sealed under a random salt when
+/// the operator gives a read key, since the reader can't be read twice. With
+/// no read key its bytes must already be an encrypted file.
 pub async fn write_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -168,13 +192,198 @@ pub async fn write_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unp
     reader: Reader,
 ) -> Result<StreamReceipt, TapedriveError> {
     let manifest =
-        store_stream(client, tape_key, name, content_type, size, reader).await?;
+        store_sealed_or_sent(client, tape_key, name, content_type, size, reader).await?;
     complete_stream(client, tape_key, &manifest).await
 }
 
-struct StoredManifest {
-    written: WrittenTrack,
-    receipts: Vec<CertifyRes>,
+/// Write in-memory bytes that go out as sent as a multi-track stream
+pub(crate) async fn write_sent_bytes<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    data: &[u8],
+) -> Result<StreamReceipt, TapedriveError> {
+    let flags = client.write_options.flags;
+    let content_type = sent_content_type(flags, content_type);
+    let manifest = store_bytes(client, tape_key, name, content_type, data).await?;
+    check_landed(flags, &manifest.written.track, data)?;
+    complete_stream(client, tape_key, &manifest).await
+}
+
+/// Write bytes the SDK sealed as a multi-track stream, under their stored name
+pub(crate) async fn write_sealed_bytes<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    sealed: &SealedObject,
+) -> Result<StreamReceipt, TapedriveError> {
+    let name = sealed.name.as_bytes();
+    let manifest = store_bytes(client, tape_key, name, UNTYPED_TRACK, &sealed.data).await?;
+    complete_stream(client, tape_key, &manifest).await
+}
+
+/// Write a private stream sealed under its content digest, so the same payload gives the same tracks
+pub(crate) async fn write_digest_stream<Blockchain, Cluster, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    digest: ContentDigest,
+    reader: Reader,
+) -> Result<StreamReceipt, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    Reader: AsyncRead + Unpin,
+{
+    let flags = client.write_options.flags;
+    if !TrackFlags::is_private(flags) {
+        return Err(TapedriveError::InvalidArgument(
+            "a content digest seals a private write, and this write carries no private flag".into(),
+        ));
+    }
+    let sealing = plan_seal(tape_key, flags, name)?.ok_or(PrivacyError::MissingKey)?;
+
+    let metadata = to_metadata(content_type);
+    let sealer = SegmentSealer::try_with_content_digest(&sealing.key, &metadata, digest)
+        .map_err(PrivacyError::File)?;
+    let name = sealing.name.as_bytes();
+    let manifest = store_sealed_stream(client, tape_key, name, sealer, reader).await?;
+    complete_stream(client, tape_key, &manifest).await
+}
+
+/// Store a stream from a reader, sealed when its write is private and the operator gives a read key
+async fn store_sealed_or_sent<Blockchain, Cluster, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    reader: Reader,
+) -> Result<StoredManifest, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    Reader: AsyncRead + Unpin,
+{
+    let flags = client.write_options.flags;
+    let Some(sealing) = plan_seal(tape_key, flags, name)? else {
+        return store_sent_stream(client, tape_key, name, content_type, size, reader).await;
+    };
+
+    store_sealed_reader(client, tape_key, &sealing, content_type, size, reader).await
+}
+
+/// Store a stream sealed under a random salt, for a reader that can't be read twice
+///
+/// `size` is the plaintext size, and the stream is stored at its sealed size.
+pub(crate) async fn store_sealed_reader<Blockchain, Cluster, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    sealing: &Sealing,
+    content_type: ContentType,
+    size: StorageUnits,
+    reader: Reader,
+) -> Result<StoredManifest, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    Reader: AsyncRead + Unpin,
+{
+    let length = PlaintextLength(size.to_bytes());
+    let metadata = to_metadata(content_type);
+    let sealer = SegmentSealer::try_new(&sealing.key, &metadata, DEFAULT_SEGMENT_BYTES, length)
+        .map_err(PrivacyError::File)?;
+
+    store_sealed_stream(client, tape_key, sealing.name.as_bytes(), sealer, reader).await
+}
+
+/// Store a stream through a sealer, at its sealed size and under its stored name
+async fn store_sealed_stream<Blockchain, Cluster, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    sealer: SegmentSealer,
+    reader: Reader,
+) -> Result<StoredManifest, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    Reader: AsyncRead + Unpin,
+{
+    let size = StorageUnits::from_bytes(sealer.stored_length().0);
+    let reader = SealingReader::new(reader, sealer);
+
+    store_stream(client, tape_key, name, UNTYPED_TRACK, size, reader)
+        .await
+        .map_err(restore_file_error)
+}
+
+/// Store a stream whose bytes go out as sent
+///
+/// A private write with no read key is refused before any transaction unless
+/// its bytes are already an encrypted file of this size.
+pub(crate) async fn store_sent_stream<Blockchain, Cluster, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    mut reader: Reader,
+) -> Result<StoredManifest, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    Reader: AsyncRead + Unpin,
+{
+    let flags = client.write_options.flags;
+    let head = read_head(&mut reader).await?;
+    let is_encrypted = is_well_formed(&head, StoredLength(size.to_bytes()));
+    check_sent(flags, is_encrypted)?;
+
+    let content_type = sent_content_type(flags, content_type);
+    let reader = Cursor::new(head).chain(reader);
+    let manifest = store_stream(client, tape_key, name, content_type, size, reader).await?;
+    check_landed_as(flags, &manifest.written.track, is_encrypted)?;
+
+    Ok(manifest)
+}
+
+/// Read the bytes an encrypted file's fixed header fills off the front of a reader, or fewer when it ends first
+async fn read_head<Reader: AsyncRead + Unpin>(
+    reader: &mut Reader,
+) -> Result<Vec<u8>, TapedriveError> {
+    let mut head = Vec::with_capacity(FIXED_HEADER_BYTES);
+    reader
+        .take(FIXED_HEADER_BYTES as u64)
+        .read_to_end(&mut head)
+        .await?;
+
+    Ok(head)
+}
+
+/// The name a stream's chunk tracks are written under
+///
+/// A private stream's chunks take the marker name of the file's stored name,
+/// so a token for the file's path covers them. The chunks of a public stream
+/// and of a stream with no name stay unnamed.
+fn to_chunk_name(flags: u64, name: &[u8]) -> Result<Vec<u8>, TapedriveError> {
+    if !TrackFlags::is_private(flags) || name.is_empty() {
+        return Ok(UNNAMED_TRACK.to_vec());
+    }
+
+    let marker = to_marker_name(name);
+    if marker.len() > MAX_NAME_LEN {
+        return Err(PrivacyError::NameTooLong { length: marker.len() }.into());
+    }
+
+    Ok(marker)
+}
+
+/// A stream's stored manifest track, which may still need its certify
+pub(crate) struct StoredManifest {
+    pub(crate) written: WrittenTrack,
+    pub(crate) receipts: Vec<CertifyRes>,
     etag: Hash,
 }
 
@@ -363,6 +572,7 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
 ) -> Result<StoredManifest, TapedriveError> {
     let size = StorageUnits::from_bytes(data.len() as u64);
     validate_stream_size(size).map_err(stream_error)?;
+    let chunk_name = to_chunk_name(client.write_options.flags, name)?;
     let profile = stream_profile(client).await?;
 
     let (tape, chunk_count, contents) = start_write(client, tape_key, name, size, profile).await?;
@@ -371,7 +581,7 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
             .map(|chunk| Ok::<_, TapedriveError>(chunk.to_vec())),
     );
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), chunk_sources,
+        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), &chunk_name, chunk_sources,
     )
     .await?;
 
@@ -387,6 +597,7 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     mut reader: Reader,
 ) -> Result<StoredManifest, TapedriveError> {
     validate_stream_size(size).map_err(stream_error)?;
+    let chunk_name = to_chunk_name(client.write_options.flags, name)?;
     let profile = stream_profile(client).await?;
 
     let (tape, chunk_count, contents) = start_write(client, tape_key, name, size, profile).await?;
@@ -399,7 +610,7 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
             Some((result, (reader, chunk_index + 1)))
         });
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), chunk_sources,
+        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), &chunk_name, chunk_sources,
     )
     .await?;
 
@@ -566,7 +777,7 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
 /// chunks strictly in track order behind the uploads. A local mirror of the tape's
 /// track tree supplies certify proofs without per-chunk refetches. Stage
 /// errors cancel the whole pipeline; incomplete tracks are left for the
-/// recovery worker.
+/// recovery worker. Every chunk track is registered under `chunk_name`.
 async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -575,6 +786,7 @@ async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     chunk_count: TrackNumber,
     profile: ErasureCode,
     contents: Option<&TapeContents>,
+    chunk_name: &[u8],
     chunk_sources: Chunks,
 ) -> Result<Vec<ChunkEntry>, TapedriveError>
 where
@@ -636,7 +848,7 @@ where
     let register_stage = async move {
         let mut resumed = Vec::new();
         while let Some((chunk_index, plan)) = encoded_receiver.recv().await {
-            if let Some(existing) = held_segment(client, tape_key, contents, &plan)? {
+            if let Some(existing) = held_segment(client, tape_key, contents, chunk_name, &plan)? {
                 let finished = finish_held_segment(
                     client, tape_key, mirror, &register_tree, existing, &plan, chunk_index,
                 )
@@ -652,7 +864,7 @@ where
             let sent = register_blob_processed(
                 client,
                 tape_key,
-                UNNAMED_TRACK,
+                chunk_name,
                 UNTYPED_TRACK,
                 logical_size,
                 plan,
@@ -847,13 +1059,14 @@ fn held_segment<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     contents: Option<&TapeContents>,
+    chunk_name: &[u8],
     plan: &UploadPlan,
 ) -> Result<Option<CompressedTrack>, TapedriveError> {
     let Some(contents) = contents else {
         return Ok(None);
     };
     let flags = contents.track_flags(client.write_options.flags);
-    let content = coded_content_address(tape_key.address(), contents.tape_number(), UNNAMED_TRACK, plan, flags)?;
+    let content = coded_content_address(tape_key.address(), contents.tape_number(), chunk_name, plan, flags)?;
     Ok(contents.find(&content))
 }
 
@@ -1990,7 +2203,7 @@ mod tests {
     #[tokio::test]
     async fn resumed_on_flagged_tape() {
         for chunk_count in [1, 256] {
-            resumed_etag(chunk_count, TrackFlags::HIDDEN | TrackFlags::IMMUTABLE).await;
+            resumed_etag(chunk_count, TrackFlags::PRIVATE | TrackFlags::IMMUTABLE).await;
         }
     }
 
@@ -2103,6 +2316,33 @@ mod tests {
         tape.tracks.tree = Zeroable::zeroed();
 
         preflight(&tape, size, TrackNumber(2)).expect("every slot is free");
+    }
+
+    // a private stream's chunks take the marker name of the file, and every other chunk stays unnamed
+    #[test]
+    fn chunk_names() {
+        let name = b"stored/name";
+
+        let private = to_chunk_name(TrackFlags::PRIVATE, name).expect("private chunk name");
+        let public = to_chunk_name(TrackFlags::NONE, name).expect("public chunk name");
+        let unnamed = to_chunk_name(TrackFlags::PRIVATE, UNNAMED_TRACK).expect("unnamed chunk name");
+
+        assert_eq!(private, to_marker_name(name));
+        assert_eq!(public, UNNAMED_TRACK);
+        assert_eq!(unnamed, UNNAMED_TRACK);
+    }
+
+    // a marker name past the chain's name limit is refused before any write
+    #[test]
+    fn long_chunk_name() {
+        let name = vec![b'a'; MAX_NAME_LEN];
+
+        let refused = to_chunk_name(TrackFlags::PRIVATE, &name);
+
+        assert!(matches!(
+            refused,
+            Err(TapedriveError::Privacy(PrivacyError::NameTooLong { length })) if length == MAX_NAME_LEN + 1
+        ));
     }
 
     // empty streams are rejected before chunk planning.

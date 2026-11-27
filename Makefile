@@ -6,6 +6,7 @@
 #   make node-rocks   - Build the RocksDB node as target/release/tape-node-rocks
 #   make migrate      - Build tape-migrate, the offline store migration tool, on RocksDB
 #   make rocks-check  - Test and compile the RocksDB store, which no other target builds
+#   make privacy-check - Build tape-privacy for the browser, which no other target does
 #   make explorer     - Build and test the separate explorer workspace
 #   make localnet      - Build the localnet orchestrator release binary
 #   make reset        - Remove local validator ledger + localnet state
@@ -77,7 +78,7 @@ EXPLORER_RPC ?= http://$(CACHE_BIND)?api=$(CACHE_API_KEY)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: programs node node-rocks migrate rocks-check node-rocks-linux migrate-linux explorer cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux collector-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries atlas-web s3-bench deploy-tools install uninstall
+.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux collector-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries atlas-web s3-bench deploy-tools install uninstall
 
 programs:
 	$(MAKE) -C $(PROGRAMS_DIR) build
@@ -105,6 +106,12 @@ rocks-check:
 	cargo test -p tape-store --features rocks
 	cargo test -p tape-migrate --features rocks
 	cargo test -p tape-node --features "metrics rocks" --lib core::startup
+
+# A browser package outside this repository is built from tape-privacy, and
+# nothing else here compiles the crate for wasm. getrandom 0.3 takes its
+# browser backend from the cfg flag as well as from the feature.
+privacy-check:
+	RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build -p tape-privacy --features wasm-js --target wasm32-unknown-unknown
 
 # Separate workspace (own Cargo.lock); build and test from within explorer/.
 explorer:

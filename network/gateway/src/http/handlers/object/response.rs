@@ -20,6 +20,8 @@ pub enum CachePolicy {
     Immutable,
     /// Name-addressed content can be rewritten, so revalidate often
     Revalidate { max_age_secs: u64 },
+    /// The opened bytes of a private object stay out of every cache
+    Private,
 }
 
 /// Default revalidation window for name-addressed responses; the string
@@ -214,6 +216,7 @@ pub fn content_range_header(
 
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const DEFAULT_REVALIDATE_CACHE_CONTROL: &str = "public, max-age=60, must-revalidate";
+const PRIVATE_CACHE_CONTROL: &str = "private, no-store";
 
 pub fn object_headers(
     content_length: u64,
@@ -269,6 +272,7 @@ pub fn cache_control_header(cache: CachePolicy) -> HeaderValue {
             HeaderValue::from_str(&format!("public, max-age={max_age_secs}, must-revalidate"))
                 .unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_REVALIDATE_CACHE_CONTROL))
         }
+        CachePolicy::Private => HeaderValue::from_static(PRIVATE_CACHE_CONTROL),
     }
 }
 

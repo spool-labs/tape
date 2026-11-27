@@ -2,6 +2,7 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::{blacklist_pda, history_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
+use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::{ReplayTrack, ReplayableEvent};
 use tape_core::tape::{
     blacklist_tape_number, history_tape_number, snapshot_tape_number, tape_index, tape_namespace,
@@ -437,6 +438,11 @@ fn put_named_object_entry<Db: Store>(
         return Ok(());
     };
 
+    // A fragment is a piece of its file and never lists under a name of its own.
+    if is_marker_name(&object.name) {
+        return Ok(());
+    }
+
     store
         .put_object_metadata(
             track,
@@ -755,6 +761,7 @@ mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
+    use tape_core::share::to_marker_name;
     use tape_core::snapshot::replay::{ReplayTrack, ReplayTrackObject, ReplayableEvent};
     use bytemuck::Zeroable;
     use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
@@ -1117,6 +1124,32 @@ mod tests {
         assert!(store.get_object_entry(tape, b"photos/cat.jpg").unwrap().is_none());
         // The name's reverse lookup stays for the cleanup that removes the track.
         assert!(store.get_object_metadata(track).unwrap().is_some());
+    }
+
+    // a write under a fragment's marker name stores its track and no object rows
+    #[test]
+    fn marker_unlisted() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let name = to_marker_name(b"photos/cat.jpg");
+
+        let mut track_event = make_raw_track(tape, TrackNumber(11), EpochNumber(7));
+        if let ReplayableEvent::Track(replay) = &mut track_event {
+            replay.state.key = hash(&name);
+            replay.object = Some(ReplayTrackObject {
+                name: name.clone(),
+                content_type: ContentType::ImageJpeg,
+                logical_size: StorageUnits::mb(2),
+            });
+        }
+        let track = track_address(&track_event);
+
+        apply(&store, SlotNumber(57), None, &[track_event]).unwrap();
+
+        assert!(store.get_track(track).unwrap().is_some());
+        assert!(store.get_object_info(track).unwrap().is_some());
+        assert!(store.get_object_entry(tape, &name).unwrap().is_none());
+        assert!(store.get_object_metadata(track).unwrap().is_none());
     }
 
     #[test]
