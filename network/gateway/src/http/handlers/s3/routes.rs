@@ -1221,13 +1221,15 @@ where
     // (1..=MAX_NAME_LEN bytes) up front for a precise client error.
     validate_object_key(&key)?;
 
+    // A copy sends no body, so it would be stored as an empty object.
+    if is_copy(headers) {
+        return Err(refused_copy());
+    }
+
     let content_type = content_type_from_headers(headers);
     let marked = track_flags_from_headers(headers)?;
     let flags = with_tape_privacy(tape_info(&state, tape)?.as_ref(), marked);
     let read_key = state.encryption_keys.read_key(tape);
-    if is_refused_copy(headers, TrackFlags::is_private(flags), read_key.is_some()) {
-        return Err(refused_copy());
-    }
     let names = StoredNames::try_new(read_key, &key, flags)?;
 
     // A private upload to a tape whose encryption key this gateway holds arrives plain and is sealed here.
@@ -2244,20 +2246,14 @@ fn track_flags_from_headers(headers: &HeaderMap) -> Result<u64, S3Error> {
 /// A PUT with this header asks for a copy of another object and sends no body
 const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
 
-/// Whether a PUT asks for a copy this gateway refuses: one into a private
-/// object, or onto a tape whose encryption key it holds
-///
-/// A private copy has to be opened and sealed again under its new name.
-fn is_refused_copy(headers: &HeaderMap, is_private: bool, is_keyed: bool) -> bool {
-    headers.contains_key(COPY_SOURCE_HEADER) && (is_private || is_keyed)
+/// Whether a PUT asks for a copy of another object or of a part of one
+fn is_copy(headers: &HeaderMap) -> bool {
+    headers.contains_key(COPY_SOURCE_HEADER)
 }
 
-/// Build the 501 that answers a refused copy
+/// Build the 501 that answers every copy
 fn refused_copy() -> S3Error {
-    S3Error::NotImplemented(
-        "S3 copy is not implemented for a private object or a bucket this gateway encrypts"
-            .to_string(),
-    )
+    S3Error::NotImplemented("S3 copy is not implemented yet".to_string())
 }
 
 /// Get the keys that seal a write with `flags` to `tape`
@@ -2454,12 +2450,8 @@ where
     multipart::check_part_number(part_number)?;
 
     // An UploadPartCopy sends no body, and its part would be staged empty.
-    if headers.contains_key(COPY_SOURCE_HEADER) {
-        let tape_flags = with_tape_privacy(tape_info(state, bucket)?.as_ref(), TrackFlags::NONE);
-        let is_keyed = state.encryption_keys.read_key(bucket).is_some();
-        if is_refused_copy(headers, TrackFlags::is_private(tape_flags), is_keyed) {
-            return Err(refused_copy());
-        }
+    if is_copy(headers) {
+        return Err(refused_copy());
     }
 
     let framing = body_framing(signed_payload, chunk_signing)?;
@@ -3481,18 +3473,15 @@ mod tests {
         assert!(matches!(other, S3Error::Internal(_)));
     }
 
-    // a copy is refused into a private object and onto a keyed tape, and a public copy to an unkeyed tape passes as before
+    // a PUT with a copy source is a copy on any tape, and a plain upload is none
     #[test]
     fn copy_refusal() {
         let mut copy = HeaderMap::new();
         copy.insert(COPY_SOURCE_HEADER, HeaderValue::from_static("/bucket/source.txt"));
         let upload = HeaderMap::new();
 
-        assert!(is_refused_copy(&copy, true, false));
-        assert!(is_refused_copy(&copy, false, true));
-        assert!(is_refused_copy(&copy, true, true));
-        assert!(!is_refused_copy(&copy, false, false));
-        assert!(!is_refused_copy(&upload, true, true));
+        assert!(is_copy(&copy));
+        assert!(!is_copy(&upload));
         assert!(matches!(refused_copy(), S3Error::NotImplemented(_)));
     }
 

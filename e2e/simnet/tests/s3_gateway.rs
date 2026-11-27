@@ -93,6 +93,12 @@ const PUT_KEY: &str = "uploads/note.txt";
 const PUT_PREFIX: &str = "uploads/";
 const PUT_CONTENT_TYPE: &str = "text/plain";
 
+/// A copy of `PUT_KEY` is asked for under this key, and refused
+const COPY_KEY: &str = "copies/note.txt";
+
+/// A PUT with this header asks for a copy of another object
+const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
+
 /// Size of both coded objects written in this test (the owner-SDK named object and
 /// the SigV4 PutObject body). 64 KiB matches the proven coded path in `gateway_read.rs`.
 const OBJECT_SIZE_BYTES: usize = 64 * 1024;
@@ -508,6 +514,13 @@ async fn read_write_inner() {
     eprintln!(
         "s3_gateway: delegate-signed object read back through gateway GET (etag {read_back_etag})"
     );
+
+    // A copy on a public tape is refused and stores nothing under the new key.
+    let copy_source = format!("/{bucket_label}/{PUT_KEY}");
+    let copied = signed_copy_response(&s3_base, &host, &bucket_label, COPY_KEY, &copy_source).await;
+    assert_eq!(copied.status(), StatusCode::NOT_IMPLEMENTED);
+    wait_s3_head_status(&s3_base, &bucket_label, COPY_KEY, StatusCode::NOT_FOUND, Duration::from_secs(5)).await;
+    eprintln!("s3_gateway: copy refused (501) and nothing stored under the new key");
 
     // HeadBucket returns 200 for the existing bucket tape; a single-track object
     // serves a `206 Partial Content` slice for an HTTP `Range` request.
@@ -1112,6 +1125,33 @@ async fn signed_put_response(
         .send()
         .await
         .expect("signed put send")
+}
+
+/// Send a signed copy of `source` onto `key`, and return the raw response.
+async fn signed_copy_response(
+    base: &str,
+    host: &str,
+    bucket: &str,
+    key: &str,
+    source: &str,
+) -> reqwest::Response {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .expect("build s3 client");
+    let path = format!("/{bucket}/{key}");
+    let url = format!("{base}{path}");
+    let (authorization, amz_date, payload_hash) = sigv4_headers("PUT", host, &path, b"");
+
+    client
+        .put(&url)
+        .header("authorization", authorization)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .header(COPY_SOURCE_HEADER, source)
+        .send()
+        .await
+        .expect("signed copy send")
 }
 
 /// Send a PUT whose `x-amz-content-sha256` is the hash of `signed` while the
