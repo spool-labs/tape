@@ -16,7 +16,7 @@ use tape_protocol::api::with_share_token;
 use tape_sdk::stream::manifest::ChunkManifest;
 
 use super::decode::{coded_blob, decode_track_bytes};
-use super::range::{decode_track_range, head_range, is_plain_object, is_rangeable};
+use super::range::{decode_track_range, is_rangeable};
 use super::manifest::{chunk_range_plan, object_stream_response};
 use super::response::{
     ByteRange, CachePolicy, ObjectResponseMetadata, object_response_metadata, object_response_ranged,
@@ -175,18 +175,13 @@ pub async fn read_object_response<
 
     if status == StatusCode::OK && range.is_some() && track.is_coded() {
         let blob = coded_blob(&state, track_addr, &track)?;
-        if is_rangeable(&blob) {
-            let head = decode_track_range(&state, track_addr, &track, blob, head_range(&blob)).await?;
-            if is_plain_object(&head, blob.size.to_bytes(), state.context.params().profile) {
-                let total = blob.size.to_bytes();
-                if let Some(range) = resolve_range(range.as_deref(), total)? {
-                    let bytes = match range.end <= head.len() as u64 {
-                        true => head.slice(range.start as usize..range.end as usize),
-                        false => decode_track_range(&state, track_addr, &track, blob, range).await?,
-                    };
-                    let etag = object_etag(&track, Some(&blob));
-                    return ranged_response(&state, bytes, range, total, &metadata, etag);
-                }
+        // a track whose size no manifest has is plain bytes, so its stripes answer the range
+        if is_rangeable(&blob) && !ChunkManifest::is_size(blob.size) {
+            let total = blob.size.to_bytes();
+            if let Some(range) = resolve_range(range.as_deref(), total)? {
+                let bytes = decode_track_range(&state, track_addr, &track, blob, range).await?;
+                let etag = object_etag(&track, Some(&blob));
+                return ranged_response(&state, bytes, range, total, &metadata, etag);
             }
         }
     }

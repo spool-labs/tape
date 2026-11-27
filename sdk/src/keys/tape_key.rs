@@ -5,10 +5,10 @@ use std::path::Path;
 use tape_api::program::tapedrive::tape_pda;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
 
 use crate::keys::helpers::{load_ed25519_keypair, load_ed25519_keypair_bytes, HelperError};
-use crate::privacy::errors::PrivacyError;
 
 /// A key that controls a tape on the Tapedrive network.
 ///

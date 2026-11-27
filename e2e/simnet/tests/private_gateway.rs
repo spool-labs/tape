@@ -25,7 +25,7 @@ use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::write_options::WriteOptions;
 use tape_store::ops::TapeOps;
 
-use common::privacy::{is_encrypted_file, open_file, seal_file};
+use common::privacy::{decrypt_object, encrypt_object, is_encrypted_object};
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 
 mod common;
@@ -45,7 +45,7 @@ const SIGV4_REGION: &str = "us-east-1";
 const SIGV4_SERVICE: &str = "s3";
 const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
-// the gateway refuses unsigned native and S3 reads of a private object, queued or landed, opens native routes to a reader who signs the call, and takes a private upload only as an encrypted file
+// the gateway refuses unsigned native and S3 reads of a private object, queued or landed, opens native routes to a reader who signs the call, and takes a private upload only as an encrypted object
 #[test]
 fn private_gateway() {
     run_simnet_test(private_gateway_inner);
@@ -110,7 +110,7 @@ async fn private_gateway_inner() {
     let bucket = TapeKey::generate();
     let name = "private/gated.txt";
     let payload = vec![0x77u8; 32 * 1024];
-    // The owner's client seals the object under an encrypted name, and every route below goes by that name.
+    // The owner's client encrypts the object under an encrypted name, and every route below goes by that name.
     let stored_name = encrypt_name(&bucket, name);
     let track_address;
     let gateway_token;
@@ -285,16 +285,16 @@ async fn private_gateway_inner() {
             StatusCode::OK,
             "a signed share token should open {path}"
         );
-        // The gateway holds no encryption key, so it serves the encrypted file and the owner's key opens it.
+        // The gateway holds no encryption key, so it serves the encrypted object and the owner's key decrypts it.
         let stored = opened.bytes().await.expect("body");
-        assert!(is_encrypted_file(&stored), "{path} should serve an encrypted file");
+        assert!(is_encrypted_object(&stored), "{path} should serve an encrypted object");
         assert_eq!(
-            open_file(&bucket, name.as_bytes(), &stored),
+            decrypt_object(&bucket, name.as_bytes(), &stored),
             payload,
-            "{path} should serve bytes that open to the object"
+            "{path} should serve bytes that decrypt to the object"
         );
     }
-    assert_store_sealed(&gateway, &[name.as_bytes(), &payload[..RUN_BYTES]], &stored_name);
+    assert_store_encrypted(&gateway, &[name.as_bytes(), &payload[..RUN_BYTES]], &stored_name);
 
     wait_tape_known(&gateway, private_bucket.address()).await;
     assert_queued_private(&gateway, &private_bucket, &queued_name, &queued_token, &reader).await;
@@ -306,7 +306,7 @@ async fn private_gateway_inner() {
 /// Put an object to a private tape through S3 as a client that encrypts for itself, then read it while the write queue holds it
 ///
 /// `stored_name` is the encrypted name of `QUEUED_KEY` under the cassette. The gateway holds no
-/// encryption key, so it refuses the plain bytes and takes the encrypted file.
+/// encryption key, so it refuses the plain bytes and takes the encrypted object.
 async fn assert_queued_private(
     gateway: &TestGateway,
     cassette: &TapeKey,
@@ -320,7 +320,7 @@ async fn assert_queued_private(
     let path = format!("/{}/{stored_name}", cassette.address());
     let s3_url = format!("{s3_base}{path}");
     let plain = vec![0x5au8; 16 * 1024];
-    let payload = seal_file(cassette, QUEUED_KEY.as_bytes(), &plain);
+    let payload = encrypt_object(cassette, QUEUED_KEY.as_bytes(), &plain);
 
     let refused = client
         .put(&s3_url)
@@ -358,7 +358,7 @@ async fn assert_queued_private(
     assert_eq!(
         put.status(),
         StatusCode::OK,
-        "a signed put of an encrypted file to a private tape should queue"
+        "a signed put of an encrypted object to a private tape should queue"
     );
 
     // The drain ticks every 500 ms and a write takes slots to land, so these reads find the queue.
@@ -424,17 +424,17 @@ async fn assert_queued_private(
     let stored = signed.bytes().await.expect("body");
     assert_eq!(stored.as_ref(), payload.as_slice());
     assert_eq!(
-        open_file(cassette, QUEUED_KEY.as_bytes(), &stored),
+        decrypt_object(cassette, QUEUED_KEY.as_bytes(), &stored),
         plain,
-        "the client's own key should open what the gateway serves"
+        "the client's own key should decrypt what the gateway serves"
     );
-    assert_store_sealed(gateway, &[QUEUED_KEY.as_bytes(), &plain[..RUN_BYTES]], stored_name);
+    assert_store_encrypted(gateway, &[QUEUED_KEY.as_bytes(), &plain[..RUN_BYTES]], stored_name);
 }
 
-/// The gateway's store holds neither a file's plain name nor a run of its plaintext in any column family
+/// The gateway's store holds neither an object's plain name nor a run of its plaintext in any column family
 ///
-/// The same walk finds the file's stored name, so it reads rows as the gateway keeps them.
-fn assert_store_sealed(gateway: &TestGateway, plain: &[&[u8]], stored_name: &str) {
+/// The same walk finds the object's stored name, so it reads rows as the gateway keeps them.
+fn assert_store_encrypted(gateway: &TestGateway, plain: &[&[u8]], stored_name: &str) {
     let store = gateway.context().store.clone();
     for needle in plain {
         let found = find_in_store(&store, needle).expect("walk the gateway's store");

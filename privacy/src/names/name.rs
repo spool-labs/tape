@@ -7,20 +7,20 @@ use crate::names::part::{decrypt_part, encrypt_part};
 /// Encrypt a name that starts at this path key's folder
 ///
 /// The top key encrypts a whole name, and a folder key encrypts the rest of
-/// a name under that folder. Each part is sealed under the names key of its
-/// parent folder, and the slashes stay.
+/// a name under that folder. Each part is encrypted under the names key of
+/// its parent folder, and the slashes stay.
 pub fn encrypt_name(key: &PathKey, name: &[u8]) -> Result<String, NameError> {
     let mut encrypted = String::new();
     let mut child: Option<PathKey> = None;
     for (position, part) in name.split(is_separator).enumerate() {
         let folder = child.as_ref().unwrap_or(key);
         let names_key = folder.names_key()?;
-        let sealed = encrypt_part(&names_key, part)?;
+        let encrypted_part = encrypt_part(&names_key, part)?;
 
         if position > 0 {
             encrypted.push(char::from(SEPARATOR));
         }
-        encrypted.push_str(&sealed);
+        encrypted.push_str(&encrypted_part);
         child = Some(folder.child(part)?);
     }
 
@@ -37,10 +37,11 @@ pub fn decrypt_name(
 ) -> Result<Vec<u8>, NameError> {
     let mut name = Vec::new();
     let mut child: Option<PathKey> = None;
-    for (position, sealed) in encrypted.split(is_separator).enumerate() {
+    let encrypted_parts = encrypted.split(is_separator);
+    for (position, encrypted_part) in encrypted_parts.enumerate() {
         let folder = child.as_ref().unwrap_or(key);
         let names_key = folder.names_key()?;
-        let part = decrypt_part(&names_key, sealed)?;
+        let part = decrypt_part(&names_key, encrypted_part)?;
 
         if position > 0 {
             name.push(SEPARATOR);
@@ -183,7 +184,7 @@ mod tests {
         assert_eq!(relative.as_deref(), Ok(rest));
     }
 
-    // a folder key opens no name outside its folder
+    // a folder key decrypts no name outside its folder
     #[test]
     fn outside_folder() {
         let folder = top().descend(b"photos").expect("folder");
@@ -194,11 +195,11 @@ mod tests {
         let above = decrypt_name(&folder, whole.as_bytes());
         let beside = decrypt_name(&folder, sibling_rest.as_bytes());
 
-        assert_eq!(above, Err(NameError::OpenFailed));
-        assert_eq!(beside, Err(NameError::OpenFailed));
+        assert_eq!(above, Err(NameError::DecryptionFailed));
+        assert_eq!(beside, Err(NameError::DecryptionFailed));
     }
 
-    // parts that trade places fail to open
+    // parts that trade places fail to decrypt
     #[test]
     fn swapped_parts() {
         let encrypted = encrypt(b"a/b");
@@ -207,7 +208,7 @@ mod tests {
 
         let decrypted = decrypt_name(&top(), swapped.as_bytes());
 
-        assert_eq!(decrypted, Err(NameError::OpenFailed));
+        assert_eq!(decrypted, Err(NameError::DecryptionFailed));
     }
 
     // an encrypted name that is not base64url is refused

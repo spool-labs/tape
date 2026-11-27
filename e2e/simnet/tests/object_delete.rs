@@ -1,9 +1,10 @@
 //! Deleting or overwriting an object past one track leaves none of its tracks on the tape
 //!
 //! Every case runs on its own public tape. The first three go through the
-//! gateway's S3 listener, and the last one through the owner's SDK.
+//! gateway's S3 listener, and the last three through the owner's SDK.
 
 use std::fmt::{self, Display, Formatter};
+use std::fs::write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -23,7 +24,9 @@ use tape_peer_http::HttpApi;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
+use tape_sdk::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
 use tape_store::ops::{PendingWriteOps, TapeOps};
+use tempfile::tempdir;
 
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 
@@ -47,6 +50,7 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every case writes its object under this key
 const OBJECT_KEY: &str = "films/reel.bin";
+const COPY_KEY: &str = "films/copy.bin";
 const OBJECT_TYPE: &str = "application/octet-stream";
 /// Past one track, so it is stored as two chunk tracks and a manifest track
 const LARGE_BYTES: usize = MAX_TRACK_SIZE + 1024 * 1024;
@@ -173,6 +177,8 @@ async fn object_delete_inner() {
     let shrink_key = TapeKey::generate();
     let replace_key = TapeKey::generate();
     let sdk_key = TapeKey::generate();
+    let unnamed_key = TapeKey::generate();
+    let copy_key = TapeKey::generate();
     let one_object = StorageUnits::from_bytes(LARGE_BYTES as u64) + StorageUnits::mb(2);
     let two_objects = StorageUnits::from_bytes(2 * LARGE_BYTES as u64) + StorageUnits::mb(2);
     let delegate = Address::from(gateway.authority());
@@ -181,6 +187,8 @@ async fn object_delete_inner() {
         (&shrink_key, one_object),
         (&replace_key, two_objects),
         (&sdk_key, one_object),
+        (&unnamed_key, one_object),
+        (&copy_key, one_object),
     ] {
         owner
             .reserve(cassette, capacity, RESERVE_EPOCHS)
@@ -207,6 +215,8 @@ async fn object_delete_inner() {
         shrink_by_s3(&owner, &gateway, &shrink_bucket).await,
         replace_by_s3(&owner, &gateway, &replace_bucket).await,
         delete_by_sdk(&owner, &harness, &sdk_key).await,
+        delete_unnamed(&owner, &harness, &unnamed_key).await,
+        delete_copy(&owner, &harness, &copy_key).await,
     ];
 
     gateway.stop().await.expect("stop gateway");
@@ -279,6 +289,69 @@ async fn delete_by_sdk(owner: &Client, harness: &SimnetHarness, cassette: &TapeK
 
     let case = "d (SDK put_object past one track, SDK delete_object)";
     measure(case, owner, tape, tracks_before, 0).await
+}
+
+/// Case e: the SDK's delete of a file past one track with no name, by its address, leaves its tape empty
+async fn delete_unnamed(owner: &Client, harness: &SimnetHarness, cassette: &TapeKey) -> Outcome {
+    let tape = cassette.address();
+    let folder = tempdir().expect("scratch folder");
+    let path = folder.path().join("reel.bin");
+    write(&path, payload(LARGE_BYTES, 7)).expect("write the file to disk");
+    let file = owner
+        .put_file(cassette, UNNAMED_TRACK, UNTYPED_TRACK, &path)
+        .await
+        .expect("put the file with no name through the SDK");
+    let tracks_before = wait_track_count(owner, tape, LARGE_TRACKS).await;
+    assert_eq!(tracks_before, LARGE_TRACKS, "the SDK's file should take three tracks");
+
+    harness
+        .wait_ingest_current(INGEST_TIMEOUT)
+        .await
+        .expect("nodes ingested the file");
+    owner
+        .delete_object_as(cassette, file)
+        .await
+        .expect("delete the file by its address");
+
+    let case = "e (SDK put_file past one track with no name, SDK delete_object_as)";
+    measure(case, owner, tape, tracks_before, 0).await
+}
+
+/// Case f: deleting a small object whose bytes copy another object's manifest leaves that object whole
+async fn delete_copy(owner: &Client, harness: &SimnetHarness, cassette: &TapeKey) -> Outcome {
+    let tape = cassette.address();
+    let body = payload(LARGE_BYTES, 8);
+    let object = owner
+        .put_object(cassette, OBJECT_KEY, &body, Some(OBJECT_TYPE))
+        .await
+        .expect("put the object through the SDK");
+    harness
+        .wait_ingest_current(INGEST_TIMEOUT)
+        .await
+        .expect("nodes ingested the object");
+    let manifest = owner.read(&object).await.expect("read the object's manifest track");
+    owner
+        .put_object(cassette, COPY_KEY, &manifest, Some(OBJECT_TYPE))
+        .await
+        .expect("put the manifest's bytes under another name");
+    let tracks_before = wait_track_count(owner, tape, LARGE_TRACKS + 1).await;
+    assert_eq!(tracks_before, LARGE_TRACKS + 1, "the object and the copy should take four tracks");
+
+    harness
+        .wait_ingest_current(INGEST_TIMEOUT)
+        .await
+        .expect("nodes ingested the copy");
+    owner
+        .delete_object(cassette, COPY_KEY)
+        .await
+        .expect("delete the copy through the SDK");
+
+    let case = "f (SDK delete_object of a copy of another object's manifest)";
+    let outcome = measure(case, owner, tape, tracks_before, LARGE_TRACKS).await;
+    let kept = owner.get_object(&tape, OBJECT_KEY).await.expect("read the object");
+    assert_eq!(hash(&kept), hash(&body), "the object should read back whole after the copy is deleted");
+
+    outcome
 }
 
 /// Put an object past one track through S3 and return its tape's track count once the write queue has drained

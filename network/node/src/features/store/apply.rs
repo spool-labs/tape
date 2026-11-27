@@ -1131,7 +1131,7 @@ mod tests {
     fn marker_unlisted() {
         let store = test_store();
         let tape = Address::new_unique();
-        let name = to_marker_name(b"photos/cat.jpg");
+        let name = to_marker_name(hash(b"photos/cat.jpg")).to_vec();
 
         let mut track_event = make_raw_track(tape, TrackNumber(11), EpochNumber(7));
         if let ReplayableEvent::Track(replay) = &mut track_event {

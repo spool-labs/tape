@@ -11045,6 +11045,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tape-digest"
+version = "0.5.7"
+dependencies = [
+ "tape-crypto",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "tape-e2e-devnet"
 version = "0.5.7"
 dependencies = [
@@ -11145,6 +11153,7 @@ dependencies = [
  "tape-chain-harness",
  "tape-core",
  "tape-crypto",
+ "tape-digest",
  "tape-gateway",
  "tape-node",
  "tape-observe-api",
@@ -11199,6 +11208,7 @@ dependencies = [
  "tape-blacklist",
  "tape-core",
  "tape-crypto",
+ "tape-digest",
  "tape-forwarded",
  "tape-metrics",
  "tape-node",
@@ -11528,7 +11538,9 @@ dependencies = [
  "rand 0.8.5",
  "serde_json",
  "sha2 0.10.9",
+ "tape-core",
  "tape-crypto",
+ "tape-digest",
  "thiserror 2.0.20",
  "x25519-dalek",
  "zeroize",
@@ -11766,6 +11778,7 @@ dependencies = [
  "tape-blocks",
  "tape-core",
  "tape-crypto",
+ "tape-digest",
  "tape-metrics",
  "tape-peer-http",
  "tape-peer-manager",

@@ -9,6 +9,7 @@ use tape_core::encoding::ErasureCode;
 use tape_core::track::TRACK_TREE_HEIGHT;
 use tape_core::types::{StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
+use tape_crypto::hash::HASH_BYTES;
 use tape_crypto::Hash;
 use tape_protocol::api::SLICE_BYTES_LIMIT;
 use tape_slicer::{stripe_chunk_len, SliceMetadata, STRIPE_CAP};
@@ -34,6 +35,14 @@ pub const MAX_TRACKS_PER_TAPE: u64 = 1_u64 << TRACK_TREE_HEIGHT;
 ///
 /// One track is reserved for the manifest.
 pub const MAX_SINGLE_TAPE_STREAM_CHUNKS: u64 = MAX_TRACKS_PER_TAPE - 1;
+
+/// A manifest's encoding is this many bytes ahead of its chunk entries: the
+/// version, three sizes, the key and the entry count
+const HEAD_BYTES: u64 = (size_of::<u8>() + 4 * size_of::<u64>() + HASH_BYTES) as u64;
+
+/// One chunk entry of a manifest's encoding is this many bytes: the track
+/// address, the offset and the size
+const ENTRY_BYTES: u64 = (size_of::<Address>() + 2 * size_of::<u64>()) as u64;
 
 /// Largest direct coded track / stream chunk track a network's profile allows.
 ///
@@ -89,12 +98,37 @@ impl ChunkManifest {
     /// Deserialize and validate from bytes using wincode.
     ///
     /// The profile gives the size of a full chunk. Every chunk but the last
-    /// is one, so a manifest can't list small tracks.
+    /// is one, so a manifest can't list small tracks. The bytes must end with
+    /// the last entry.
     pub fn from_bytes(bytes: &[u8], profile: ErasureCode) -> Result<Self, StreamError> {
         let manifest: Self = wincode::deserialize(bytes)
             .map_err(|error| StreamError::Manifest(error.to_string()))?;
         manifest.validate(profile)?;
+
+        // the decoder stops at the last entry, so bytes past it would pass unseen
+        let encoded = HEAD_BYTES + ENTRY_BYTES * manifest.chunks.len() as u64;
+        if bytes.len() as u64 != encoded {
+            return Err(StreamError::Manifest(format!(
+                "length mismatch: {} chunks encode to {encoded} bytes, got {}",
+                manifest.chunks.len(),
+                bytes.len()
+            )));
+        }
+
         Ok(manifest)
+    }
+
+    /// Whether a track of this size can be a manifest
+    ///
+    /// A manifest is its head and then one whole entry per chunk, so a track
+    /// of any other size is plain bytes and needs no read to tell.
+    pub fn is_size(size: StorageUnits) -> bool {
+        let Some(entries) = size.to_bytes().checked_sub(HEAD_BYTES) else {
+            return false;
+        };
+        let chunks = entries / ENTRY_BYTES;
+
+        entries % ENTRY_BYTES == 0 && (1..=MAX_SINGLE_TAPE_STREAM_CHUNKS).contains(&chunks)
     }
 
     /// Check manifest invariants.
@@ -256,6 +290,40 @@ mod tests {
         let bytes = manifest.to_bytes().expect("serialize manifest");
         let recovered = ChunkManifest::from_bytes(&bytes, TAPENET_PROFILE).expect("deserialize manifest");
         assert_eq!(recovered.chunks[3].size, StorageUnits::from_bytes(1000));
+    }
+
+    // bytes past the last entry are refused, and so is a manifest cut short
+    #[test]
+    fn exact_length() {
+        let mut bytes = sample_manifest(3).to_bytes().expect("serialize manifest");
+        assert!(ChunkManifest::from_bytes(&bytes, TAPENET_PROFILE).is_ok());
+
+        bytes.push(0);
+        assert!(ChunkManifest::from_bytes(&bytes, TAPENET_PROFILE).is_err());
+
+        bytes.truncate(bytes.len() - 2);
+        assert!(ChunkManifest::from_bytes(&bytes, TAPENET_PROFILE).is_err());
+    }
+
+    // a track is manifest-sized when it holds the head and one to 65,535 whole entries
+    #[test]
+    fn manifest_sizes() {
+        let size_of = |chunks: usize| {
+            let bytes = sample_manifest(chunks).to_bytes().expect("serialize manifest");
+            StorageUnits::from_bytes(bytes.len() as u64)
+        };
+        let one = size_of(1);
+        let most = size_of(MAX_SINGLE_TAPE_STREAM_CHUNKS as usize);
+
+        assert_eq!(one.to_bytes(), HEAD_BYTES + ENTRY_BYTES);
+        assert!(ChunkManifest::is_size(one));
+        assert!(ChunkManifest::is_size(size_of(2)));
+        assert!(ChunkManifest::is_size(most));
+
+        assert!(!ChunkManifest::is_size(StorageUnits::zero()));
+        assert!(!ChunkManifest::is_size(StorageUnits::from_bytes(HEAD_BYTES)));
+        assert!(!ChunkManifest::is_size(StorageUnits::from_bytes(one.to_bytes() + 1)));
+        assert!(!ChunkManifest::is_size(StorageUnits::from_bytes(most.to_bytes() + ENTRY_BYTES)));
     }
 
     // a manifest can't list small tracks: every chunk but the last is a full one

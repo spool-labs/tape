@@ -23,25 +23,25 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, TestGateway,
     run_simnet_test,
 };
-use tape_privacy::file::header::MARKER;
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::object::header::MARKER;
 use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
+use tape_privacy::share::share_file::open_share_file;
 use tape_protocol::api::ApiError;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::save_encryption_key;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::read_key::ReadKey;
-use tape_sdk::privacy::share::open_share_file;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
 use tape_store::ops::{PendingWriteOps, TapeOps};
 
-use common::privacy::is_encrypted_file;
+use common::privacy::is_encrypted_object;
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 
 mod common;
@@ -61,26 +61,26 @@ const SECRET_ACCESS_KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const SIGV4_REGION: &str = "us-east-1";
 const SIGV4_SERVICE: &str = "s3";
 
-/// An upload past this size once sealed streams onto the tape during the request, and a smaller one waits in the write queue
+/// An upload past this size once encrypted streams onto the tape during the request, and a smaller one waits in the write queue
 const BUFFER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
-/// A private file is sealed in segments of this many plain bytes
+/// A private object is encrypted in segments of this many plain bytes
 const SEGMENT_BYTES: usize = DEFAULT_SEGMENT_BYTES.0 as usize;
 /// The tape lists this many tracks at most
 const TRACK_LIMIT: u32 = 64;
 
 /// A text note, queued and written as one small track
 const NOTE_KEY: &str = "notes/todo.txt";
-const NOTE: &[u8] = b"the gateway seals this note at the door, and nobody else reads it\n";
+const NOTE: &[u8] = b"the gateway encrypts this note at the door, and nobody else reads it\n";
 /// Twelve segments held whole, queued and written as one coded track
 const LEDGER_KEY: &str = "ledger/2026.pdf";
 const LEDGER_BYTES: usize = 3 * 1024 * 1024 + 17;
-/// Sealed as its body streams in. Past one track, so it is a manifest and two chunk tracks
+/// Encrypted as its body streams in. Past one track, so it is a manifest and two chunk tracks
 const REEL_KEY: &str = "films/reel.mp4";
 const REEL_BYTES: usize = MAX_TRACK_SIZE + 1024 * 1024 + 300 * 1024;
 /// A multipart upload small enough for the write queue
 const SMALL_PARTS_KEY: &str = "parts/small.jpg";
 const SMALL_PARTS_BYTES: usize = 300 * 1024;
-/// A multipart upload of three parts, sealed from its staged parts. Past one track too
+/// A multipart upload of three parts, encrypted from its staged parts. Past one track too
 const LARGE_PARTS_KEY: &str = "parts/large.jpg";
 const PART_BYTES: usize = 30 * 1024 * 1024;
 const LAST_PART_BYTES: usize = 5 * 1024 * 1024 + 200 * 1024 + 3;
@@ -328,11 +328,11 @@ impl Bucket {
     }
 
     /// A signed GET returns the plain bytes with the plain size, the uploaded content type, the stored ETag and no caching, and a HEAD agrees
-    async fn assert_opened(&self, key: &str, plain: &[u8], content_type: &str, etag: &str) {
+    async fn assert_decrypted(&self, key: &str, plain: &[u8], content_type: &str, etag: &str) {
         let length = plain.len().to_string();
 
         let got = self.get(key, None).await;
-        assert_eq!(got.status(), StatusCode::OK, "a signed get should open {key}");
+        assert_eq!(got.status(), StatusCode::OK, "a signed get should decrypt {key}");
         assert_eq!(header_text(&got, CONTENT_LENGTH), length, "{key} content length");
         assert_eq!(header_text(&got, CONTENT_TYPE), content_type, "{key} content type");
         assert_eq!(header_text(&got, CACHE_CONTROL), "private, no-store", "{key} caching");
@@ -341,7 +341,7 @@ impl Bucket {
         assert!(body.as_ref() == plain, "{key} should read back as it was uploaded");
 
         let head = self.head(key).await;
-        assert_eq!(head.status(), StatusCode::OK, "a signed head should open {key}");
+        assert_eq!(head.status(), StatusCode::OK, "a signed head should decrypt {key}");
         assert_eq!(header_text(&head, CONTENT_LENGTH), length, "{key} head content length");
         assert_eq!(header_text(&head, CONTENT_TYPE), content_type, "{key} head content type");
         assert_eq!(header_text(&head, CACHE_CONTROL), "private, no-store", "{key} head caching");
@@ -379,7 +379,7 @@ impl Bucket {
 
     /// A ranged GET reads across the edge between the two chunk tracks of an object past one track
     ///
-    /// The sealed segment that ends at this plain offset is stored on both sides of the edge.
+    /// The encrypted segment that ends at this plain offset is stored on both sides of the edge.
     async fn assert_track_edge(&self, key: &str, plain: &[u8]) {
         let (first, last) = (MAX_TRACK_SIZE - 5_000, MAX_TRACK_SIZE + 4_999);
 
@@ -391,7 +391,7 @@ impl Bucket {
     }
 }
 
-// a gateway that holds a tape's encryption key seals plain S3 uploads at the door and opens reads and listings by plain name for a caller that passes the private-read check
+// a gateway that holds a tape's encryption key encrypts plain S3 uploads at the door and decrypts reads and listings by plain name for a caller that passes the private-read check
 #[test]
 fn private_s3_encryption() {
     run_simnet_test(private_s3_encryption_inner);
@@ -530,7 +530,7 @@ async fn private_s3_encryption_inner() {
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
         .expect("nodes ingested the gateway's writes");
-    assert_sealed_at_rest(&owner, &reader, &vault_read_key).await;
+    assert_encrypted_at_rest(&owner, &reader, &vault_read_key).await;
     assert_interop(&harness.scenario(), &reader, &vault_bucket, &vault_key).await;
     assert_shared_folder(&harness.scenario(), &owner, &vault_key).await;
     assert_vault_listing(&vault_bucket).await;
@@ -551,15 +551,15 @@ async fn assert_vault_writes(gateway: &TestGateway, bucket: &Bucket) {
     let (first_part, rest) = large_parts.split_at(PART_BYTES);
     let (second_part, last_part) = rest.split_at(PART_BYTES);
 
-    // The same small upload is sealed from its content, so it stores the same bytes and gets the same ETag.
+    // The same small upload is encrypted from its content, so it stores the same bytes and gets the same ETag.
     let note_etag = bucket.put(NOTE_KEY, NOTE, "text/plain", None).await;
     let note_again = bucket.put(NOTE_KEY, NOTE, "text/plain", None).await;
     assert_eq!(note_again, note_etag, "the same small put should get the same etag");
 
-    // These reads find the write queue, which holds the sealed bytes whole.
+    // These reads find the write queue, which holds the encrypted bytes whole.
     let ledger_etag = bucket.put(LEDGER_KEY, &ledger, "application/pdf", None).await;
-    bucket.assert_opened(NOTE_KEY, NOTE, "text/plain", &note_etag).await;
-    bucket.assert_opened(LEDGER_KEY, &ledger, "application/pdf", &ledger_etag).await;
+    bucket.assert_decrypted(NOTE_KEY, NOTE, "text/plain", &note_etag).await;
+    bucket.assert_decrypted(LEDGER_KEY, &ledger, "application/pdf", &ledger_etag).await;
     bucket.assert_ranges(LEDGER_KEY, &ledger).await;
 
     // Conditional headers weigh the stored object's ETag, the one the put returned.
@@ -568,38 +568,38 @@ async fn assert_vault_writes(gateway: &TestGateway, bucket: &Bucket) {
     assert_eq!(unchanged, StatusCode::NOT_MODIFIED);
     assert_eq!(mismatched, StatusCode::PRECONDITION_FAILED);
 
-    // A body past the buffer is sealed as it streams in and lands during the request.
+    // A body past the buffer is encrypted as it streams in and lands during the request.
     let reel_etag = bucket.put(REEL_KEY, &reel, "video/mp4", None).await;
     bucket.wait_readable(REEL_KEY).await;
-    bucket.assert_opened(REEL_KEY, &reel, "video/mp4", &reel_etag).await;
+    bucket.assert_decrypted(REEL_KEY, &reel, "video/mp4", &reel_etag).await;
     bucket.assert_ranges(REEL_KEY, &reel).await;
     bucket.assert_track_edge(REEL_KEY, &reel).await;
 
     let small_etag = bucket
         .put_multipart(SMALL_PARTS_KEY, &[small_parts.as_slice()], "image/jpeg", None)
         .await;
-    bucket.assert_opened(SMALL_PARTS_KEY, &small_parts, "image/jpeg", &small_etag).await;
+    bucket.assert_decrypted(SMALL_PARTS_KEY, &small_parts, "image/jpeg", &small_etag).await;
 
-    // A large Complete takes a hash pass over its staged parts, then seals them as it writes.
+    // A large Complete takes a hash pass over its staged parts, then encrypts them as it writes.
     let parts = [first_part, second_part, last_part];
     let large_etag = bucket
         .put_multipart(LARGE_PARTS_KEY, &parts, "image/jpeg", None)
         .await;
     bucket.wait_readable(LARGE_PARTS_KEY).await;
-    bucket.assert_opened(LARGE_PARTS_KEY, large_parts, "image/jpeg", &large_etag).await;
+    bucket.assert_decrypted(LARGE_PARTS_KEY, large_parts, "image/jpeg", &large_etag).await;
     bucket.assert_ranges(LARGE_PARTS_KEY, large_parts).await;
     bucket.assert_track_edge(LARGE_PARTS_KEY, large_parts).await;
 
     // Once the queue has drained, the same reads fetch stored ranges from the objects' tracks.
     wait_drained(gateway, bucket.tape).await;
-    bucket.assert_opened(NOTE_KEY, NOTE, "text/plain", &note_etag).await;
-    bucket.assert_opened(LEDGER_KEY, &ledger, "application/pdf", &ledger_etag).await;
+    bucket.assert_decrypted(NOTE_KEY, NOTE, "text/plain", &note_etag).await;
+    bucket.assert_decrypted(LEDGER_KEY, &ledger, "application/pdf", &ledger_etag).await;
     bucket.assert_ranges(LEDGER_KEY, &ledger).await;
-    bucket.assert_opened(SMALL_PARTS_KEY, &small_parts, "image/jpeg", &small_etag).await;
+    bucket.assert_decrypted(SMALL_PARTS_KEY, &small_parts, "image/jpeg", &small_etag).await;
 }
 
-/// A reader with no encryption key sees encrypted names and encrypted files on the network
-async fn assert_sealed_at_rest(owner: &Client, reader: &Client, read_key: &ReadKey) {
+/// A reader with no encryption key sees encrypted names and encrypted objects on the network
+async fn assert_encrypted_at_rest(owner: &Client, reader: &Client, read_key: &ReadKey) {
     let tape = read_key.tape();
     let stored_note = read_key.encrypt_name(NOTE_KEY.as_bytes()).expect("encrypt the name");
 
@@ -622,8 +622,8 @@ async fn assert_sealed_at_rest(owner: &Client, reader: &Client, read_key: &ReadK
         .get_object(&tape, &stored_note)
         .await
         .expect("read the stored bytes");
-    assert!(stored.starts_with(MARKER), "the stored note should start with the file marker");
-    assert!(is_encrypted_file(&stored), "the stored note should be an encrypted file");
+    assert!(stored.starts_with(MARKER), "the stored note should start with the format marker");
+    assert!(is_encrypted_object(&stored), "the stored note should be an encrypted object");
     assert!(find(&stored, &NOTE[..32]).is_none(), "the stored note should hold no plaintext");
 
     // An object past one track is a manifest and two chunks, and each chunk carries the marker name of its object.
@@ -642,7 +642,7 @@ async fn assert_sealed_at_rest(owner: &Client, reader: &Client, read_key: &ReadK
     ];
     for (key, chunks) in chunk_counts {
         let stored_name = read_key.encrypt_name(key.as_bytes()).expect("encrypt the name");
-        let marker = hash(&to_marker_name(stored_name.as_bytes()));
+        let marker = hash(&to_marker_name(hash(stored_name.as_bytes())));
         let mut found = 0;
         for track in &tracks {
             if track.key == marker {
@@ -653,7 +653,7 @@ async fn assert_sealed_at_rest(owner: &Client, reader: &Client, read_key: &ReadK
     }
 }
 
-/// The owner's SDK opens what the gateway wrote, and the gateway reads, lists and deletes what the SDK wrote
+/// The owner's SDK decrypts what the gateway wrote, and the gateway reads, lists and deletes what the SDK wrote
 async fn assert_interop(
     scenario: &SimnetScenario<'_>,
     reader: &Client,
@@ -666,28 +666,28 @@ async fn assert_interop(
     let letter = payload(LETTER_BYTES, 6);
 
     let mut note = Vec::new();
-    let opened = reader
+    let meta = reader
         .get_private_object_into(&read_key, NOTE_KEY.as_bytes(), &mut note)
         .await
-        .expect("the SDK should open the gateway's queued write");
+        .expect("the SDK should decrypt the gateway's queued write");
     assert_eq!(note, NOTE);
-    assert_eq!(opened.content_type, ContentType::TextPlain);
+    assert_eq!(meta.content_type, ContentType::TextPlain);
 
     let mut film = Vec::new();
-    let opened = reader
+    let meta = reader
         .get_private_object_into(&read_key, REEL_KEY.as_bytes(), &mut film)
         .await
-        .expect("the SDK should open the gateway's streamed write");
+        .expect("the SDK should decrypt the gateway's streamed write");
     assert!(film == reel, "the SDK should read the streamed object as it was uploaded");
-    assert_eq!(opened.content_type, ContentType::VideoMp4);
+    assert_eq!(meta.content_type, ContentType::VideoMp4);
 
     let mut picture = Vec::new();
-    let opened = reader
+    let meta = reader
         .get_private_object_into(&read_key, LARGE_PARTS_KEY.as_bytes(), &mut picture)
         .await
-        .expect("the SDK should open the gateway's large multipart write");
+        .expect("the SDK should decrypt the gateway's large multipart write");
     assert!(picture == large_parts, "the SDK should read the multipart object as it was uploaded");
-    assert_eq!(opened.content_type, ContentType::ImageJpeg);
+    assert_eq!(meta.content_type, ContentType::ImageJpeg);
 
     let writer = scenario.sdk(scenario.harness.admin()).with_write_options(WriteOptions {
         flags: TrackFlags::PRIVATE,
@@ -699,7 +699,7 @@ async fn assert_interop(
         .expect("private write through the SDK");
     bucket.wait_readable(LETTER_KEY).await;
     let got = bucket.get(LETTER_KEY, None).await;
-    assert_eq!(got.status(), StatusCode::OK, "the gateway should open the SDK's write");
+    assert_eq!(got.status(), StatusCode::OK, "the gateway should decrypt the SDK's write");
     assert_eq!(header_text(&got, CONTENT_TYPE), "text/markdown");
     assert_eq!(header_text(&got, CONTENT_LENGTH), LETTER_BYTES.to_string());
     assert_eq!(header_text(&got, CACHE_CONTROL), "private, no-store");
@@ -738,12 +738,12 @@ async fn assert_shared_folder(scenario: &SimnetScenario<'_>, owner: &Client, cas
     assert_eq!(names, [LARGE_PARTS_KEY, SMALL_PARTS_KEY], "the folder should list by plain name");
 
     let mut small = Vec::new();
-    let opened = reader
+    let meta = reader
         .get_private_object_into(&share.read_key, SMALL_PARTS_KEY.as_bytes(), &mut small)
         .await
         .expect("the share should open the gateway's queued write");
     assert!(small == payload(SMALL_PARTS_BYTES, 3), "the reader should read the queued object as it was uploaded");
-    assert_eq!(opened.content_type, ContentType::ImageJpeg);
+    assert_eq!(meta.content_type, ContentType::ImageJpeg);
 
     let mut large = Vec::new();
     reader
@@ -752,14 +752,14 @@ async fn assert_shared_folder(scenario: &SimnetScenario<'_>, owner: &Client, cas
         .expect("the share should open the gateway's large multipart write");
     assert!(large == payload(LARGE_PARTS_BYTES, 4), "the reader should read the large object as it was uploaded");
 
-    // the folder's key opens no name outside it, and with the tape's key in hand the folder's token still fetches nothing there
+    // the folder's key decrypts no name outside it, and with the tape's key in hand the folder's token still fetches nothing there
     let mut outside = Vec::new();
     let by_key = reader
         .get_private_object_into(&share.read_key, NOTE_KEY.as_bytes(), &mut outside)
         .await;
     assert!(
         matches!(by_key, Err(TapedriveError::Privacy(PrivacyError::OutsidePath))),
-        "the folder's key should open no name outside it"
+        "the folder's key should decrypt no name outside it"
     );
     let by_token = reader
         .get_private_object_into(&read_key(cassette), NOTE_KEY.as_bytes(), &mut outside)
@@ -834,7 +834,7 @@ async fn assert_refused_caller(bucket: &Bucket, read_key: &ReadKey) {
     let stored = bucket.get(&stored_note, None).await;
     assert_eq!(stored.status(), StatusCode::OK);
     let stored = stored.bytes().await.expect("body");
-    assert!(is_encrypted_file(&stored), "a read by stored name should serve the encrypted file");
+    assert!(is_encrypted_object(&stored), "a read by stored name should serve the encrypted object");
 }
 
 /// An ordinary tape holds public and marked private objects side by side under one plain listing
@@ -851,7 +851,7 @@ async fn assert_shelf(bucket: &Bucket, read_key: &ReadKey) {
     bucket.put(PLAN_KEY, &plan, "text/plain", marked).await;
     bucket.put(BETA_KEY, &beta, "text/plain", None).await;
     let alpha_etag = bucket.put(ALPHA_KEY, &alpha, "text/plain", marked).await;
-    bucket.assert_opened(ALPHA_KEY, &alpha, "text/plain", &alpha_etag).await;
+    bucket.assert_decrypted(ALPHA_KEY, &alpha, "text/plain", &alpha_etag).await;
 
     // Private and public objects list together by plain name, each at its plain size.
     let keys = [ALPHA_KEY, BETA_KEY, PLAN_KEY, README_KEY, ZETA_KEY];
@@ -929,7 +929,7 @@ async fn assert_shelf(bucket: &Bucket, read_key: &ReadKey) {
     assert_eq!(xml_tags(&replaced, "Key"), [PLAN_KEY, README_KEY]);
     assert_eq!(xml_tags(&replaced, "Size")[1], private_readme.len().to_string());
     assert_eq!(bucket.get_unsigned(README_KEY).await.status(), StatusCode::NOT_FOUND);
-    bucket.assert_opened(README_KEY, &private_readme, "text/plain", &readme_etag).await;
+    bucket.assert_decrypted(README_KEY, &private_readme, "text/plain", &readme_etag).await;
 
     // A delete by plain key takes whichever object the key holds, and a copy is refused.
     for key in [PLAN_KEY, ALPHA_KEY] {

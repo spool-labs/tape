@@ -11,33 +11,32 @@ use arc_swap::ArcSwap;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_core::share::ShareToken;
+use tape_core::share::{unix_now, ShareToken, ALL_TRACKS};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::Hash;
+use tape_digest::content_digest::ContentDigest;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
-use tape_privacy::file::content_digest::ContentDigest;
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::Api;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::load_ed25519_keypair;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::read_key::ReadKey;
-use tape_sdk::stream::manifest::max_track_size;
 use tape_sdk::bootstrap::Reputation;
 use tape_sdk::object::{ObjectBatchItem, ObjectBatchReceipt};
 use tape_sdk::track::write::UploadPlan;
 use tape_sdk::write_options::WriteOptions;
-use tape_sdk::Tapedrive;
+use tape_sdk::{ReadOptions, Tapedrive};
 use tape_store::ops::TapeOps;
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;
 
-use crate::http::handlers::share::with_tape_privacy;
+use crate::http::handlers::share::{with_tape_privacy, SELF_SHARE_TTL};
 
 /// Delegate signing context for the S3 write path.
 pub struct S3WriteContext {
@@ -126,8 +125,8 @@ impl S3WriteContext {
         Ok(TapeDelegate::new(self.delegate_keypair()?, tape))
     }
 
-    /// Build the delegate operator of `tape` that holds the tape's encryption key, so the SDK seals what it writes
-    fn sealing_operator(
+    /// Build the delegate operator of `tape` that holds the tape's encryption key, so the SDK encrypts what it writes
+    fn operator_with_encryption_key(
         &self,
         tape: Address,
         encryption_key: &EncryptionKey,
@@ -144,7 +143,7 @@ impl S3WriteContext {
         tape: Address,
         encryption_key: &EncryptionKey,
     ) -> Result<ReadKey, TapedriveError> {
-        let operator = self.sealing_operator(tape, encryption_key)?;
+        let operator = self.operator_with_encryption_key(tape, encryption_key)?;
         let read_key = operator.derive_read_key()?;
 
         Ok(read_key.ok_or(PrivacyError::MissingKey)?)
@@ -202,33 +201,14 @@ impl S3WriteContext {
         let client = self.client(context)?.with_write_options(options);
         let operator = self.operator(tape)?;
 
-        if data.len() <= max_track_size(context.params().profile) {
-            // The canonical ETag, the same one the object index will record, so
-            // a client is never told one value now and served another once the
-            // index catches up.
-            let written = client
-                .write_or_resume_track_as(&operator, name, content_type, data, existing, plan)
-                .await?;
-            Ok((written.etag, written.track.address()))
-        } else {
-            // A stream is written fresh (its manifest embeds per-chunk track
-            // numbers, so it cannot resume in place), then the old object this
-            // overwrite orphaned is deleted whole via its manifest.
-            let receipt = client
-                .write_named_bytes_as(&operator, name, content_type, data)
-                .await?;
-            if let Some(old_track) = existing {
-                match client.delete_object_as(&operator, old_track).await {
-                    Ok(()) => {}
-                    // An immutable old object stays, and the name now resolves to the new one.
-                    Err(TapedriveError::Immutable) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, %tape, %old_track, "overwrite delete failed; old object left for later sweep");
-                    }
-                }
-            }
-            Ok((receipt.etag, receipt.manifest))
-        }
+        // The canonical ETag, the same one the object index will record, so
+        // a client is never told one value now and served another once the
+        // index catches up.
+        let written = client
+            .write_or_resume_track_as(&operator, name, content_type, data, existing, plan)
+            .await?;
+
+        Ok((written.etag, written.track.address()))
     }
 
     /// Write a run of in-memory objects to `tape` as the delegate in one batch, one receipt per object in order
@@ -286,12 +266,13 @@ impl S3WriteContext {
         Ok((receipt.etag, receipt.manifest))
     }
 
-    /// Stream a large private object as the delegate, sealed by the SDK under the tape's encryption key
+    /// Stream a large private object as the delegate, encrypted by the SDK under the tape's encryption key
     ///
     /// `name` is the plain name and `size` the plain size. The object lands
-    /// under its encrypted name at its sealed size. The seal draws a random
-    /// number, since the reader can be read once, so a repeat stores other bytes.
-    pub async fn write_sealed_stream<Db, Cluster, Blockchain, Reader>(
+    /// under its encrypted name at its encrypted size. The encryption draws a
+    /// random number, since the reader can be read once, so a repeat stores
+    /// other bytes.
+    pub async fn write_encrypted_stream<Db, Cluster, Blockchain, Reader>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
         tape: Address,
@@ -310,14 +291,14 @@ impl S3WriteContext {
     {
         let options = self.write_options(context, tape, flags)?;
         let client = self.client(context)?.with_write_options(options);
-        let operator = self.sealing_operator(tape, encryption_key)?;
+        let operator = self.operator_with_encryption_key(tape, encryption_key)?;
         let receipt = client
             .write_named_stream_as(&operator, name, content_type, size, reader)
             .await?;
         Ok((receipt.etag, receipt.manifest))
     }
 
-    /// Stream a large private object as the delegate, sealed from its content so a repeat stores the same bytes
+    /// Stream a large private object as the delegate, encrypted from its content so a repeat stores the same bytes
     ///
     /// `digest` is the hash pass over the bytes `reader` gives, and `name` is
     /// the plain name. With `resume`, the write finishes or reuses the tracks
@@ -345,14 +326,17 @@ impl S3WriteContext {
             ..self.write_options(context, tape, flags)?
         };
         let client = self.client(context)?.with_write_options(options);
-        let operator = self.sealing_operator(tape, encryption_key)?;
+        let operator = self.operator_with_encryption_key(tape, encryption_key)?;
         let receipt = client
             .write_named_stream_with_digest(&operator, name, content_type, digest, reader)
             .await?;
         Ok((receipt.etag, receipt.manifest))
     }
 
-    /// Delete the `track` backing an object on `tape` as the delegate.
+    /// Delete the file at `track` on `tape` as the delegate, with the chunk tracks of a large one
+    ///
+    /// A large private file's manifest sits behind the read gate, so the
+    /// delegate signs this gateway a share token for the read.
     pub async fn delete_object<Db, Cluster, Blockchain>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
@@ -365,7 +349,25 @@ impl S3WriteContext {
         Blockchain: Rpc,
     {
         let client = self.client(context)?;
+        let in_store = context
+            .store
+            .get_tape(tape)
+            .map_err(|error| TapedriveError::InvalidArgument(format!("get tape: {error}")))?;
+        let client = match context.pending.apply_to_tape(tape, in_store) {
+            Some(info) => {
+                let expiry = unix_now().saturating_add(SELF_SHARE_TTL.as_secs() as i64);
+                let reader = context.tls_pubkey();
+                let token = self.issue_share_token(tape, ALL_TRACKS, reader, info.nonce, expiry)?;
+                let options = ReadOptions {
+                    share_token: Some(token),
+                    ..client.read_options
+                };
+                client.with_read_options(options)
+            }
+            None => client,
+        };
         let operator = self.operator(tape)?;
-        client.delete_as(&operator, track).await
+
+        client.delete_object_as(&operator, track).await
     }
 }

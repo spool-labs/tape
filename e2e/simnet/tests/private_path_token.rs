@@ -15,12 +15,12 @@ use tape_crypto::hash::{hash, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
+use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::api::{with_file_name, FindTrackVersion};
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
@@ -41,7 +41,7 @@ const LISTED: [&str; 3] = [OUTSIDE_FILE, NESTED_FILE, FILE];
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
 
-// a folder token and a file token open the sealed files they cover and those files' marker-named chunks, and no listing shows a marker name
+// a folder token and a file token open the private files they cover and those files' marker-named chunks, and no listing shows a marker name
 #[test]
 fn private_path_token() {
     run_simnet_test(private_path_token_inner);
@@ -130,7 +130,7 @@ async fn private_path_token_inner() {
         .expect("write the outside file");
 
     let stored_file = stored_name(&read_key, FILE);
-    let marker_name = to_marker_name(stored_file.as_bytes());
+    let marker_name = to_marker_name(hash(stored_file.as_bytes()));
 
     // reads go to whichever node answers first, so every node must hold the writes
     harness

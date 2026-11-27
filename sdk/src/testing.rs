@@ -1,0 +1,374 @@
+//! A cluster in memory for the tests of this crate: one peer that lists objects and serves inline tracks
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use bytemuck::Zeroable;
+use peer_memory::MemoryApi;
+use rpc_litesvm::LiteSvmRpc;
+use tape_api::program::tapedrive::TrackAddress;
+use tape_api::state::Group;
+use tape_core::bls::BlsPubkey;
+use tape_core::encoding::TAPENET_PROFILE;
+use tape_core::share::ShareToken;
+use tape_core::spooler::{GroupIndex, VirtualGroup};
+use tape_core::system::{Member, Spool};
+use tape_core::thresholds::TrustModel;
+use tape_core::track::data::BlobData;
+use tape_core::track::types::{CompressedTrack, TrackKind, TrackState};
+use tape_core::types::coin::TAPE;
+use tape_core::types::{
+    ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
+};
+use tape_crypto::address::Address;
+use tape_crypto::ed25519::Keypair;
+use tape_crypto::hash::{hash, Hash};
+use tape_peer_manager::PeerManager;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::share::share_file::open_share_file;
+use tape_protocol::api::{
+    ApiError, FindTrackReq, FindTrackRes, FindTrackVersion, GetTrackDataRes, GetTrackRes,
+    ListObjectsReq, ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem,
+    PeerReq, PeerRes,
+};
+use tape_protocol::ProtocolState;
+use tape_rpc_client::RpcClient;
+
+use crate::tapedrive::Tapedrive;
+
+/// A node lists this many rows at most in one page
+const NODE_LIST_LIMIT: usize = 1_000;
+
+/// `Cluster::count` counts requests by these kinds
+pub const LIST_OBJECTS: &str = "list_objects";
+pub const LIST_TRACKS: &str = "list_tracks_by_tape";
+pub const GET_TRACK: &str = "get_track";
+pub const FIND_TRACK: &str = "find_track";
+pub const GET_TRACK_DATA: &str = "get_track_data";
+pub const OTHER: &str = "other";
+
+pub type Client = Tapedrive<LiteSvmRpc, MemoryApi>;
+
+/// The peer holds these objects and tracks, and notes the kind of every request
+#[derive(Default)]
+pub struct Shelf {
+    pub objects: Vec<ObjectListItem>,
+    pub tracks: Vec<CompressedTrack>,
+    pub data: HashMap<Address, BlobData>,
+    pub requests: Vec<&'static str>,
+}
+
+/// A client that talks to one peer
+pub struct Cluster {
+    pub client: Client,
+    pub shelf: Arc<Mutex<Shelf>>,
+}
+
+impl Cluster {
+    pub fn new() -> Self {
+        let shelf = Arc::new(Mutex::new(Shelf::default()));
+        let held = shelf.clone();
+        let handler = move |_: Address, request: PeerReq| answer(&held, request);
+        let api = MemoryApi::new(handler);
+
+        let node = Address::new_unique();
+        let mut state = ProtocolState::default();
+        state.system.profile = TAPENET_PROFILE.into();
+        state.system.trust_model = TrustModel::Permissionless.into();
+        state.current.epoch.id = EpochNumber(1);
+        state.current.epoch.total_groups = 1;
+        state.current.committee.push(Member::new(node, TAPE(1)));
+        let mut group = Group {
+            id: GroupIndex(0),
+            epoch: EpochNumber(1),
+            ..Group::zeroed()
+        };
+        for position in 0..usize::from(TAPENET_PROFILE.n()) {
+            group.spools[position] = Spool::new(node, BlsPubkey::zeroed());
+        }
+        state.current.groups.push(group);
+        // a state built by hand reads as stale until it is marked fresh
+        state.touch();
+
+        let client = Tapedrive::from_parts(
+            ArcSwap::from_pointee(state),
+            Arc::new(PeerManager::new()),
+            Arc::new(api),
+            Arc::new(RpcClient::from_rpc(LiteSvmRpc::new())),
+            None,
+        );
+
+        Self { client, shelf }
+    }
+
+    /// List an object under a stored name, at a stored size
+    pub fn list(&self, name: &[u8], size: StorageUnits) -> ObjectListItem {
+        let object = listed(name, size);
+        self.shelf.lock().expect("shelf").objects.push(object.clone());
+
+        object
+    }
+
+    /// Hold an inline track with these bytes, and return its address
+    pub fn hold(&self, track: CompressedTrack, bytes: &[u8]) -> Address {
+        self.hold_data(track, BlobData::Inline(bytes.to_vec()))
+    }
+
+    /// Hold a track with the data a node keeps for it, and return its address
+    pub fn hold_data(&self, track: CompressedTrack, data: BlobData) -> Address {
+        let address = track.address();
+        let mut shelf = self.shelf.lock().expect("shelf");
+        shelf.tracks.push(track);
+        shelf.data.insert(address, data);
+
+        address
+    }
+
+    /// Count the requests of one kind
+    pub fn count(&self, kind: &str) -> usize {
+        let shelf = self.shelf.lock().expect("shelf");
+        let mut count = 0;
+        for request in &shelf.requests {
+            if *request == kind {
+                count += 1;
+            }
+        }
+
+        count
+    }
+}
+
+/// The read key a share of a folder gives its reader, from the read key of the folder's tape
+pub fn share_folder(owner: &ReadKey, folder: &[u8]) -> ReadKey {
+    let reader = Keypair::new(&mut rand::thread_rng());
+    let token = ShareToken::zeroed().pack();
+    let share = owner
+        .encrypt_share(&token, folder, &reader.pubkey())
+        .expect("encrypt the share file");
+
+    open_share_file(&share, &reader).expect("open the share file").read_key
+}
+
+/// An object as a node lists it, with an etag made from its name
+pub fn listed(name: &[u8], size: StorageUnits) -> ObjectListItem {
+    ObjectListItem {
+        name: name.to_vec(),
+        size,
+        etag: hash(name),
+        block_time: None,
+        slot: SlotNumber(0),
+        data_tape: Address::default(),
+        track_number: TrackNumber(0),
+        track: Address::default(),
+        kind: TrackKind::Inline as u64,
+        content_type: ContentType::Unknown,
+    }
+}
+
+/// A certified inline track that holds these bytes under a key
+pub fn inline_track(tape: Address, key: Hash, number: u64, flags: u64, bytes: &[u8]) -> CompressedTrack {
+    CompressedTrack {
+        tape,
+        tape_number: TapeNumber(1),
+        track_number: TrackNumber(number),
+        key,
+        kind: TrackKind::Inline as u64,
+        state: TrackState::Certified as u64,
+        flags,
+        size: StorageUnits::from_bytes(bytes.len() as u64),
+        group: VirtualGroup(0),
+        value_hash: hash(bytes),
+    }
+}
+
+/// Answer one request from the shelf, and note its kind
+fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
+    let mut shelf = shelf.lock().expect("shelf");
+    shelf.requests.push(get_kind(&request));
+    match request {
+        PeerReq::ListObjects(request) => {
+            let page = list_objects(&shelf.objects, &request);
+            PeerRes::ListObjects(Ok(page))
+        }
+        PeerReq::ListTracksByTape(request) => {
+            let page = list_tracks(&shelf.tracks, &request);
+            PeerRes::ListTracksByTape(Ok(page))
+        }
+        PeerReq::GetTrack(request) => {
+            PeerRes::GetTrack(get_track(&shelf.tracks, request.track))
+        }
+        PeerReq::FindTrack(request) => {
+            PeerRes::FindTrack(find_track(&shelf.tracks, &request))
+        }
+        PeerReq::GetTrackData(request) => {
+            PeerRes::GetTrackData(get_track_data(&shelf.data, request.track))
+        }
+        PeerReq::PutSlice(_)
+        | PeerReq::GetSlice(_)
+        | PeerReq::GetTrackByNumber(_)
+        | PeerReq::GetTrackProof(_)
+        | PeerReq::SyncSlices(_)
+        | PeerReq::SyncTrackData(_)
+        | PeerReq::Repair(_)
+        | PeerReq::Certify(_)
+        | PeerReq::Invalidate(_)
+        | PeerReq::Vote(_)
+        | PeerReq::Challenge(_)
+        | PeerReq::GetHealth(_) => {
+            let unexpected = ApiError::Other("unexpected request".into());
+            PeerRes::GetHealth(Err(unexpected))
+        }
+    }
+}
+
+/// Get the kind of a request, as `Cluster::count` takes it
+fn get_kind(request: &PeerReq) -> &'static str {
+    match request {
+        PeerReq::ListObjects(_) => LIST_OBJECTS,
+        PeerReq::ListTracksByTape(_) => LIST_TRACKS,
+        PeerReq::GetTrack(_) => GET_TRACK,
+        PeerReq::FindTrack(_) => FIND_TRACK,
+        PeerReq::GetTrackData(_) => GET_TRACK_DATA,
+        PeerReq::PutSlice(_)
+        | PeerReq::GetSlice(_)
+        | PeerReq::GetTrackByNumber(_)
+        | PeerReq::GetTrackProof(_)
+        | PeerReq::SyncSlices(_)
+        | PeerReq::SyncTrackData(_)
+        | PeerReq::Repair(_)
+        | PeerReq::Certify(_)
+        | PeerReq::Invalidate(_)
+        | PeerReq::Vote(_)
+        | PeerReq::Challenge(_)
+        | PeerReq::GetHealth(_) => OTHER,
+    }
+}
+
+/// List objects as a node does: stored names in order from an inclusive start, folders rolled up, a row limit
+fn list_objects(objects: &[ObjectListItem], request: &ListObjectsReq) -> ListObjectsRes {
+    let mut sorted: Vec<&ObjectListItem> = objects.iter().collect();
+    sorted.sort_by(compare_names);
+    let start = request.cursor.as_deref().unwrap_or_default();
+    let limit = (request.limit as usize).clamp(1, NODE_LIST_LIMIT);
+
+    let mut page = ListObjectsRes {
+        objects: Vec::new(),
+        common_prefixes: Vec::new(),
+        next_cursor: None,
+        is_truncated: false,
+    };
+    for object in sorted {
+        let name = object.name.as_slice();
+        if name < start || !name.starts_with(&request.prefix) {
+            continue;
+        }
+        let folder = find_folder(name, request.prefix.len(), request.delimiter.as_deref());
+        if folder.is_some() && page.common_prefixes.last() == folder.as_ref() {
+            continue;
+        }
+        if page.objects.len() + page.common_prefixes.len() == limit {
+            page.is_truncated = true;
+            page.next_cursor = Some(name.to_vec());
+            break;
+        }
+
+        match folder {
+            Some(folder) => page.common_prefixes.push(folder),
+            None => page.objects.push(object.clone()),
+        }
+    }
+
+    page
+}
+
+fn compare_names(left: &&ObjectListItem, right: &&ObjectListItem) -> core::cmp::Ordering {
+    left.name.cmp(&right.name)
+}
+
+/// Find the folder of a name: the name up to its first delimiter past the prefix
+fn find_folder(name: &[u8], prefix_length: usize, delimiter: Option<&[u8]>) -> Option<Vec<u8>> {
+    let delimiter = delimiter?;
+    let rest = &name[prefix_length..];
+    for at in 0..rest.len() {
+        if rest[at..].starts_with(delimiter) {
+            return Some(name[..prefix_length + at + delimiter.len()].to_vec());
+        }
+    }
+
+    None
+}
+
+/// List a tape's tracks in track-number order, after an exclusive cursor
+fn list_tracks(tracks: &[CompressedTrack], request: &ListTracksByTapeReq) -> ListTracksByTapeRes {
+    let mut sorted = Vec::new();
+    for track in tracks {
+        let is_after = match request.cursor {
+            Some(cursor) => track.track_number > cursor,
+            None => true,
+        };
+        if track.tape == request.tape && is_after {
+            sorted.push(*track);
+        }
+    }
+    sorted.sort_by_key(get_track_number);
+
+    let limit = request.limit as usize;
+    let next_cursor = match sorted.len() > limit {
+        true => Some(sorted[limit - 1].track_number),
+        false => None,
+    };
+    sorted.truncate(limit);
+
+    ListTracksByTapeRes {
+        tracks: sorted,
+        next_cursor,
+    }
+}
+
+fn get_track_number(track: &CompressedTrack) -> TrackNumber {
+    track.track_number
+}
+
+fn get_track(tracks: &[CompressedTrack], address: Address) -> Result<GetTrackRes, ApiError> {
+    for track in tracks {
+        if track.address() == address {
+            return Ok(GetTrackRes { track: *track });
+        }
+    }
+
+    Err(ApiError::NotFound)
+}
+
+/// Find the track with the highest number under a key
+fn find_track(tracks: &[CompressedTrack], request: &FindTrackReq) -> Result<FindTrackRes, ApiError> {
+    let mut found: Option<CompressedTrack> = None;
+    for track in tracks {
+        if track.tape != request.tape || track.key != request.key {
+            continue;
+        }
+        let is_asked = match (&request.version, found) {
+            (FindTrackVersion::Latest, Some(held)) => track.track_number > held.track_number,
+            (FindTrackVersion::Latest, None) => true,
+            (FindTrackVersion::Number(number), _) => track.track_number == *number,
+        };
+        if is_asked {
+            found = Some(*track);
+        }
+    }
+
+    match found {
+        Some(track) => Ok(FindTrackRes { track }),
+        None => Err(ApiError::NotFound),
+    }
+}
+
+fn get_track_data(
+    held: &HashMap<Address, BlobData>,
+    address: Address,
+) -> Result<GetTrackDataRes, ApiError> {
+    match held.get(&address) {
+        Some(data) => Ok(GetTrackDataRes { data: data.clone() }),
+        None => Err(ApiError::NotFound),
+    }
+}

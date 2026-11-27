@@ -8,13 +8,14 @@ pub mod gateway;
 pub mod keys;
 pub mod metrics;
 pub mod object;
-pub mod privacy;
 pub mod progress;
 pub mod read_options;
 pub mod staking;
 pub mod stream;
 pub mod tape;
 pub mod tapedrive;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod track;
 pub mod transfer;
 pub mod write_options;

@@ -8,7 +8,7 @@ use tape_crypto::ed25519::consts::ED25519_SIG_LEN;
 use tape_crypto::ed25519::sig_verify;
 #[cfg(not(target_os = "solana"))]
 use tape_crypto::ed25519::{Keypair, Signature};
-use tape_crypto::hash::{hash, hashv, Hash, HASH_BYTES};
+use tape_crypto::hash::{hash, Hash, HASH_BYTES};
 
 use crate::types::tls::NetworkTlsPubkey;
 
@@ -28,8 +28,11 @@ const READ_FIELD_SEPARATOR: u8 = 0x00;
 /// Track key that opens every track on the tape
 pub const ALL_TRACKS: Hash = Hash([0u8; HASH_BYTES]);
 
-/// A fragment's marker name starts with this byte, ahead of its file's stored name
+/// A fragment's marker name starts with this byte, ahead of its file track's key
 pub const FRAGMENT_MARKER: u8 = 0x00;
+
+/// A fragment's marker name is the marker byte and then a key
+pub const MARKER_NAME_BYTES: usize = size_of::<u8>() + HASH_BYTES;
 
 /// A folder path ends with this byte
 pub const FOLDER_END: u8 = b'/';
@@ -260,7 +263,9 @@ impl ReadRequest {
 
 /// Whether a track is a file's own named track or one of its fragments
 pub fn is_file_track(track_key: Hash, name: &[u8]) -> bool {
-    track_key == hash(name) || track_key == hashv(&[&[FRAGMENT_MARKER], name])
+    let file_key = hash(name);
+
+    track_key == file_key || track_key == hash(&to_marker_name(file_key))
 }
 
 /// Whether a path covers a file: the path is the file's stored name or a folder above it
@@ -283,12 +288,10 @@ pub fn is_marker_name(name: &[u8]) -> bool {
     name.first() == Some(&FRAGMENT_MARKER)
 }
 
-/// Build the marker name of a file's fragments from the file's stored name
-#[cfg(not(target_os = "solana"))]
-pub fn to_marker_name(name: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(name.len() + 1);
-    out.push(FRAGMENT_MARKER);
-    out.extend_from_slice(name);
+/// Build the marker name of a file's fragments from the file track's key
+pub fn to_marker_name(key: Hash) -> [u8; MARKER_NAME_BYTES] {
+    let mut out = [FRAGMENT_MARKER; MARKER_NAME_BYTES];
+    out[size_of::<u8>()..].copy_from_slice(key.as_ref());
 
     out
 }
@@ -465,7 +468,7 @@ mod tests {
         let token = sample(hash(name));
 
         assert_eq!(verify_named(&token, hash(name), name), Ok(()));
-        assert_eq!(verify_named(&token, hash(&to_marker_name(name)), name), Ok(()));
+        assert_eq!(verify_named(&token, hash(&to_marker_name(hash(name))), name), Ok(()));
         assert_eq!(verify_named(&token, hash(other), other), Err(ShareError::WrongKey));
     }
 
@@ -478,7 +481,7 @@ mod tests {
 
         assert_eq!(verify_named(&token, hash(name), name), Ok(()));
         assert_eq!(verify_named(&token, hash(nested), nested), Ok(()));
-        assert_eq!(verify_named(&token, hash(&to_marker_name(nested)), nested), Ok(()));
+        assert_eq!(verify_named(&token, hash(&to_marker_name(hash(nested))), nested), Ok(()));
     }
 
     // a folder token stops at its slash, so `photos/` leaves `photos2/a` closed
@@ -527,12 +530,14 @@ mod tests {
         assert_eq!(verify_named(&token, Hash([0x66; 32]), b"photos/a.jpg"), Ok(()));
     }
 
-    // a marker name is the marker byte and then the file's stored name
+    // a marker name is the marker byte and then the file track's key
     #[test]
     fn marker_name() {
-        let marked = to_marker_name(b"photos/a.jpg");
+        let key = hash(b"photos/a.jpg");
+        let marked = to_marker_name(key);
 
-        assert_eq!(marked, b"\0photos/a.jpg");
+        assert_eq!(marked[0], FRAGMENT_MARKER);
+        assert_eq!(&marked[1..], key.as_ref());
         assert!(is_marker_name(&marked));
         assert!(!is_marker_name(b"photos/a.jpg"));
         assert!(!is_marker_name(b""));

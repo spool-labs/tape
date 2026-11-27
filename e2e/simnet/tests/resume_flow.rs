@@ -22,10 +22,12 @@ use rand::{RngCore, SeedableRng};
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
+use tape_core::share::to_marker_name;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair;
+use tape_crypto::hash::hash;
 use tape_e2e_simnet::{run_simnet_test, NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE};
 use tape_protocol::Api;
 use tape_sdk::error::TapedriveError;
@@ -289,6 +291,9 @@ async fn resume_flow_inner() {
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
+    // A stream's chunks are registered under the marker name of its file track's key.
+    let chunk_name = to_marker_name(hash(OBJECT_NAME.as_bytes()));
+
     // Case G: interrupted multi-track stream. Register only chunk 0 (uncertified),
     // then the resuming stream write finds chunk 0 by its content and finishes
     // it, writes the remaining chunk, and writes the manifest. A 3-track tape
@@ -300,7 +305,9 @@ async fn resume_flow_inner() {
         sdk.reserve(&key, capacity, EPOCHS).await.expect("G reserve");
 
         let first = &stream_data[0..MAX_TRACK_SIZE];
-        sdk.write_blob(&key, first).await.expect("G register chunk 0");
+        sdk.write_named_blob(&key, chunk_name, ContentType::Unknown, first)
+            .await
+            .expect("G register chunk 0");
         wait_track_state(&sdk, &key.address(), TrackWant::Registered, active_timeout).await;
 
         let receipt = resuming
@@ -322,7 +329,9 @@ async fn resume_flow_inner() {
         sdk.reserve(&key, capacity, EPOCHS).await.expect("H reserve");
 
         let first = &stream_data[0..MAX_TRACK_SIZE];
-        sdk.write_blob(&key, first).await.expect("H register chunk 0");
+        sdk.write_named_blob(&key, chunk_name, ContentType::Unknown, first)
+            .await
+            .expect("H register chunk 0");
         wait_track_state(&sdk, &key.address(), TrackWant::Registered, active_timeout).await;
 
         let size = StorageUnits::from_bytes(stream_data.len() as u64);

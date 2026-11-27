@@ -1,4 +1,4 @@
-//! The lock that seals a path key to a reader's Ed25519 public key
+//! The lock that encrypts a path key to a reader's Ed25519 public key
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
@@ -16,7 +16,7 @@ use crate::keys::path_key::{PathKey, PATH_KEY_BYTES};
 use crate::share::errors::ShareError;
 use crate::share::lock_secret::LockSecret;
 
-/// HKDF info for the key that seals a lock
+/// HKDF info for the key that encrypts a lock
 pub const LOCK_LABEL: &[u8] = b"tapedrive/privacy/v1/lock";
 
 /// An X25519 public key or secret is this many bytes
@@ -28,17 +28,17 @@ pub const LOCK_NONCE_BYTES: usize = 12;
 /// A lock ends with an AES-GCM tag of this many bytes
 pub const LOCK_TAG_BYTES: usize = 16;
 
-/// A lock is this many bytes: public key, nonce, sealed path key and tag
+/// A lock is this many bytes: public key, nonce, encrypted path key and tag
 pub const LOCK_BYTES: usize = TAG_AT + LOCK_TAG_BYTES;
 
 const NONCE_AT: usize = X25519_KEY_BYTES;
 const KEY_AT: usize = NONCE_AT + LOCK_NONCE_BYTES;
 const TAG_AT: usize = KEY_AT + PATH_KEY_BYTES;
 
-/// Seal a path key to a reader's public key, with no help from the reader
+/// Encrypt a path key to a reader's public key, with no help from the reader
 ///
 /// The secret is used up, so each lock has its own.
-pub fn seal_key(
+pub fn encrypt_key(
     key: &PathKey,
     reader: &Pubkey,
     associated_data: &[u8],
@@ -52,26 +52,26 @@ pub fn seal_key(
     }
     let cipher = derive_cipher(&shared, &ephemeral, &reader)?;
 
-    let mut sealed_key = Zeroizing::new(*key.as_bytes());
+    let mut encrypted_key = Zeroizing::new(*key.as_bytes());
     let tag = cipher
         .encrypt_in_place_detached(
             Nonce::from_slice(secret.nonce()),
             associated_data,
-            sealed_key.as_mut(),
+            encrypted_key.as_mut(),
         )
-        .or(Err(ShareError::Seal))?;
+        .or(Err(ShareError::Encryption))?;
 
     let mut lock = [0u8; LOCK_BYTES];
     lock[..NONCE_AT].copy_from_slice(ephemeral.as_bytes());
     lock[NONCE_AT..KEY_AT].copy_from_slice(secret.nonce());
-    lock[KEY_AT..TAG_AT].copy_from_slice(sealed_key.as_ref());
+    lock[KEY_AT..TAG_AT].copy_from_slice(encrypted_key.as_ref());
     lock[TAG_AT..].copy_from_slice(&tag);
 
     Ok(lock)
 }
 
-/// Open a lock with the reader's keypair
-pub fn open_key(
+/// Decrypt a lock with the reader's keypair
+pub fn decrypt_key(
     lock: &[u8; LOCK_BYTES],
     reader: &Keypair,
     associated_data: &[u8],
@@ -96,7 +96,7 @@ pub fn open_key(
             key.as_mut(),
             Tag::from_slice(&lock[TAG_AT..]),
         )
-        .or(Err(ShareError::OpenFailed))?;
+        .or(Err(ShareError::DecryptionFailed))?;
 
     Ok(PathKey::new(*key))
 }
@@ -106,7 +106,7 @@ fn convert_public(reader: &Pubkey) -> Result<PublicKey, ShareError> {
     // a `Pubkey` holds only bytes that decompress, so the error is never seen
     let point = CompressedEdwardsY(reader.to_bytes())
         .decompress()
-        .ok_or(ShareError::Seal)?;
+        .ok_or(ShareError::Encryption)?;
 
     Ok(PublicKey::from(point.to_montgomery().to_bytes()))
 }
@@ -180,36 +180,37 @@ mod tests {
         LockSecret::from_fixed(EPHEMERAL, NONCE)
     }
 
-    fn seal_fixed(reader: &Keypair) -> [u8; LOCK_BYTES] {
+    fn encrypt_fixed(reader: &Keypair) -> [u8; LOCK_BYTES] {
         let key = path_key();
         let pubkey = reader.pubkey();
 
-        seal_key(&key, &pubkey, ASSOCIATED, fixed_secret()).expect("seal")
+        encrypt_key(&key, &pubkey, ASSOCIATED, fixed_secret()).expect("encrypt")
     }
 
-    fn seal_fresh(reader: &Keypair) -> [u8; LOCK_BYTES] {
+    fn encrypt_fresh(reader: &Keypair) -> [u8; LOCK_BYTES] {
         let key = path_key();
         let pubkey = reader.pubkey();
         let secret = LockSecret::try_new().expect("secret");
 
-        seal_key(&key, &pubkey, ASSOCIATED, secret).expect("seal")
+        encrypt_key(&key, &pubkey, ASSOCIATED, secret).expect("encrypt")
     }
 
-    // a lock sealed to a public key opens with the matching keypair
+    // a lock encrypted to a public key decrypts with the matching keypair
     #[test]
     fn round_trip() {
         let reader = reader(1);
-        let lock = seal_fresh(&reader);
+        let lock = encrypt_fresh(&reader);
 
-        let opened = open_key(&lock, &reader, ASSOCIATED).expect("open");
+        let decrypted =
+            decrypt_key(&lock, &reader, ASSOCIATED).expect("decrypt");
 
-        assert_eq!(opened.as_bytes(), path_key().as_bytes());
+        assert_eq!(decrypted.as_bytes(), path_key().as_bytes());
     }
 
     // a lock is 92 bytes and starts with the ephemeral key, then the nonce
     #[test]
     fn layout() {
-        let lock = seal_fixed(&reader(1));
+        let lock = encrypt_fixed(&reader(1));
         let ephemeral = PublicKey::from(&StaticSecret::from(EPHEMERAL));
 
         assert_eq!(LOCK_BYTES, 92);
@@ -228,41 +229,41 @@ mod tests {
         assert_eq!(from_secret.as_bytes(), from_public.as_bytes());
     }
 
-    // another reader's keypair does not open the lock
+    // another reader's keypair does not decrypt the lock
     #[test]
     fn wrong_reader() {
-        let lock = seal_fixed(&reader(1));
+        let lock = encrypt_fixed(&reader(1));
 
-        let opened = open_key(&lock, &reader(2), ASSOCIATED);
+        let decrypted = decrypt_key(&lock, &reader(2), ASSOCIATED);
 
-        assert_eq!(opened.err(), Some(ShareError::OpenFailed));
+        assert_eq!(decrypted.err(), Some(ShareError::DecryptionFailed));
     }
 
-    // other associated data does not open the lock
+    // other associated data does not decrypt the lock
     #[test]
     fn wrong_associated() {
         let reader = reader(1);
-        let lock = seal_fixed(&reader);
+        let lock = encrypt_fixed(&reader);
 
-        let opened = open_key(&lock, &reader, b"another front");
+        let decrypted = decrypt_key(&lock, &reader, b"another front");
 
-        assert_eq!(opened.err(), Some(ShareError::OpenFailed));
+        assert_eq!(decrypted.err(), Some(ShareError::DecryptionFailed));
     }
 
-    // any changed bit of the lock fails to open, the unused top bit included
+    // any changed bit of the lock fails to decrypt, the unused top bit included
     #[test]
     fn altered() {
         let reader = reader(1);
-        let lock = seal_fixed(&reader);
+        let lock = encrypt_fixed(&reader);
 
         for at in 0..LOCK_BYTES {
             for bit in [0x01u8, 0x80] {
                 let mut altered = lock;
                 altered[at] ^= bit;
 
-                let opened = open_key(&altered, &reader, ASSOCIATED);
+                let decrypted = decrypt_key(&altered, &reader, ASSOCIATED);
 
-                assert!(opened.is_err(), "byte {at} bit {bit}");
+                assert!(decrypted.is_err(), "byte {at} bit {bit}");
             }
         }
     }
@@ -272,8 +273,8 @@ mod tests {
     fn fresh_locks() {
         let reader = reader(1);
 
-        let first = seal_fresh(&reader);
-        let second = seal_fresh(&reader);
+        let first = encrypt_fresh(&reader);
+        let second = encrypt_fresh(&reader);
 
         assert_ne!(first[..NONCE_AT], second[..NONCE_AT]);
         assert_ne!(first[NONCE_AT..KEY_AT], second[NONCE_AT..KEY_AT]);
@@ -286,13 +287,13 @@ mod tests {
     fn fixed_lock() {
         let reader = reader(1);
 
-        assert_eq!(seal_fixed(&reader), seal_fixed(&reader));
+        assert_eq!(encrypt_fixed(&reader), encrypt_fixed(&reader));
     }
 
     // no run of four path key bytes shows anywhere in the lock
     #[test]
-    fn sealed_bytes() {
-        let lock = seal_fixed(&reader(1));
+    fn encrypted_bytes() {
+        let lock = encrypt_fixed(&reader(1));
         let key = path_key();
 
         for run in key.as_bytes().windows(RUN_BYTES) {
@@ -310,24 +311,24 @@ mod tests {
             let pubkey = Pubkey::from_bytes(bytes).expect("curve point");
             let key = path_key();
 
-            let lock = seal_key(&key, &pubkey, ASSOCIATED, fixed_secret());
+            let lock = encrypt_key(&key, &pubkey, ASSOCIATED, fixed_secret());
 
             assert_eq!(lock.err(), Some(ShareError::LowOrder), "{bytes:?}");
         }
     }
 
-    // a lock whose ephemeral key is a low-order point is refused unopened
+    // a lock with a low-order ephemeral key is refused before decryption
     #[test]
     fn low_order_ephemeral() {
         let reader = reader(1);
 
         for point in LOW_ORDER {
-            let mut lock = seal_fixed(&reader);
+            let mut lock = encrypt_fixed(&reader);
             hex::decode_to_slice(point, &mut lock[..NONCE_AT]).expect("hex");
 
-            let opened = open_key(&lock, &reader, ASSOCIATED);
+            let decrypted = decrypt_key(&lock, &reader, ASSOCIATED);
 
-            assert_eq!(opened.err(), Some(ShareError::LowOrder), "{point}");
+            assert_eq!(decrypted.err(), Some(ShareError::LowOrder), "{point}");
         }
     }
 }

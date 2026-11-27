@@ -14,21 +14,20 @@ use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::hash;
+use tape_digest::content_digest::{hash_content, ContentDigest};
+use tape_digest::types::{PayloadLength, DEFAULT_BLOCK_BYTES};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
-use tape_privacy::file::content_digest::{hash_content, ContentDigest};
-use tape_privacy::file::errors::FileError;
-use tape_privacy::file::header::is_well_formed;
-use tape_privacy::file::types::{PlaintextLength, StoredLength};
-use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
+use tape_privacy::errors::PrivacyError;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::object::errors::ObjectError;
+use tape_privacy::object::header::is_well_formed;
+use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::read::OpenedObject;
-use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
@@ -57,7 +56,7 @@ const FEED_BUFFER_BYTES: usize = 1024 * 1024;
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
 
-// an owner opens its own sealed objects through a client that presents a reader key, under a token the cassette signs for that key
+// an owner opens its own encrypted objects through a client that presents a reader key, under a token the cassette signs for that key
 #[test]
 fn private_owner_read() {
     run_simnet_test(private_owner_read_inner);
@@ -152,38 +151,38 @@ async fn private_owner_read_inner() {
     let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader = reader_client(&scenario, identity, &bucket).await;
 
-    let (opened_note, read_note) = read_private(&reader, &read_key, NOTE_NAME)
+    let (note_meta, read_note) = read_private(&reader, &read_key, NOTE_NAME)
         .await
         .expect("read the inline object");
     assert_eq!(read_note, note, "the private inline object should round-trip");
-    assert_eq!(opened_note.content_type, ContentType::TextPlain);
-    let (opened_page, read_page) = read_private(&reader, &read_key, PAGE_NAME)
+    assert_eq!(note_meta.content_type, ContentType::TextPlain);
+    let (page_meta, read_page) = read_private(&reader, &read_key, PAGE_NAME)
         .await
         .expect("read the coded object");
     assert_eq!(read_page, page, "the private coded object should round-trip");
-    assert_eq!(opened_page.size, StorageUnits::from_bytes(page.len() as u64));
-    assert_eq!(opened_page.content_type, ContentType::Unknown);
+    assert_eq!(page_meta.size, StorageUnits::from_bytes(page.len() as u64));
+    assert_eq!(page_meta.content_type, ContentType::Unknown);
 
-    // an existing read gives the stored bytes, which are the encrypted file
+    // an existing read gives the stored bytes, which are the encrypted object
     let stored_page = reader.read(&page_track).await.expect("read the coded track by address");
     assert!(
-        is_well_formed(&stored_page, StoredLength(stored_page.len() as u64)),
-        "the private track should hold an encrypted file"
+        is_well_formed(&stored_page, EncryptedLength(stored_page.len() as u64)),
+        "the private track should hold an encrypted object"
     );
     let read_page = read_track(&reader, &read_key, &page_track, PAGE_NAME).await;
-    assert_eq!(read_page, page, "the private track should open by its address");
+    assert_eq!(read_page, page, "the private track should decrypt by its address");
 
     // a stream's chunks carry the marker name of the file, and the all-tracks token covers them
     let stored_book_name = read_key.encrypt_name(BOOK_NAME.as_bytes()).expect("encrypt the name");
     let book_chunks = chunk_tracks(&owner, &tape, &stored_book_name).await;
     assert_eq!(book_chunks.len(), 1, "the stream should have one chunk under its marker name");
     assert!(book_chunks[0].is_private(), "the chunk should be private");
-    let (opened_book, read_book) = read_private(&reader, &read_key, BOOK_NAME)
+    let (book_meta, read_book) = read_private(&reader, &read_key, BOOK_NAME)
         .await
         .expect("read the stream by name");
     assert_eq!(read_book, book, "the private stream should round-trip by name");
-    assert_eq!(opened_book.size, StorageUnits::from_bytes(book.len() as u64));
-    assert_eq!(opened_book.content_type, ContentType::ApplicationPdf);
+    assert_eq!(book_meta.size, StorageUnits::from_bytes(book.len() as u64));
+    assert_eq!(book_meta.content_type, ContentType::ApplicationPdf);
     let read_book = read_track(&reader, &read_key, &receipt.manifest, BOOK_NAME).await;
     assert_eq!(read_book, book, "the private stream should round-trip by its manifest");
     let stored_book = reader
@@ -191,8 +190,8 @@ async fn private_owner_read_inner() {
         .await
         .expect("read the stored stream by manifest");
     assert!(
-        is_well_formed(&stored_book, StoredLength(stored_book.len() as u64)),
-        "the stored stream should be one encrypted file"
+        is_well_formed(&stored_book, EncryptedLength(stored_book.len() as u64)),
+        "the stored stream should be one encrypted object"
     );
 
     // the client that wrote the objects presents no reader key and opens none of them
@@ -257,7 +256,7 @@ async fn assert_second_machine(
         let (_, read) = read_private(&second, &read_key, name)
             .await
             .expect("read on the second machine");
-        assert_eq!(read, plain, "{name} should open on the second machine");
+        assert_eq!(read, plain, "{name} should decrypt on the second machine");
     }
 
     let writer = scenario.sdk(scenario.harness.admin()).with_write_options(WriteOptions {
@@ -276,10 +275,10 @@ async fn assert_second_machine(
     let (_, reply) = read_private(first, &first_key, REPLY_NAME)
         .await
         .expect("read the second machine's write on the first");
-    assert_eq!(reply, REPLY, "the first machine should open what the second wrote");
+    assert_eq!(reply, REPLY, "the first machine should decrypt what the second wrote");
 }
 
-/// A stream sealed under its content digest gives the same stored bytes and the same track content
+/// A stream encrypted under its content digest gives the same stored bytes and the same track content
 /// every time, and a write with resume on reuses the tracks that landed
 async fn assert_repeatable_stream(
     scenario: &SimnetScenario<'_>,
@@ -325,7 +324,7 @@ async fn assert_repeatable_stream(
 
     let first_stored = reader.read_bytes(&first.manifest).await.expect("first stored stream");
     let second_stored = reader.read_bytes(&second.manifest).await.expect("second stored stream");
-    assert_eq!(first_stored, second_stored, "the same payload should seal to the same stored bytes");
+    assert_eq!(first_stored, second_stored, "the same payload should encrypt to the same stored bytes");
     let chunks = chunk_tracks(owner, &tape, &stored_name).await;
     assert_eq!(chunks.len(), 2, "each write should land one chunk under the marker name");
     assert_eq!(
@@ -333,11 +332,11 @@ async fn assert_repeatable_stream(
         chunks[1].content_address(),
         "the two chunks should hold the same content"
     );
-    let (opened, plain) = read_private(reader, &read_key, LEDGER_NAME)
+    let (meta, plain) = read_private(reader, &read_key, LEDGER_NAME)
         .await
         .expect("read the digest stream");
     assert_eq!(plain, ledger, "the digest stream should round-trip");
-    assert_eq!(opened.content_type, ContentType::TextCsv);
+    assert_eq!(meta.content_type, ContentType::TextCsv);
 
     // a write with resume on finds the chunk and the manifest that landed, and writes nothing
     let resumer = scenario.sdk(scenario.harness.admin()).with_write_options(WriteOptions {
@@ -359,7 +358,7 @@ async fn assert_repeatable_stream(
     assert_eq!(resumed.manifest, second.manifest, "the resume should reuse the manifest that landed");
     assert_eq!(list_tracks(owner, &tape).await.len(), before, "the resume should write no track");
 
-    // a payload that changed since the hash pass is refused, and so is a write that can't seal
+    // a payload that changed since the hash pass is refused, and so is a write that can't encrypt
     let mut changed = ledger.clone();
     changed[0] ^= 0xFF;
     let refused = writer
@@ -374,7 +373,7 @@ async fn assert_repeatable_stream(
     assert!(
         matches!(
             refused,
-            Err(TapedriveError::Privacy(PrivacyError::File(FileError::ContentChanged)))
+            Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::ContentChanged)))
         ),
         "a changed payload should be refused"
     );
@@ -429,11 +428,11 @@ async fn assert_resumed_upload(
     // the two chunks hold different bytes, so a read that swaps them shows
     let mut film = vec![0x3Cu8; MAX_TRACK_SIZE + FILM_TAIL_BYTES];
     film[MAX_TRACK_SIZE..].fill(0xC3);
-    let length = PlaintextLength(film.len() as u64);
-    let digest = hash_content(film.as_slice(), DEFAULT_SEGMENT_BYTES, length).expect("hash pass");
+    let length = PayloadLength(film.len() as u64);
+    let digest = hash_content(film.as_slice(), DEFAULT_BLOCK_BYTES, length).expect("hash pass");
     let before = list_tracks(owner, &tape).await.len();
 
-    // the plain bytes fed here seal to a little over one full track, so the first chunk goes out
+    // the plain bytes fed here encrypt to a little over one full track, so the first chunk goes out
     // and the second waits on the source
     let (mut feed, source) = duplex(FEED_BUFFER_BYTES);
     let upload = writer.write_named_stream_with_digest(
@@ -452,7 +451,7 @@ async fn assert_resumed_upload(
     assert!(
         matches!(
             died,
-            Err(TapedriveError::Privacy(PrivacyError::File(FileError::PayloadLength)))
+            Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::PayloadLength)))
         ),
         "the upload should die where its source ends"
     );
@@ -494,18 +493,18 @@ async fn assert_resumed_upload(
         before + 3,
         "the film should be two chunks and a manifest"
     );
-    let (opened, plain) = read_private(reader, &read_key, FILM_NAME)
+    let (meta, plain) = read_private(reader, &read_key, FILM_NAME)
         .await
         .expect("read the resumed film");
     assert!(plain == film, "the resumed film should round-trip");
-    assert_eq!(opened.content_type, ContentType::VideoMp4);
+    assert_eq!(meta.content_type, ContentType::VideoMp4);
 }
 
 /// The hash pass a caller runs over its file before a digest stream write
 fn hash_ledger(ledger: &[u8]) -> ContentDigest {
-    let length = PlaintextLength(ledger.len() as u64);
+    let length = PayloadLength(ledger.len() as u64);
 
-    hash_content(ledger, DEFAULT_SEGMENT_BYTES, length).expect("hash pass")
+    hash_content(ledger, DEFAULT_BLOCK_BYTES, length).expect("hash pass")
 }
 
 /// Every track on the tape, as the nodes list it
@@ -521,7 +520,7 @@ async fn list_tracks(client: &Client, tape: &Address) -> Vec<CompressedTrack> {
 
 /// The chunk tracks of the file with this stored name, which carry its marker name
 async fn chunk_tracks(client: &Client, tape: &Address, stored_name: &str) -> Vec<CompressedTrack> {
-    let marker_key = hash(&to_marker_name(stored_name.as_bytes()));
+    let marker_key = hash(&to_marker_name(hash(stored_name.as_bytes())));
     let mut chunks = Vec::new();
     for track in list_tracks(client, tape).await {
         if track.key == marker_key {
@@ -546,21 +545,21 @@ async fn wait_chunks(client: &Client, tape: &Address, stored_name: &str, expecte
     }
 }
 
-/// Read a private object by its plain name, with the plaintext it opened to
+/// Read a private object by its plain name, with the plaintext it decrypted to
 async fn read_private(
     client: &Client,
     read_key: &ReadKey,
     name: &str,
-) -> Result<(OpenedObject, Vec<u8>), TapedriveError> {
+) -> Result<(PlainObjectMeta, Vec<u8>), TapedriveError> {
     let mut plain = Vec::new();
-    let opened = client
+    let meta = client
         .get_private_object_into(read_key, name.as_bytes(), &mut plain)
         .await?;
 
-    Ok((opened, plain))
+    Ok((meta, plain))
 }
 
-/// Read a private track by its address and open it under the plain name it was written with
+/// Read a private track by its address and decrypt it under the plain name it was written with
 async fn read_track(client: &Client, read_key: &ReadKey, track: &Address, name: &str) -> Vec<u8> {
     let mut plain = Vec::new();
     client

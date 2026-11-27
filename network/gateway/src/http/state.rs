@@ -29,7 +29,7 @@ pub struct AppState<Db: Store, Cluster: Api, Blockchain: Rpc> {
     /// Address the S3 write path signs with, which tape owners delegate to; None without a delegate key
     pub s3_delegate: Option<Address>,
     /// Holds the encryption key of each tape listed in `gateway.s3.encryption_keys`. The S3
-    /// listener seals and opens with them, and the native read listener holds none
+    /// listener encrypts and decrypts with them, and the native read listener holds none
     pub encryption_keys: Arc<EncryptionKeys>,
     /// Write-authorization accounting state: the ledger RMW lock and the on-chain
     /// precondition cache (see [`Accounting`]). Shared (Arc) across listeners.

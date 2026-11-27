@@ -37,6 +37,7 @@ use tape_core::types::{ContentType, TapeNumber};
 use tape_crypto::hash::hash;
 use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
+use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::api::CertifyRes;
 use tape_protocol::Api;
 use tape_protocol::api::GetTrackDataReq;
@@ -52,10 +53,10 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Phase};
-use crate::privacy::seal::{check_landed, seal_bytes, sent_content_type};
 use crate::progress::{Step, UnitKind, LONE_UNIT};
-use crate::stream::read::read_manifest;
+use crate::object::delete::delete_file;
 use crate::tapedrive::Tapedrive;
+use crate::track::helpers::{encrypt_if_private, encrypt_owned};
 use crate::track::{bootstrap_network_state, network_params, params_of, query};
 use crate::transfer::certify::{CertificationCollector, CollectedSignatures};
 use crate::transfer::uploader::{DistributedUploader, SliceWithProof, UploadProgress};
@@ -182,66 +183,26 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<ObjectWrite, TapedriveError> {
         let name = name.as_ref();
         let flags = self.write_options.flags;
-        let Some(sealed) = seal_bytes(operator, flags, name, content_type, data).await? else {
-            let content_type = sent_content_type(flags, content_type);
-            let written = resume_or_write_track(
-                self,
-                operator,
-                name,
-                content_type,
-                data,
-                existing,
-                plan,
-                flags,
-            )
-            .await?;
-            check_landed(flags, &written.track, data)?;
-            return Ok(written);
-        };
 
-        // `existing` and `plan` describe the plain bytes, so a sealed write takes neither
-        resume_or_write_track(
+        let stored = encrypt_if_private(
+            operator, flags, name, content_type, data).await?;
+
+        let written = resume_or_write_track(
             self,
             operator,
-            sealed.name.as_bytes(),
-            UNTYPED_TRACK,
-            &sealed.data,
-            None,
-            None,
+            &stored.name,
+            stored.content_type,
+            stored.payload.as_slice(),
+            stored.encrypted_by.keep_if_unchanged(existing),
+            stored.encrypted_by.keep_if_unchanged(plan),
             flags,
         )
-        .await
-    }
+        .await?;
 
-    /// Delete an object's track and, for a stream, its chunk tracks.
-    ///
-    /// An immutable object is refused before any of its tracks is touched.
-    pub async fn delete_object_as(
-        &self,
-        operator: &impl TapeOperator,
-        track: Address,
-    ) -> Result<(), TapedriveError> {
-        match self.get_track(&track).await {
-            Ok(found) if found.is_immutable() => return Err(TapedriveError::Immutable),
-            Ok(_) => {}
-            Err(TapedriveError::NotFound) => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        stored.encrypted_by
+            .check_landed(&written.track)?;
 
-        // Only a stream's track parses as a manifest. Its chunks are deleted
-        // before the track.
-        if let Ok((manifest, _)) = read_manifest(self, &track).await {
-            for entry in &manifest.chunks {
-                if let Err(error) = self.delete_as(operator, entry.track).await {
-                    debug!(%error, chunk = %entry.track, "stream chunk delete failed");
-                }
-            }
-        }
-
-        if let Err(error) = self.delete_as(operator, track).await {
-            debug!(%error, %track, "object track delete failed");
-        }
-        Ok(())
+        Ok(written)
     }
 
     /// Write unnamed raw bytes to an existing tape.
@@ -271,18 +232,22 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<CompressedTrack, TapedriveError> {
         let name = name.as_ref();
         let flags = self.write_options.flags;
-        let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, raw).await? else {
-            let content_type = sent_content_type(flags, content_type);
-            let track = self.write_stored_raw(tape_key, name, content_type, raw).await?;
-            check_landed(flags, &track, raw)?;
-            return Ok(track);
-        };
 
-        self.write_stored_raw(tape_key, sealed.name.as_bytes(), UNTYPED_TRACK, &sealed.data)
-            .await
+        let stored = encrypt_if_private(
+            tape_key, flags, name, content_type, raw).await?;
+
+        let payload = stored.payload.as_slice();
+        let track = self
+            .write_stored_raw(tape_key, &stored.name, stored.content_type, payload)
+            .await?;
+
+        stored.encrypted_by
+            .check_landed(&track)?;
+
+        Ok(track)
     }
 
-    /// Write named raw bytes as they are, past the private write's seal
+    /// Write named raw bytes as they are, after the encryption step
     pub(crate) async fn write_stored_raw(
         &self,
         tape_key: &TapeKey,
@@ -341,17 +306,19 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
         let name = name.as_ref();
         let flags = self.write_options.flags;
-        let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
-            let content_type = sent_content_type(flags, content_type);
-            let (written, plan) = self
-                .write_owned_blob(tape_key, name, content_type, data.to_vec())
-                .await?;
-            check_landed(flags, &written.track, data)?;
-            return Ok((written, plan));
-        };
 
-        self.write_owned_blob(tape_key, sealed.name.as_bytes(), UNTYPED_TRACK, sealed.data)
-            .await
+        let stored = encrypt_if_private(
+            tape_key, flags, name, content_type, data).await?;
+
+        let payload = stored.payload.into_vec();
+        let (written, plan) = self
+            .write_owned_blob(tape_key, &stored.name, stored.content_type, payload)
+            .await?;
+
+        stored.encrypted_by
+            .check_landed(&written.track)?;
+
+        Ok((written, plan))
     }
 
     /// Register a named blob track as it is, moving its bytes into the encode
@@ -509,6 +476,29 @@ where
     }
 }
 
+/// Get the etag a private one-track write of these bytes would store
+///
+/// The bytes are encrypted under the content key of the name and encoded as
+/// the write would encode them, and nothing is written. The same bytes under
+/// the same name and content type give the same etag every time.
+pub async fn private_content_etag<Data>(
+    profile: ErasureCode,
+    key: &ReadKey,
+    name: &[u8],
+    content_type: ContentType,
+    data: Data,
+) -> Result<Hash, TapedriveError>
+where
+    Data: AsRef<[u8]> + Send + 'static,
+{
+    let stored = key.encrypt_name(name)?;
+    let content_key = key.content_key(name)?;
+    let encrypted = encrypt_owned(content_key, content_type, data).await?;
+    let computed = content_etag_named(profile, stored.as_bytes(), encrypted).await?;
+
+    Ok(computed.etag)
+}
+
 /// Write a track and report only the track, for callers with no object ETag to
 /// answer with.
 pub async fn write_track_only<Blockchain: Rpc, Cluster: Api>(
@@ -535,9 +525,9 @@ pub async fn write_track_only<Blockchain: Rpc, Cluster: Api>(
 /// bytes, so a plan from `content_etag` with this network's profile is
 /// identical to the one this would otherwise build; an unpaired plan is refused.
 ///
-/// A write that carries the private flag is sealed when the operator gives a
-/// read key, and then takes no plan. With no read key its bytes must already
-/// be an encrypted file.
+/// A write that carries the private flag is encrypted when the operator gives
+/// a read key, and then takes no plan. With no read key its bytes must
+/// already be an encrypted object.
 pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -547,19 +537,25 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
     plan: Option<UploadPlan>,
     flags: u64,
 ) -> Result<ObjectWrite, TapedriveError> {
-    let Some(sealed) = seal_bytes(tape_key, flags, name, content_type, data).await? else {
-        let content_type = sent_content_type(flags, content_type);
-        let written =
-            write_stored_track(client, tape_key, name, content_type, data, plan, flags).await?;
-        check_landed(flags, &written.track, data)?;
-        return Ok(written);
-    };
+    let stored = encrypt_if_private(
+        tape_key, flags, name, content_type, data).await?;
 
-    let name = sealed.name.as_bytes();
-    write_stored_track(client, tape_key, name, UNTYPED_TRACK, &sealed.data, None, flags).await
+    let written = write_stored_track(
+        client,
+        tape_key,
+        &stored.name,
+        stored.content_type,
+        stored.payload.as_slice(),
+        stored.encrypted_by.keep_if_unchanged(plan),
+        flags,
+    )
+    .await?;
+    stored.encrypted_by.check_landed(&written.track)?;
+
+    Ok(written)
 }
 
-/// Write a single track as it is, past the private write's seal
+/// Write a single track as it is, after the encryption step
 pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -2287,14 +2283,16 @@ pub(crate) async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     // encode too.
     let written =
         write_encoded_track(client, operator, name, content_type, data, coded_plan, flags).await?;
-    // Delete the old track; best-effort, never fails the write that already
-    // landed. A failure leaves it for a later overwrite or sweep. An immutable
-    // old track stays, and the name now resolves to the new one.
+    // Delete the old file, with the chunks of a large one; best-effort, never
+    // fails the write that already landed. A failure leaves it for a later
+    // overwrite or sweep. The new file is one track, so it shares no chunk
+    // with the old one. An immutable old track stays, and the name now
+    // resolves to the new one.
     if existing_track.is_immutable() {
         return Ok(written);
     }
-    if let Err(error) = client.delete_as(operator, track_address).await {
-        debug!(%error, %track_address, "overwrite delete failed; old track left for a later delete");
+    if let Err(error) = delete_file(client, operator, existing_track).await {
+        debug!(%error, %track_address, "overwrite delete failed; old file left for a later delete");
     }
     Ok(written)
 }
@@ -2653,7 +2651,7 @@ mod tests {
         RpcError, StorageUnits, TapeError, TapeNumber, TrackArchive, TrackNumber, TrackState,
         VirtualGroup, MAX_INLINE_WRITE, Blockhash, ContentType, PreparedRegister,
         pack_registers, prepare_blob_register, prepare_raw_register, register_units,
-        MAX_REGISTERS_PER_TRANSACTION,
+        MAX_REGISTERS_PER_TRANSACTION, private_content_etag, ReadKey,
     };
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
@@ -2662,8 +2660,10 @@ mod tests {
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::tx::Txid;
     use tape_peer_http::HttpApi;
+    use tape_privacy::encrypt::object::{encrypt_object, EncryptedObject};
     use tape_rpc_client::sign_transaction;
 
+    use crate::keys::operator::TapeOperator;
     use crate::keys::tape_key::TapeKey;
     use crate::tapedrive::Tapedrive;
     use tape_core::track::data::{BlobData, BlobInfo};
@@ -3066,5 +3066,88 @@ mod tests {
 
         check_packed(&client, &tape_key, &packed, 8);
         assert!(packed.len() < 8, "{} transactions for 8 registers", packed.len());
+    }
+
+    const NAME: &[u8] = b"notes/a.txt";
+    const NOTE: &[u8] = b"a short note";
+
+    /// A payload too big for an inline write, so its write is coded
+    const PAGE_BYTES: usize = 64 * 1024;
+
+    fn read_key(cassette: &TapeKey) -> ReadKey {
+        cassette
+            .derive_read_key()
+            .expect("derive the read key")
+            .expect("a cassette gives a read key")
+    }
+
+    async fn etag(cassette: &TapeKey, name: &[u8], content_type: ContentType, data: &[u8]) -> Hash {
+        let key = read_key(cassette);
+
+        private_content_etag(TAPENET_PROFILE, &key, name, content_type, data.to_vec())
+            .await
+            .expect("private etag")
+    }
+
+    /// Encrypt a payload as a private write of it under `NAME` does
+    fn encrypt(cassette: &TapeKey, data: &[u8]) -> EncryptedObject {
+        let key = read_key(cassette);
+
+        encrypt_object(&key, NAME, ContentType::TextPlain, data).expect("encrypt")
+    }
+
+    // an inline private write stores the hash of its encrypted bytes as its etag
+    #[tokio::test]
+    async fn inline_etag() {
+        let cassette = TapeKey::generate();
+        let encrypted = encrypt(&cassette, NOTE);
+
+        let computed = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
+
+        assert!(inline_write_fits(encrypted.name.as_bytes(), encrypted.data.len()));
+        assert_eq!(computed, hash(&encrypted.data));
+    }
+
+    // a coded private write stores the commitment of its encrypted bytes as its etag
+    #[tokio::test]
+    async fn coded_etag() {
+        let cassette = TapeKey::generate();
+        let page = vec![0x5Au8; PAGE_BYTES];
+        let encrypted = encrypt(&cassette, &page);
+        let stored_name = encrypted.name.clone();
+        let encoded = content_etag_named(TAPENET_PROFILE, stored_name.as_bytes(), encrypted.data)
+            .await
+            .expect("encode the encrypted bytes");
+
+        let computed = etag(&cassette, NAME, ContentType::TextPlain, &page).await;
+
+        assert!(encoded.plan.is_some());
+        assert_eq!(computed, encoded.etag);
+    }
+
+    // the same object gives the same etag, and other bytes, another name or another content type give another
+    #[tokio::test]
+    async fn follows_content() {
+        let cassette = TapeKey::generate();
+
+        let first = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
+        let again = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
+        let changed = etag(&cassette, NAME, ContentType::TextPlain, b"a longer note").await;
+        let renamed = etag(&cassette, b"notes/b.txt", ContentType::TextPlain, NOTE).await;
+        let retyped = etag(&cassette, NAME, ContentType::TextMarkdown, NOTE).await;
+
+        assert_eq!(first, again);
+        assert_ne!(first, changed);
+        assert_ne!(first, renamed);
+        assert_ne!(first, retyped);
+    }
+
+    // another cassette gives another etag for the same object
+    #[tokio::test]
+    async fn follows_key() {
+        let first = etag(&TapeKey::generate(), NAME, ContentType::TextPlain, NOTE).await;
+        let second = etag(&TapeKey::generate(), NAME, ContentType::TextPlain, NOTE).await;
+
+        assert_ne!(first, second);
     }
 }

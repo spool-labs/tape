@@ -2,11 +2,11 @@
 
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::read_key::ReadKey;
 
 use crate::keys::tape_key::TapeKey;
-use crate::privacy::errors::PrivacyError;
-use crate::privacy::read_key::ReadKey;
 
 /// An identity authorized to operate (write/certify tracks) on a tape.
 pub trait TapeOperator: Send + Sync {
@@ -69,7 +69,7 @@ impl TapeDelegate {
         self.tape
     }
 
-    /// Hold the tape's encryption key, so this delegate's private writes are sealed
+    /// Hold the tape's encryption key, so this delegate's private writes are encrypted
     pub fn set_encryption_key(&mut self, key: EncryptionKey) {
         self.encryption_key = Some(key);
     }

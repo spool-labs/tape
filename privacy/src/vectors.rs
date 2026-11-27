@@ -1,8 +1,8 @@
 //! Checks the crate against the fixed inputs and outputs in
 //! `tests/vectors.json`
 //!
-//! The file and share vectors need a fixed salt and a fixed lock secret, and
-//! those entry points exist only in this crate's test build.
+//! The object and share vectors need a fixed salt and a fixed lock secret,
+//! and those entry points exist only in this crate's test build.
 
 #[cfg(test)]
 mod tests {
@@ -10,27 +10,33 @@ mod tests {
 
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::{Keypair, SecretKey};
+    use tape_digest::content_digest::hash_content;
+    use tape_digest::types::{BlockSize, PayloadLength};
 
-    use crate::file::content_digest::hash_content;
-    use crate::file::content_key::ContentKey;
-    use crate::file::header::is_well_formed;
-    use crate::file::metadata::Metadata;
-    use crate::file::open::open;
-    use crate::file::salt::Salt;
-    use crate::file::seal::{seal_segments, seal_with_content_digest};
-    use crate::file::types::{PlaintextLength, StoredLength};
+    use crate::decrypt::payload::decrypt_payload;
+    use crate::decrypt::segments::decrypt_metadata;
+    use crate::encrypt::payload::{
+        encrypt_payload_with_digest, encrypt_segments,
+    };
+    use crate::encrypt::segments::SegmentEncryptor;
     use crate::keys::encryption_key::EncryptionKey;
     use crate::keys::path_key::PathKey;
     use crate::names::name::{decrypt_name, encrypt_name};
-    use crate::segment::opener::open_metadata;
-    use crate::segment::sealer::SegmentSealer;
+    use crate::object::content_key::ContentKey;
+    use crate::object::header::is_well_formed;
+    use crate::object::metadata::Metadata;
+    use crate::object::salt::{derive_salt, Salt};
+    use crate::object::types::{EncryptedLength, PlaintextLength};
     use crate::segment::types::SegmentSize;
     use crate::share::lock_secret::LockSecret;
     use crate::share::share_file::{
-        open_share, read_token, seal_share_with_secret,
+        decrypt_share, encrypt_share_with_secret, read_token,
     };
 
     const VECTORS: &str = include_str!("../tests/vectors.json");
+
+    // the vectors file keeps an object's encrypted bytes under this field name
+    const ENCRYPTED_FIELD: &str = "sealed";
 
     fn vectors() -> Value {
         serde_json::from_str(VECTORS).expect("vectors.json parses")
@@ -127,105 +133,112 @@ mod tests {
 
         for vector in entries(&vectors, "names") {
             let name = text(&vector, "name");
-            let encrypted = text(&vector, "encrypted");
+            let expected = text(&vector, "encrypted");
 
-            let sealed = encrypt_name(&top, name.as_bytes());
-            let opened = decrypt_name(&top, encrypted.as_bytes());
+            let encrypted = encrypt_name(&top, name.as_bytes());
+            let decrypted = decrypt_name(&top, expected.as_bytes());
 
-            assert_eq!(sealed, Ok(encrypted), "{name}");
-            assert_eq!(opened, Ok(name.into_bytes()));
+            assert_eq!(encrypted, Ok(expected), "{name}");
+            assert_eq!(decrypted, Ok(name.into_bytes()));
         }
     }
 
-    // each file seals to its fixed bytes under its fixed salt
+    // each object encrypts to its fixed bytes under its fixed salt
     #[test]
-    fn sealed_files() {
+    fn encrypted_objects() {
         for vector in entries(&vectors(), "files") {
             let key = ContentKey::new(array(&vector, "content_key"));
             let metadata = Metadata(array(&vector, "metadata"));
             let plaintext = bytes(&vector, "plaintext");
-            let expected = bytes(&vector, "sealed");
-            let sealer = SegmentSealer::try_with_salt(
+            let expected = bytes(&vector, ENCRYPTED_FIELD);
+            let encryptor = SegmentEncryptor::try_with_salt(
                 &key,
                 &metadata,
                 segment_size(&vector),
                 PlaintextLength(plaintext.len() as u64),
                 Salt(array(&vector, "salt")),
             )
-            .expect("sealer");
+            .expect("encryptor");
 
-            let mut sealed = Vec::new();
-            let stored =
-                seal_segments(sealer, plaintext.as_slice(), &mut sealed);
+            let mut encrypted = Vec::new();
+            let length = encrypt_segments(
+                encryptor,
+                plaintext.as_slice(),
+                &mut encrypted,
+            );
 
-            assert_eq!(sealed, expected);
-            assert_eq!(stored, Ok(StoredLength(expected.len() as u64)));
+            assert_eq!(encrypted, expected);
+            assert_eq!(length, Ok(EncryptedLength(expected.len() as u64)));
         }
     }
 
-    // each content file's salt and sealed bytes follow from its inputs
+    // each content object's salt and encrypted bytes follow from its inputs
     #[test]
-    fn content_files() {
+    fn content_objects() {
         for vector in entries(&vectors(), "content_files") {
             let key = ContentKey::new(array(&vector, "content_key"));
             let metadata = Metadata(array(&vector, "metadata"));
-            let segment_bytes = segment_size(&vector);
+            let block_bytes = BlockSize(segment_size(&vector).0);
             let plaintext = bytes(&vector, "plaintext");
-            let plaintext_length = PlaintextLength(plaintext.len() as u64);
+            let payload_length = PayloadLength(plaintext.len() as u64);
             let content_hash = array(&vector, "content_hash");
-            let expected = bytes(&vector, "sealed");
+            let expected = bytes(&vector, ENCRYPTED_FIELD);
 
             let digest = hash_content(
                 plaintext.as_slice(),
-                segment_bytes,
-                plaintext_length,
+                block_bytes,
+                payload_length,
             )
             .expect("digest");
             let is_hashed = digest.is_content_hash(&content_hash.into());
-            let salt = digest.derive_salt(&key, &metadata);
-            let mut sealed = Vec::new();
-            let stored = seal_with_content_digest(
+            let salt = derive_salt(&digest, &key, &metadata);
+            let mut encrypted = Vec::new();
+            let length = encrypt_payload_with_digest(
                 &key,
                 &metadata,
                 plaintext.as_slice(),
                 digest,
-                &mut sealed,
+                &mut encrypted,
             );
 
             assert!(is_hashed);
             assert_eq!(salt, Ok(Salt(array(&vector, "salt"))));
-            assert_eq!(sealed, expected);
-            assert_eq!(stored, Ok(StoredLength(expected.len() as u64)));
+            assert_eq!(encrypted, expected);
+            assert_eq!(length, Ok(EncryptedLength(expected.len() as u64)));
         }
     }
 
-    // each fixed file opens to its plaintext and its metadata
+    // each fixed object decrypts to its plaintext and its metadata
     #[test]
-    fn opened_files() {
+    fn decrypted_objects() {
         let vectors = vectors();
-        let mut files = entries(&vectors, "files");
-        files.extend(entries(&vectors, "content_files"));
+        let mut objects = entries(&vectors, "files");
+        objects.extend(entries(&vectors, "content_files"));
 
-        for vector in files {
+        for vector in objects {
             let key = ContentKey::new(array(&vector, "content_key"));
             let metadata = Metadata(array(&vector, "metadata"));
-            let sealed = bytes(&vector, "sealed");
-            let stored_length = StoredLength(sealed.len() as u64);
+            let encrypted = bytes(&vector, ENCRYPTED_FIELD);
+            let encrypted_length = EncryptedLength(encrypted.len() as u64);
 
-            let mut opened = Vec::new();
-            let whole =
-                open(&key, sealed.as_slice(), stored_length, &mut opened);
+            let mut decrypted = Vec::new();
+            let whole = decrypt_payload(
+                &key,
+                encrypted.as_slice(),
+                encrypted_length,
+                &mut decrypted,
+            );
 
-            assert_eq!(opened, bytes(&vector, "plaintext"));
+            assert_eq!(decrypted, bytes(&vector, "plaintext"));
             assert_eq!(whole, Ok(metadata));
-            assert_eq!(open_metadata(&key, &sealed), Ok(metadata));
-            assert!(is_well_formed(&sealed, stored_length));
+            assert_eq!(decrypt_metadata(&key, &encrypted), Ok(metadata));
+            assert!(is_well_formed(&encrypted, encrypted_length));
         }
     }
 
-    // the share file seals to its fixed bytes from the top key and the path
+    // the share file encrypts to its fixed bytes from the top key and the path
     #[test]
-    fn sealed_share() {
+    fn encrypted_share() {
         let vectors = vectors();
         let vector = &vectors["share"];
         let secret = SecretKey::from_bytes(array(vector, "reader_seed"));
@@ -237,7 +250,7 @@ mod tests {
             array(vector, "nonce"),
         );
 
-        let sealed = seal_share_with_secret(
+        let share = encrypt_share_with_secret(
             &bytes(vector, "token"),
             &top_key(&vectors),
             path.as_bytes(),
@@ -246,12 +259,12 @@ mod tests {
         );
 
         assert_eq!(pubkey.to_bytes()[..], bytes(vector, "reader_public"));
-        assert_eq!(sealed, Ok(bytes(vector, "share_file")));
+        assert_eq!(share, Ok(bytes(vector, "share_file")));
     }
 
-    // the fixed share file opens to its token, both paths and the path's key
+    // the fixed share file decrypts to its token, both paths and the path's key
     #[test]
-    fn opened_share() {
+    fn decrypted_share() {
         let vectors = vectors();
         let vector = &vectors["share"];
         let secret = SecretKey::from_bytes(array(vector, "reader_seed"));
@@ -259,15 +272,15 @@ mod tests {
         let share = bytes(vector, "share_file");
         let token = bytes(vector, "token");
 
-        let opened = open_share(&share, &reader).expect("open");
+        let decrypted = decrypt_share(&share, &reader).expect("decrypt");
 
         assert_eq!(read_token(&share), Ok(token.clone()));
-        assert_eq!(opened.token, token);
-        assert_eq!(opened.path, text(vector, "path").as_bytes());
+        assert_eq!(decrypted.token, token);
+        assert_eq!(decrypted.path, text(vector, "path").as_bytes());
         assert_eq!(
-            opened.encrypted_path,
+            decrypted.encrypted_path,
             text(vector, "encrypted_path").as_bytes()
         );
-        assert_eq!(opened.key.as_bytes()[..], bytes(vector, "path_key"));
+        assert_eq!(decrypted.key.as_bytes()[..], bytes(vector, "path_key"));
     }
 }

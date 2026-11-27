@@ -20,7 +20,7 @@ pub enum CachePolicy {
     Immutable,
     /// Name-addressed content can be rewritten, so revalidate often
     Revalidate { max_age_secs: u64 },
-    /// The opened bytes of a private object stay out of every cache
+    /// The decrypted bytes of a private object stay out of every cache
     Private,
 }
 

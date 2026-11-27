@@ -2,23 +2,24 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tape_crypto::address::Address;
 use tape_node::config::gateway::S3Config;
 use tape_node::core::error::NodeError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::read_key::ReadKey;
 use tape_sdk::keys::helpers::{load_encryption_key, HelperError};
-use tape_sdk::privacy::read_key::ReadKey;
 use tracing::info;
 
 use crate::http::handlers::s3::write::S3WriteContext;
 
 /// One tape's encryption key, and the read key of the whole tape made from it
 pub struct TapeKeys {
-    /// The SDK seals a stream under this key as it writes it
+    /// The SDK encrypts a stream under this key as it writes it
     pub encryption_key: EncryptionKey,
-    /// Seals an object held in memory, encrypts and decrypts names, and opens reads
-    pub read_key: ReadKey,
+    /// Encrypts an object held in memory, encrypts and decrypts names, and decrypts reads
+    pub read_key: Arc<ReadKey>,
 }
 
 /// Maps a tape to its keys, each loaded once at startup
@@ -60,7 +61,7 @@ impl EncryptionKeys {
 
     /// The read key of a whole tape, when this gateway holds the tape's encryption key
     pub fn read_key(&self, tape: Address) -> Option<&ReadKey> {
-        Some(&self.get(tape)?.read_key)
+        Some(self.get(tape)?.read_key.as_ref())
     }
 }
 
@@ -90,7 +91,7 @@ fn load_tape_keys(
 
     Ok(TapeKeys {
         encryption_key,
-        read_key,
+        read_key: Arc::new(read_key),
     })
 }
 

@@ -27,7 +27,7 @@ use crate::http::error::RouteError;
 use crate::http::state::AppState;
 
 /// A share token the gateway signs for itself stays valid this long, enough for a multi-chunk stream read
-const SELF_SHARE_TTL: Duration = Duration::from_secs(300);
+pub(crate) const SELF_SHARE_TTL: Duration = Duration::from_secs(300);
 
 /// Admit a read of one track and return the share token for its upstream fetch
 ///
@@ -480,7 +480,7 @@ mod tests {
             FILE_NAME_HEADER,
             encode_file_name(FOLDER_FILE).parse().expect("header value"),
         );
-        let fragment = hash(&to_marker_name(FOLDER_FILE));
+        let fragment = hash(&to_marker_name(hash(FOLDER_FILE)));
 
         let opened = verify_read(&headers, tape, hash(FOLDER_FILE), None);
         let opened_fragment = verify_read(&headers, tape, fragment, None);

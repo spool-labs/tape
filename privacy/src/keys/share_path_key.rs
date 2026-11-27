@@ -1,4 +1,4 @@
-//! The key that seals a path's plain name inside a share file
+//! The key that encrypts a path's plain name inside a share file
 
 use core::fmt;
 

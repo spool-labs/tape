@@ -6,8 +6,8 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_crypto::address::Address;
 use tape_node::config::gateway::WriteDefault;
+use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::Api;
-use tape_sdk::privacy::read_key::ReadKey;
 use tape_store::ops::{
     AuditOps, AuthStateOps, CredentialOps, PolicyDecision, PolicyOps, ReserveOutcome, ReserveRequest,
 };
@@ -709,12 +709,12 @@ where
     )
 }
 
-/// Get the read key that opens a bucket's private objects for this caller
+/// Get the read key that decrypts a bucket's private objects for this caller
 ///
 /// Only a caller that passes the private-read check gets the key, and only
 /// when this gateway holds the tape's encryption key. Every other caller gets
 /// none, and is served what a gateway with no key for the tape serves.
-pub fn get_opening_key<'state, Db, Cluster, Blockchain>(
+pub fn get_read_key<'state, Db, Cluster, Blockchain>(
     state: &'state AppState<Db, Cluster, Blockchain>,
     auth: &Auth,
     bucket: Address,
@@ -724,7 +724,7 @@ where
     Cluster: Api,
     Blockchain: Rpc,
 {
-    decide_opening_key(
+    decide_read_key(
         state.context.store.as_ref(),
         bootstrap_access_key_id(state),
         auth,
@@ -734,7 +734,7 @@ where
 }
 
 /// Hand a tape's read key to a caller the private-read decision admits
-fn decide_opening_key<'key, Reads: AuthzReads>(
+fn decide_read_key<'key, Reads: AuthzReads>(
     reads: &Reads,
     bootstrap_id: Option<&str>,
     auth: &Auth,
@@ -1574,18 +1574,18 @@ mod tests {
         }
     }
 
-    /// Ask for the opening key of `bucket` as `READER_ID`, on a gateway that holds the tape's key
-    fn opening_key<'key>(
+    /// Ask for the read key of `bucket` as `READER_ID`, on a gateway that holds the tape's key
+    fn ask_read_key<'key>(
         reads: &FakeReads,
         bucket: Address,
         read_key: &'key ReadKey,
     ) -> Option<&'key ReadKey> {
-        decide_opening_key(reads, None, &verified(READER_ID), bucket, Some(read_key))
+        decide_read_key(reads, None, &verified(READER_ID), bucket, Some(read_key))
     }
 
     // a caller the private-read check admits gets the tape's read key: a reader scoped to the bucket, and the bootstrap credential
     #[test]
-    fn opening_key_admitted() {
+    fn read_key_admitted() {
         let bucket = Address::new_unique();
         let read_key = tape_read_key();
         let scope = CredentialScope::Buckets(vec![bucket]);
@@ -1593,8 +1593,8 @@ mod tests {
         let bootstrap = Some(READER_ID);
         let caller = verified(READER_ID);
 
-        let scoped = opening_key(&reads_with(reader), bucket, &read_key);
-        let dev = decide_opening_key(
+        let scoped = ask_read_key(&reads_with(reader), bucket, &read_key);
+        let dev = decide_read_key(
             &FakeReads::default(),
             bootstrap,
             &caller,
@@ -1608,7 +1608,7 @@ mod tests {
 
     // a caller the private-read check refuses gets no read key, whatever the refusal
     #[test]
-    fn opening_key_refused() {
+    fn read_key_refused() {
         let bucket = Address::new_unique();
         let read_key = tape_read_key();
         let owner = Address::new_unique();
@@ -1633,7 +1633,7 @@ mod tests {
             ..FakeReads::default()
         };
         let unknown = FakeReads::default();
-        let anonymous = decide_opening_key(
+        let anonymous = decide_read_key(
             &FakeReads::default(),
             None,
             &Auth::Anonymous,
@@ -1642,21 +1642,21 @@ mod tests {
         );
 
         assert!(anonymous.is_none());
-        assert!(opening_key(&unknown, bucket, &read_key).is_none());
-        assert!(opening_key(&reads_with(unread), bucket, &read_key).is_none());
-        assert!(opening_key(&reads_with(other_bucket), bucket, &read_key).is_none());
-        assert!(opening_key(&reads_with(revoked), bucket, &read_key).is_none());
-        assert!(opening_key(&denied_by_policy, bucket, &read_key).is_none());
-        assert!(opening_key(&broken_store, bucket, &read_key).is_none());
+        assert!(ask_read_key(&unknown, bucket, &read_key).is_none());
+        assert!(ask_read_key(&reads_with(unread), bucket, &read_key).is_none());
+        assert!(ask_read_key(&reads_with(other_bucket), bucket, &read_key).is_none());
+        assert!(ask_read_key(&reads_with(revoked), bucket, &read_key).is_none());
+        assert!(ask_read_key(&denied_by_policy, bucket, &read_key).is_none());
+        assert!(ask_read_key(&broken_store, bucket, &read_key).is_none());
     }
 
     // an admitted caller gets no read key for a tape this gateway holds no key for
     #[test]
-    fn opening_key_unheld() {
+    fn read_key_unheld() {
         let bucket = Address::new_unique();
         let caller = verified(READER_ID);
 
-        let unheld = decide_opening_key(
+        let unheld = decide_read_key(
             &FakeReads::default(),
             Some(READER_ID),
             &caller,

@@ -17,18 +17,18 @@ use tape_crypto::hash::{hash, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::object::header::get_encrypted_size;
+use tape_privacy::object::types::PlainObjectMeta;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::object::{ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectBatchReceipt};
-use tape_sdk::privacy::etag::private_content_etag;
-use tape_sdk::privacy::list::OpenedListPage;
-use tape_sdk::privacy::read::OpenedObject;
-use tape_sdk::privacy::read_key::ReadKey;
-use tape_sdk::privacy::size::get_stored_size;
+use tape_sdk::object::{
+    ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectBatchReceipt, PlainListPage,
+};
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
+use tape_sdk::track::write::{private_content_etag, UNNAMED_TRACK, UNTYPED_TRACK};
 use tape_sdk::write_options::WriteOptions;
 use tempfile::tempdir;
 
@@ -55,9 +55,9 @@ const PAGE_NAME: &str = "site/index.html";
 const LOGO_NAME: &str = "site/img/logo.png";
 const REEL_NAME: &str = "site/img/reel.mp4";
 const PAGE: &[u8] = b"<p>a private page</p>";
-/// Sealed as one segment
+/// Encrypted as one segment
 const LOGO_BYTES: usize = 64 * 1024;
-/// Sealed as two segments, and still one track
+/// Encrypted as two segments, and still one track
 const REEL_BYTES: usize = 300 * 1024;
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
@@ -157,7 +157,7 @@ async fn private_objects_inner() {
         .put_objects_batch(&bucket, batch)
         .await
         .expect("private batch write");
-    let tracks = write_tracks(&scenario, &owner, &writer, &bucket).await;
+    let tracks = write_tracks(&scenario, &writer, &bucket).await;
 
     // reads go to whichever node answers first, so every node must hold the writes
     harness
@@ -175,7 +175,11 @@ async fn private_objects_inner() {
     let reader = reader_client(&scenario, identity, &bucket).await;
     assert_reads(&reader, &key, &receipts, &tracks).await;
 
-    assert_deletes(&scenario, &owner, &bucket).await;
+    // a delete reads a stream's manifest to find its chunks, so the deleting client reads as the owner and pays
+    let payer = CryptoKeypair::from_solana_keypair(harness.admin()).expect("convert the payer");
+    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let deleter = reader_client(&scenario, identity, &bucket).await.with_payer(payer);
+    assert_deletes(&scenario, &deleter, &bucket).await;
     assert_sync(&scenario, &owner, &writer).await;
 
     harness.stop_all().await.expect("stop runtimes");
@@ -187,7 +191,6 @@ async fn private_objects_inner() {
 /// track of the first.
 async fn write_tracks(
     scenario: &SimnetScenario<'_>,
-    owner: &Client,
     writer: &Client,
     bucket: &TapeKey,
 ) -> Tracks {
@@ -208,7 +211,7 @@ async fn write_tracks(
     let name = FILM_NAME.as_bytes();
 
     let first = writer
-        .put_private_file(bucket, name, ContentType::VideoMp4, &film_path)
+        .put_file(bucket, name, ContentType::VideoMp4, &film_path)
         .await
         .expect("first write from disk");
     scenario
@@ -221,22 +224,13 @@ async fn write_tracks(
         ..writer.write_options
     });
     let second = resumer
-        .put_private_file(bucket, name, ContentType::VideoMp4, &film_path)
+        .put_file(bucket, name, ContentType::VideoMp4, &film_path)
         .await
         .expect("resumed write from disk");
     assert_eq!(second, first, "the same file should give the same track");
 
-    // a client whose writes carry no private flag is refused
-    let unflagged = owner
-        .put_private_file(bucket, name, ContentType::VideoMp4, &film_path)
-        .await;
-    assert!(
-        matches!(unflagged, Err(TapedriveError::InvalidArgument(_))),
-        "a file write with no private flag should be refused"
-    );
-
     let scrap = writer
-        .put_private_file(bucket, UNNAMED_TRACK, UNTYPED_TRACK, &scrap_path)
+        .put_file(bucket, UNNAMED_TRACK, UNTYPED_TRACK, &scrap_path)
         .await
         .expect("write a file with no name");
 
@@ -269,10 +263,10 @@ async fn assert_listing(owner: &Client, key: &ReadKey, receipts: &[ObjectBatchRe
     }
     for receipt in receipts {
         let listed = find(&root.private_objects, &receipt.name);
-        let sealed = get_stored_size(listed.size).expect("sealed size");
+        let encrypted = get_encrypted_size(listed.size).expect("encrypted size");
         assert_eq!(listed.etag, receipt.etag, "{} should list its write's etag", receipt.name);
         assert_eq!(listed.track, receipt.address);
-        assert_eq!(receipt.bytes_written, sealed.to_bytes());
+        assert_eq!(receipt.bytes_written, encrypted.to_bytes());
     }
 
     // a folder takes two listings, the plain prefix and the encrypted one
@@ -364,35 +358,35 @@ async fn assert_head(owner: &Client, key: &ReadKey, receipt: &ObjectBatchReceipt
     );
 }
 
-/// Every private track opens by its address alone: named ones, ones with no name, a file and a stream
+/// Every private track decrypts by its address alone: named ones, ones with no name, a file and a stream
 async fn assert_reads(
     reader: &Client,
     key: &ReadKey,
     receipts: &[ObjectBatchReceipt],
     tracks: &Tracks,
 ) {
-    let (opened, plan) = read_track(reader, key, &receipts[0].address).await;
-    assert_eq!(plan, PLAN, "the inline named track should open by its address");
-    assert_eq!(opened.content_type, ContentType::TextPlain);
+    let (meta, plan) = read_track(reader, key, &receipts[0].address).await;
+    assert_eq!(plan, PLAN, "the inline named track should decrypt by its address");
+    assert_eq!(meta.content_type, ContentType::TextPlain);
     let (_, page) = read_track(reader, key, &receipts[1].address).await;
-    assert_eq!(page, photo(), "the coded named track should open by its address");
+    assert_eq!(page, photo(), "the coded named track should decrypt by its address");
 
     let (_, loose_plain) = read_track(reader, key, &tracks.loose).await;
-    assert_eq!(loose_plain, loose(), "the coded track with no name should open");
+    assert_eq!(loose_plain, loose(), "the coded track with no name should decrypt");
     let (_, scrap) = read_track(reader, key, &tracks.scrap).await;
-    assert_eq!(scrap, SCRAP, "the inline track with no name should open");
+    assert_eq!(scrap, SCRAP, "the inline track with no name should decrypt");
 
-    let (opened, reel) = read_track(reader, key, &tracks.film).await;
-    assert_eq!(reel, film(), "the file written from disk should open by its address");
-    assert_eq!(opened.size, StorageUnits::from_bytes(film().len() as u64));
-    assert_eq!(opened.content_type, ContentType::VideoMp4);
+    let (meta, reel) = read_track(reader, key, &tracks.film).await;
+    assert_eq!(reel, film(), "the file written from disk should decrypt by its address");
+    assert_eq!(meta.size, StorageUnits::from_bytes(film().len() as u64));
+    assert_eq!(meta.content_type, ContentType::VideoMp4);
     let (_, pages) = read_track(reader, key, &tracks.book).await;
-    assert_eq!(pages, book(), "the stream should open by its manifest");
+    assert_eq!(pages, book(), "the stream should decrypt by its manifest");
 }
 
 /// A delete by plain name takes the private object and a stream's chunks, and leaves the public object
 ///
-/// The deleting client presents no reader key, so it deletes what it can't read.
+/// `owner` reads the tape's private tracks and pays, since a stream's manifest is read to find its chunks.
 async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &TapeKey) {
     let tape = bucket.address();
     let key = bucket
@@ -400,7 +394,7 @@ async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_book = key.encrypt_name(BOOK_NAME.as_bytes()).expect("encrypt the name");
-    let marker_name = to_marker_name(stored_book.as_bytes());
+    let marker_name = to_marker_name(hash(stored_book.as_bytes()));
     let book_keys = [hash(stored_book.as_bytes()), hash(&marker_name)];
     assert_eq!(count_tracks(owner, &tape, &book_keys).await, 2, "a manifest and a chunk");
 
@@ -570,7 +564,7 @@ fn batch_item(name: &str, data: Vec<u8>, content_type: ContentType) -> ObjectBat
     }
 }
 
-async fn list(owner: &Client, key: &ReadKey, query: ListObjectsQuery) -> OpenedListPage {
+async fn list(owner: &Client, key: &ReadKey, query: ListObjectsQuery) -> PlainListPage {
     owner
         .list_objects_with_key(key, query)
         .await
@@ -580,8 +574,8 @@ async fn list(owner: &Client, key: &ReadKey, query: ListObjectsQuery) -> OpenedL
 /// Walk every page under a prefix with a row limit, and gather their rows
 ///
 /// A truncated page holds exactly the limit, and the last one ends the walk with no cursor.
-async fn list_pages(owner: &Client, key: &ReadKey, prefix: &str, limit: u32) -> OpenedListPage {
-    let mut gathered = OpenedListPage {
+async fn list_pages(owner: &Client, key: &ReadKey, prefix: &str, limit: u32) -> PlainListPage {
+    let mut gathered = PlainListPage {
         private_objects: Vec::new(),
         objects: Vec::new(),
         common_prefixes: Vec::new(),
@@ -651,14 +645,18 @@ async fn etag(
 }
 
 /// Read a private track by its address alone, and return its plaintext too
-async fn read_track(client: &Client, key: &ReadKey, track: &Address) -> (OpenedObject, Vec<u8>) {
+async fn read_track(
+    client: &Client,
+    key: &ReadKey,
+    track: &Address,
+) -> (PlainObjectMeta, Vec<u8>) {
     let mut plain = Vec::new();
-    let opened = client
+    let meta = client
         .read_private_track_into(key, track, &mut plain)
         .await
         .expect("read the private track by address");
 
-    (opened, plain)
+    (meta, plain)
 }
 
 /// Count the tracks a tape lists under any of these keys

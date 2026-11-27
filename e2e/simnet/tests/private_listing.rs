@@ -92,7 +92,7 @@ async fn private_listing_inner() {
 
     let private = TapeKey::generate();
     let public = TapeKey::generate();
-    // A write to a private tape carries the private flag, so the owner's client seals it under an encrypted name.
+    // A write to a private tape carries the private flag, so the owner's client encrypts it under an encrypted name.
     let stored_key = private
         .derive_read_key()
         .expect("derive the read key")

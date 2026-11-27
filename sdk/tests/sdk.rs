@@ -30,11 +30,12 @@ use tape_crypto::{hash, Hash};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair;
 use tape_crypto::merkle::create_proof_from_leaf_hashes;
-use tape_privacy::file::errors::FileError;
-use tape_privacy::file::metadata::{Metadata, METADATA_BYTES};
-use tape_privacy::file::seal::seal;
-use tape_privacy::file::types::PlaintextLength;
+use tape_privacy::encrypt::payload::encrypt_payload;
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::object::errors::ObjectError;
+use tape_privacy::object::metadata::{Metadata, METADATA_BYTES};
+use tape_privacy::object::types::PlaintextLength;
 use tape_protocol::api::{
     ApiError, FindTrackVersion, FindTrackRes, GetTrackByNumberRes, GetTrackDataRes,
     GetTrackProofRes, GetTrackRes, ListObjectsRes, ListTracksByTapeRes, ObjectListItem, PeerReq,
@@ -47,7 +48,6 @@ use tape_sdk::object::ListObjectsQuery;
 use tape_sdk::stream::manifest::{max_track_size, ChunkEntry, ChunkManifest, MANIFEST_VERSION};
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::privacy::errors::PrivacyError;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::track::write::WrittenTrack;
 
@@ -746,41 +746,41 @@ async fn proof_for_another_track() {
 const PRIVATE_NAME: &[u8] = b"notes/private.md";
 const OTHER_NAME: &[u8] = b"notes/other.md";
 const PRIVATE_NOTE: &[u8] = b"a note nobody else reads";
-/// Plain bytes longer than an encrypted file's header
+/// Plain bytes longer than an encrypted object's header
 const PLAIN_PAGE: [u8; 200] = [0x41; 200];
 
-/// Seal a file the way a client outside the SDK does, from the cassette alone
+/// Encrypt an object the way a client outside the SDK does, from the cassette alone
 ///
-/// The sealed metadata holds the content type as a little-endian u16, then zeros.
-fn seal_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: ContentType) -> Vec<u8> {
+/// The encrypted metadata holds the content type as a little-endian u16, then zeros.
+fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: ContentType) -> Vec<u8> {
     let encryption_key =
         EncryptionKey::from_cassette(cassette.keypair().secret_key()).expect("encryption key");
     let top = encryption_key.top_key(&cassette.address()).expect("top key");
     let key = top.descend(name).expect("path key").content_key().expect("content key");
     let mut metadata = [0u8; METADATA_BYTES];
     metadata[..size_of::<u16>()].copy_from_slice(&u16::from(content_type).to_le_bytes());
-    let mut sealed = Vec::new();
-    seal(&key, &Metadata(metadata), plain, PlaintextLength(plain.len() as u64), &mut sealed)
-        .expect("seal");
+    let length = PlaintextLength(plain.len() as u64);
+    let mut encrypted = Vec::new();
+    encrypt_payload(&key, &Metadata(metadata), plain, length, &mut encrypted).expect("encrypt");
 
-    sealed
+    encrypted
 }
 
-// a private read finds the track by its encrypted name and opens the file a client sealed from the cassette
+// a private read finds the track by its encrypted name and decrypts the object a client encrypted from the cassette
 #[tokio::test]
 async fn private_round_trips() {
     let fixture = setup();
     let cassette = TapeKey::generate();
     let read_key = cassette.derive_read_key().expect("derive").expect("read key");
     let stored_name = read_key.encrypt_name(PRIVATE_NAME).expect("encrypt name");
-    let sealed = seal_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::TextMarkdown);
+    let encrypted = encrypt_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::TextMarkdown);
     let key = hash::hash(stored_name.as_bytes());
-    let (track, data) = make_raw_track(cassette.address(), key, 0, &sealed);
+    let (track, data) = make_raw_track(cassette.address(), key, 0, &encrypted);
     let address = fixture.insert_track(track, data);
     let mut by_name = Vec::new();
     let mut by_address = Vec::new();
 
-    let opened = fixture
+    let meta = fixture
         .client
         .get_private_object_into(&read_key, PRIVATE_NAME, &mut by_name)
         .await
@@ -793,32 +793,32 @@ async fn private_round_trips() {
 
     assert_eq!(by_name, PRIVATE_NOTE);
     assert_eq!(by_address, PRIVATE_NOTE);
-    assert_eq!(opened.size, StorageUnits::from_bytes(PRIVATE_NOTE.len() as u64));
-    assert_eq!(opened.content_type, ContentType::TextMarkdown);
+    assert_eq!(meta.size, StorageUnits::from_bytes(PRIVATE_NOTE.len() as u64));
+    assert_eq!(meta.content_type, ContentType::TextMarkdown);
     assert_eq!(*fixture.requests.lock().unwrap().first().expect("a request"), "find_track");
 }
 
-// a private read of plain bytes, or with another name's key, fails with a file error and writes nothing
+// a private read of plain bytes, or with another name's key, fails with an object error and writes nothing
 #[tokio::test]
 async fn private_read_refused() {
     let fixture = setup();
     let cassette = TapeKey::generate();
     let read_key = cassette.derive_read_key().expect("derive").expect("read key");
-    let sealed = seal_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::Unknown);
-    let (sealed_track, sealed_data) =
-        make_raw_track(cassette.address(), hash::hash(b"sealed"), 0, &sealed);
+    let encrypted = encrypt_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::Unknown);
+    let (encrypted_track, encrypted_data) =
+        make_raw_track(cassette.address(), hash::hash(b"encrypted"), 0, &encrypted);
     let (plain_track, plain_data) =
         make_raw_track(cassette.address(), hash::hash(b"plain"), 1, &PLAIN_PAGE);
     let (short_track, short_data) =
         make_raw_track(cassette.address(), hash::hash(b"short"), 2, PRIVATE_NOTE);
-    let sealed_address = fixture.insert_track(sealed_track, sealed_data);
+    let encrypted_address = fixture.insert_track(encrypted_track, encrypted_data);
     let plain_address = fixture.insert_track(plain_track, plain_data);
     let short_address = fixture.insert_track(short_track, short_data);
     let mut written = Vec::new();
 
     let wrong_key = fixture
         .client
-        .read_private_into(&read_key, &sealed_address, OTHER_NAME, &mut written)
+        .read_private_into(&read_key, &encrypted_address, OTHER_NAME, &mut written)
         .await;
     let plain = fixture
         .client
@@ -830,15 +830,15 @@ async fn private_read_refused() {
         .await;
 
     assert!(
-        matches!(wrong_key, Err(TapedriveError::Privacy(PrivacyError::File(FileError::WrongKey)))),
+        matches!(wrong_key, Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::WrongKey)))),
         "{wrong_key:?}"
     );
     assert!(
-        matches!(plain, Err(TapedriveError::Privacy(PrivacyError::File(FileError::BadMarker)))),
+        matches!(plain, Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::BadMarker)))),
         "{plain:?}"
     );
     assert!(
-        matches!(short, Err(TapedriveError::Privacy(PrivacyError::File(FileError::ShortHeader)))),
+        matches!(short, Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::ShortHeader)))),
         "{short:?}"
     );
     assert!(written.is_empty());

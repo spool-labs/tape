@@ -161,7 +161,7 @@ pub struct S3Config {
     pub delegate_key: Option<PathBuf>,
 
     /// Maps a tape address to the tape's encryption key file. A private S3
-    /// write to a listed tape arrives plain and is sealed before it is
+    /// write to a listed tape arrives plain and is encrypted before it is
     /// stored. Needs `delegate_key`.
     #[serde(default, deserialize_with = "deserialize_tape_file_map")]
     pub encryption_keys: BTreeMap<Address, PathBuf>,

@@ -20,17 +20,16 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, SimnetScenario, TAPENET_GROUP_SIZE,
     run_simnet_test,
 };
-use tape_privacy::file::header::is_well_formed;
-use tape_privacy::file::types::StoredLength;
+use tape_privacy::errors::PrivacyError;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::object::header::is_well_formed;
+use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_protocol::api::FindTrackVersion;
 use tape_rpc::Rpc;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::read::OpenedObject;
-use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
@@ -47,7 +46,7 @@ const COPY_NAME: &str = "private/copy.txt";
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
 
-// an owner's private objects are sealed under encrypted names, serve only to a reader with a share token, and open only with the read key
+// an owner's private objects are encrypted under encrypted names, serve only to a reader with a share token, and decrypt only with the read key
 #[test]
 fn private_tracks() {
     run_simnet_test(private_tracks_inner);
@@ -148,9 +147,9 @@ async fn private_tracks_inner() {
         .find_track(&tape, hash(NAME.as_bytes()), FindTrackVersion::Latest)
         .await;
     assert!(by_plain_name.is_err(), "the plain name should find no track");
-    assert_listed_sealed(&owner, &read_key, &[NAME, TINY_NAME]).await;
+    assert_listed_encrypted(&owner, &read_key, &[NAME, TINY_NAME]).await;
     let stored_names = [stored_name.as_str(), stored_tiny_name.as_str()];
-    assert_chain_sealed(&harness, &bucket, first_slot, &stored_names, &plain_runs).await;
+    assert_chain_encrypted(&harness, &bucket, first_slot, &stored_names, &plain_runs).await;
 
     // a caller with no mTLS identity and no share token cannot fetch either object
     assert!(owner.get_object(&tape, &stored_name).await.is_err());
@@ -165,44 +164,44 @@ async fn private_tracks_inner() {
         .expect("share one object");
     let reader = reader_client(&scenario, reader_identity.clone(), token);
 
-    // an existing read gives the encrypted file, and a private read with the read key gives the plaintext
+    // an existing read gives the encrypted object, and a private read with the read key gives the plaintext
     let stored = reader.get_object(&tape, &stored_name).await.expect("shared read");
     assert!(
-        is_well_formed(&stored, StoredLength(stored.len() as u64)),
-        "an existing read should give the encrypted file"
+        is_well_formed(&stored, EncryptedLength(stored.len() as u64)),
+        "an existing read should give the encrypted object"
     );
-    assert!(stored.len() > data.len(), "the stored file should hold the header and the tags");
-    let (opened, plain) = read_private(&reader, &read_key, NAME).await.expect("private read");
+    assert!(stored.len() > data.len(), "the stored object should hold the header and the tags");
+    let (meta, plain) = read_private(&reader, &read_key, NAME).await.expect("private read");
     assert_eq!(plain, data, "private coded object should round-trip");
-    assert_eq!(opened.size, StorageUnits::from_bytes(data.len() as u64));
-    assert_eq!(opened.content_type, ContentType::TextPlain);
+    assert_eq!(meta.size, StorageUnits::from_bytes(data.len() as u64));
+    assert_eq!(meta.content_type, ContentType::TextPlain);
 
     let mut by_address = Vec::new();
     reader
         .read_private_into(&read_key, &first_track, NAME.as_bytes(), &mut by_address)
         .await
         .expect("private read by track address");
-    assert_eq!(by_address, data, "the private track should open by its address");
+    assert_eq!(by_address, data, "the private track should decrypt by its address");
 
-    // the plain name finds no object, and another name's key opens nothing
+    // the plain name finds no object, and another name's key decrypts nothing
     assert!(reader.get_object(&tape, NAME).await.is_err());
     let mut wrong_name = Vec::new();
     let refused = reader
         .read_private_into(&read_key, &first_track, TINY_NAME.as_bytes(), &mut wrong_name)
         .await;
-    assert!(refused.is_err(), "another name's key should open nothing");
-    assert!(wrong_name.is_empty(), "a refused open should write no plaintext");
+    assert!(refused.is_err(), "another name's key should decrypt nothing");
+    assert!(wrong_name.is_empty(), "a refused decrypt should write no plaintext");
 
     let tape_token = owner
         .share(&bucket, ALL_TRACKS, reader_tls, SHARE_TTL)
         .await
         .expect("share every object");
     let tape_reader = reader_client(&scenario, reader_identity.clone(), tape_token);
-    let (opened_tiny, plain_tiny) = read_private(&tape_reader, &read_key, TINY_NAME)
+    let (tiny_meta, plain_tiny) = read_private(&tape_reader, &read_key, TINY_NAME)
         .await
         .expect("all-tracks read");
     assert_eq!(plain_tiny, tiny, "private inline object should round-trip");
-    assert_eq!(opened_tiny.content_type, ContentType::TextPlain);
+    assert_eq!(tiny_meta.content_type, ContentType::TextPlain);
 
     // every node has replayed both writes, and the walk looks for them as plain bytes and as stored ones
     harness
@@ -220,7 +219,7 @@ async fn private_tracks_inner() {
         stored_run,
         &stored_tiny,
     ];
-    assert_stores_sealed(&harness, &plain_runs, &held);
+    assert_stores_encrypted(&harness, &plain_runs, &held);
 
     // the same token presented by another identity is refused
     let impostor = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
@@ -253,7 +252,7 @@ async fn private_tracks_inner() {
         .expect("read the put-over");
     assert_eq!(read_over, second, "the put-over should round-trip");
 
-    // the same bytes under one name seal to the same stored bytes, and under another name they differ
+    // the same bytes under one name encrypt to the same stored bytes, and under another name they differ
     let again_track = writer
         .put_object(&bucket, NAME, &second, Some("text/plain"))
         .await
@@ -269,8 +268,8 @@ async fn private_tracks_inner() {
     let second_stored = tape_reader.read(&second_track).await.expect("read the second write");
     let again_stored = tape_reader.read(&again_track).await.expect("read the repeated write");
     let copy_stored = tape_reader.read(&copy_track).await.expect("read the copy");
-    assert_eq!(second_stored, again_stored, "one name should seal equal bytes alike");
-    assert_ne!(second_stored, copy_stored, "another name should seal the same bytes apart");
+    assert_eq!(second_stored, again_stored, "one name should encrypt equal bytes alike");
+    assert_ne!(second_stored, copy_stored, "another name should encrypt the same bytes apart");
     assert_eq!(second_stored.len(), copy_stored.len());
     let second_record = owner.get_track(&second_track).await.expect("second track");
     let again_record = owner.get_track(&again_track).await.expect("repeated track");
@@ -317,15 +316,15 @@ async fn assert_refused_plain(owner: &Client, writer: &Client, bucket: &TapeKey,
         "a write with no private flag should hear that it landed plain on a private tape"
     );
     writer
-        .put_object(&private_bucket, "sealed.txt", plain, None)
+        .put_object(&private_bucket, "encrypted.txt", plain, None)
         .await
-        .expect("a write with the private flag should seal on a private tape");
+        .expect("a write with the private flag should encrypt on a private tape");
 }
 
 /// The chain's blocks hold each write of the cassette under its encrypted name, with no content type and no plain bytes
 ///
-/// An inline write puts its file on chain, which has to be the encrypted file.
-async fn assert_chain_sealed(
+/// An inline write puts its payload on chain, which has to be the encrypted object.
+async fn assert_chain_encrypted(
     harness: &SimnetHarness,
     cassette: &TapeKey,
     first_slot: u64,
@@ -350,7 +349,7 @@ async fn assert_chain_sealed(
 
         let parsed = parse(&block, profile).expect("parse the block");
         for instruction in parsed.raw_instructions {
-            names.extend(sealed_write_name(instruction, cassette));
+            names.extend(encrypted_write_name(instruction, cassette));
         }
     }
 
@@ -362,7 +361,7 @@ async fn assert_chain_sealed(
 }
 
 /// The name a write instruction of the cassette carries, once its content type and inline bytes are checked
-fn sealed_write_name(instruction: RawInstruction, cassette: &TapeKey) -> Option<String> {
+fn encrypted_write_name(instruction: RawInstruction, cassette: &TapeKey) -> Option<String> {
     let RawInstruction::TrackWrite { authority, object, value, .. } = instruction else {
         return None;
     };
@@ -374,8 +373,8 @@ fn sealed_write_name(instruction: RawInstruction, cassette: &TapeKey) -> Option<
     assert_eq!(object.content_type, ContentType::Unknown, "the chain should hold no content type");
     if let BlobData::Inline(payload) = value {
         assert!(
-            is_well_formed(&payload, StoredLength(payload.len() as u64)),
-            "an inline write should put an encrypted file on chain"
+            is_well_formed(&payload, EncryptedLength(payload.len() as u64)),
+            "an inline write should put an encrypted object on chain"
         );
     }
 
@@ -400,7 +399,7 @@ fn block_holds(block: &Block, needles: &[&[u8]]) -> bool {
 /// No node's store holds a plain name or a run of plaintext in any column family
 ///
 /// The same walk finds the stored names and the stored bytes, so it reads rows as the nodes keep them.
-fn assert_stores_sealed(harness: &SimnetHarness, plain: &[&[u8]], held: &[&[u8]]) {
+fn assert_stores_encrypted(harness: &SimnetHarness, plain: &[&[u8]], held: &[&[u8]]) {
     for node in harness.nodes() {
         let store = node.context().store.clone();
         for needle in plain {
@@ -422,7 +421,7 @@ fn assert_stores_sealed(harness: &SimnetHarness, plain: &[&[u8]], held: &[&[u8]]
 }
 
 /// The tape's listing holds each name encrypted, with no content type
-async fn assert_listed_sealed(client: &Client, read_key: &ReadKey, names: &[&str]) {
+async fn assert_listed_encrypted(client: &Client, read_key: &ReadKey, names: &[&str]) {
     let tape = read_key.tape();
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     let objects = loop {
@@ -450,18 +449,18 @@ async fn assert_listed_sealed(client: &Client, read_key: &ReadKey, names: &[&str
     assert_eq!(listed, expected, "the listing should decrypt to the plain names");
 }
 
-/// Read a private object by its plain name, with the plaintext it opened to
+/// Read a private object by its plain name, with the plaintext it decrypted to
 async fn read_private(
     client: &Client,
     read_key: &ReadKey,
     name: &str,
-) -> Result<(OpenedObject, Vec<u8>), TapedriveError> {
+) -> Result<(PlainObjectMeta, Vec<u8>), TapedriveError> {
     let mut plain = Vec::new();
-    let opened = client
+    let meta = client
         .get_private_object_into(read_key, name.as_bytes(), &mut plain)
         .await?;
 
-    Ok((opened, plain))
+    Ok((meta, plain))
 }
 
 fn reader_client(

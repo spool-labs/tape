@@ -12,9 +12,11 @@ use tokio::join;
 
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
+use tape_core::share::to_marker_name;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
+use tape_crypto::hash::hash;
 use tape_protocol::Api;
 
 use crate::error::TapedriveError;
@@ -25,6 +27,9 @@ use crate::track::ReadRole;
 
 use super::error::StreamError;
 use super::manifest::{ChunkEntry, ChunkManifest};
+
+/// A file's chunk tracks are looked up this many at a time
+const CHUNK_LOOKUPS: usize = 16;
 
 /// Read a manifest track and return the full stream contents in memory.
 pub async fn read_bytes<Blockchain: Rpc, Cluster: Api>(
@@ -61,6 +66,62 @@ pub(crate) async fn read_manifest<Blockchain: Rpc, Cluster: Api>(
     let manifest = ChunkManifest::from_bytes(&manifest_bytes, profile)
         .map_err(|error| stream_error(StreamError::Manifest(format!("invalid manifest: {error}"))))?;
     Ok((manifest, manifest_track))
+}
+
+/// List the chunk tracks that belong to a file, in stream order
+///
+/// A large file's own track is its manifest. Its chunks are the tracks the
+/// manifest lists that sit on the file's tape under the marker name of the
+/// file track's key, so bytes that only look like a manifest reach no other
+/// file's tracks. A chunk that is gone is left out. A file of one track has
+/// no chunks.
+pub(crate) async fn list_file_chunks<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    file: &CompressedTrack,
+) -> Result<Vec<CompressedTrack>, TapedriveError> {
+    let Some(manifest) = read_file_manifest(client, file).await? else {
+        return Ok(Vec::new());
+    };
+
+    let mark = hash(&to_marker_name(file.key));
+    let listed: Vec<Address> = manifest.chunks.iter().map(|entry| entry.track).collect();
+    let lookups = listed
+        .into_iter()
+        .map(|track| async move { client.get_track(&track).await });
+    let mut found = stream::iter(lookups).buffered(CHUNK_LOOKUPS);
+    let mut chunks = Vec::with_capacity(manifest.chunks.len());
+    while let Some(lookup) = found.next().await {
+        let chunk = match lookup {
+            Ok(chunk) => chunk,
+            Err(TapedriveError::NotFound) => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.tape == file.tape && chunk.key == mark {
+            chunks.push(chunk);
+        }
+    }
+
+    Ok(chunks)
+}
+
+/// Read a file's own track as a manifest, when it is one
+///
+/// A track whose size no manifest has is plain bytes and is not read. A
+/// track that isn't certified can't be read, so it counts as plain bytes too.
+async fn read_file_manifest<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    file: &CompressedTrack,
+) -> Result<Option<ChunkManifest>, TapedriveError> {
+    if !file.is_certified() || !ChunkManifest::is_size(file.size) {
+        return Ok(None);
+    }
+
+    let bytes = client
+        .read_known(&file.address(), *file, Operation::ReadStream, ReadRole::Part)
+        .await?;
+    let profile = client.params().await?.profile;
+
+    Ok(ChunkManifest::from_bytes(&bytes, profile).ok())
 }
 
 /// Reassemble a stream in memory from a manifest the caller already parsed
@@ -222,11 +283,101 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::track::types::TrackFlags;
+    use tape_core::types::TrackNumber;
+    use tape_crypto::Hash;
+
     use crate::metrics::Noop;
+    use crate::stream::manifest::{max_track_size, MANIFEST_VERSION};
+    use crate::testing::{inline_track, Cluster, GET_TRACK_DATA};
 
     use super::*;
 
     const SEGMENTS: u8 = 4;
+    const NAME: &[u8] = b"films/a.bin";
+    const BYTES: &[u8] = b"stored bytes";
+
+    /// The bytes of a manifest that lists these tracks as full chunks
+    fn manifest_bytes(key: Hash, listed: &[CompressedTrack]) -> Vec<u8> {
+        let full = max_track_size(TAPENET_PROFILE) as u64;
+        let mut chunks = Vec::new();
+        for (position, track) in listed.iter().enumerate() {
+            chunks.push(ChunkEntry {
+                track: track.address(),
+                offset: StorageUnits::from_bytes(position as u64 * full),
+                size: StorageUnits::from_bytes(full),
+            });
+        }
+        let manifest = ChunkManifest {
+            version: MANIFEST_VERSION,
+            total_size: StorageUnits::from_bytes(listed.len() as u64 * full),
+            chunk_count: TrackNumber(listed.len() as u64),
+            chunk_size: StorageUnits::from_bytes(full),
+            key,
+            chunks,
+        };
+
+        manifest.to_bytes().expect("manifest bytes")
+    }
+
+    // a file's chunks are the listed tracks on its tape under its mark, and one that is gone is left out
+    #[tokio::test]
+    async fn file_chunks() {
+        let cluster = Cluster::new();
+        let tape = Address::new_unique();
+        let file_key = hash(NAME);
+        let mark = hash(&to_marker_name(file_key));
+        let first = inline_track(tape, mark, 0, TrackFlags::NONE, BYTES);
+        let unmarked = inline_track(tape, hash(b"another file"), 1, TrackFlags::NONE, BYTES);
+        let elsewhere = inline_track(Address::new_unique(), mark, 2, TrackFlags::NONE, BYTES);
+        let gone = inline_track(tape, mark, 3, TrackFlags::NONE, BYTES);
+        let last = inline_track(tape, mark, 4, TrackFlags::NONE, BYTES);
+        let manifest = manifest_bytes(file_key, &[first, unmarked, elsewhere, gone, last]);
+        let file = inline_track(tape, file_key, 5, TrackFlags::NONE, &manifest);
+        cluster.hold(file, &manifest);
+        for track in [first, unmarked, elsewhere, last] {
+            cluster.hold(track, BYTES);
+        }
+
+        let chunks = list_file_chunks(&cluster.client, &file)
+            .await
+            .expect("list the chunks");
+
+        assert_eq!(chunks, [first, last]);
+    }
+
+    // a file whose size no manifest has is not read
+    #[tokio::test]
+    async fn plain_file() {
+        let cluster = Cluster::new();
+        let file = inline_track(Address::new_unique(), hash(NAME), 0, TrackFlags::NONE, BYTES);
+        cluster.hold(file, BYTES);
+
+        let chunks = list_file_chunks(&cluster.client, &file)
+            .await
+            .expect("list the chunks");
+
+        assert!(chunks.is_empty());
+        assert_eq!(cluster.count(GET_TRACK_DATA), 0);
+    }
+
+    // bytes of a manifest's size that decode as none are a plain file
+    #[tokio::test]
+    async fn manifest_sized() {
+        let cluster = Cluster::new();
+        let chunk = inline_track(Address::new_unique(), hash(b"chunk"), 0, TrackFlags::NONE, BYTES);
+        let bytes = vec![0x5A; manifest_bytes(hash(NAME), &[chunk]).len()];
+        let file = inline_track(Address::new_unique(), hash(NAME), 1, TrackFlags::NONE, &bytes);
+        cluster.hold(file, &bytes);
+
+        let chunks = list_file_chunks(&cluster.client, &file)
+            .await
+            .expect("list the chunks");
+
+        assert!(chunks.is_empty());
+        assert_eq!(cluster.count(GET_TRACK_DATA), 1);
+    }
 
     // segments reach the sink in order while later ones load during each write
     #[tokio::test]

@@ -18,6 +18,10 @@ use tape_e2e_simnet::{
     TestGateway, run_simnet_test,
 };
 use tape_peer_http::HttpApi;
+use tape_privacy::errors::PrivacyError;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::object::types::PlainObjectMeta;
+use tape_privacy::share::share_file::{open_share_file, DecryptedShare};
 use tape_protocol::api::{
     encode_share_token, read_request_headers, with_file_name, ApiError,
 };
@@ -26,10 +30,6 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::{ListObjectsQuery, ListedObject};
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::read::OpenedObject;
-use tape_sdk::privacy::read_key::ReadKey;
-use tape_sdk::privacy::share::{open_share_file, OpenedShare};
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
@@ -65,7 +65,7 @@ struct Tracks {
     outside: Address,
 }
 
-/// A reader that tries to write: it signs with its reader key and seals with the key of its share file
+/// A reader that tries to write: it signs with its reader key and encrypts with the key of its share file
 struct ShareHolder {
     signer: CryptoKeypair,
     share_file: Vec<u8>,
@@ -350,12 +350,12 @@ async fn assert_folder_listing(reader: &Client, key: &ReadKey) {
 
 /// Every file under the folder opens by its plain name, and by its address alone
 async fn assert_folder_reads(reader: &Client, key: &ReadKey, tracks: &Tracks) {
-    let (opened, note) = read_private(reader, key, NOTE_NAME).await.expect("read the note");
+    let (plain_meta, note) = read_private(reader, key, NOTE_NAME).await.expect("read the note");
     assert_eq!(note, NOTE, "the folder share should open a small file");
-    assert_eq!(opened.content_type, ContentType::TextPlain);
-    let (opened, reel) = read_private(reader, key, FILM_NAME).await.expect("read the film");
+    assert_eq!(plain_meta.content_type, ContentType::TextPlain);
+    let (plain_meta, reel) = read_private(reader, key, FILM_NAME).await.expect("read the film");
     assert_eq!(reel, film(), "the folder share should open a stream, manifest and chunk");
-    assert_eq!(opened.size, StorageUnits::from_bytes(film().len() as u64));
+    assert_eq!(plain_meta.size, StorageUnits::from_bytes(film().len() as u64));
     let (_, page) = read_private(reader, key, NESTED_NAME).await.expect("read the nested file");
     assert_eq!(page, photo(), "the folder share should open a file in a subfolder");
 
@@ -372,7 +372,7 @@ async fn assert_folder_reads(reader: &Client, key: &ReadKey, tracks: &Tracks) {
     assert_eq!(reel, film(), "a stream under the folder should open by its manifest");
 }
 
-/// A reader's key signs for nothing on the tape: the program refuses its plain write and its write sealed under the folder's key, and no track lands
+/// A reader's key signs for nothing on the tape: the program refuses its plain write and its write encrypted under the folder's key, and no track lands
 ///
 /// The reader pays its own fees from a funded wallet, so the tape's signer check is all that refuses it.
 async fn assert_writes_refused(
@@ -396,12 +396,12 @@ async fn assert_writes_refused(
         .await;
     assert!(is_signer_refused(&plain), "the program should refuse a reader's plain write: {plain:?}");
 
-    // the folder's key seals a file under the folder, and the reader's signature still lands nothing
-    let sealing_writer = paying_reader(scenario, identity, folder.token, TrackFlags::PRIVATE);
-    let sealed = sealing_writer
+    // the folder's key encrypts a file under the folder, and the reader's signature still lands nothing
+    let private_writer = paying_reader(scenario, identity, folder.token, TrackFlags::PRIVATE);
+    let private = private_writer
         .write_named_track_as(&holder, PLANTED_NAME, ContentType::ImageJpeg, &photo(), None)
         .await;
-    assert!(is_signer_refused(&sealed), "the program should refuse a reader's private write: {sealed:?}");
+    assert!(is_signer_refused(&private), "the program should refuse a reader's private write: {private:?}");
 
     let after = owner.get_tape(&tape).await.expect("tape after the writes");
     assert_eq!(after.tracks, before.tracks, "a refused write should land no track");
@@ -424,7 +424,7 @@ async fn assert_outside_closed(reader: &Client, key: &ReadKey, owner_key: &ReadK
     let by_name = read_private(reader, key, OUTSIDE_NAME).await;
     assert!(
         matches!(by_name, Err(TapedriveError::Privacy(PrivacyError::OutsidePath))),
-        "the folder's key should open no name outside it"
+        "the folder's key should decrypt no name outside it"
     );
 
     // the token is refused under no name, under the file's own name and under a name in the folder
@@ -457,7 +457,7 @@ async fn assert_file_share(reader: &Client, key: &ReadKey, folder_key: &ReadKey,
 /// The gateway holds no encryption key, so it serves the stored bytes the nodes hold.
 async fn assert_gateway_read(
     gateway: &TestGateway,
-    folder: &OpenedShare,
+    folder: &DecryptedShare,
     identity: &CryptoKeypair,
     reader: &Client,
     owner_key: &ReadKey,
@@ -591,13 +591,13 @@ async fn read_private(
     client: &Client,
     key: &ReadKey,
     name: &str,
-) -> Result<(OpenedObject, Vec<u8>), TapedriveError> {
+) -> Result<(PlainObjectMeta, Vec<u8>), TapedriveError> {
     let mut plain = Vec::new();
-    let opened = client
+    let meta = client
         .get_private_object_into(key, name.as_bytes(), &mut plain)
         .await?;
 
-    Ok((opened, plain))
+    Ok((meta, plain))
 }
 
 /// Read a private track by its address alone, and return its plaintext

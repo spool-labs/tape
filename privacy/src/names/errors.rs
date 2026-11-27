@@ -14,14 +14,14 @@ pub enum NameError {
     Separator,
 
     #[error("name part could not be encrypted")]
-    Seal,
+    Encryption,
 
     #[error("encrypted name part is not unpadded base64url")]
     BadEncoding,
 
-    #[error("encrypted name part does not open under this key")]
-    OpenFailed,
+    #[error("encrypted name part does not decrypt under this key")]
+    DecryptionFailed,
 
-    #[error("encrypted name part opens to bytes no part can hold")]
+    #[error("encrypted name part decrypts to bytes no part can hold")]
     BadPart,
 }

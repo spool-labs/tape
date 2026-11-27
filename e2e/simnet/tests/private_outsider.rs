@@ -54,19 +54,19 @@ async fn private_outsider_inner() {
 
     // the public track shows that the same calls are answered when no private gate stands in the way
     let data = vec![0x5Au8; TRACK_BYTES];
-    let open = owner
-        .write_named_track(&bucket, "open.bin", ContentType::Unknown, &data)
+    let public = owner
+        .write_named_track(&bucket, "public.bin", ContentType::Unknown, &data)
         .await
         .expect("public write");
-    let sealed = writer
-        .write_named_track(&bucket, "sealed.bin", ContentType::Unknown, &data)
+    let private = writer
+        .write_named_track(&bucket, "private.bin", ContentType::Unknown, &data)
         .await
         .expect("private write");
-    assert!(sealed.is_private() && sealed.is_coded(), "the private write should be coded");
-    wait_full_group(&harness, &open).await;
-    wait_full_group(&harness, &sealed).await;
+    assert!(private.is_private() && private.is_coded(), "the private write should be coded");
+    wait_full_group(&harness, &public).await;
+    wait_full_group(&harness, &private).await;
 
-    let holders = owners(&harness, &sealed).await;
+    let holders = owners(&harness, &private).await;
     let mut outsider = None;
     for index in 0..node_count {
         if !holders.contains(&index) {
@@ -79,11 +79,11 @@ async fn private_outsider_inner() {
     let outsider_api = harness.nodes()[outsider].context().api.clone();
 
     let system = scenario.read_system().await.expect("read system");
-    let live_group = system.live_group(sealed.group).expect("live group");
+    let live_group = system.live_group(private.group).expect("live group");
     let sync = SyncSlicesReq {
         spool_index: live_group.spool_at(POSITION),
         live_groups: system.live_group_count,
-        tracks: vec![open.address(), sealed.address()],
+        tracks: vec![public.address(), private.address()],
         max_bytes: SYNC_MAX_BYTES,
     };
     let to_peer = peer_api
@@ -96,33 +96,33 @@ async fn private_outsider_inner() {
         .expect("sync for a member outside the group");
     assert_eq!(
         synced(&to_peer),
-        [open.address(), sealed.address()],
+        [public.address(), private.address()],
         "a peer in the group should get both slices"
     );
     assert_eq!(
         synced(&to_outsider),
-        [open.address()],
+        [public.address()],
         "a member outside the group should get the public slice alone"
     );
-    assert_eq!(to_outsider.missing, [sealed.address()], "the private slice should come back as missing");
+    assert_eq!(to_outsider.missing, [private.address()], "the private slice should come back as missing");
 
-    let read_sealed = GetSliceReq {
-        track: sealed.address(),
-        spool: sealed.group.spool_at(POSITION),
+    let read_private = GetSliceReq {
+        track: private.address(),
+        spool: private.group.spool_at(POSITION),
     };
-    let read_open = GetSliceReq {
-        track: open.address(),
-        spool: open.group.spool_at(POSITION),
+    let read_public = GetSliceReq {
+        track: public.address(),
+        spool: public.group.spool_at(POSITION),
     };
     peer_api
-        .get_slice(holder, &read_sealed)
+        .get_slice(holder, &read_private)
         .await
         .expect("a peer in the group should read the private slice");
     outsider_api
-        .get_slice(holder, &read_open)
+        .get_slice(holder, &read_public)
         .await
         .expect("a member outside the group should read the public slice");
-    let refused = outsider_api.get_slice(holder, &read_sealed).await;
+    let refused = outsider_api.get_slice(holder, &read_private).await;
     assert!(is_refused(&refused), "a member outside the group should be refused the private slice: {refused:?}");
 
     harness.stop_all().await.expect("stop runtimes");

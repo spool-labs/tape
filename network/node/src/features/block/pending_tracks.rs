@@ -621,6 +621,7 @@ mod tests {
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::types::{TrackFlags, TrackKind};
     use tape_core::types::{StorageUnits, StripeCount, TapeNumber, TrackNumber};
+    use tape_crypto::hash::hash;
     use tape_crypto::Hash;
 
     use super::*;
@@ -963,7 +964,7 @@ mod tests {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
-        let name = to_marker_name(b"assets/app.js");
+        let name = to_marker_name(hash(b"assets/app.js"));
 
         pending.apply_register_with_object(
             SlotNumber(20),

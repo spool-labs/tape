@@ -1,0 +1,15 @@
+[package]
+name = "tape-digest"
+version.workspace = true
+edition.workspace = true
+description = "The hash pass over a payload: its SHA-256 and a short check for each block"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme.workspace = true
+
+[dependencies]
+tape-crypto = { workspace = true }
+
+thiserror = { workspace = true }

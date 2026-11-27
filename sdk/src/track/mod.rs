@@ -14,6 +14,7 @@ use crate::metrics::{Operation, Phase};
 use crate::tapedrive::Tapedrive;
 
 mod delete;
+pub(crate) mod helpers;
 mod query;
 mod read;
 pub mod write;

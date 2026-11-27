@@ -20,9 +20,8 @@ use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_crypto::hash::{hashv, Sha256};
 use tape_crypto::Hash;
-use tape_privacy::file::content_digest::{hash_content, ContentDigest};
-use tape_privacy::file::types::PlaintextLength;
-use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
+use tape_digest::content_digest::{hash_content, ContentDigest};
+use tape_digest::types::{PayloadLength, DEFAULT_BLOCK_BYTES};
 use tape_store::ops::MultipartOps;
 use tape_store::types::{MULTIPART_CHUNK_BYTES, MultipartPart, MultipartUpload};
 use tape_store_api::DiskVolume;
@@ -446,11 +445,11 @@ where
     StreamReader::new(stream::iter(chunks))
 }
 
-/// Run the hash pass of a repeatable seal over a validated upload's object, on a blocking thread
+/// Run the hash pass of a repeatable encryption over a validated upload's object, on a blocking thread
 ///
 /// The parts are read in order as `part_reader` reads them, each checked
-/// against its ETag. The same parts always give the same digest, so a seal
-/// made from it stores the same bytes on every Complete.
+/// against its ETag. The same parts always give the same digest, so an
+/// encryption made from it stores the same bytes on every Complete.
 pub async fn hash_object<PartStore>(
     store: Arc<PartStore>,
     upload_id: String,
@@ -459,7 +458,7 @@ pub async fn hash_object<PartStore>(
 where
     PartStore: MultipartOps + Send + Sync + 'static,
 {
-    let length = PlaintextLength(upload.size);
+    let length = PayloadLength(upload.size);
     let object = PartBytes {
         chunks: PartChunks {
             store,
@@ -467,7 +466,7 @@ where
         },
         chunk: Bytes::new(),
     };
-    let hash = move || hash_content(object, DEFAULT_SEGMENT_BYTES, length);
+    let hash = move || hash_content(object, DEFAULT_BLOCK_BYTES, length);
     match spawn_blocking(hash).await {
         Ok(Ok(digest)) => Ok(digest),
         Ok(Err(error)) => Err(S3Error::Internal(format!("hash pass over the parts: {error}"))),
@@ -1329,9 +1328,9 @@ mod tests {
         let store = Arc::new(store());
         let bucket = bucket();
         let (upload_id, upload, object) = staged_upload(&store, bucket);
-        let length = PlaintextLength(object.len() as u64);
+        let length = PayloadLength(object.len() as u64);
         let expected =
-            hash_content(object.as_slice(), DEFAULT_SEGMENT_BYTES, length).expect("digest");
+            hash_content(object.as_slice(), DEFAULT_BLOCK_BYTES, length).expect("digest");
 
         let first = hash_object(store.clone(), upload_id.clone(), &upload).await;
         let again = hash_object(store.clone(), upload_id.clone(), &upload).await;

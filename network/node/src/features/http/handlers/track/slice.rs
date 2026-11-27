@@ -734,7 +734,7 @@ mod tests {
     // a folder token serves a fragment written under the file's marker name
     #[tokio::test]
     async fn folder_fragment() {
-        let key = hash(&to_marker_name(FOLDER_FILE));
+        let key = hash(&to_marker_name(hash(FOLDER_FILE)));
 
         let response = folder_read(key, Some(FOLDER_FILE))
             .await

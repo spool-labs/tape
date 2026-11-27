@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use tape_rpc_solana::RpcConfig;
-use tape_core::types::StorageUnits;
+use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_sdk::keys::helpers::load_solana_keypair;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -16,6 +16,7 @@ const DEFAULT_FILE_SIZE_BYTES: usize = 1 << 30;
 const RESERVE_HEADROOM_BYTES: u64 = 1 << 20;
 const DEFAULT_UPLOAD_EPOCHS: u64 = 4;
 const DEFAULT_FILL_BYTE: u8 = 0xA5;
+const STREAM_NAME: &[u8] = b"upload-file";
 
 #[derive(Parser, Debug)]
 #[command(name = "upload-file", about = "Upload a large file against the running localnet")]
@@ -80,7 +81,7 @@ async fn main() -> Result<()> {
     let upload_start = Instant::now();
     let data = tokio::io::repeat(cli.fill_byte).take(size.to_bytes());
     let receipt = sdk
-        .write_stream(&tape_key, size, data)
+        .write_named_stream(&tape_key, STREAM_NAME, ContentType::Unknown, size, data)
         .await
         .context("write file")?;
     println!("upload completed in {:.2?}", upload_start.elapsed());

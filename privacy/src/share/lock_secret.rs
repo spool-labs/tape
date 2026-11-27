@@ -10,7 +10,7 @@ use crate::share::lock::{LOCK_NONCE_BYTES, X25519_KEY_BYTES};
 
 /// One lock uses up this ephemeral X25519 secret and this nonce
 ///
-/// `seal_key` takes it by value, so one draw seals one lock.
+/// `encrypt_key` takes it by value, so one draw encrypts one lock.
 pub struct LockSecret {
     ephemeral: StaticSecret,
     nonce: [u8; LOCK_NONCE_BYTES],

@@ -17,10 +17,11 @@ use tape_node::core::error::NodeError;
 use tape_protocol::Api;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::object::{MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBatchItem};
-use tape_sdk::stream::manifest::max_track_size;
+use tape_sdk::stream::manifest::{max_track_size, ChunkManifest};
 use tape_store::TapeStore;
 use tape_store::ops::{TapeOps, TrackOps, track_has_left};
 use tape_store::types::{PendingOp, PendingState, PendingWrite, TapeInfo};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -50,6 +51,8 @@ const OUTAGE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const BALANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// Balance below which chain attempts pause, since an underfunded payer only shows up as timeouts.
 const DELEGATE_LAMPORTS_FLOOR: u64 = 50_000_000;
+/// One delete runs this long in a pass, so a large file's chunks don't hold every bucket's work
+const DELETE_PASS_LIMIT: Duration = Duration::from_secs(20);
 
 /// Program errors that fail the same way until an operator acts.
 const PERMANENT_TRANSACTION_ERRORS: &[&str] = &[
@@ -413,7 +416,8 @@ where
                 continue;
             }
             if matches!(write.state, PendingState::Landed { .. }) {
-                if !self.reap(tape, &key, &write) {
+                // the entry knows the file its put replaced, so it stays until that file is gone
+                if !self.clean_up(tape, &key, &write).await || !self.reap(tape, &key, &write) {
                     remaining += 1;
                 }
                 continue;
@@ -507,8 +511,9 @@ where
         match written {
             Ok(receipts) => {
                 for ((key, write, old_track), receipt) in entries.iter().zip(receipts) {
+                    let replaced = old_track.filter(|old_track| *old_track != receipt.address);
+                    self.set_replaced(tape, key, write, replaced);
                     self.landed(tape, key, write, receipt.address);
-                    self.delete_old_track(tape, *old_track, receipt.address).await;
                 }
             }
             // The whole batch was in flight when its tape was cleared.
@@ -531,13 +536,54 @@ where
         }
     }
 
-    /// Delete the old track after a batched overwrite lands; a failure leaves it for a later sweep
-    async fn delete_old_track(&self, tape: Address, old_track: Option<Address>, written: Address) {
-        let Some(old_track) = old_track.filter(|old_track| *old_track != written) else {
-            return;
+    /// Record the file a put replaced, so `clean_up` deletes it before the entry is reaped
+    ///
+    /// A put that replaced nothing, or kept the track its key held, records nothing.
+    fn set_replaced(&self, tape: Address, key: &[u8], write: &PendingWrite, replaced: Option<Address>) {
+        if let Err(error) = self.staging.set_old_track(tape, key, write.seq, replaced) {
+            warn!(%error, %tape, "s3 drain: recording a replaced file failed");
+        }
+    }
+
+    /// Delete the file a landed put replaced, returning whether nothing is left to clean up
+    ///
+    /// A large file takes several passes. A cleanup that fails is given up,
+    /// and the old file stays on the tape for a sweep.
+    async fn clean_up(&self, tape: Address, key: &[u8], write: &PendingWrite) -> bool {
+        let PendingOp::Put { old_track: Some(old_track), .. } = write.op else {
+            return true;
         };
-        if let Err(error) = self.write_ctx.delete_object(self.context.as_ref(), tape, old_track).await {
-            debug!(%error, %tape, %old_track, "s3 drain: overwrite delete failed, old track left for a later delete");
+        if self.is_paused() {
+            return false;
+        }
+
+        match self.delete_file(tape, old_track).await {
+            Ok(false) => return false,
+            Ok(true) => {}
+            Err(error) => {
+                debug!(%error, %tape, %old_track, "s3 drain: overwrite delete failed, old file left for a sweep");
+            }
+        }
+        self.set_replaced(tape, key, write, None);
+        true
+    }
+
+    /// Delete the file at `track` with its chunks, returning whether the delete finished
+    ///
+    /// An upload holds the bucket's lock for its whole write, so a delete
+    /// under the same lock never runs against one that reuses the file's
+    /// chunks, and a busy bucket is left for a later pass. A large file stops
+    /// at `DELETE_PASS_LIMIT` and carries on in a later pass, since its
+    /// manifest goes last.
+    async fn delete_file(&self, tape: Address, track: Address) -> Result<bool, TapedriveError> {
+        let Some(_guard) = self.staging.try_lock_tape(tape) else {
+            return Ok(false);
+        };
+        let delete = self.write_ctx.delete_object(self.context.as_ref(), tape, track);
+        match timeout(DELETE_PASS_LIMIT, delete).await {
+            Ok(Ok(())) | Ok(Err(TapedriveError::NotFound)) => Ok(true),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(false),
         }
     }
 
@@ -606,7 +652,9 @@ where
         }
 
         match self.write_chain(tape, key, write).await {
-            Ok(track) => self.landed(tape, key, write, track),
+            Ok(Some(track)) => self.landed(tape, key, write, track),
+            // a delete that found its bucket busy, or ran to its limit, carries on in the next pass
+            Ok(None) => {}
             Err(TapedriveError::Immutable) => return self.drop_refused(tape, key, write),
             Err(TapedriveError::TrackLeftTape) => return self.drop_left(tape, key, write),
             Err(error) => self.record_failure(tape, key, write, &error),
@@ -660,22 +708,28 @@ where
         }
     }
 
-    /// Perform one entry's chain operation, returning the track it settled on.
+    /// Perform one entry's chain operation, returning the track it settled on, or nothing for a delete that is not finished
     async fn write_chain(
         &self,
         tape: Address,
         key: &[u8],
         write: &PendingWrite,
-    ) -> Result<Address, TapedriveError> {
+    ) -> Result<Option<Address>, TapedriveError> {
         match write.op {
             PendingOp::Put { content_type, old_track, etag, flags, .. } => {
-                self.put(tape, key, content_type, old_track, etag, flags).await
+                let (track, replaced) =
+                    self.put(tape, key, content_type, old_track, etag, flags).await?;
+                self.set_replaced(tape, key, write, replaced);
+                Ok(Some(track))
             }
             PendingOp::Delete { track } => self.delete(tape, key, track).await,
         }
     }
 
-    /// Write a queued object with its `flags`, overwriting the track it supersedes.
+    /// Write a queued object with its `flags`, returning its track and the file it replaced
+    ///
+    /// The replaced file is one the write could not reuse. It is deleted
+    /// later, by `clean_up`.
     async fn put(
         &self,
         tape: Address,
@@ -684,7 +738,7 @@ where
         old_track: Option<Address>,
         etag: Hash,
         flags: u64,
-    ) -> Result<Address, TapedriveError> {
+    ) -> Result<(Address, Option<Address>), TapedriveError> {
         // A queued Put with no payload is a corrupt row, not an outage.
         let bytes = self
             .staging
@@ -712,40 +766,49 @@ where
             .write_ctx
             .write_object(self.context.as_ref(), tape, key, content_type, &bytes, reused, plan, flags)
             .await?;
-        // The write replaced a track it could not reuse, which goes now the new one has landed.
-        if reused.is_none() {
-            self.delete_old_track(tape, existing, track).await;
-        }
-        Ok(track)
+        // a track the write could not reuse was replaced, unless the write settled on that very track
+        let replaced = match reused {
+            Some(_) => None,
+            None => existing.filter(|existing| *existing != track),
+        };
+        Ok((track, replaced))
     }
 
     /// Whether a put with `flags` may finish or keep the track its key holds
     ///
     /// The SDK reuses a track that holds the same bytes whatever its flags, so a put
-    /// marked private would stay on a public track.
+    /// marked private would stay on a public track. It also deletes a track
+    /// it replaces on the spot, so a large file's manifest is kept from it:
+    /// that file is deleted by `clean_up`, a pass at a time.
     fn can_reuse(&self, tape: Address, track: Address, flags: u64) -> Result<bool, TapedriveError> {
         let (existing, tape_row) = self.get_track_and_tape(tape, track)?;
-        Ok(is_same_privacy(existing.as_ref(), tape_row.as_ref(), flags))
+        let is_manifest_size = existing
+            .as_ref()
+            .is_some_and(|existing| ChunkManifest::is_size(existing.size));
+
+        Ok(!is_manifest_size && is_same_privacy(existing.as_ref(), tape_row.as_ref(), flags))
     }
 
-    /// Delete the track a queued delete names; an already-gone key is a success.
+    /// Delete the file a queued delete is for, returning its track once the delete is finished
+    ///
+    /// A key that is already gone is a success.
     async fn delete(
         &self,
         tape: Address,
         key: &[u8],
         landed: Option<Address>,
-    ) -> Result<Address, TapedriveError> {
+    ) -> Result<Option<Address>, TapedriveError> {
         let track = match landed {
             Some(track) => Some(track),
             None => self.indexed_track(tape, key)?,
         };
         let Some(track) = track else {
-            return Ok(Address::default());
+            return Ok(Some(Address::default()));
         };
-        match self.write_ctx.delete_object(self.context.as_ref(), tape, track).await {
-            Ok(()) => Ok(track),
-            Err(TapedriveError::NotFound) => Ok(track),
-            Err(error) => Err(error),
+
+        match self.delete_file(tape, track).await? {
+            true => Ok(Some(track)),
+            false => Ok(None),
         }
     }
 
@@ -944,8 +1007,8 @@ mod tests {
     use tape_core::track::types::{TrackKind, TrackState};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::tx::Txid;
+    use tape_privacy::errors::PrivacyError;
     use tape_sdk::error::UploadError;
-    use tape_sdk::privacy::errors::PrivacyError;
     use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
     use tape_store_memory::MemoryStore;
 

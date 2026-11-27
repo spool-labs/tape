@@ -18,7 +18,7 @@ use tape_e2e_simnet::{
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
 
-use common::privacy::{open_file, seal_file};
+use common::privacy::{decrypt_object, encrypt_object};
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 
 mod common;
@@ -349,13 +349,14 @@ async fn private_s3_object_inner() {
     let streamed_parts_plain = vec![0x55u8; BUFFER_LIMIT_BYTES + 2];
     let changed_plain = vec![0x66u8; QUEUED_BYTES];
 
-    // The gateway holds no encryption key, so the client seals each marked object before it uploads.
-    let streamed_body = seal_file(&tape_key, STREAMED_KEY.as_bytes(), &streamed_plain);
-    let queued_body = seal_file(&tape_key, QUEUED_KEY.as_bytes(), &queued_plain);
-    let queued_parts_body = seal_file(&tape_key, QUEUED_PARTS_KEY.as_bytes(), &queued_parts_plain);
+    // The gateway holds no encryption key, so the client encrypts each marked object before it uploads.
+    let streamed_body = encrypt_object(&tape_key, STREAMED_KEY.as_bytes(), &streamed_plain);
+    let queued_body = encrypt_object(&tape_key, QUEUED_KEY.as_bytes(), &queued_plain);
+    let queued_parts_body =
+        encrypt_object(&tape_key, QUEUED_PARTS_KEY.as_bytes(), &queued_parts_plain);
     let streamed_parts_body =
-        seal_file(&tape_key, STREAMED_PARTS_KEY.as_bytes(), &streamed_parts_plain);
-    let changed_body = seal_file(&tape_key, CHANGED_KEY.as_bytes(), &changed_plain);
+        encrypt_object(&tape_key, STREAMED_PARTS_KEY.as_bytes(), &streamed_parts_plain);
+    let changed_body = encrypt_object(&tape_key, CHANGED_KEY.as_bytes(), &changed_plain);
 
     // The gateway counts a tape it has yet to ingest as private, so an open listing means it is ready.
     bucket.wait_listed("").await;
@@ -380,7 +381,7 @@ async fn private_s3_object_inner() {
         assert_eq!(
             refused.status(),
             StatusCode::BAD_REQUEST,
-            "a marked upload that is no encrypted file should be refused"
+            "a marked upload that is no encrypted object should be refused"
         );
     }
     for key in [STREAMED_KEY, QUEUED_KEY, QUEUED_PARTS_KEY, STREAMED_PARTS_KEY] {
@@ -459,15 +460,15 @@ async fn private_s3_object_inner() {
 
     // A marked stream's chunks carry the marker name of their object, so a token for its path covers them.
     for key in [STREAMED_KEY, STREAMED_PARTS_KEY] {
-        let marker_key = hash(&to_marker_name(key.as_bytes()));
+        let marker_key = hash(&to_marker_name(hash(key.as_bytes())));
         assert!(
             tracks.iter().any(|track| track.key == marker_key),
             "{key} should have a chunk under its marker name"
         );
     }
 
-    // What the gateway stored opens with the client's own key.
-    assert_eq!(open_file(&tape_key, QUEUED_KEY.as_bytes(), &queued_body), queued_plain);
+    // What the gateway stored decrypts with the client's own key.
+    assert_eq!(decrypt_object(&tape_key, QUEUED_KEY.as_bytes(), &queued_body), queued_plain);
 
     // A tape with mixed objects lists to anyone, as the chain already shows its names.
     for name in names {

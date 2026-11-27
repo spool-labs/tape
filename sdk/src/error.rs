@@ -1,13 +1,16 @@
 //! Error types for SDK operations.
 
+use std::io;
 use std::time::Duration;
 
 use tape_core::types::{SpoolIndex, StorageUnits};
+use tape_digest::errors::DigestError;
+use tape_privacy::errors::PrivacyError;
+use tape_privacy::object::errors::ObjectError;
 use tape_protocol::ApiError;
 use thiserror::Error;
 use tape_rpc::RpcError;
 
-use crate::privacy::errors::PrivacyError;
 use crate::transfer::certify::CertificationError;
 use tape_peer_manager::PeerManagerError;
 
@@ -169,9 +172,89 @@ impl From<ApiError> for TapedriveError {
     }
 }
 
+/// Carry an object error through a reader that encrypts or a writer that decrypts
+pub(crate) fn to_io_error(error: ObjectError) -> io::Error {
+    io::Error::other(error)
+}
+
+/// Bring an object error back out of a write or a read that failed on io
+pub(crate) fn restore_object_error(error: TapedriveError) -> TapedriveError {
+    let TapedriveError::Io(error) = error else {
+        return error;
+    };
+
+    from_io_error(error)
+}
+
+/// Bring an object error back out of an io error
+pub(crate) fn from_io_error(error: io::Error) -> TapedriveError {
+    let Some(inner) = error.get_ref() else {
+        return TapedriveError::Io(error);
+    };
+
+    match inner.downcast_ref::<ObjectError>() {
+        Some(object_error) => PrivacyError::Object(object_error.clone()).into(),
+        None => TapedriveError::Io(error),
+    }
+}
+
+/// Bring a refused hash pass back out of an io error, as the object error an encrypted write gives for it
+pub(crate) fn restore_digest_error(error: TapedriveError) -> TapedriveError {
+    let TapedriveError::Io(error) = error else {
+        return error;
+    };
+    let Some(inner) = error.get_ref() else {
+        return TapedriveError::Io(error);
+    };
+
+    match inner.downcast_ref::<DigestError>() {
+        Some(refused) => PrivacyError::Object(ObjectError::from_digest(refused.clone())).into(),
+        None => TapedriveError::Io(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // an object error survives the trip through an io error
+    #[test]
+    fn object_error_round_trip() {
+        let carried = to_io_error(ObjectError::ContentChanged);
+
+        let restored = restore_object_error(TapedriveError::Io(carried));
+
+        assert!(matches!(
+            restored,
+            TapedriveError::Privacy(PrivacyError::Object(ObjectError::ContentChanged))
+        ));
+    }
+
+    // an io error that carries no object error stays an io error
+    #[test]
+    fn plain_io_error() {
+        let plain = io::Error::other("disk");
+
+        let restored = restore_object_error(TapedriveError::Io(plain));
+
+        assert!(matches!(restored, TapedriveError::Io(_)));
+    }
+
+    // a refused hash pass comes back as its object error, and a plain io error stays one
+    #[test]
+    fn digest_error_round_trip() {
+        let carried = io::Error::other(DigestError::LengthMismatch);
+        let plain = io::Error::other("disk");
+
+        let restored = restore_digest_error(TapedriveError::Io(carried));
+        let kept = restore_digest_error(TapedriveError::Io(plain));
+
+        assert!(matches!(
+            restored,
+            TapedriveError::Privacy(PrivacyError::Object(ObjectError::PayloadLength))
+        ));
+        assert!(matches!(kept, TapedriveError::Io(_)));
+    }
 
     // rate limited api errors map to the dedicated variant
     #[test]

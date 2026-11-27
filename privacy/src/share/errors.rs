@@ -1,11 +1,11 @@
-//! The reasons for refusing to seal or open a share file
+//! The reasons for refusing to encrypt or decrypt a share file
 
 use thiserror::Error;
 
 use crate::keys::errors::KeyError;
 use crate::names::errors::NameError;
 
-/// The reasons for refusing to seal or open a share file
+/// The reasons for refusing to encrypt or decrypt a share file
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ShareError {
     #[error(transparent)]
@@ -35,12 +35,12 @@ pub enum ShareError {
     #[error("no random bytes are available")]
     Random,
 
-    #[error("share file could not be sealed")]
-    Seal,
+    #[error("share file could not be encrypted")]
+    Encryption,
 
-    #[error("share file does not open with this reader key")]
-    OpenFailed,
+    #[error("share file does not decrypt with this reader key")]
+    DecryptionFailed,
 
-    #[error("sealed path does not open under the shared key")]
-    PathOpenFailed,
+    #[error("path ciphertext does not decrypt under the shared key")]
+    PathDecryptionFailed,
 }

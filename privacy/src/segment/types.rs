@@ -1,12 +1,15 @@
-//! The count, the index and the plaintext size of a file's segments
+//! The count, the index and the plaintext size of an object's segments
+
+use tape_digest::types::{DEFAULT_BLOCK_BYTES, MAX_BLOCK_BYTES};
 
 /// A segment holds this many plaintext bytes unless the caller picks a size
-pub const DEFAULT_SEGMENT_BYTES: SegmentSize = SegmentSize(256 * 1024);
+pub const DEFAULT_SEGMENT_BYTES: SegmentSize =
+    SegmentSize(DEFAULT_BLOCK_BYTES.0);
 
-/// A reader buffers one whole segment, so no file may ask for a larger one
-pub const MAX_SEGMENT_BYTES: SegmentSize = SegmentSize(4 * 1024 * 1024);
+/// A reader buffers one whole segment, so no object may ask for a larger one
+pub const MAX_SEGMENT_BYTES: SegmentSize = SegmentSize(MAX_BLOCK_BYTES.0);
 
-/// The number of segments in a file, at least one
+/// The number of segments in an object, at least one
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SegmentCount(pub u64);
 
@@ -14,12 +17,12 @@ pub struct SegmentCount(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SegmentIndex(pub u64);
 
-/// The plaintext bytes in every segment of a file but the last
+/// The plaintext bytes in every segment of an object but the last
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SegmentSize(pub u32);
 
 impl SegmentSize {
-    /// Report whether a file may use this size: above zero and within the cap
+    /// Report whether an object may use this size: nonzero and within the cap
     pub fn is_usable(self) -> bool {
         self.0 != 0 && self.0 <= MAX_SEGMENT_BYTES.0
     }
@@ -38,5 +41,12 @@ mod tests {
         assert!(MAX_SEGMENT_BYTES.is_usable());
         assert!(!SegmentSize(MAX_SEGMENT_BYTES.0 + 1).is_usable());
         assert!(!SegmentSize(u32::MAX).is_usable());
+    }
+
+    // the default segment is 256 KiB and the largest is 4 MiB
+    #[test]
+    fn sizes() {
+        assert_eq!(DEFAULT_SEGMENT_BYTES, SegmentSize(256 * 1024));
+        assert_eq!(MAX_SEGMENT_BYTES, SegmentSize(4 * 1024 * 1024));
     }
 }

@@ -4,6 +4,7 @@
 //! single tape. A manifest track is written last to record chunk layout for
 //! reassembly during reads.
 
+pub(crate) mod encrypting_reader;
 pub mod error;
 pub mod manifest;
 mod pace;

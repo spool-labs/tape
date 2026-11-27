@@ -2,7 +2,7 @@
 // the write, or from a tape reserved immutable, which puts it on every track
 // written there. The second half reserves a private, immutable tape and writes
 // to it with a client that sets the private flag alone, as every write to a
-// private tape does. Its writes are sealed, and the tape adds the immutable flag.
+// private tape does. Its writes are encrypted, and the tape adds the immutable flag.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::hash;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
 use tape_peer_http::HttpApi;
+use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::api::FindTrackVersion;
 use rpc_litesvm::LiteSvmRpc;
 use tape_rpc::RpcError;
@@ -28,7 +29,6 @@ use tape_rpc_client::parse_tape_error;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::privacy::read_key::ReadKey;
 use tape_sdk::read_options::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::write_options::WriteOptions;
@@ -168,7 +168,7 @@ async fn immutable_tracks_inner() {
     assert_eq!(read_object(&owner, &tape, "ledger/page.bin").await, page);
     assert_eq!(read_stream(&owner, &stream.manifest).await, book);
 
-    // A private, immutable tape: the writer sets the private flag, which seals its writes, and the tape adds the immutable one.
+    // A private, immutable tape: the writer sets the private flag, which encrypts its writes, and the tape adds the immutable one.
     let vault = TapeKey::generate();
     let vault_tape = vault.address();
     let tape_flags = TapeFlags::PRIVATE | TapeFlags::IMMUTABLE;
@@ -233,7 +233,7 @@ async fn immutable_tracks_inner() {
         read_private_stream(&reader, &vault_key, &vault_book.manifest, "vault/book.bin").await;
     assert_eq!(read_book, book);
 
-    // A resumed write seals the same bytes again and computes its content
+    // A resumed write encrypts the same bytes again and computes its content
     // address with the tape's flags, so it finds the track the tape already holds.
     let resuming = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
         flags: TrackFlags::PRIVATE,
@@ -340,15 +340,15 @@ async fn read_object(client: &Client, tape: &Address, name: &str) -> Vec<u8> {
     }
 }
 
-/// Open a private object by its plain name, retrying while its track and slices reach the nodes
+/// Read a private object by its plain name, retrying while its track and slices reach the nodes
 async fn read_private(client: &Client, read_key: &ReadKey, name: &str) -> Vec<u8> {
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     loop {
         let mut plain = Vec::new();
-        let opened = client
+        let read = client
             .get_private_object_into(read_key, name.as_bytes(), &mut plain)
             .await;
-        match opened {
+        match read {
             Ok(_) => return plain,
             Err(error) => assert!(Instant::now() < deadline, "read {name} timed out: {error:?}"),
         }
@@ -356,7 +356,7 @@ async fn read_private(client: &Client, read_key: &ReadKey, name: &str) -> Vec<u8
     }
 }
 
-/// Open a private stream by its manifest, retrying while its slices reach the nodes
+/// Read a private stream by its manifest, retrying while its slices reach the nodes
 async fn read_private_stream(
     client: &Client,
     read_key: &ReadKey,
@@ -366,10 +366,10 @@ async fn read_private_stream(
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     loop {
         let mut plain = Vec::new();
-        let opened = client
+        let read = client
             .read_private_into(read_key, manifest, name.as_bytes(), &mut plain)
             .await;
-        match opened {
+        match read {
             Ok(_) => return plain,
             Err(error) => assert!(Instant::now() < deadline, "read {manifest} timed out: {error:?}"),
         }

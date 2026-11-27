@@ -160,6 +160,18 @@ impl<Db: Store> StagingStore<Db> {
         lock.lock_owned().await
     }
 
+    /// Take one bucket's write lock when nothing holds it, so the drain never waits behind an upload
+    pub fn try_lock_tape(&self, tape: Address) -> Option<OwnedMutexGuard<()>> {
+        let lock = {
+            let mut locks = match self.tape_locks.lock() {
+                Ok(locks) => locks,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            locks.entry(tape).or_default().clone()
+        };
+        lock.try_lock_owned().ok()
+    }
+
     /// Payload bytes the queue holds on disk, across every bucket.
     pub fn queued_bytes(&self) -> u64 {
         match self.queued_bytes.lock() {
@@ -231,7 +243,9 @@ impl<Db: Store> StagingStore<Db> {
 
     /// Queue an object whose bytes already reached the chain, readable through `track`.
     ///
-    /// The entry keeps `flags`, the track flags the write added to its tape's.
+    /// The entry keeps `flags`, the track flags the write added to its tape's,
+    /// and `old_track`, the file the write replaced, which the drain deletes
+    /// before it drops the entry.
     pub async fn enqueue_landed_put(
         &self,
         tape: Address,
@@ -242,10 +256,11 @@ impl<Db: Store> StagingStore<Db> {
         block_time: i64,
         track: Address,
         flags: u64,
+        old_track: Option<Address>,
     ) -> Result<(), TapeStoreError> {
         let write = PendingWrite {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
-            op: PendingOp::Put { content_type, etag, size, block_time, old_track: None, flags },
+            op: PendingOp::Put { content_type, etag, size, block_time, old_track, flags },
             state: PendingState::Landed { track },
         };
         let replaced = self.counted(tape, key);
@@ -273,7 +288,7 @@ impl<Db: Store> StagingStore<Db> {
     }
 
     /// The track a queued Put has already written, when it has one.
-    fn landed_put_track(
+    pub fn landed_put_track(
         &self,
         tape: Address,
         key: &[u8],
@@ -358,6 +373,28 @@ impl<Db: Store> StagingStore<Db> {
         let has_payload = self.store.has_pending_write_data(tape, key).unwrap_or(false);
         self.settle_count(tape, before, counts_for(&entry, has_payload));
         Ok(true)
+    }
+
+    /// Record the file a put replaced, or nothing once that file is cleaned up
+    pub fn set_old_track(
+        &self,
+        tape: Address,
+        key: &[u8],
+        seq: u64,
+        old_track: Option<Address>,
+    ) -> Result<(), TapeStoreError> {
+        let Some(mut entry) = self.store.get_pending_write(tape, key)? else {
+            return Ok(());
+        };
+        if entry.seq != seq {
+            return Ok(());
+        }
+        let PendingOp::Put { old_track: held, .. } = &mut entry.op else {
+            return Ok(());
+        };
+        *held = old_track;
+
+        self.store.put_pending_entry(tape, key, &entry)
     }
 
     /// Drop an entry the index has caught up with.
@@ -749,6 +786,7 @@ mod tests {
                 1_700_000_000,
                 Address::new([0xAB; 32]),
                 TrackFlags::NONE,
+                None,
             )
             .await
             .expect("enqueue landed put");
@@ -887,6 +925,7 @@ mod tests {
                 1_700_000_000,
                 Address::new_unique(),
                 TrackFlags::NONE,
+                None,
             )
             .await
             .expect("enqueue landed put");
@@ -900,5 +939,50 @@ mod tests {
         assert_eq!(staging.tape_queued_bytes(cleared), 0);
         assert_eq!(staging.entries(other).expect("entries").len(), 1);
         assert_eq!(staging.queued_bytes(), 16);
+    }
+
+    // a landed put keeps the file it replaced until that file is cleared, and stays landed
+    #[tokio::test]
+    async fn old_track() {
+        let staging = staging();
+        let tape = Address::new([0x55; 32]);
+        let replaced = Address::new([0x56; 32]);
+        staging
+            .enqueue_landed_put(
+                tape,
+                b"reel.bin",
+                32,
+                ContentType::Unknown,
+                Hash([2u8; 32]),
+                1_700_000_000,
+                Address::new_unique(),
+                TrackFlags::NONE,
+                Some(replaced),
+            )
+            .await
+            .expect("enqueue landed put");
+        let entry = staging.entry(tape, b"reel.bin").expect("entry").expect("queued");
+        assert!(matches!(entry.op, PendingOp::Put { old_track: Some(old), .. } if old == replaced));
+
+        staging
+            .set_old_track(tape, b"reel.bin", entry.seq, None)
+            .expect("clear the replaced file");
+
+        let entry = staging.entry(tape, b"reel.bin").expect("entry").expect("queued");
+        assert!(matches!(entry.op, PendingOp::Put { old_track: None, .. }));
+        assert!(matches!(entry.state, PendingState::Landed { .. }));
+    }
+
+    // a try at a bucket's lock fails while a request holds it, and takes it once it is free
+    #[tokio::test]
+    async fn busy_bucket() {
+        let staging = staging();
+        let tape = Address::new([0x57; 32]);
+
+        let held = staging.lock_tape(tape).await;
+        assert!(staging.try_lock_tape(tape).is_none());
+
+        drop(held);
+        assert!(staging.try_lock_tape(tape).is_some());
     }
 }

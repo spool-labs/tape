@@ -15,18 +15,16 @@ use tape_protocol::{Api, api::CertifyRes};
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
-use crate::privacy::seal::{
-    check_landed_as, check_sent, is_encrypted_file, plan_seal, seal_owned, sent_content_type,
-};
 use crate::progress::{Step, UnitKind};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::{ChunkCertification, append_to_mirror, certify_chunk_run};
 use crate::tapedrive::Tapedrive;
+use crate::track::helpers::{encrypt_if_private, EncryptedBy};
 use crate::track::write::{
     PreparedRegister, ResolvedRegister, SentRegister, UploadPlan, WrittenTrack,
     collect_certification, confirm_certifies, encode_blob, inline_write_fits, pack_registers,
     prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
-    upload_with_retry, UNTYPED_TRACK,
+    upload_with_retry,
 };
 use crate::transfer::certify::CollectedSignatures;
 
@@ -54,20 +52,20 @@ pub struct ObjectBatchReceipt {
     pub etag: Hash,
 }
 
-/// A batch as it goes on chain, past the private write's seal
+/// A batch as it goes on chain, after the encryption step
 struct OutgoingBatch {
     objects: Vec<ObjectBatchItem>,
     labels: Vec<ItemLabel>,
 }
 
-/// What one object's receipt reports, and how its bytes left the SDK
+/// What one object's receipt reports, and who encrypted its bytes
 struct ItemLabel {
     /// The name the caller gave
     name: String,
     /// The size of the stored bytes
     bytes_written: u64,
-    /// The bytes were sealed here, or were already an encrypted file
-    is_encrypted: bool,
+    /// Who encrypted the bytes
+    encrypted_by: EncryptedBy,
 }
 
 /// One object encoded and ready to register.
@@ -189,10 +187,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         result
     }
 
-    /// Check a batch, seal its objects when the write is private and the operator gives a read key, and check what goes on chain
+    /// Check a batch, encrypt its objects when the write is private and the operator gives a read key, and check what goes on chain
     ///
     /// A private batch with no read key is refused unless every object is
-    /// already an encrypted file. The batch limits hold for the stored bytes.
+    /// already encrypted. The batch limits hold for the stored bytes.
     async fn prepare_batch(
         &self,
         bucket: &impl TapeOperator,
@@ -205,33 +203,27 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let mut stored = Vec::with_capacity(objects.len());
         let mut labels = Vec::with_capacity(objects.len());
         for object in objects {
-            let Some(sealing) = plan_seal(bucket, flags, object.name.as_bytes())? else {
-                let is_encrypted = is_encrypted_file(&object.data);
-                check_sent(flags, is_encrypted)?;
-                labels.push(ItemLabel {
-                    name: object.name.clone(),
-                    bytes_written: object.data.len() as u64,
-                    is_encrypted,
-                });
-                stored.push(ObjectBatchItem {
-                    content_type: sent_content_type(flags, object.content_type),
-                    ..object
-                });
-                continue;
+            let name = object.name.as_bytes();
+            let write =
+                encrypt_if_private(bucket, flags, name, object.content_type, object.data).await?;
+            let name = match String::from_utf8(write.name) {
+                Ok(name) => name,
+                Err(error) => {
+                    let reason = format!("stored name is no text: {error}");
+                    return Err(TapedriveError::Encoding(reason));
+                }
             };
-
-            // a plan of the plain bytes has no use for the sealed ones
-            let data = seal_owned(sealing.key, object.content_type, object.data).await?;
             labels.push(ItemLabel {
                 name: object.name,
-                bytes_written: data.len() as u64,
-                is_encrypted: true,
+                bytes_written: write.size.to_bytes(),
+                encrypted_by: write.encrypted_by,
             });
+            // a plan of the plain bytes has no use for the encrypted ones
             stored.push(ObjectBatchItem {
-                name: sealing.name,
-                data,
-                content_type: UNTYPED_TRACK,
-                plan: None,
+                name,
+                data: write.payload.into_vec(),
+                content_type: write.content_type,
+                plan: write.encrypted_by.keep_if_unchanged(object.plan),
             });
         }
         validate_batch(&stored, profile)?;
@@ -310,7 +302,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             let label = labels
                 .get(item.index)
                 .ok_or_else(|| TapedriveError::InvalidArgument("batch receipt was lost".into()))?;
-            check_landed_as(self.write_options.flags, &item.track, label.is_encrypted)?;
+            label.encrypted_by.check_landed(&item.track)?;
             if let Some(slot) = receipts.get_mut(item.index) {
                 *slot = Some(ObjectBatchReceipt {
                     name: label.name.clone(),

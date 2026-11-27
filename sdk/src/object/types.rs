@@ -35,6 +35,22 @@ pub struct ObjectListPage {
     pub is_truncated: bool,
 }
 
+/// One page of a tape's listing, with private objects under their plain names
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlainListPage {
+    /// The key decrypts the stored names of these objects, and they carry
+    /// their plain names and plain sizes
+    pub private_objects: Vec<ListedObject>,
+    /// Every other object of the page, as the network lists it
+    pub objects: Vec<ListedObject>,
+    /// The folders of the page, under their plain names
+    pub common_prefixes: Vec<Vec<u8>>,
+    /// The next call continues the listing from this cursor
+    pub next_cursor: Option<Vec<u8>>,
+    /// More rows can follow this page
+    pub is_truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListObjectsQuery {
     pub prefix: Vec<u8>,

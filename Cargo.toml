@@ -47,6 +47,7 @@ members = [
   "network/protocol",
   "network/moderation",
   "lib/retry",
+  "lib/digest",
   "e2e/simnet",
   "e2e/devnet",
   "e2e/localnet",
@@ -105,6 +106,7 @@ default-members = [
   "network/protocol",
   "network/moderation",
   "lib/retry",
+  "lib/digest",
   "tools/tape-admin",
   "tools/tape-grind",
   "tools/tape-loadgen",
@@ -168,6 +170,7 @@ tape-peer-http = { version = "0.5.7", path = "./network/peer-http" }
 tape-peer-tls = { version = "0.5.7", path = "./network/peer-tls" }
 tape-protocol = { version = "0.5.7", path = "./network/protocol" }
 tape-retry = { version = "0.5.7", path = "./lib/retry" }
+tape-digest = { version = "0.5.7", path = "./lib/digest" }
 
 reel = { package = "tape-reel", version = "0.3.2", features = ["serde"] }
 reel-core = { package = "tape-reel-core", version = "0.3.2" }

@@ -1,4 +1,4 @@
-//! The AES-GCM-SIV calls behind one file's metadata and segments
+//! The AES-GCM-SIV calls behind one object's metadata and segments
 
 use core::mem::size_of;
 
@@ -8,12 +8,14 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::file::content_key::{ContentKey, CONTENT_KEY_BYTES};
-use crate::file::errors::FileError;
-use crate::file::header::{FileHeader, FIXED_HEADER_BYTES};
-use crate::file::metadata::{Metadata, METADATA_BYTES, SEALED_METADATA_BYTES};
-use crate::file::salt::Salt;
-use crate::file::TAG_BYTES;
+use crate::object::content_key::{ContentKey, CONTENT_KEY_BYTES};
+use crate::object::errors::ObjectError;
+use crate::object::header::{ObjectHeader, FIXED_HEADER_BYTES};
+use crate::object::metadata::{
+    Metadata, ENCRYPTED_METADATA_BYTES, METADATA_BYTES,
+};
+use crate::object::salt::Salt;
+use crate::object::TAG_BYTES;
 use crate::segment::types::SegmentIndex;
 use crate::segment::{METADATA_LABEL, SEGMENT_LABEL};
 
@@ -21,16 +23,16 @@ const NONCE_BYTES: usize = 12;
 const INDEX_BYTES: usize = size_of::<u64>();
 const ASSOCIATED_BYTES: usize = FIXED_HEADER_BYTES + INDEX_BYTES;
 
-// the metadata key seals one message per header, so one nonce is enough
+// the metadata key encrypts one message per header, so one nonce is enough
 const METADATA_NONCE: [u8; NONCE_BYTES] = [0u8; NONCE_BYTES];
 
-/// The two AES-GCM-SIV keys of one file, with the header bytes for every tag
+/// The two AES-GCM-SIV keys of one object, with the header bytes for every tag
 ///
 /// A salt derived from the content can repeat, and with it a key and a
-/// nonce. AES-GCM-SIV stays safe then: two seals of the same segment give
-/// the same bytes, and two different segments show only that they differ.
-/// `seal_segment` still trusts its caller to seal each index once per seal,
-/// so this type stays inside the `segment` module.
+/// nonce. AES-GCM-SIV stays safe then: two encryptions of the same segment
+/// give the same bytes, and two different segments show only that they
+/// differ. `encrypt_segment` still trusts its caller to encrypt each index
+/// once per encryption, so this type stays inside the crate.
 pub struct SegmentCipher {
     segments: Aes256GcmSiv,
     metadata: Aes256GcmSiv,
@@ -38,11 +40,11 @@ pub struct SegmentCipher {
 }
 
 impl SegmentCipher {
-    /// Derive a file's two keys from its content key and its header's salt
+    /// Derive an object's two keys from its content key and its header's salt
     pub fn try_new(
         key: &ContentKey,
-        header: &FileHeader,
-    ) -> Result<Self, FileError> {
+        header: &ObjectHeader,
+    ) -> Result<Self, ObjectError> {
         Ok(Self {
             segments: derive_cipher(key, &header.salt, SEGMENT_LABEL)?,
             metadata: derive_cipher(key, &header.salt, METADATA_LABEL)?,
@@ -50,33 +52,33 @@ impl SegmentCipher {
         })
     }
 
-    /// Seal the caller's bytes into the metadata field
-    pub fn seal_metadata(
+    /// Encrypt the caller's bytes into the metadata field
+    pub fn encrypt_metadata(
         &self,
         metadata: &Metadata,
-    ) -> Result<[u8; SEALED_METADATA_BYTES], FileError> {
-        let mut sealed = [0u8; SEALED_METADATA_BYTES];
-        sealed[..METADATA_BYTES].copy_from_slice(&metadata.0);
+    ) -> Result<[u8; ENCRYPTED_METADATA_BYTES], ObjectError> {
+        let mut encrypted = [0u8; ENCRYPTED_METADATA_BYTES];
+        encrypted[..METADATA_BYTES].copy_from_slice(&metadata.0);
 
         let tag = self
             .metadata
             .encrypt_in_place_detached(
                 Nonce::from_slice(&METADATA_NONCE),
                 &self.fixed,
-                &mut sealed[..METADATA_BYTES],
+                &mut encrypted[..METADATA_BYTES],
             )
-            .or(Err(FileError::MetadataSeal))?;
-        sealed[METADATA_BYTES..].copy_from_slice(&tag);
+            .or(Err(ObjectError::MetadataEncryption))?;
+        encrypted[METADATA_BYTES..].copy_from_slice(&tag);
 
-        Ok(sealed)
+        Ok(encrypted)
     }
 
-    /// Open the metadata field and give back the caller's bytes
-    pub fn open_metadata(
+    /// Decrypt the metadata field and give back the caller's bytes
+    pub fn decrypt_metadata(
         &self,
-        sealed: &[u8; SEALED_METADATA_BYTES],
-    ) -> Result<Metadata, FileError> {
-        let (body, tag) = sealed.split_at(METADATA_BYTES);
+        encrypted: &[u8; ENCRYPTED_METADATA_BYTES],
+    ) -> Result<Metadata, ObjectError> {
+        let (body, tag) = encrypted.split_at(METADATA_BYTES);
         let mut metadata = Metadata::default();
         metadata.0.copy_from_slice(body);
 
@@ -87,17 +89,17 @@ impl SegmentCipher {
                 &mut metadata.0,
                 Tag::from_slice(tag),
             )
-            .or(Err(FileError::MetadataAuthentication))?;
+            .or(Err(ObjectError::MetadataAuthentication))?;
 
         Ok(metadata)
     }
 
-    /// Seal one segment in place and return its tag
-    pub fn seal_segment(
+    /// Encrypt one segment in place and return its tag
+    pub fn encrypt_segment(
         &self,
         index: SegmentIndex,
         segment: &mut [u8],
-    ) -> Result<[u8; TAG_BYTES], FileError> {
+    ) -> Result<[u8; TAG_BYTES], ObjectError> {
         let nonce = build_nonce(index);
         let associated = self.associated_data(index);
         let tag = self
@@ -107,20 +109,20 @@ impl SegmentCipher {
                 &associated,
                 segment,
             )
-            .or(Err(FileError::SegmentSeal { index }))?;
+            .or(Err(ObjectError::SegmentEncryption { index }))?;
 
         Ok(tag.into())
     }
 
-    /// Open one segment in place against its tag
+    /// Decrypt one segment in place against its tag
     ///
-    /// A failed open leaves the ciphertext in `body` untouched.
-    pub fn open_segment(
+    /// A failed decryption leaves the ciphertext in `body` untouched.
+    pub fn decrypt_segment(
         &self,
         index: SegmentIndex,
         body: &mut [u8],
         tag: &[u8; TAG_BYTES],
-    ) -> Result<(), FileError> {
+    ) -> Result<(), ObjectError> {
         let nonce = build_nonce(index);
         let associated = self.associated_data(index);
 
@@ -131,7 +133,7 @@ impl SegmentCipher {
                 body,
                 Tag::from_slice(tag),
             )
-            .or(Err(FileError::SegmentAuthentication { index }))
+            .or(Err(ObjectError::SegmentAuthentication { index }))
     }
 
     /// Build a segment's associated data: the fixed header, then its index
@@ -145,19 +147,19 @@ impl SegmentCipher {
     }
 }
 
-/// Derive one of a file's AES keys from the content key and the header salt
+/// Derive one of an object's AES keys from the content key and the header salt
 fn derive_cipher(
     key: &ContentKey,
     salt: &Salt,
     label: &[u8],
-) -> Result<Aes256GcmSiv, FileError> {
+) -> Result<Aes256GcmSiv, ObjectError> {
     let hkdf = Hkdf::<Sha256>::new(Some(&salt.0), key.as_bytes());
     let mut derived = Zeroizing::new([0u8; CONTENT_KEY_BYTES]);
     hkdf.expand(label, derived.as_mut())
-        .or(Err(FileError::KeyDerivation))?;
+        .or(Err(ObjectError::KeyDerivation))?;
 
     Aes256GcmSiv::new_from_slice(derived.as_ref())
-        .or(Err(FileError::KeyDerivation))
+        .or(Err(ObjectError::KeyDerivation))
 }
 
 /// Build a segment's nonce: zero bytes, then the index big-endian
@@ -174,8 +176,8 @@ mod tests {
 
     use tape_crypto::hash::Hash;
 
-    use crate::file::salt::SALT_BYTES;
-    use crate::file::types::PlaintextLength;
+    use crate::object::salt::SALT_BYTES;
+    use crate::object::types::PlaintextLength;
     use crate::segment::types::SegmentSize;
 
     const INDEX: SegmentIndex = SegmentIndex(0x0102_0304_0506_0708);
@@ -192,8 +194,8 @@ mod tests {
         ContentKey::new([0x11; CONTENT_KEY_BYTES])
     }
 
-    fn header() -> FileHeader {
-        FileHeader::new(
+    fn header() -> ObjectHeader {
+        ObjectHeader::new(
             SegmentSize(64),
             PlaintextLength(128),
             test_key().key_hash(),
@@ -201,12 +203,17 @@ mod tests {
         )
     }
 
-    fn cipher(header: &FileHeader) -> SegmentCipher {
+    fn cipher(header: &ObjectHeader) -> SegmentCipher {
         SegmentCipher::try_new(&test_key(), header).expect("cipher")
     }
 
-    // seal with bare AES-256-GCM-SIV, all values in hex, as RFC 8452 lists them
-    fn seal_rfc(key: &str, nonce: &str, aad: &str, plaintext: &str) -> String {
+    // encrypt with bare AES-256-GCM-SIV, values in hex as RFC 8452 lists them
+    fn encrypt_rfc(
+        key: &str,
+        nonce: &str,
+        aad: &str,
+        plaintext: &str,
+    ) -> String {
         let key = hex::decode(key).expect("key");
         let nonce = hex::decode(nonce).expect("nonce");
         let aad = hex::decode(aad).expect("aad");
@@ -219,14 +226,14 @@ mod tests {
                 &aad,
                 &mut result,
             )
-            .expect("seal");
+            .expect("encrypt");
         result.extend_from_slice(&tag);
 
         hex::encode(result)
     }
 
-    // seal with bare AES-256-GCM-SIV under a key run through HKDF by hand
-    fn seal_by_hand(
+    // encrypt with bare AES-256-GCM-SIV under a key run through HKDF by hand
+    fn encrypt_by_hand(
         salt: &Salt,
         label: &[u8],
         nonce: &[u8; NONCE_BYTES],
@@ -239,40 +246,40 @@ mod tests {
         hkdf.expand(label, &mut derived).expect("key");
         let cipher = Aes256GcmSiv::new_from_slice(&derived).expect("cipher");
 
-        let mut sealed = plaintext.to_vec();
+        let mut encrypted = plaintext.to_vec();
         let tag = cipher
             .encrypt_in_place_detached(
                 Nonce::from_slice(nonce),
                 associated,
-                &mut sealed,
+                &mut encrypted,
             )
-            .expect("seal");
-        sealed.extend_from_slice(&tag);
+            .expect("encrypt");
+        encrypted.extend_from_slice(&tag);
 
-        sealed
+        encrypted
     }
 
     // the packed header, then the test index big-endian
-    fn segment_associated(header: &FileHeader) -> Vec<u8> {
+    fn segment_associated(header: &ObjectHeader) -> Vec<u8> {
         let mut associated = header.pack().to_vec();
         associated.extend_from_slice(&INDEX.0.to_be_bytes());
 
         associated
     }
 
-    // seal the test plaintext at the test index and append its tag
-    fn seal_segment(header: &FileHeader) -> Vec<u8> {
-        let mut sealed = PLAINTEXT.to_vec();
+    // encrypt the test plaintext at the test index and append its tag
+    fn encrypt_segment(header: &ObjectHeader) -> Vec<u8> {
+        let mut encrypted = PLAINTEXT.to_vec();
         let tag = cipher(header)
-            .seal_segment(INDEX, &mut sealed)
-            .expect("seal");
-        sealed.extend_from_slice(&tag);
+            .encrypt_segment(INDEX, &mut encrypted)
+            .expect("encrypt");
+        encrypted.extend_from_slice(&tag);
 
-        sealed
+        encrypted
     }
 
     // every header with one field changed and the salt kept
-    fn altered_headers() -> [FileHeader; 3] {
+    fn altered_headers() -> [ObjectHeader; 3] {
         let mut segment_bytes = header();
         segment_bytes.segment_bytes = SegmentSize(65);
         let mut plaintext_length = header();
@@ -286,22 +293,22 @@ mod tests {
     // the cipher is AES-256-GCM-SIV as RFC 8452 appendix C.2 and C.3 pin it
     #[test]
     fn rfc_vectors() {
-        let short = seal_rfc(RFC_KEY, RFC_NONCE, "", "0100000000000000");
-        let with_aad = seal_rfc(
+        let short = encrypt_rfc(RFC_KEY, RFC_NONCE, "", "0100000000000000");
+        let with_aad = encrypt_rfc(
             RFC_KEY,
             RFC_NONCE,
             "01",
             "02000000000000000000000000000000\
              03000000000000000000000000000000",
         );
-        let random = seal_rfc(
+        let random = encrypt_rfc(
             "bae8e37fc83441b16034566b7a806c46\
              bb91c3c5aedb64a6c590bc84d1a5e269",
             "e4b47801afc0577e34699b9e",
             "4fbdc66f14",
             "671fdd",
         );
-        let counter_wrap = seal_rfc(
+        let counter_wrap = encrypt_rfc(
             RFC_ZERO_KEY,
             "000000000000000000000000",
             "",
@@ -323,7 +330,7 @@ mod tests {
         );
     }
 
-    // a repeated key and nonce seals the same segment to the same bytes
+    // a repeated key and nonce encrypts the same segment to the same bytes
     #[test]
     fn repeated_nonce() {
         let cipher = cipher(&header());
@@ -332,9 +339,15 @@ mod tests {
         let mut other = PLAINTEXT;
         other[0] ^= 0x01;
 
-        let first_tag = cipher.seal_segment(INDEX, &mut first).expect("seal");
-        let second_tag = cipher.seal_segment(INDEX, &mut second).expect("seal");
-        let other_tag = cipher.seal_segment(INDEX, &mut other).expect("seal");
+        let first_tag = cipher
+            .encrypt_segment(INDEX, &mut first)
+            .expect("encrypt");
+        let second_tag = cipher
+            .encrypt_segment(INDEX, &mut second)
+            .expect("encrypt");
+        let other_tag = cipher
+            .encrypt_segment(INDEX, &mut other)
+            .expect("encrypt");
 
         assert_eq!(first, second);
         assert_eq!(first_tag, second_tag);
@@ -361,20 +374,20 @@ mod tests {
         assert_eq!(associated[FIXED_HEADER_BYTES..], [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
-    // a segment and the metadata open under the header that sealed them
+    // a segment and the metadata decrypt under the header that encrypted them
     #[test]
     fn round_trip() {
         let cipher = cipher(&header());
         let mut segment = PLAINTEXT;
 
-        let tag = cipher.seal_segment(INDEX, &mut segment).expect("seal");
-        let sealed = cipher.seal_metadata(&METADATA).expect("seal");
+        let tag = cipher.encrypt_segment(INDEX, &mut segment).expect("encrypt");
+        let encrypted = cipher.encrypt_metadata(&METADATA).expect("encrypt");
         assert_ne!(segment, PLAINTEXT);
-        let opened = cipher.open_segment(INDEX, &mut segment, &tag);
+        let decrypted = cipher.decrypt_segment(INDEX, &mut segment, &tag);
 
-        assert_eq!(opened, Ok(()));
+        assert_eq!(decrypted, Ok(()));
         assert_eq!(segment, PLAINTEXT);
-        assert_eq!(cipher.open_metadata(&sealed), Ok(METADATA));
+        assert_eq!(cipher.decrypt_metadata(&encrypted), Ok(METADATA));
     }
 
     // a segment's tag covers every header field, with the keys held the same
@@ -382,66 +395,71 @@ mod tests {
     fn segment_header() {
         let mut segment = PLAINTEXT;
         let tag = cipher(&header())
-            .seal_segment(INDEX, &mut segment)
-            .expect("seal");
+            .encrypt_segment(INDEX, &mut segment)
+            .expect("encrypt");
 
         for altered in altered_headers() {
             let mut body = segment;
 
-            let opened = cipher(&altered).open_segment(INDEX, &mut body, &tag);
+            let decrypted =
+                cipher(&altered).decrypt_segment(INDEX, &mut body, &tag);
 
-            let refused = FileError::SegmentAuthentication { index: INDEX };
-            assert_eq!(opened, Err(refused));
+            let refused = ObjectError::SegmentAuthentication { index: INDEX };
+            assert_eq!(decrypted, Err(refused));
         }
     }
 
     // the metadata tag covers every header field, with the keys held the same
     #[test]
     fn metadata_header() {
-        let sealed = cipher(&header()).seal_metadata(&METADATA).expect("seal");
+        let encrypted = cipher(&header())
+            .encrypt_metadata(&METADATA)
+            .expect("encrypt");
 
         for altered in altered_headers() {
-            let opened = cipher(&altered).open_metadata(&sealed);
+            let decrypted = cipher(&altered).decrypt_metadata(&encrypted);
 
-            assert_eq!(opened, Err(FileError::MetadataAuthentication));
+            assert_eq!(decrypted, Err(ObjectError::MetadataAuthentication));
         }
     }
 
-    // a segment sealed for one index fails under another
+    // a segment encrypted for one index fails under another
     #[test]
     fn segment_index() {
         let cipher = cipher(&header());
         let other = SegmentIndex(INDEX.0 + 1);
         let mut segment = PLAINTEXT;
-        let tag = cipher.seal_segment(INDEX, &mut segment).expect("seal");
+        let tag = cipher.encrypt_segment(INDEX, &mut segment).expect("encrypt");
 
-        let opened = cipher.open_segment(other, &mut segment, &tag);
+        let decrypted = cipher.decrypt_segment(other, &mut segment, &tag);
 
-        let refused = FileError::SegmentAuthentication { index: other };
-        assert_eq!(opened, Err(refused));
+        let refused = ObjectError::SegmentAuthentication { index: other };
+        assert_eq!(decrypted, Err(refused));
     }
 
-    // a failed open leaves the ciphertext as it was and writes no plaintext
+    // a failed decryption leaves the ciphertext alone and writes no plaintext
     #[test]
-    fn failed_open() {
+    fn failed_decryption() {
         let cipher = cipher(&header());
         let mut segment = PLAINTEXT;
-        let mut tag = cipher.seal_segment(INDEX, &mut segment).expect("seal");
+        let mut tag = cipher
+            .encrypt_segment(INDEX, &mut segment)
+            .expect("encrypt");
         tag[0] ^= 0x01;
         let ciphertext = segment;
 
-        let opened = cipher.open_segment(INDEX, &mut segment, &tag);
+        let decrypted = cipher.decrypt_segment(INDEX, &mut segment, &tag);
 
-        assert!(opened.is_err());
+        assert!(decrypted.is_err());
         assert_eq!(segment, ciphertext);
         assert_ne!(segment, PLAINTEXT);
     }
 
-    // a segment is sealed under the segment label's key, nonce and data
+    // a segment is encrypted under the segment label's key, nonce and data
     #[test]
     fn segment_key() {
         let header = header();
-        let by_hand = seal_by_hand(
+        let by_hand = encrypt_by_hand(
             &header.salt,
             b"tapedrive/privacy/v1/segment",
             &INDEX_NONCE,
@@ -449,16 +467,16 @@ mod tests {
             &PLAINTEXT,
         );
 
-        let sealed = seal_segment(&header);
+        let encrypted = encrypt_segment(&header);
 
-        assert_eq!(sealed, by_hand);
+        assert_eq!(encrypted, by_hand);
     }
 
-    // the metadata is sealed under the metadata label's key and a zero nonce
+    // the metadata is encrypted under the metadata label's key and a zero nonce
     #[test]
     fn metadata_key() {
         let header = header();
-        let by_hand = seal_by_hand(
+        let by_hand = encrypt_by_hand(
             &header.salt,
             b"tapedrive/privacy/v1/metadata",
             &[0u8; NONCE_BYTES],
@@ -466,16 +484,18 @@ mod tests {
             &METADATA.0,
         );
 
-        let sealed = cipher(&header).seal_metadata(&METADATA).expect("seal");
+        let encrypted = cipher(&header)
+            .encrypt_metadata(&METADATA)
+            .expect("encrypt");
 
-        assert_eq!(sealed[..], by_hand);
+        assert_eq!(encrypted[..], by_hand);
     }
 
     // the metadata label's key gives other bytes with all else held the same
     #[test]
     fn separate_keys() {
         let header = header();
-        let other_label = seal_by_hand(
+        let other_label = encrypt_by_hand(
             &header.salt,
             b"tapedrive/privacy/v1/metadata",
             &INDEX_NONCE,
@@ -483,16 +503,16 @@ mod tests {
             &PLAINTEXT,
         );
 
-        let sealed = seal_segment(&header);
+        let encrypted = encrypt_segment(&header);
 
-        assert_ne!(sealed, other_label);
+        assert_ne!(encrypted, other_label);
     }
 
     // another salt gives another key with the associated data held the same
     #[test]
     fn salted_keys() {
         let header = header();
-        let other_salt = seal_by_hand(
+        let other_salt = encrypt_by_hand(
             &Salt([0x45; SALT_BYTES]),
             b"tapedrive/privacy/v1/segment",
             &INDEX_NONCE,
@@ -500,8 +520,8 @@ mod tests {
             &PLAINTEXT,
         );
 
-        let sealed = seal_segment(&header);
+        let encrypted = encrypt_segment(&header);
 
-        assert_ne!(sealed, other_salt);
+        assert_ne!(encrypted, other_salt);
     }
 }

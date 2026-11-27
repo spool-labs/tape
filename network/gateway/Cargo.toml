@@ -17,6 +17,7 @@ tape-forwarded = { workspace = true }
 tape-core = { workspace = true, features = ["wincode"] }
 tape-api = { workspace = true, features = ["wincode"] }
 tape-crypto = { workspace = true }
+tape-digest = { workspace = true }
 tape-node = { workspace = true }
 tape-privacy = { workspace = true }
 tape-protocol = { workspace = true }

@@ -8,8 +8,8 @@ use crate::keys::names_key::NamesKey;
 use crate::keys::path_key::SEPARATOR;
 use crate::names::errors::NameError;
 
-// a part is sealed with no associated data, so the same part in the same
-// folder always gives the same output
+// a part is encrypted with no associated data, so the same part in the
+// same folder always gives the same output
 const NO_ASSOCIATED_DATA: [&[u8]; 0] = [];
 
 /// Encrypt one name part under the names key of the folder that holds it
@@ -25,18 +25,18 @@ pub fn encrypt_part(key: &NamesKey, part: &[u8]) -> Result<String, NameError> {
     }
 
     let mut cipher = Aes256Siv::new_from_slice(key.as_bytes())
-        .or(Err(NameError::Seal))?;
-    let sealed = cipher
+        .or(Err(NameError::Encryption))?;
+    let ciphertext = cipher
         .encrypt(NO_ASSOCIATED_DATA, part)
-        .or(Err(NameError::Seal))?;
+        .or(Err(NameError::Encryption))?;
 
-    Ok(encode_config(sealed, URL_SAFE_NO_PAD))
+    Ok(encode_config(ciphertext, URL_SAFE_NO_PAD))
 }
 
 /// Decrypt one name part under the names key of the folder that holds it
 ///
-/// Only the exact output of `encrypt_part` opens, so one plain part has one
-/// encrypted form.
+/// Only the exact output of `encrypt_part` decrypts, so one plain part has
+/// one encrypted form.
 pub fn decrypt_part(
     key: &NamesKey,
     encrypted: &[u8],
@@ -45,17 +45,17 @@ pub fn decrypt_part(
         return Ok(Vec::new());
     }
 
-    let sealed = decode_config(encrypted, URL_SAFE_NO_PAD)
+    let ciphertext = decode_config(encrypted, URL_SAFE_NO_PAD)
         .or(Err(NameError::BadEncoding))?;
-    if encode_config(&sealed, URL_SAFE_NO_PAD).as_bytes() != encrypted {
+    if encode_config(&ciphertext, URL_SAFE_NO_PAD).as_bytes() != encrypted {
         return Err(NameError::BadEncoding);
     }
 
     let mut cipher = Aes256Siv::new_from_slice(key.as_bytes())
-        .or(Err(NameError::OpenFailed))?;
+        .or(Err(NameError::DecryptionFailed))?;
     let part = cipher
-        .decrypt(NO_ASSOCIATED_DATA, &sealed)
-        .or(Err(NameError::OpenFailed))?;
+        .decrypt(NO_ASSOCIATED_DATA, &ciphertext)
+        .or(Err(NameError::DecryptionFailed))?;
     if part.is_empty() || part.contains(&SEPARATOR) {
         return Err(NameError::BadPart);
     }
@@ -81,12 +81,14 @@ mod tests {
         ALPHABET.as_bytes().contains(&byte)
     }
 
-    fn seal_raw(key: &NamesKey, part: &[u8]) -> String {
+    fn encrypt_raw(key: &NamesKey, part: &[u8]) -> String {
         let key = key.as_bytes();
         let mut cipher = Aes256Siv::new_from_slice(key).expect("key");
-        let sealed = cipher.encrypt(NO_ASSOCIATED_DATA, part).expect("seal");
+        let ciphertext = cipher
+            .encrypt(NO_ASSOCIATED_DATA, part)
+            .expect("encrypt");
 
-        encode_config(sealed, URL_SAFE_NO_PAD)
+        encode_config(ciphertext, URL_SAFE_NO_PAD)
     }
 
     // a part comes back from its encrypted form
@@ -146,17 +148,17 @@ mod tests {
         assert_eq!(encrypt_part(&key(1), b"a/b"), Err(NameError::Separator));
     }
 
-    // another folder's key does not open a part
+    // another folder's key does not decrypt a part
     #[test]
     fn wrong_key() {
         let encrypted = encrypt_part(&key(1), b"a.jpg").expect("encrypt");
 
         let decrypted = decrypt_part(&key(2), encrypted.as_bytes());
 
-        assert_eq!(decrypted, Err(NameError::OpenFailed));
+        assert_eq!(decrypted, Err(NameError::DecryptionFailed));
     }
 
-    // any changed character fails to open
+    // any changed character fails to decrypt
     #[test]
     fn altered() {
         let encrypted = encrypt_part(&key(1), b"a.jpg").expect("encrypt");
@@ -182,7 +184,7 @@ mod tests {
         assert_eq!(decrypt_part(&key(1), b"A"), refused);
     }
 
-    // a last character with spare bits set is refused, so one form opens
+    // a last character with spare bits set is refused, so one form decrypts
     #[test]
     fn spare_bits() {
         let encrypted = encrypt_part(&key(1), b"abc").expect("encrypt");
@@ -208,14 +210,14 @@ mod tests {
 
         let decrypted = decrypt_part(&key(1), short.as_bytes());
 
-        assert_eq!(decrypted, Err(NameError::OpenFailed));
+        assert_eq!(decrypted, Err(NameError::DecryptionFailed));
     }
 
-    // a sealed empty part or sealed separator is refused, so names stay unique
+    // an encrypted empty part or separator is refused, so names stay unique
     #[test]
     fn bad_part() {
-        let empty = seal_raw(&key(1), b"");
-        let slash = seal_raw(&key(1), b"a/b");
+        let empty = encrypt_raw(&key(1), b"");
+        let slash = encrypt_raw(&key(1), b"a/b");
 
         let refused = Err(NameError::BadPart);
         assert_eq!(decrypt_part(&key(1), empty.as_bytes()), refused);

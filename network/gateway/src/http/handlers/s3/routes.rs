@@ -21,7 +21,7 @@ use base64::{decode, encode};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::join;
 use tokio::spawn;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{spawn_blocking, JoinError, JoinHandle};
 
 use tape_rpc::{Rpc, RpcError};
 use tape_store_api::Store;
@@ -34,15 +34,14 @@ use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_node::features::block::pending_tracks::PendingTracks;
-use tape_privacy::file::errors::FileError;
-use tape_privacy::file::header::{is_well_formed, FIXED_HEADER_BYTES};
-use tape_privacy::file::types::StoredLength;
+use tape_privacy::encrypt::object::encrypt_object;
+use tape_privacy::errors::PrivacyError;
+use tape_privacy::object::errors::ObjectError;
+use tape_privacy::object::header::{get_encrypted_size, is_well_formed, FIXED_HEADER_BYTES};
+use tape_privacy::object::types::EncryptedLength;
 use tape_protocol::Api;
 use tape_protocol::api::{current_request_id, with_request_id, with_share_token, ApiError};
 use tape_sdk::error::{TapedriveError, UploadError};
-use tape_sdk::privacy::errors::PrivacyError;
-use tape_sdk::privacy::sealed_object::seal_object;
-use tape_sdk::privacy::size::get_stored_size;
 use tape_sdk::stream::manifest::{max_single_tape_stream_size, max_track_size};
 use tape_sdk::track::write::content_etag_named;
 use tape_store::TapeStore;
@@ -63,7 +62,7 @@ use crate::staging::StagingStore;
 use super::accounting;
 use super::authz::{
     Auth, WriteOp, WritePermit, authorize_private_read, authorize_multipart_read, authorize_write,
-    get_opening_key,
+    get_read_key,
 };
 use crate::http::handlers::share::{
     is_private_queued, node_share_token, tape_for_track, tape_info, with_tape_privacy,
@@ -72,12 +71,12 @@ use super::chunked::{is_digest_mismatch, object_reader, BodyFraming, DigestCheck
 use super::clock::now_unix;
 use super::complete::{self, Answer, Registration};
 use super::conditional::{Preconditions, ReadCondition, check_read, check_write};
+use super::decrypted_listing::list_objects_decrypted;
+use super::decrypted_read::prepare_decrypted_read;
 use super::error::S3Error;
 use super::multipart::{self, CompletedPartRef, MIN_PART_SIZE, PartLimits, ValidatedUpload};
-use super::opened_listing::list_objects_opened;
-use super::opened_read::prepare_opened_read;
 use super::resolve::{parse_bucket, bucket_name};
-use crate::http::handlers::resolve::{self, QueuedObject, Readable, ResolvedObject};
+use crate::http::handlers::resolve::{self, resolve_object, QueuedObject, Readable, ResolvedObject};
 use super::response::{
     delete_response, head_response, not_modified_response, put_response, set_last_modified,
     upload_part_response,
@@ -431,7 +430,7 @@ fn queued_entry(name: &[u8], write: &PendingWrite) -> Option<ObjectEntry> {
 
 /// List one page of a bucket for a caller
 ///
-/// A caller this gateway opens the tape's private objects for gets plain
+/// A caller this gateway decrypts the tape's private objects for gets plain
 /// names. Every other caller gets stored names, as on a gateway that holds no
 /// encryption key for the tape.
 fn list_page<Db, Cluster, Blockchain>(
@@ -448,13 +447,13 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let Some(read_key) = get_opening_key(state, auth, bucket) else {
+    let Some(read_key) = get_read_key(state, auth, bucket) else {
         let prefix = prefix.as_bytes();
         let delimiter = delimiter.map(str::as_bytes);
         return list_objects_merged(state, bucket, prefix, delimiter, start, max_keys);
     };
 
-    list_objects_opened(state, read_key, bucket, prefix, delimiter, start, max_keys)
+    list_objects_decrypted(state, read_key, bucket, prefix, delimiter, start, max_keys)
 }
 
 /// List a bucket, the write queue merged in.
@@ -884,7 +883,7 @@ fn queued_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
 ///
 /// On a tape whose encryption key this gateway holds, a caller that passes
 /// the private-read check reads a private object by its plain key, and the
-/// stored bytes are opened on the way out.
+/// stored bytes are decrypted on the way out.
 async fn get_object<Db, Cluster, Blockchain>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Extension(auth): Extension<Auth>,
@@ -926,9 +925,9 @@ where
 
     let tape = parse_bucket(&bucket)?;
     let wanted = range.as_deref();
-    let opened =
-        prepare_opened_read(&state, auth, &caller, tape, &key, wanted, preconditions).await?;
-    if let Some(read) = opened {
+    let decrypted =
+        prepare_decrypted_read(&state, auth, &caller, tape, &key, wanted, preconditions).await?;
+    if let Some(read) = decrypted {
         return read.into_response(&state, &caller).await;
     }
 
@@ -989,8 +988,8 @@ where
 /// ETag, Cache-Control, Last-Modified) with no body, including the ranged
 /// headers for a `Range` request. Metadata comes straight from the object-list
 /// index entry, so HEAD never decodes the object body. A private object read
-/// by its plain key takes its size and content type from the first bytes of
-/// its encrypted file, which HEAD fetches.
+/// by its plain key takes its size and content type from the first of its
+/// encrypted bytes, which HEAD fetches.
 async fn head_object<Db, Cluster, Blockchain>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Extension(auth): Extension<Auth>,
@@ -1026,9 +1025,9 @@ where
     check_request_rate(state, caller)?;
 
     let tape = parse_bucket(bucket)?;
-    let opened =
-        prepare_opened_read(state, auth, caller, tape, key, range, preconditions).await?;
-    if let Some(read) = opened {
+    let decrypted =
+        prepare_decrypted_read(state, auth, caller, tape, key, range, preconditions).await?;
+    if let Some(read) = decrypted {
         return Ok(read.into_head());
     }
 
@@ -1232,9 +1231,9 @@ where
     let read_key = state.encryption_keys.read_key(tape);
     let names = StoredNames::try_new(read_key, &key, flags)?;
 
-    // A private upload to a tape whose encryption key this gateway holds arrives plain and is sealed here.
-    if let Some(keys) = get_sealing_keys(&state, tape, flags) {
-        let etag = put_sealed_object(
+    // A private upload to a tape whose encryption key this gateway holds arrives plain and is encrypted here.
+    if let Some(keys) = get_encryption_keys(&state, tape, flags) {
+        let etag = put_encrypted_object(
             &state,
             &write_ctx,
             auth,
@@ -1336,11 +1335,11 @@ where
 
 /// Handle the PutObject of a private upload when this gateway holds the tape's encryption key
 ///
-/// The body arrives plain under a plain key. One that fits a track once sealed
-/// is held whole and sealed from its content, so the same upload stores the
-/// same bytes and gets the same ETag. A larger one is sealed as it streams,
-/// under a random number, since its body can be read once.
-async fn put_sealed_object<Db, Cluster, Blockchain>(
+/// The body arrives plain under a plain key. One that fits a track once
+/// encrypted is held whole and encrypted from its content, so the same upload
+/// stores the same bytes and gets the same ETag. A larger one is encrypted as
+/// it streams, under a random number, since its body can be read once.
+async fn put_encrypted_object<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     write_ctx: &S3WriteContext,
     auth: &Auth,
@@ -1366,14 +1365,14 @@ where
     let max_buffered_bytes = state.context.config.gateway.s3.max_buffered_bytes;
     let threshold = stream_threshold(max_buffered_bytes, profile);
 
-    // The sealed size decides, since the sealed bytes are what a track holds.
+    // The encrypted size decides, since the encrypted bytes are what a track holds.
     // A body that declares no size is held whole.
     let size = declared_object_size(signed_payload, headers)?.unwrap_or(0);
-    let stored_size = get_sealed_size(size)?;
+    let stored_size = get_encrypted_upload_size(size)?;
     if stored_size <= threshold {
         let data =
             buffer_put_body(body, signed_payload, chunk_signing, max_buffered_bytes).await?;
-        return put_sealed_body(
+        return put_encrypted_body(
             state,
             write_ctx,
             auth,
@@ -1402,7 +1401,7 @@ where
     let permit = authorize_write(state, auth, tape, key, WriteOp::Put, stored_size).await?;
     let (reader, producer) = object_reader(body, framing);
     let reader = DigestCheck::new(reader, expected);
-    let write = write_ctx.write_sealed_stream(
+    let write = write_ctx.write_encrypted_stream(
         state.context.as_ref(),
         tape,
         &keys.encryption_key,
@@ -1423,12 +1422,13 @@ where
         &preconditions,
         write,
         Some(producer),
+        false,
     )
     .await
 }
 
-/// Seal a private body held whole, then queue it, or stream the sealed bytes when they outgrow one track
-async fn put_sealed_body<Db, Cluster, Blockchain>(
+/// Encrypt a private body held whole, then queue it, or stream the encrypted bytes when they outgrow one track
+async fn put_encrypted_body<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     write_ctx: &S3WriteContext,
     auth: &Auth,
@@ -1447,31 +1447,37 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let stored_size = get_sealed_size(data.len() as u64)?;
+    let stored_size = get_encrypted_upload_size(data.len() as u64)?;
     let is_queued = stored_size <= threshold;
     if is_queued {
         check_queue_budget(state, stored_size)?;
     }
 
     let permit = authorize_write(state, auth, tape, key, WriteOp::Put, stored_size).await?;
-    let sealed = seal_object(&keys.read_key, key.as_bytes(), content_type, data).await;
-    let sealed = match sealed {
-        Ok(sealed) => sealed,
-        Err(error) => {
+    let read_key = keys.read_key.clone();
+    let name = key.as_bytes().to_vec();
+    let encrypt = move || encrypt_object(&read_key, &name, content_type, data);
+    let encrypted = match spawn_blocking(encrypt).await {
+        Ok(Ok(encrypted)) => encrypted,
+        Ok(Err(error)) => {
             permit.refund(state);
-            return Err(s3_write_error(error));
+            return Err(s3_write_error(error.into()));
+        }
+        Err(join) => {
+            permit.refund(state);
+            return Err(S3Error::Internal(format!("encrypt task failed: {join}")));
         }
     };
 
-    // The content type is sealed inside the file, so the stored object carries none.
+    // The content type is encrypted inside the object, so the stored object carries none.
     let stored_type = ContentType::Unknown;
     if is_queued {
-        let data = Bytes::from(sealed.data);
+        let data = Bytes::from(encrypted.data);
         return enqueue_put(state, permit, tape, names, stored_type, flags, data, preconditions)
             .await;
     }
 
-    // A body with no declared size can still outgrow one track once sealed.
+    // A body with no declared size can still outgrow one track once encrypted.
     stream_object(
         state,
         write_ctx,
@@ -1482,18 +1488,18 @@ where
         flags,
         stored_size,
         preconditions,
-        sealed.data.as_slice(),
+        encrypted.data.as_slice(),
         None,
         false,
     )
     .await
 }
 
-/// Get the size a plain upload of `size` bytes takes on its tape once sealed
-fn get_sealed_size(size: u64) -> Result<u64, S3Error> {
-    match get_stored_size(StorageUnits::from_bytes(size)) {
+/// Get the size a plain upload of `size` bytes takes on its tape once encrypted
+fn get_encrypted_upload_size(size: u64) -> Result<u64, S3Error> {
+    match get_encrypted_size(StorageUnits::from_bytes(size)) {
         Ok(stored) => Ok(stored.to_bytes()),
-        Err(PrivacyError::File(FileError::PayloadTooLarge)) => Err(S3Error::EntityTooLarge(
+        Err(PrivacyError::Object(ObjectError::PayloadTooLarge)) => Err(S3Error::EntityTooLarge(
             format!("object size {size} is too large to encrypt"),
         )),
         Err(error) => Err(s3_write_error(error.into())),
@@ -1572,6 +1578,7 @@ where
         preconditions,
         write,
         producer,
+        resume,
     )
     .await
 }
@@ -1594,6 +1601,7 @@ async fn land_stream<Db, Cluster, Blockchain, Write>(
     preconditions: &Preconditions,
     write: Write,
     producer: Option<JoinHandle<io::Result<()>>>,
+    is_resumed: bool,
 ) -> Result<Hash, S3Error>
 where
     Db: Store + 'static,
@@ -1634,12 +1642,40 @@ where
         }
     };
     let name = names.name.as_bytes();
+    // a resumed upload can share chunks with the file it replaces, so that file stays for a sweep
+    let replaced = match is_resumed {
+        true => None,
+        false => find_replaced(store, staging, tape, name, manifest)?,
+    };
     staging
-        .enqueue_landed_put(tape, name, size, content_type, etag, now_unix(), manifest, flags)
+        .enqueue_landed_put(tape, name, size, content_type, etag, now_unix(), manifest, flags, replaced)
         .await
         .map_err(|error| S3Error::Internal(error.to_string()))?;
     remove_twin(store, staging, pending, tape, names).await?;
     Ok(etag)
+}
+
+/// Find the track a stored name held before a streamed upload landed on it as `landed`
+///
+/// The queue answers first, since it is ahead of the object index.
+fn find_replaced<Db: Store>(
+    store: &TapeStore<Db>,
+    staging: &StagingStore<Db>,
+    tape: Address,
+    name: &[u8],
+    landed: Address,
+) -> Result<Option<Address>, S3Error> {
+    let queued = staging
+        .landed_put_track(tape, name)
+        .map_err(|error| S3Error::Internal(error.to_string()))?;
+    let held = match queued {
+        Some(track) => Some(track),
+        None => resolve_object(store, tape, name)
+            .map_err(|error| S3Error::Internal(error.to_string()))?
+            .map(|object| object.track_address),
+    };
+
+    Ok(held.filter(|held| *held != landed))
 }
 
 /// Stop a body producer whose bytes nothing will read, and join it
@@ -2256,10 +2292,10 @@ fn refused_copy() -> S3Error {
     S3Error::NotImplemented("S3 copy is not implemented yet".to_string())
 }
 
-/// Get the keys that seal a write with `flags` to `tape`
+/// Get the keys that encrypt a write with `flags` to `tape`
 ///
-/// Only a private write to a tape with an encryption key at this gateway is sealed.
-fn get_sealing_keys<Db, Cluster, Blockchain>(
+/// Only a private write to a tape with an encryption key at this gateway is encrypted.
+fn get_encryption_keys<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     tape: Address,
     flags: u64,
@@ -2273,12 +2309,12 @@ where
     TrackFlags::is_private(flags).then_some(keys)
 }
 
-/// Refuse a private upload whose bytes are no encrypted file of `size` bytes
+/// Refuse a private upload whose bytes are no encrypted object of `size` bytes
 ///
 /// This gateway holds no encryption key for the tape, so a private object has
-/// to arrive encrypted. `head` holds at least the file's fixed header.
+/// to arrive encrypted. `head` holds at least the object's fixed header.
 fn check_private_body(flags: u64, head: &[u8], size: u64) -> Result<(), S3Error> {
-    if !TrackFlags::is_private(flags) || is_well_formed(head, StoredLength(size)) {
+    if !TrackFlags::is_private(flags) || is_well_formed(head, EncryptedLength(size)) {
         return Ok(());
     }
 
@@ -2288,12 +2324,12 @@ fn check_private_body(flags: u64, head: &[u8], size: u64) -> Result<(), S3Error>
 /// The answer to a private upload that arrived in the clear
 fn plain_private_upload() -> S3Error {
     S3Error::InvalidRequest(
-        "a private object must be uploaded as an encrypted file: this gateway holds no encryption key for the bucket"
+        "a private object must be uploaded encrypted: this gateway holds no encryption key for the bucket"
             .to_string(),
     )
 }
 
-/// Read the head of a private upload's body and refuse one that is no encrypted file
+/// Read the head of a private upload's body and refuse one that is no encrypted object
 ///
 /// A public upload gives an empty head and its body stays unread.
 async fn read_private_head<Reader: AsyncRead + Unpin>(
@@ -2678,10 +2714,10 @@ where
     let names = StoredNames::try_new(state.encryption_keys.read_key(bucket), &key, upload.flags)?;
 
     // On a tape whose encryption key this gateway holds, a private upload's parts are plain and
-    // the write seals them. Any other private object is whole here, so one that is no encrypted
-    // file is refused before any queue or write.
-    let is_sealed = get_sealing_keys(state, bucket, upload.flags).is_some();
-    if !is_sealed {
+    // the write encrypts them. Any other private object is whole here, so one that is no encrypted
+    // object is refused before any queue or write.
+    let is_encrypted_here = get_encryption_keys(state, bucket, upload.flags).is_some();
+    if !is_encrypted_here {
         let mut assembled = multipart::part_reader(
             state.context.store.clone(),
             upload_id.clone(),
@@ -2689,8 +2725,8 @@ where
         );
         read_private_head(upload.flags, upload.size, &mut assembled).await?;
     }
-    let stored_size = match is_sealed {
-        true => get_sealed_size(upload.size)?,
+    let stored_size = match is_encrypted_here {
+        true => get_encrypted_upload_size(upload.size)?,
         false => upload.size,
     };
     if stored_size > max_object_bytes {
@@ -2835,8 +2871,8 @@ where
 /// tracks that attempt left on the tape.
 ///
 /// A private upload to a tape whose encryption key this gateway holds takes
-/// a hash pass over its parts first and is sealed from that, so every Complete
-/// of the same parts stores the same bytes and a resume finds them.
+/// a hash pass over its parts first and is encrypted from that, so every
+/// Complete of the same parts stores the same bytes and a resume finds them.
 async fn stream_upload<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     write_ctx: &S3WriteContext,
@@ -2862,7 +2898,7 @@ where
         }
     }
     let reader = multipart::part_reader(store.clone(), upload_id.to_string(), upload.parts.clone());
-    let Some(keys) = get_sealing_keys(state, bucket, upload.flags) else {
+    let Some(keys) = get_encryption_keys(state, bucket, upload.flags) else {
         return stream_object(
             state,
             write_ctx,
@@ -2910,6 +2946,7 @@ where
         preconditions,
         write,
         None,
+        resume,
     )
     .await
 }
@@ -2917,7 +2954,8 @@ where
 /// Concatenate a validated upload's parts and queue the object for the drain
 ///
 /// A private upload to a tape whose encryption key this gateway holds is
-/// sealed from its content first, and the sealed bytes are what the queue holds.
+/// encrypted from its content first, and the encrypted bytes are what the
+/// queue holds.
 async fn queue_upload<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
     permit: WritePermit,
@@ -2941,21 +2979,28 @@ where
     };
     let data = Bytes::from(data);
     let flags = upload.flags;
-    let Some(keys) = get_sealing_keys(state, bucket, flags) else {
+    let Some(keys) = get_encryption_keys(state, bucket, flags) else {
         let content_type = upload.content_type;
         return enqueue_put(state, permit, bucket, names, content_type, flags, data, preconditions)
             .await;
     };
 
-    let sealed = seal_object(&keys.read_key, upload.key.as_bytes(), upload.content_type, data).await;
-    let sealed = match sealed {
-        Ok(sealed) => sealed,
-        Err(error) => {
+    let read_key = keys.read_key.clone();
+    let name = upload.key.as_bytes().to_vec();
+    let content_type = upload.content_type;
+    let encrypt = move || encrypt_object(&read_key, &name, content_type, data);
+    let encrypted = match spawn_blocking(encrypt).await {
+        Ok(Ok(encrypted)) => encrypted,
+        Ok(Err(error)) => {
             permit.refund(state);
-            return Err(s3_write_error(error));
+            return Err(s3_write_error(error.into()));
+        }
+        Err(join) => {
+            permit.refund(state);
+            return Err(S3Error::Internal(format!("encrypt task failed: {join}")));
         }
     };
-    let data = Bytes::from(sealed.data);
+    let data = Bytes::from(encrypted.data);
     let stored_type = ContentType::Unknown;
     enqueue_put(state, permit, bucket, names, stored_type, flags, data, preconditions).await
 }
@@ -2966,17 +3011,17 @@ mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_node::config::gateway::S3Config;
-    use tape_privacy::file::TAG_BYTES;
-    use tape_privacy::file::content_key::{ContentKey, CONTENT_KEY_BYTES};
-    use tape_privacy::file::header::HEADER_BYTES;
-    use tape_privacy::file::metadata::Metadata;
-    use tape_privacy::file::seal::seal;
-    use tape_privacy::file::types::{PlaintextLength, PlaintextOffset};
+    use tape_privacy::decrypt::header::EncryptedHeader;
+    use tape_privacy::encrypt::payload::encrypt_payload;
+    use tape_privacy::keys::read_key::ReadKey;
+    use tape_privacy::object::TAG_BYTES;
+    use tape_privacy::object::content_key::{ContentKey, CONTENT_KEY_BYTES};
+    use tape_privacy::object::header::HEADER_BYTES;
+    use tape_privacy::object::metadata::Metadata;
+    use tape_privacy::object::types::{PlaintextLength, PlaintextOffset};
     use tape_sdk::keys::operator::TapeOperator;
     use tape_sdk::keys::tape_key::TapeKey;
-    use tape_sdk::privacy::etag::private_content_etag;
-    use tape_sdk::privacy::object_opener::ObjectOpener;
-    use tape_sdk::privacy::read_key::ReadKey;
+    use tape_sdk::track::write::private_content_etag;
     use tape_store::types::PendingState;
     use tape_store_memory::MemoryStore;
 
@@ -3393,10 +3438,11 @@ mod tests {
     fn encrypted_body() -> Vec<u8> {
         let key = ContentKey::new([0x11; CONTENT_KEY_BYTES]);
         let length = PlaintextLength(PLAIN_BODY.len() as u64);
-        let mut sealed = Vec::new();
-        seal(&key, &Metadata::default(), PLAIN_BODY, length, &mut sealed).expect("seal");
+        let mut encrypted = Vec::new();
+        encrypt_payload(&key, &Metadata::default(), PLAIN_BODY, length, &mut encrypted)
+            .expect("encrypt");
 
-        sealed
+        encrypted
     }
 
     // a write to a tape the store shows as private carries the private flag, whatever the upload marked
@@ -3416,7 +3462,7 @@ mod tests {
         );
     }
 
-    // a private upload passes only as an encrypted file of its own length, and a public one passes as it is
+    // a private upload passes only as an encrypted object of its own length, and a public one passes as it is
     #[test]
     fn private_body() {
         let encrypted = encrypted_body();
@@ -3561,20 +3607,21 @@ mod tests {
         .await
     }
 
-    /// Queue a plain private body as the gateway does with the tape's key: sealed
+    /// Queue a plain private body as the gateway does with the tape's key: encrypted
     /// under its S3 key, under its encrypted name
-    async fn put_sealed(
+    async fn put_encrypted(
         stores: &Stores,
         read_key: &ReadKey,
         body: &[u8],
         preconditions: &Preconditions,
     ) -> Result<Hash, S3Error> {
         let names = StoredNames::try_new(Some(read_key), S3_KEY, TrackFlags::PRIVATE)?;
-        let sealed = seal_object(read_key, S3_KEY.as_bytes(), ContentType::TextPlain, body.to_vec())
-            .await
-            .map_err(s3_write_error)?;
+        let encrypted =
+            encrypt_object(read_key, S3_KEY.as_bytes(), ContentType::TextPlain, body.to_vec())
+                .map_err(TapedriveError::from)
+                .map_err(s3_write_error)?;
 
-        put(stores, &names, TrackFlags::PRIVATE, sealed.data, preconditions).await
+        put(stores, &names, TrackFlags::PRIVATE, encrypted.data, preconditions).await
     }
 
     fn queued_row(stores: &Stores, name: &str) -> (PendingWrite, Vec<u8>) {
@@ -3592,44 +3639,44 @@ mod tests {
         (write, bytes)
     }
 
-    /// Open stored bytes as the object under a plain name, with the SDK's opener
-    fn open_stored(read_key: &ReadKey, name: &str, stored: &[u8]) -> (Vec<u8>, ContentType) {
+    /// Decrypt stored bytes as the object under a plain name, with the SDK's header and range
+    fn decrypt_stored(read_key: &ReadKey, name: &str, stored: &[u8]) -> (Vec<u8>, ContentType) {
         let stored_size = StorageUnits::from_bytes(stored.len() as u64);
         let head = &stored[..HEADER_BYTES];
-        let opener = ObjectOpener::try_new(read_key, name.as_bytes(), head, stored_size)
+        let header = EncryptedHeader::try_new(read_key, name.as_bytes(), head, stored_size)
             .expect("check the head");
-        let opened = opener.opened();
-        let whole = PlaintextOffset(0)..PlaintextOffset(opened.size.to_bytes());
-        let mut range = opener.into_range(whole).expect("start the range");
-        let span = range.stored_range();
+        let meta = header.meta();
+        let whole = PlaintextOffset(0)..PlaintextOffset(meta.size.to_bytes());
+        let mut range = header.into_range(whole).expect("start the range");
+        let span = range.byte_range();
         let fetched = &stored[span.start.0 as usize..span.end.0 as usize];
-        let plain = range.open_next(fetched).expect("open the stored bytes");
-        range.finish().expect("finish the open");
+        let plain = range.decrypt_next(fetched).expect("decrypt the stored bytes");
+        range.finish().expect("finish the decrypt");
 
-        (plain, opened.content_type)
+        (plain, meta.content_type)
     }
 
-    // the queue holds a plain private upload sealed under its encrypted name, and the SDK opens it under the same key and plain name
+    // the queue holds a plain private upload encrypted under its encrypted name, and the SDK decrypts it under the same key and plain name
     #[tokio::test]
-    async fn sealed_put_opens() {
+    async fn encrypted_put_decrypts() {
         let stores = stores();
         let read_key = tape_read_key();
         let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
         let preconditions = Preconditions::default();
 
-        let etag = put_sealed(&stores, &read_key, PLAIN_NOTE, &preconditions)
+        let etag = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions)
             .await
-            .expect("queue the sealed put");
+            .expect("queue the encrypted put");
 
         let (write, stored) = queued_row(&stores, &stored_name);
-        let (plain, content_type) = open_stored(&read_key, S3_KEY, &stored);
+        let (plain, content_type) = decrypt_stored(&read_key, S3_KEY, &stored);
         assert_eq!(plain, PLAIN_NOTE);
         assert_eq!(content_type, ContentType::TextPlain);
         assert!(find_subslice(&stored, PLAIN_NOTE).is_none());
-        let stored_size = get_sealed_size(PLAIN_NOTE.len() as u64).expect("sealed size");
+        let stored_size = get_encrypted_upload_size(PLAIN_NOTE.len() as u64).expect("encrypted size");
         assert_eq!(stored.len() as u64, stored_size);
         let PendingOp::Put { etag: queued_etag, size, content_type, flags, .. } = write.op else {
-            panic!("the sealed upload should queue a put");
+            panic!("the encrypted upload should queue a put");
         };
         assert_eq!(queued_etag, etag);
         assert_eq!(size, stored.len() as u64);
@@ -3640,7 +3687,7 @@ mod tests {
 
     // the same plain upload queues the same stored bytes and gets the ETag a private write of it stores
     #[tokio::test]
-    async fn sealed_put_repeats() {
+    async fn encrypted_put_repeats() {
         let stores = stores();
         let read_key = tape_read_key();
         let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
@@ -3655,11 +3702,11 @@ mod tests {
         .await
         .expect("the etag of a private write");
 
-        let first = put_sealed(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
+        let first = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
         let (_, first_stored) = queued_row(&stores, &stored_name);
-        let again = put_sealed(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
+        let again = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
         let (_, again_stored) = queued_row(&stores, &stored_name);
-        let changed = put_sealed(&stores, &read_key, b"another plan", &preconditions).await;
+        let changed = put_encrypted(&stores, &read_key, b"another plan", &preconditions).await;
 
         assert_eq!(first.expect("first put"), expected);
         assert_eq!(again.expect("second put"), expected);
@@ -3670,30 +3717,30 @@ mod tests {
     // a private put takes the place of the public object under its plain name, and a public put of the private one
     #[tokio::test]
     async fn put_replaces_twin() {
-        let sealed_over_public = stores();
-        let public_over_sealed = stores();
+        let private_over_public = stores();
+        let public_over_private = stores();
         let read_key = tape_read_key();
         let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
         let public = StoredNames::try_new(Some(&read_key), S3_KEY, TrackFlags::NONE).expect("names");
         let preconditions = Preconditions::default();
-        index_object(&sealed_over_public, S3_KEY, Hash([1u8; 32]));
-        index_object(&public_over_sealed, &stored_name, Hash([1u8; 32]));
+        index_object(&private_over_public, S3_KEY, Hash([1u8; 32]));
+        index_object(&public_over_private, &stored_name, Hash([1u8; 32]));
 
-        put_sealed(&sealed_over_public, &read_key, PLAIN_NOTE, &preconditions)
+        put_encrypted(&private_over_public, &read_key, PLAIN_NOTE, &preconditions)
             .await
             .expect("private put");
-        put(&public_over_sealed, &public, TrackFlags::NONE, PLAIN_NOTE.to_vec(), &preconditions)
+        put(&public_over_private, &public, TrackFlags::NONE, PLAIN_NOTE.to_vec(), &preconditions)
             .await
             .expect("public put");
 
-        let staging = &sealed_over_public.staging;
-        let tape = sealed_over_public.tape;
+        let staging = &private_over_public.staging;
+        let tape = private_over_public.tape;
         assert!(staging.is_deleted(tape, S3_KEY.as_bytes()).expect("plain name"));
         assert!(!staging.is_deleted(tape, stored_name.as_bytes()).expect("stored name"));
-        let staging = &public_over_sealed.staging;
-        let tape = public_over_sealed.tape;
+        let staging = &public_over_private.staging;
+        let tape = public_over_private.tape;
         assert!(staging.is_deleted(tape, stored_name.as_bytes()).expect("stored name"));
-        let (_, plain) = queued_row(&public_over_sealed, S3_KEY);
+        let (_, plain) = queued_row(&public_over_private, S3_KEY);
         assert_eq!(plain, PLAIN_NOTE);
     }
 
@@ -3724,17 +3771,17 @@ mod tests {
         };
         index_object(&stores, S3_KEY, Hash([1u8; 32]));
 
-        let refused = put_sealed(&stores, &read_key, PLAIN_NOTE, &create_only).await;
+        let refused = put_encrypted(&stores, &read_key, PLAIN_NOTE, &create_only).await;
 
         assert!(matches!(refused, Err(S3Error::PreconditionFailed)));
         assert!(stores.staging.entries(stores.tape).expect("entries").is_empty());
     }
 
-    // a sealed file is its plain size plus the header and a tag per segment
+    // an encrypted object is its plain size plus the header and a tag per segment
     #[test]
-    fn sealed_sizes() {
-        let empty = get_sealed_size(0).expect("empty");
-        let note = get_sealed_size(PLAIN_NOTE.len() as u64).expect("note");
+    fn encrypted_sizes() {
+        let empty = get_encrypted_upload_size(0).expect("empty");
+        let note = get_encrypted_upload_size(PLAIN_NOTE.len() as u64).expect("note");
 
         assert_eq!(empty, (HEADER_BYTES + TAG_BYTES) as u64);
         assert_eq!(note, empty + PLAIN_NOTE.len() as u64);

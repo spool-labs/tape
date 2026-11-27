@@ -1,14 +1,14 @@
-//! The key of one path, which serves the file there and the folder under it
+//! The key of one path, which serves the object there and the folder under it
 
 use core::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::file::content_key::ContentKey;
 use crate::keys::derive::derive_key;
 use crate::keys::errors::KeyError;
 use crate::keys::names_key::NamesKey;
 use crate::keys::share_path_key::SharePathKey;
+use crate::object::content_key::ContentKey;
 
 /// A path key is this many bytes
 pub const PATH_KEY_BYTES: usize = 32;
@@ -22,13 +22,13 @@ pub const CHILD_LABEL: &[u8] = b"tapedrive/privacy/v1/child";
 /// HKDF info for the key that encrypts the names inside a folder
 pub const NAMES_LABEL: &[u8] = b"tapedrive/privacy/v1/names";
 
-/// HKDF info for the content key of the file at a path
+/// HKDF info for the content key of the object at a path
 pub const FILE_LABEL: &[u8] = b"tapedrive/privacy/v1/file";
 
-/// HKDF info for the key that seals the plain path in a share file
+/// HKDF info for the key that encrypts the plain path in a share file
 pub const SHARE_PATH_LABEL: &[u8] = b"tapedrive/privacy/v1/share-path";
 
-/// The key of one path: it opens the file there and everything under it
+/// The key of one path: it decrypts the object there and everything under it
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PathKey([u8; PATH_KEY_BYTES]);
 
@@ -80,14 +80,14 @@ impl PathKey {
         Ok(NamesKey::new(*derived))
     }
 
-    /// Derive the content key of the file at this path
+    /// Derive the content key of the object at this path
     pub fn content_key(&self) -> Result<ContentKey, KeyError> {
         let derived = derive_key(&self.0, FILE_LABEL, &[])?;
 
         Ok(ContentKey::new(*derived))
     }
 
-    /// Derive the key that seals this path's plain name in a share file
+    /// Derive the key that encrypts this path's plain name in a share file
     pub fn share_path_key(&self) -> Result<SharePathKey, KeyError> {
         let derived = derive_key(&self.0, SHARE_PATH_LABEL, &[])?;
 
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(lone.err(), Some(KeyError::Separator));
     }
 
-    // a file's content key depends on its whole path
+    // an object's content key depends on its whole path
     #[test]
     fn content_per_path() {
         let first = top().descend(b"a/x").expect("walk");

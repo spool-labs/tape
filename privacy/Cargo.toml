@@ -1,6 +1,6 @@
 [package]
 name = "tape-privacy"
-description = "Client-side encryption for tapedrive: an encrypted file format, key derivation, name encryption and share files"
+description = "Client-side encryption for tapedrive: an encrypted object format, key derivation, name encryption and share files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,9 @@ default = []
 wasm-js = ["getrandom/js", "getrandom-03/wasm_js"]
 
 [dependencies]
+tape-core = { workspace = true }
 tape-crypto = { workspace = true }
+tape-digest = { workspace = true }
 
 aes-gcm = { workspace = true }
 aes-gcm-siv = { workspace = true }
