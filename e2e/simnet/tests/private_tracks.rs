@@ -30,9 +30,9 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::read_options::ReadOptions;
+use tape_sdk::config::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 
 const TARGET_GROUPS: u64 = 1;
 const SHARE_TTL: Duration = Duration::from_secs(3600);

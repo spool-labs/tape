@@ -1,0 +1,283 @@
+//! Pushes a track's slices to its storage nodes
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::time::sleep;
+use tracing::{debug, info, warn};
+
+use tape_core::prelude::CompressedTrack;
+use tape_crypto::prelude::Address;
+use tape_protocol::api::{CertifyRes, GetTrackDataReq};
+use tape_protocol::Api;
+use tape_retry::{Backoff, RetryConfig, Retryable};
+use tape_rpc::{Rpc, RpcError};
+
+use crate::error::{TapedriveError, UploadError};
+use crate::metrics::{Operation, Phase};
+use crate::progress::Step;
+use crate::tapedrive::Tapedrive;
+use crate::track::plan::UploadPlan;
+use crate::track::write::WrittenTrack;
+use crate::track::{bootstrap_network_state, params_of};
+use crate::transfer::uploader::{DistributedUploader, SliceWithProof, UploadProgress};
+
+/// Poll cadence for visibility and certification waits.
+pub(crate) const POLL_INTERVAL_MS: u64 = 400;
+
+/// How long to wait for a track to become visible before giving up.
+const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    written: &WrittenTrack,
+    plan: &UploadPlan,
+    operation: Operation,
+) -> Result<Vec<CertifyRes>, TapedriveError> {
+    // Retries push only spools that are still missing.
+    let mut progress = UploadProgress::default();
+    let mut backoff = Backoff::new(write_retry_config());
+    loop {
+        match upload(client, written, plan, operation, &mut progress).await {
+            Ok(receipts) => {
+                client.report(Step::Certifying { track: written.address });
+                return Ok(receipts);
+            }
+            Err(err) if should_retry_upload(&err) => {
+                ensure_on_tape(client, &written.track).await?;
+                warn!(error = %err, track = %written.address, "upload attempt failed; retrying");
+                match backoff.next_delay() {
+                    Some(delay) => sleep(delay).await,
+                    None => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Upload a track's slices, attempting immediately before any visibility
+/// wait. Nodes ingest a register within milliseconds and slice-level
+/// failures are retryable or left for recovery, so the eager attempt is
+/// cheap and usually saves the whole visibility poll; only a retryable
+/// failure falls back to waiting for quorum before trying again.
+pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    written: &WrittenTrack,
+    plan: &UploadPlan,
+    operation: Operation,
+    progress: &mut UploadProgress,
+) -> Result<Vec<CertifyRes>, TapedriveError> {
+    let eager = upload_once(client, written, plan.slices.clone(), operation, progress).await;
+    match eager {
+        Ok(receipts) => return Ok(receipts),
+        Err(err) if should_retry_upload(&err) => {
+            debug!(error = %err, "eager upload failed; waiting for track visibility");
+        }
+        Err(err) => return Err(err),
+    }
+
+    let visibility = client.timer(operation, Phase::Visibility);
+
+    let result = wait_for_visibility(client, written, operation).await;
+
+    visibility.finish_result(&result);
+    result?;
+
+    upload_once(client, written, plan.slices.clone(), operation, progress).await
+}
+
+/// End a write whose track is no longer on its tape. The tape was closed,
+/// rewound or renewed after the track was registered, so no retry can store or
+/// certify it. The retry loops ask after a failed attempt.
+///
+/// Only the chain's answer counts. A failed read of the tape leaves the
+/// caller to its retry.
+pub(crate) async fn ensure_on_tape<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    track: &CompressedTrack,
+) -> Result<(), TapedriveError> {
+    let has_left = match client.get_tape(&track.tape).await {
+        Ok(tape) => {
+            tape.id != track.tape_number || track.track_number < tape.tracks.tree_start()
+        }
+        Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => true,
+        Err(_) => false,
+    };
+
+    match has_left {
+        true => Err(TapedriveError::TrackLeftTape),
+        false => Ok(()),
+    }
+}
+
+pub(crate) fn write_retry_config() -> RetryConfig {
+    RetryConfig {
+        base_delay: Duration::from_secs(1),
+        max_delay: Duration::from_secs(60),
+        max_retries: None,
+    }
+}
+
+async fn upload_once<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    written: &WrittenTrack,
+    slices: Vec<SliceWithProof>,
+    operation: Operation,
+    progress: &mut UploadProgress,
+) -> Result<Vec<CertifyRes>, TapedriveError> {
+    let bytes = slices.iter().map(|slice| slice.data().len() as u64).sum();
+    let chunks = slices.len() as u64;
+
+    let locate = client.timer(operation, Phase::Locate);
+    let state = bootstrap_network_state(client, Some(operation)).await;
+    locate.finish_result(&state);
+
+    let state = state?;
+
+    let uploader = DistributedUploader::new(
+        written.address,
+        written.track.group,
+        slices,
+        &state,
+        client.write_options.slice_concurrency,
+    )
+    .map_err(TapedriveError::Upload)?
+    .with_reputation(client.reputation.clone())
+    .with_gate(client.push_gate.clone())
+    .with_progress(client.progress.clone());
+
+    let store = client
+        .timer(operation, Phase::Store)
+        .bytes(bytes)
+        .chunks(chunks);
+
+    let result = uploader
+        .upload_all(client.api.clone(), progress)
+        .await
+        .map_err(TapedriveError::Upload);
+
+    store.finish_result(&result);
+    result
+}
+
+async fn wait_for_visibility<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    written: &WrittenTrack,
+    operation: Operation,
+) -> Result<(), TapedriveError> {
+    let state = bootstrap_network_state(client, Some(operation)).await?;
+    let track_address = written.address;
+
+    let group_peers = state.group_peers(written.track.group);
+    let required = params_of(&state)?.thresholds.certify as usize;
+
+    let mut seen = HashSet::new();
+    let peers: Vec<_> = group_peers
+        .iter()
+        .filter(|(_, node_id)| seen.insert(*node_id))
+        .map(|(_, node_id)| *node_id)
+        .collect();
+    let target = peers.len();
+
+    let mut attempt = 0usize;
+    let started = std::time::Instant::now();
+    let mut first_seen: HashMap<Address, u64> = HashMap::new();
+
+    loop {
+        // Probe every peer concurrently: a round costs one round-trip
+        // instead of one per peer.
+        let probes = peers.iter().map(|node_id| async move {
+            let req = GetTrackDataReq {
+                track: track_address,
+            };
+            match client.api.get_track_data(*node_id, &req).await {
+                Ok(_) => (*node_id, true),
+                Err(error) => {
+                    debug!(
+                        node = %node_id,
+                        error = %error,
+                        "track metadata not yet visible on node"
+                    );
+                    (*node_id, false)
+                }
+            }
+        });
+        let answers = futures::future::join_all(probes).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        // Whether owners flip together or on their own schedules is the
+        // difference between one gate opening and each node catching up, and
+        // only the per-node arrival time distinguishes them.
+        for (node, is_visible) in &answers {
+            if *is_visible && !first_seen.contains_key(node) {
+                first_seen.insert(*node, elapsed_ms);
+                debug!(
+                    node = %node,
+                    at_ms = elapsed_ms,
+                    attempt,
+                    "track became visible on node"
+                );
+            }
+        }
+
+        let visible = answers.iter().filter(|(_, seen)| *seen).count();
+        debug!(
+            attempt,
+            visible,
+            required,
+            target,
+            elapsed_ms,
+            "visibility round"
+        );
+
+        if visible >= required {
+            info!(
+                visible,
+                target,
+                required,
+                attempts = attempt + 1,
+                elapsed_ms,
+                spread_ms = first_seen.values().max().copied().unwrap_or(0)
+                    - first_seen.values().min().copied().unwrap_or(0),
+                "track metadata visible"
+            );
+            return Ok(());
+        }
+
+        attempt += 1;
+        if started.elapsed() >= VISIBILITY_TIMEOUT {
+            return Err(TapedriveError::Upload(UploadError::Network(format!(
+                "track metadata visible on {visible}/{target} nodes, need {required} \
+                 after {:.1}s",
+                started.elapsed().as_secs_f64()
+            ))));
+        }
+
+        if attempt.is_multiple_of(5) {
+            warn!(
+                attempt,
+                visible,
+                target,
+                required,
+                "track metadata not yet visible on required nodes"
+            );
+        }
+
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+}
+
+fn should_retry_upload(err: &TapedriveError) -> bool {
+    match err {
+        TapedriveError::Upload(UploadError::EpochChanged { .. })
+        | TapedriveError::Upload(UploadError::InsufficientQuorum { .. })
+        | TapedriveError::Upload(UploadError::InsufficientSlices { .. })
+        | TapedriveError::Upload(UploadError::NoNodesAvailable)
+        | TapedriveError::Upload(UploadError::Semaphore)
+        | TapedriveError::Upload(UploadError::Network(_))
+        | TapedriveError::Network(_) => true,
+        TapedriveError::Upload(UploadError::Peer(err)) => err.is_retryable(),
+        _ => false,
+    }
+}

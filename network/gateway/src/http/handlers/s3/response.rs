@@ -112,6 +112,16 @@ pub fn delete_response() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Build a `200 OK` S3 XML response from a rendered body
+pub fn xml_ok_response(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

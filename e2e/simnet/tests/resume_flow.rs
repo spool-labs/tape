@@ -35,7 +35,7 @@ use tape_sdk::keys::operator::TapeDelegate;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::stream::manifest::{ChunkEntry, ChunkManifest, MANIFEST_VERSION, MAX_TRACK_SIZE};
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 
 const TARGET_GROUPS: u64 = 5;
 const NODE_COUNT: usize = TAPENET_GROUP_SIZE;

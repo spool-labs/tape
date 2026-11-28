@@ -11,7 +11,7 @@ use tape_crypto::address::Address;
 use tape_store::TapeStore;
 use tape_store::error::TapeStoreError;
 use tape_store::ops::PendingWriteOps;
-use tape_sdk::track::write::UploadPlan;
+use tape_sdk::track::plan::UploadPlan;
 use tape_store::types::{PendingOp, PendingState, PendingWrite};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
@@ -446,7 +446,7 @@ mod tests {
     use tape_store_memory::MemoryStore;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::TrackFlags;
-    use tape_sdk::track::write::content_etag;
+    use tape_sdk::track::plan::content_etag;
     use tape_store::types::PENDING_WRITE_CHUNK_BYTES;
 
     use crate::http::handlers::resolve::resolve_readable;

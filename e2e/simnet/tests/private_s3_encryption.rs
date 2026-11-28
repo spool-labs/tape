@@ -35,10 +35,10 @@ use tape_sdk::keys::helpers::save_encryption_key;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::read_options::ReadOptions;
+use tape_sdk::config::ReadOptions;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 use tape_store::ops::{PendingWriteOps, TapeOps};
 
 use common::privacy::is_encrypted_object;

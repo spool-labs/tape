@@ -3,19 +3,42 @@
 //! When a byte stream exceeds the single-track size limit, the SDK splits it
 //! into chunks stored across multiple tracks. A manifest track is written last
 //! so the original stream can be reconstructed during reads.
+//!
+//! This file holds the manifest's format and the write of the manifest track:
+//! it stores the track, new or resumed, and certifies it.
 
 use serde::{Deserialize, Serialize};
-use tape_core::encoding::ErasureCode;
-use tape_core::track::TRACK_TREE_HEIGHT;
-use tape_core::types::{StorageUnits, TrackNumber};
-use tape_crypto::address::Address;
-use tape_crypto::hash::HASH_BYTES;
-use tape_crypto::Hash;
-use tape_protocol::api::SLICE_BYTES_LIMIT;
-use tape_slicer::{stripe_chunk_len, SliceMetadata, STRIPE_CAP};
 use wincode_derive::{SchemaRead, SchemaWrite};
 
-use super::error::StreamError;
+use tape_api::program::tapedrive::TrackAddress;
+use tape_core::encoding::ErasureCode;
+use tape_core::object::object_etag;
+use tape_core::track::TRACK_TREE_HEIGHT;
+use tape_core::types::{ContentType, StorageUnits, TrackNumber};
+use tape_crypto::address::Address;
+use tape_crypto::hash::{hash, HASH_BYTES};
+use tape_crypto::Hash;
+use tape_protocol::Api;
+use tape_protocol::api::{CertifyRes, SLICE_BYTES_LIMIT};
+use tape_rpc::Rpc;
+use tape_slicer::{stripe_chunk_len, SliceMetadata, STRIPE_CAP};
+
+use crate::error::TapedriveError;
+use crate::keys::operator::TapeOperator;
+use crate::metrics::Operation;
+use crate::tapedrive::Tapedrive;
+use crate::track::certify::certify_with_retry;
+use crate::track::plan::{encode_blob, plan_blob};
+use crate::track::register::{
+    inline_write_fits, submit_blob_with_logical_size, submit_raw_with_logical_size,
+};
+use crate::track::resume::{coded_content_address, inline_content_address, TapeContents};
+use crate::track::upload::upload_with_retry;
+use crate::track::write::WrittenTrack;
+
+use super::error::{stream_error, StreamError};
+use super::layout::full_chunk_size;
+use super::receipt::StreamReceipt;
 
 /// Manifest format version.
 pub const MANIFEST_VERSION: u8 = 1;
@@ -43,23 +66,6 @@ const HEAD_BYTES: u64 = (size_of::<u8>() + 4 * size_of::<u64>() + HASH_BYTES) as
 /// One chunk entry of a manifest's encoding is this many bytes: the track
 /// address, the offset and the size
 const ENTRY_BYTES: u64 = (size_of::<Address>() + 2 * size_of::<u64>()) as u64;
-
-/// Largest direct coded track / stream chunk track a network's profile allows.
-///
-/// A slice holds one chunk per stripe plus its metadata, and a node accepts
-/// at most `SLICE_BYTES_LIMIT` per slice. Counting whole stripes at the
-/// stripe cap keeps every smaller track inside that limit too.
-pub fn max_track_size(profile: ErasureCode) -> usize {
-    let chunk = stripe_chunk_len(profile, STRIPE_CAP, STRIPE_CAP);
-    let stripes = (SLICE_BYTES_LIMIT - SliceMetadata::SIZE) / chunk;
-
-    (stripes * STRIPE_CAP).min(MAX_TRACK_SIZE)
-}
-
-/// Maximum payload bytes for one stream stored on an otherwise empty tape.
-pub fn max_single_tape_stream_size(profile: ErasureCode) -> u64 {
-    max_track_size(profile) as u64 * MAX_SINGLE_TAPE_STREAM_CHUNKS
-}
 
 /// Describes a byte stream stored across one or more tracks on a tape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
@@ -199,9 +205,257 @@ impl ChunkManifest {
     }
 }
 
+/// A stream's stored manifest track, which may still need its certify
+pub(crate) struct StoredManifest {
+    pub(crate) written: WrittenTrack,
+    pub(crate) receipts: Vec<CertifyRes>,
+    etag: Hash,
+}
+
+/// Largest direct coded track / stream chunk track a network's profile allows.
+///
+/// A slice holds one chunk per stripe plus its metadata, and a node accepts
+/// at most `SLICE_BYTES_LIMIT` per slice. Counting whole stripes at the
+/// stripe cap keeps every smaller track inside that limit too.
+pub fn max_track_size(profile: ErasureCode) -> usize {
+    let chunk = stripe_chunk_len(profile, STRIPE_CAP, STRIPE_CAP);
+    let stripes = (SLICE_BYTES_LIMIT - SliceMetadata::SIZE) / chunk;
+
+    (stripes * STRIPE_CAP).min(MAX_TRACK_SIZE)
+}
+
+/// Maximum payload bytes for one stream stored on an otherwise empty tape.
+pub fn max_single_tape_stream_size(profile: ErasureCode) -> u64 {
+    max_track_size(profile) as u64 * MAX_SINGLE_TAPE_STREAM_CHUNKS
+}
+
+/// Write the manifest, or on a resume finish the one the tape already holds
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_manifest<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    contents: Option<&TapeContents>,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    profile: ErasureCode,
+    entries: Vec<ChunkEntry>,
+) -> Result<StoredManifest, TapedriveError> {
+    match contents {
+        Some(contents) => {
+            store_resumed_manifest(client, tape_key, contents, name, content_type, size, profile, entries).await
+        }
+        None => store_manifest_for_chunks(client, tape_key, name, content_type, size, profile, entries).await,
+    }
+}
+
+pub(crate) async fn complete_stream<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    manifest: &StoredManifest,
+) -> Result<StreamReceipt, TapedriveError> {
+    let track = if manifest.written.track.is_certified() {
+        manifest.written.track
+    } else {
+        certify_with_retry(
+            client,
+            tape_key,
+            &manifest.written,
+            Operation::WriteStream,
+            &manifest.receipts,
+        )
+        .await?
+    };
+    Ok(StreamReceipt::from_manifest_track(&track, manifest.etag))
+}
+
+/// Build a chunk manifest from ordered entries.
+pub(crate) fn build_manifest(
+    key: Hash,
+    total_size: StorageUnits,
+    entries: Vec<ChunkEntry>,
+    profile: ErasureCode,
+) -> Result<ChunkManifest, StreamError> {
+    let chunk_count = TrackNumber(
+        u64::try_from(entries.len())
+            .map_err(|_| StreamError::InvalidInput("stream has too many chunks".into()))?,
+    );
+
+    Ok(ChunkManifest {
+        version: MANIFEST_VERSION,
+        total_size,
+        chunk_count,
+        chunk_size: full_chunk_size(profile),
+        key,
+        chunks: entries,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManifestWriteMode {
+    Inline,
+    Coded,
+}
+
+/// Store (or verify) the manifest for a resumed stream.
+/// Both resume paths build the same manifest from the chunks they finished.
+async fn store_resumed_manifest<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    contents: &TapeContents,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    profile: ErasureCode,
+    entries: Vec<ChunkEntry>,
+) -> Result<StoredManifest, TapedriveError> {
+    let manifest = build_manifest(hash(name), size, entries, profile).map_err(stream_error)?;
+    let manifest_bytes = manifest.to_bytes().map_err(stream_error)?;
+    ensure_stream_manifest(client, operator, contents, name, content_type, size, &manifest_bytes)
+        .await
+}
+
+/// Finish the manifest track when the tape already holds it, else write it.
+///
+/// The manifest lists each chunk's track, so a stream resumed onto the same
+/// chunks gives the same manifest bytes and the same content address.
+async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    contents: &TapeContents,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    manifest_bytes: &[u8],
+) -> Result<StoredManifest, TapedriveError> {
+    let tape = tape_key.address();
+    let flags = contents.track_flags(client.write_options.flags);
+
+    match manifest_write_mode(name, manifest_bytes) {
+        ManifestWriteMode::Inline => {
+            let content =
+                inline_content_address(tape, contents.tape_number(), name, manifest_bytes, flags);
+            let Some(existing) = contents.find(&content) else {
+                return store_manifest(client, tape_key, name, content_type, size, manifest_bytes).await;
+            };
+            // Inline tracks certify at register, so one found is complete.
+            Ok(StoredManifest {
+                written: WrittenTrack {
+                    address: existing.address(),
+                    track: existing,
+                },
+                receipts: Vec::new(),
+                etag: object_etag(&existing, None),
+            })
+        }
+        ManifestWriteMode::Coded => {
+            let plan = encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?;
+            let content =
+                coded_content_address(tape, contents.tape_number(), name, &plan, flags)?;
+            let Some(existing) = contents.find(&content) else {
+                return store_manifest(client, tape_key, name, content_type, size, manifest_bytes).await;
+            };
+            let written = WrittenTrack {
+                address: existing.address(),
+                track: existing,
+            };
+            let receipts = if written.track.is_certified() {
+                Vec::new()
+            } else {
+                upload_with_retry(client, &written, &plan, Operation::WriteStream).await?
+            };
+            Ok(StoredManifest {
+                etag: object_etag(&written.track, Some(&plan_blob(&plan))),
+                written,
+                receipts,
+            })
+        }
+    }
+}
+
+/// Store the final manifest after every chunk is stored and certified.
+async fn store_manifest_for_chunks<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    profile: ErasureCode,
+    entries: Vec<ChunkEntry>,
+) -> Result<StoredManifest, TapedriveError> {
+    let manifest = build_manifest(hash(name), size, entries, profile).map_err(stream_error)?;
+    let manifest_bytes = manifest.to_bytes().map_err(stream_error)?;
+
+    store_manifest(client, tape_key, name, content_type, size, &manifest_bytes).await
+}
+
+/// Store the manifest inline when the transaction stays small; otherwise upload it as a blob.
+async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    logical_size: StorageUnits,
+    manifest_bytes: &[u8],
+) -> Result<StoredManifest, TapedriveError> {
+    if manifest_write_mode(name, manifest_bytes) == ManifestWriteMode::Inline {
+        let written = submit_raw_with_logical_size(
+            client,
+            tape_key,
+            name,
+            content_type,
+            logical_size,
+            manifest_bytes,
+            Operation::WriteStream,
+            client.write_options.flags,
+        )
+        .await?;
+        return Ok(StoredManifest {
+            etag: object_etag(&written.track, None),
+            written,
+            receipts: Vec::new(),
+        });
+    }
+
+    let (written, plan) = submit_blob_with_logical_size(
+        client,
+        tape_key,
+        name,
+        content_type,
+        logical_size,
+        manifest_bytes.to_vec(),
+        Operation::WriteStream,
+        client.write_options.flags,
+    )
+    .await?;
+    let receipts = upload_with_retry(client, &written, &plan, Operation::WriteStream).await?;
+    Ok(StoredManifest {
+        etag: object_etag(&written.track, Some(&plan_blob(&plan))),
+        written,
+        receipts,
+    })
+}
+
+fn manifest_write_mode(name: &[u8], manifest_bytes: &[u8]) -> ManifestWriteMode {
+    if inline_write_fits(name, manifest_bytes.len()) {
+        ManifestWriteMode::Inline
+    } else {
+        ManifestWriteMode::Coded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::prelude::CompressedTrack;
+    use tape_core::spooler::VirtualGroup;
+    use tape_core::track::data::{track_key, BlobDataSlice};
+    use tape_core::track::types::{TrackFlags, TrackState};
+    use tape_core::types::TapeNumber;
+
+    use crate::keys::tape_key::TapeKey;
+    use crate::testing::{entries, manifest_client};
+    use crate::track::plan::content_etag_named;
 
     use super::*;
 
@@ -437,6 +691,113 @@ mod tests {
 
                 assert!(slice <= SLICE_BYTES_LIMIT, "{profile:?} size {size} slice {slice}");
             }
+        }
+    }
+
+    /// Bytes in a full chunk track on tapenet.
+    fn tapenet_chunk() -> u64 {
+        full_chunk_size(TAPENET_PROFILE).to_bytes()
+    }
+
+    fn sample_manifest_bytes(chunk_count: u64) -> Vec<u8> {
+        let key = Hash::from([0x11; 32]);
+        let total_size = StorageUnits::from_bytes(tapenet_chunk() * chunk_count);
+        let entries = entries(TrackNumber(chunk_count), total_size, TAPENET_PROFILE);
+        build_manifest(key, total_size, entries, TAPENET_PROFILE)
+            .expect("build manifest")
+            .to_bytes()
+            .expect("serialize manifest")
+    }
+
+    #[test]
+    fn small_manifest() {
+        let manifest_bytes = sample_manifest_bytes(1);
+
+        assert_eq!(
+            manifest_write_mode(b"roms/small.bin", &manifest_bytes),
+            ManifestWriteMode::Inline
+        );
+    }
+
+    #[test]
+    fn large_manifest() {
+        let manifest_bytes = sample_manifest_bytes(256);
+
+        assert_eq!(
+            manifest_write_mode(b"roms/large.bin", &manifest_bytes),
+            ManifestWriteMode::Coded
+        );
+    }
+
+    // Resuming a certified manifest returns the same ETag as the object index for both storage modes.
+    #[tokio::test]
+    async fn resumed_etags() {
+        for chunk_count in [1, 256] {
+            resumed_etag(chunk_count, TrackFlags::NONE).await;
+        }
+    }
+
+    // a tape that adds its own flags to every track still finds the manifest a plain write left
+    #[tokio::test]
+    async fn resumed_on_flagged_tape() {
+        for chunk_count in [1, 256] {
+            resumed_etag(chunk_count, TrackFlags::PRIVATE | TrackFlags::IMMUTABLE).await;
+        }
+    }
+
+    /// Resume a manifest the tape holds with `tape_flags` on its leaf, written by a client that set none
+    async fn resumed_etag(chunk_count: u64, tape_flags: u64) {
+        let name = b"backup.tar";
+        let tape_key = TapeKey::generate();
+        let bytes = sample_manifest_bytes(chunk_count);
+        let computed = content_etag_named(TAPENET_PROFILE, name, bytes.clone())
+            .await
+            .expect("encode manifest");
+        let blob = computed.plan.as_ref().map(plan_blob);
+        let data = match blob {
+            Some(blob) => BlobDataSlice::Coded(blob),
+            None => BlobDataSlice::Inline(&bytes),
+        };
+        let metadata = data
+            .meta(TAPENET_PROFILE)
+            .expect("valid manifest metadata");
+        let track = CompressedTrack {
+            tape: tape_key.address(),
+            tape_number: TapeNumber(1),
+            track_number: TrackNumber(chunk_count),
+            key: track_key(name, &data),
+            kind: metadata.kind as u64,
+            state: TrackState::Certified as u64,
+            flags: tape_flags,
+            size: metadata.size,
+            group: VirtualGroup(0),
+            value_hash: metadata.value_hash,
+        };
+        let client = manifest_client(track);
+        let contents = TapeContents::from_tracks(vec![track], tape_flags, track.tape_number);
+
+        let manifest = ensure_stream_manifest(
+            &client,
+            &tape_key,
+            &contents,
+            name,
+            ContentType::Unknown,
+            StorageUnits::from_bytes(tapenet_chunk() * chunk_count),
+            &bytes,
+        ).await.expect("resume manifest");
+        assert!(manifest.receipts.is_empty());
+        let receipt = complete_stream(&client, &tape_key, &manifest)
+            .await
+            .expect("complete stream");
+
+        assert_eq!(receipt.manifest, track.address());
+        assert_eq!(receipt.manifest_track_number, track.track_number);
+        assert_eq!(receipt.etag, object_etag(&track, blob.as_ref()));
+        assert_eq!(track.is_coded(), chunk_count == 256);
+        if track.is_coded() {
+            assert_ne!(receipt.etag, track.value_hash);
+        } else {
+            assert_eq!(receipt.etag, track.value_hash);
         }
     }
 }

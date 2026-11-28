@@ -23,10 +23,10 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 
 use crate::http::state::AppState;
-use super::error::S3Error;
-use super::routes::{MergedListing, find_subslice, list_objects_merged};
-use super::stored_names::encrypt_key;
-use super::xml::ObjectEntry;
+use crate::http::handlers::s3::error::S3Error;
+use super::merged::{MergedListing, find_subslice, list_objects_merged};
+use crate::http::handlers::s3::stored_names::encrypt_key;
+use crate::http::handlers::s3::xml::ObjectEntry;
 
 /// A read of stored rows with this budget takes every row under its prefix
 const EVERY_ROW: usize = usize::MAX;

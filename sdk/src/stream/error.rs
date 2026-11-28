@@ -3,6 +3,8 @@
 use thiserror::Error;
 use tape_core::types::TrackNumber;
 
+use crate::error::TapedriveError;
+
 /// Errors raised while encoding, validating, or assembling byte streams.
 #[derive(Debug, Error)]
 pub enum StreamError {
@@ -24,4 +26,8 @@ pub enum StreamError {
 
     #[error("stream integrity error: {0}")]
     Integrity(String),
+}
+
+pub(crate) fn stream_error(error: StreamError) -> TapedriveError {
+    TapedriveError::Stream(error.to_string())
 }

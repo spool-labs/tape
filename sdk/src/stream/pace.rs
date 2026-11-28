@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep};
 use tracing::info;
 
 use crate::stream::manifest::max_track_size;
-use crate::track::write::UploadPlan;
+use crate::track::plan::UploadPlan;
 
 /// Most chunks a stream window holds, whatever the machine
 const MAX_WINDOW: usize = 16;

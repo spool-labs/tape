@@ -1,8 +1,8 @@
 mod batch;
-pub(crate) mod decrypting_writer;
 pub(crate) mod delete;
 mod file;
 mod list;
+pub(crate) mod privacy;
 mod query;
 mod read;
 mod types;

@@ -24,7 +24,8 @@ use crate::stream::manifest::max_track_size;
 use crate::stream::write::write_reader;
 use crate::tapedrive::Tapedrive;
 use crate::track::helpers::{encrypt_if_private, get_write_size, is_encrypted_write};
-use crate::track::write::{resume_track, write_stored_track};
+use crate::track::resume::resume_track;
+use crate::track::write::write_stored_track;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Write a file from disk, and return its track address
@@ -176,7 +177,7 @@ mod tests {
     use crate::keys::tape_key::TapeKey;
     use crate::testing::{Client, Cluster};
     use crate::track::write::UNTYPED_TRACK;
-    use crate::write_options::WriteOptions;
+    use crate::config::WriteOptions;
 
     use super::*;
 

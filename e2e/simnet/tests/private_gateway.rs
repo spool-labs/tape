@@ -22,7 +22,7 @@ use tape_protocol::api::{
 };
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 use tape_store::ops::TapeOps;
 
 use common::privacy::{decrypt_object, encrypt_object, is_encrypted_object};

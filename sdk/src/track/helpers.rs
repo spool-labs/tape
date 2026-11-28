@@ -26,7 +26,7 @@ use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
 
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
-use crate::stream::encrypting_reader::{EncryptingReader, StoredReader};
+use crate::stream::privacy::{EncryptingReader, StoredReader};
 
 /// A hidden name is two marker bytes and then a hash
 const HIDDEN_NAME_BYTES: usize = MARKER_NAME_BYTES + size_of::<u8>();
@@ -369,7 +369,9 @@ mod tests {
     use crate::keys::tape_key::TapeKey;
     use crate::stream::manifest::max_track_size;
     use crate::testing::share_folder;
-    use crate::track::write::{inline_write_fits, private_content_etag, UNNAMED_TRACK};
+    use crate::track::plan::private_content_etag;
+    use crate::track::register::inline_write_fits;
+    use crate::track::write::UNNAMED_TRACK;
 
     const FOLDER: &[u8] = b"notes";
     const NAME: &[u8] = b"notes/a.txt";

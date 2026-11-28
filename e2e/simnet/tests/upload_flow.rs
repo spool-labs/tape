@@ -14,7 +14,7 @@ use tape_e2e_simnet::{
 };
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
-use tape_sdk::track::write::content_etag;
+use tape_sdk::track::plan::content_etag;
 
 const TARGET_GROUPS: u64 = 5;
 

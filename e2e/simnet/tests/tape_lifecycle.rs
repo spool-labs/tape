@@ -18,7 +18,7 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 
 const TARGET_GROUPS: u64 = 1;
 // Simnet epochs advance on wall-clock, so the long tapes are reserved well past the run.

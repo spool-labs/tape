@@ -12,7 +12,7 @@ use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, SimnetHarness, run_simnet_
 use tape_protocol::api::{ApiError, GetSliceReq, SyncSlicesReq, SyncSlicesRes, SYNC_MAX_BYTES};
 use tape_protocol::Api;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 
 /// A group of four spools, so a committee of five leaves one member with no spool in it
 const PROFILE: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));

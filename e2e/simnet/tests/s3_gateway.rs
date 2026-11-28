@@ -60,7 +60,7 @@ use tape_e2e_simnet::{
 };
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::{ListedObject, ListObjectsQuery};
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::config::WriteOptions;
 
 use common::sigv4::{derive_signing_key, hmac_sha256, sha256_hex};
 

@@ -26,10 +26,11 @@ use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::{
     ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectBatchReceipt, PlainListPage,
 };
-use tape_sdk::read_options::ReadOptions;
+use tape_sdk::config::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::track::write::{private_content_etag, UNNAMED_TRACK, UNTYPED_TRACK};
-use tape_sdk::write_options::WriteOptions;
+use tape_sdk::track::plan::private_content_etag;
+use tape_sdk::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
+use tape_sdk::config::WriteOptions;
 use tempfile::tempdir;
 
 const TARGET_GROUPS: u64 = 1;

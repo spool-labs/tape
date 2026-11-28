@@ -25,8 +25,7 @@ use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Metrics, Noop, Operation, Phase, Timer};
 use crate::progress::{Progress, Step};
-use crate::read_options::ReadOptions;
-use crate::write_options::WriteOptions;
+use crate::config::{ReadOptions, WriteOptions};
 use crate::stream::{
     read::{read_bytes, read_into},
     receipt::StreamReceipt,
@@ -37,7 +36,8 @@ use crate::stream::{
 };
 use crate::track::helpers::encrypt_if_private;
 use crate::track::network_params;
-use crate::track::write::{write_or_resume, UNNAMED_TRACK, UNTYPED_TRACK};
+use crate::track::resume::write_or_resume;
+use crate::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
 
 /// High-level client for the Tapedrive storage network.
 ///

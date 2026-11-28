@@ -97,12 +97,16 @@ pub(crate) async fn delete_file<Blockchain: Rpc, Cluster: Api>(
 
 #[cfg(test)]
 mod tests {
-    use tape_core::track::types::TrackFlags;
+    use bytemuck::Zeroable;
+
+    use tape_core::track::types::{TrackFlags, TrackState};
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::Hash;
 
     use crate::keys::operator::TapeDelegate;
-    use crate::testing::{inline_track, Cluster, FIND_TRACK, GET_TRACK_DATA, OTHER};
+    use crate::testing::{
+        inline_track, manifest_client, Cluster, FIND_TRACK, GET_TRACK_DATA, OTHER,
+    };
 
     use super::*;
 
@@ -163,5 +167,22 @@ mod tests {
         assert!(matches!(refused, Err(TapedriveError::Immutable)));
         assert_eq!(cluster.count(GET_TRACK_DATA), 0);
         assert_eq!(cluster.count(OTHER), 0);
+    }
+
+    // an immutable object's delete is refused before any of its tracks is asked for
+    #[tokio::test]
+    async fn immutable_object_delete() {
+        let tape_key = TapeKey::generate();
+        let track = CompressedTrack {
+            tape: tape_key.address(),
+            state: TrackState::Certified as u64,
+            flags: TrackFlags::IMMUTABLE,
+            ..CompressedTrack::zeroed()
+        };
+        let client = manifest_client(track);
+
+        let deleted = client.delete_object_as(&tape_key, track.address()).await;
+
+        assert!(matches!(deleted, Err(TapedriveError::Immutable)));
     }
 }

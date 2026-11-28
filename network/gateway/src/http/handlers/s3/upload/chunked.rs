@@ -19,7 +19,9 @@ use tokio_util::io::StreamReader;
 
 use tape_crypto::hash::Sha256;
 
-use super::sigv4::{constant_time_eq, hmac_sha256, sha256_hex, ChunkVerification, CHUNK_ALGORITHM};
+use crate::http::handlers::s3::sigv4::{
+    constant_time_eq, hmac_sha256, sha256_hex, ChunkVerification, CHUNK_ALGORITHM,
+};
 
 /// In-memory pipe capacity between the body producer and the stream writer.
 const PIPE_CAPACITY: usize = 1024 * 1024;

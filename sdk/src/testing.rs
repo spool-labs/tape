@@ -10,7 +10,7 @@ use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_api::state::Group;
 use tape_core::bls::BlsPubkey;
-use tape_core::encoding::TAPENET_PROFILE;
+use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::share::ShareToken;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::{Member, Spool};
@@ -35,6 +35,8 @@ use tape_protocol::api::{
 use tape_protocol::ProtocolState;
 use tape_rpc_client::RpcClient;
 
+use crate::stream::layout::chunk_entry;
+use crate::stream::manifest::ChunkEntry;
 use crate::tapedrive::Tapedrive;
 
 /// A node lists this many rows at most in one page
@@ -180,6 +182,41 @@ pub fn inline_track(tape: Address, key: Hash, number: u64, flags: u64, bytes: &[
         group: VirtualGroup(0),
         value_hash: hash(bytes),
     }
+}
+
+pub fn blob(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 + 7) as u8).collect()
+}
+
+pub fn manifest_client(track: CompressedTrack) -> Tapedrive<LiteSvmRpc, MemoryApi> {
+    let api = MemoryApi::new(move |_, request| {
+        if let PeerReq::GetTrack(request) = request {
+            assert_eq!(request.track, track.address());
+            return PeerRes::GetTrack(Ok(GetTrackRes { track }));
+        }
+        PeerRes::GetTrack(Err(ApiError::Other("unexpected request".into())))
+    });
+    let mut state = ProtocolState::default();
+    state.system.profile = TAPENET_PROFILE.into();
+    state.system.trust_model = TrustModel::Permissionless.into();
+    state.current.committee.push(Member::new(Address::new_unique(), TAPE(1)));
+    state.touch();
+    Tapedrive::from_parts(
+        ArcSwap::from_pointee(state),
+        Arc::new(PeerManager::new()),
+        Arc::new(api),
+        Arc::new(RpcClient::from_rpc(LiteSvmRpc::new())),
+        None,
+    )
+}
+
+pub fn entries(chunk_count: TrackNumber, total_size: StorageUnits, profile: ErasureCode) -> Vec<ChunkEntry> {
+    (0..chunk_count.as_usize())
+        .map(|index| {
+            chunk_entry(index, chunk_count, total_size, profile, Address::new_unique())
+                .expect("chunk entry")
+        })
+        .collect()
 }
 
 /// Answer one request from the shelf, and note its kind

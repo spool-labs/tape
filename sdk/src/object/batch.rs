@@ -16,16 +16,19 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::progress::{Step, UnitKind};
+use crate::stream::certify::{ChunkCertification, certify_chunk_run};
 use crate::stream::manifest::max_track_size;
-use crate::stream::write::{ChunkCertification, append_to_mirror, certify_chunk_run};
+use crate::stream::mirror::append_to_mirror;
 use crate::tapedrive::Tapedrive;
 use crate::track::helpers::{encrypt_if_private, EncryptedBy};
-use crate::track::write::{
-    PreparedRegister, ResolvedRegister, SentRegister, UploadPlan, WrittenTrack,
-    collect_certification, confirm_certifies, encode_blob, inline_write_fits, pack_registers,
+use crate::track::certify::{collect_certification, confirm_certifies};
+use crate::track::plan::{UploadPlan, encode_blob};
+use crate::track::register::{
+    PreparedRegister, ResolvedRegister, SentRegister, inline_write_fits, pack_registers,
     prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
-    upload_with_retry,
 };
+use crate::track::upload::upload_with_retry;
+use crate::track::write::WrittenTrack;
 use crate::transfer::certify::CollectedSignatures;
 
 pub const MAX_OBJECT_BATCH_ITEMS: usize = 32;

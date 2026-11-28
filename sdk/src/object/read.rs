@@ -12,7 +12,7 @@ use tape_protocol::Api;
 use tape_protocol::api::{with_file_name, with_share_token, FindTrackVersion};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::decrypting_writer::DecryptingWriter;
+use super::privacy::DecryptingWriter;
 use super::types::ListObjectsQuery;
 use crate::error::{from_io_error, restore_object_error, TapedriveError};
 use crate::metrics::{Operation, Phase};

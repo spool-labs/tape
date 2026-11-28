@@ -10,7 +10,7 @@ use tape_protocol::api::NodeStats;
 use tape_store::ops::MetaOps;
 
 use crate::http::error::RouteError;
-use crate::http::handlers::s3::routes::max_object_size;
+use crate::http::handlers::s3::upload::landing::max_object_size;
 use crate::http::handlers::store_error;
 use crate::http::state::AppState;
 

@@ -12,7 +12,9 @@ use crate::metrics::{Operation, Phase};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::{store_reader, write_bytes};
 use crate::track::helpers::{encrypt_if_private, get_write_size, is_encrypted_write};
-use crate::track::write::{inline_write_fits, write_stored_track, UploadPlan, WrittenTrack};
+use crate::track::plan::UploadPlan;
+use crate::track::register::inline_write_fits;
+use crate::track::write::{write_stored_track, WrittenTrack};
 use crate::tapedrive::Tapedrive;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {

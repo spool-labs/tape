@@ -22,8 +22,8 @@ use tokio::time::timeout;
 
 use tape_crypto::address::Address;
 
-use super::error::S3Error;
-use super::xml::XML_DECL;
+use crate::http::handlers::s3::error::S3Error;
+use crate::http::handlers::s3::xml::XML_DECL;
 
 /// Time between the spaces a waiting Complete sends to keep its connection open
 const KEEPALIVE: Duration = Duration::from_secs(10);

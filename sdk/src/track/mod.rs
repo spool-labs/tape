@@ -13,10 +13,15 @@ use crate::error::TapedriveError;
 use crate::metrics::{Operation, Phase};
 use crate::tapedrive::Tapedrive;
 
+pub(crate) mod certify;
 mod delete;
 pub(crate) mod helpers;
+pub mod plan;
 mod query;
 mod read;
+pub(crate) mod register;
+pub(crate) mod resume;
+pub(crate) mod upload;
 pub mod write;
 
 pub(crate) use query::{query_track_proof, queryable_peers};

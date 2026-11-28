@@ -26,8 +26,8 @@ use tape_store::ops::MultipartOps;
 use tape_store::types::{MULTIPART_CHUNK_BYTES, MultipartPart, MultipartUpload};
 use tape_store_api::DiskVolume;
 
-use super::clock::now_unix;
-use super::error::S3Error;
+use crate::http::handlers::s3::clock::now_unix;
+use crate::http::handlers::s3::error::S3Error;
 
 /// Smallest valid S3 part number
 pub const MIN_PART_NUMBER: u32 = 1;

@@ -42,13 +42,13 @@ use crate::http::handlers::resolve::Readable;
 use crate::http::handlers::share::{node_share_token, tape_for_track};
 use crate::http::state::AppState;
 use crate::meter::MeterCaller;
-use super::authz::{Auth, get_read_key};
-use super::conditional::Preconditions;
+use crate::http::handlers::s3::authz::{Auth, get_read_key};
+use crate::http::handlers::s3::conditional::Preconditions;
 use super::decrypting_stream::decrypt_stream;
-use super::error::S3Error;
-use super::response::set_last_modified;
-use super::routes::{conditional_read_answer, resolve_readable};
-use super::stored_names::StoredNames;
+use crate::http::handlers::s3::error::S3Error;
+use crate::http::handlers::s3::response::set_last_modified;
+use super::object::{conditional_read_answer, resolve_readable};
+use crate::http::handlers::s3::stored_names::StoredNames;
 
 /// A GET or HEAD by plain key that is ready to answer
 ///
