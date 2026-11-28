@@ -23,7 +23,7 @@ use crate::tapedrive::Tapedrive;
 use crate::track::certify::{collect_certification, confirm_certifies};
 use crate::track::plan::{encode_blob, UploadPlan};
 use crate::track::register::{register_blob_processed, resolve_sent_blob};
-use crate::track::resume::{coded_content_address, finish_coded_track, TapeContents};
+use crate::track::resume::{finish_coded_track, TapeContents};
 use crate::track::upload::upload_with_retry;
 use crate::track::write::{WrittenTrack, UNTYPED_TRACK};
 
@@ -427,9 +427,7 @@ fn held_segment<Blockchain: Rpc, Cluster: Api>(
     let Some(contents) = contents else {
         return Ok(None);
     };
-    let flags = contents.track_flags(client.write_options.flags);
-    let content = coded_content_address(tape_key.address(), contents.tape_number(), chunk_name, plan, flags)?;
-    Ok(contents.find(&content))
+    contents.find_coded(tape_key.address(), chunk_name, plan, client.write_options.flags)
 }
 
 /// Finish a segment the tape already holds, holding the tree while an uncertified one certifies

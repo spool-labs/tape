@@ -28,7 +28,7 @@ use tracing::info;
 
 use crate::admission::Admission;
 use crate::blacklist::denials::GatewayBlacklists;
-use crate::drain::DrainStatus;
+use crate::drain::health::DrainStatus;
 use crate::cache::GatewaySliceCache;
 use crate::encryption_keys::EncryptionKeys;
 use crate::http::AppState;
@@ -36,7 +36,7 @@ use crate::http::handlers::site::hosts::SiteHostBindings;
 use crate::http::request_id;
 use crate::http::handlers::s3::{
     accounting::{Accounting, reservation_sweep_loop},
-    admin::{AdminState, admin_router},
+    admin::routes::{AdminState, admin_router},
     routes::router,
     sigv4::{verifier_from_config, shape_request},
     write::S3WriteContext,

@@ -28,11 +28,9 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::Operation;
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::certify_with_retry;
-use crate::track::plan::{encode_blob, plan_blob};
-use crate::track::register::{
-    inline_write_fits, submit_blob_with_logical_size, submit_raw_with_logical_size,
-};
-use crate::track::resume::{coded_content_address, inline_content_address, TapeContents};
+use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
+use crate::track::register::{inline_write_fits, register_blob, register_raw};
+use crate::track::resume::TapeContents;
 use crate::track::upload::upload_with_retry;
 use crate::track::write::WrittenTrack;
 
@@ -329,14 +327,13 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
     manifest_bytes: &[u8],
 ) -> Result<StoredManifest, TapedriveError> {
     let tape = tape_key.address();
-    let flags = contents.track_flags(client.write_options.flags);
+    let flags = client.write_options.flags;
 
     match manifest_write_mode(name, manifest_bytes) {
         ManifestWriteMode::Inline => {
-            let content =
-                inline_content_address(tape, contents.tape_number(), name, manifest_bytes, flags);
-            let Some(existing) = contents.find(&content) else {
-                return store_manifest(client, tape_key, name, content_type, size, manifest_bytes).await;
+            let Some(existing) = contents.find_inline(tape, name, manifest_bytes, flags) else {
+                return store_manifest(client, tape_key, name, content_type, size, manifest_bytes, None)
+                    .await;
             };
             // Inline tracks certify at register, so one found is complete.
             Ok(StoredManifest {
@@ -350,10 +347,17 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
         }
         ManifestWriteMode::Coded => {
             let plan = encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?;
-            let content =
-                coded_content_address(tape, contents.tape_number(), name, &plan, flags)?;
-            let Some(existing) = contents.find(&content) else {
-                return store_manifest(client, tape_key, name, content_type, size, manifest_bytes).await;
+            let Some(existing) = contents.find_coded(tape, name, &plan, flags)? else {
+                return store_manifest(
+                    client,
+                    tape_key,
+                    name,
+                    content_type,
+                    size,
+                    manifest_bytes,
+                    Some(plan),
+                )
+                .await;
             };
             let written = WrittenTrack {
                 address: existing.address(),
@@ -386,10 +390,12 @@ async fn store_manifest_for_chunks<Blockchain: Rpc, Cluster: Api>(
     let manifest = build_manifest(hash(name), size, entries, profile).map_err(stream_error)?;
     let manifest_bytes = manifest.to_bytes().map_err(stream_error)?;
 
-    store_manifest(client, tape_key, name, content_type, size, &manifest_bytes).await
+    store_manifest(client, tape_key, name, content_type, size, &manifest_bytes, None).await
 }
 
 /// Store the manifest inline when the transaction stays small; otherwise upload it as a blob.
+///
+/// `plan` is the encode of the manifest bytes, when the caller already ran it.
 async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -397,9 +403,10 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     content_type: ContentType,
     logical_size: StorageUnits,
     manifest_bytes: &[u8],
+    plan: Option<UploadPlan>,
 ) -> Result<StoredManifest, TapedriveError> {
     if manifest_write_mode(name, manifest_bytes) == ManifestWriteMode::Inline {
-        let written = submit_raw_with_logical_size(
+        let written = register_raw(
             client,
             tape_key,
             name,
@@ -417,13 +424,17 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         });
     }
 
-    let (written, plan) = submit_blob_with_logical_size(
+    let plan = match plan {
+        Some(plan) => plan,
+        None => encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?,
+    };
+    let (written, plan) = register_blob(
         client,
         tape_key,
         name,
         content_type,
         logical_size,
-        manifest_bytes.to_vec(),
+        plan,
         Operation::WriteStream,
         client.write_options.flags,
     )

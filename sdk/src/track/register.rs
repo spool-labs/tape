@@ -30,7 +30,7 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::progress::Step;
 use crate::tapedrive::Tapedrive;
-use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
+use crate::track::plan::{plan_blob, UploadPlan};
 use crate::track::write::WrittenTrack;
 
 /// Most registers one transaction holds, by its compute budget
@@ -109,29 +109,8 @@ pub(crate) fn inline_write_fits(name: &[u8], payload_len: usize) -> bool {
         .is_some_and(|len| len <= inline_write_data_limit())
 }
 
-pub(crate) async fn submit_raw<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    raw: &[u8],
-    operation: Operation,
-    flags: u64,
-) -> Result<WrittenTrack, TapedriveError> {
-    submit_raw_with_logical_size(
-        client,
-        tape_key,
-        name,
-        content_type,
-        StorageUnits::from_bytes(raw.len() as u64),
-        raw,
-        operation,
-        flags,
-    )
-    .await
-}
-
-pub(crate) async fn submit_raw_with_logical_size<Blockchain: Rpc, Cluster: Api>(
+/// Register an inline track and wait for its event
+pub(crate) async fn register_raw<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     name: &[u8],
@@ -141,12 +120,7 @@ pub(crate) async fn submit_raw_with_logical_size<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
     flags: u64,
 ) -> Result<WrittenTrack, TapedriveError> {
-    let timer = client
-        .timer(operation, Phase::Register)
-        .bytes(raw.len() as u64)
-        .chunks(1);
-
-    let result = send_raw(
+    let register = prepare_raw_register(
         client,
         tape_key,
         name,
@@ -154,61 +128,19 @@ pub(crate) async fn submit_raw_with_logical_size<Blockchain: Rpc, Cluster: Api>(
         logical_size,
         raw,
         flags,
-    )
-    .await;
+    )?;
+    let sent = send_registers(client, tape_key, vec![register], operation).await?;
+    let resolved = resolve_registers(client, sent).await?;
 
-    timer.finish_result(&result);
-    result
+    match resolved.into_iter().next() {
+        Some(ResolvedRegister::Raw(written)) => Ok(written),
+        Some(ResolvedRegister::Blob(..)) | None => Err(TapedriveError::InvalidArgument(
+            "inline register came back as another shape".into(),
+        )),
+    }
 }
 
-pub(crate) async fn submit_blob<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    data: Vec<u8>,
-    operation: Operation,
-    flags: u64,
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-    let logical_size = StorageUnits::from_bytes(data.len() as u64);
-    submit_blob_with_logical_size(
-        client,
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        data,
-        operation,
-        flags,
-    )
-    .await
-}
-
-pub(crate) async fn submit_blob_with_logical_size<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
-    data: Vec<u8>,
-    operation: Operation,
-    flags: u64,
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-    let plan = encode_blob(client, data, operation).await?;
-    register_blob(
-        client,
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        plan,
-        operation,
-        flags,
-    )
-    .await
-}
-
-/// Register an already-encoded blob on-chain.
+/// Register an encoded blob and wait for its event
 pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -219,24 +151,22 @@ pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
     flags: u64,
 ) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-    let register_timer = client
-        .timer(operation, Phase::Register)
-        .bytes(plan.storage_units.to_bytes())
-        .chunks(1);
-    let result = send_blob(
+    let sent = register_blob_processed(
         client,
         tape_key,
         name,
         content_type,
         logical_size,
         plan,
+        operation,
         flags,
     )
-    .await;
-    register_timer.finish_result(&result);
-    result
+    .await?;
+
+    resolve_sent_blob(client, sent).await
 }
 
+/// Send an encoded blob's register and return once it is processed
 pub(crate) async fn register_blob_processed<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -341,7 +271,9 @@ pub(crate) fn prepare_blob_register<Blockchain: Rpc, Cluster: Api>(
     })
 }
 
-/// Send a run of registers in order, in as few transactions as hold them
+/// Send the registers of one transaction, in order
+///
+/// The client's progress hears of each register that has a unit as it goes out.
 pub(crate) async fn send_registers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -349,37 +281,33 @@ pub(crate) async fn send_registers<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
 ) -> Result<Vec<SentRegister>, TapedriveError> {
     let count = registers.len();
-    let mut transactions = Vec::new();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut instructions = Vec::with_capacity(count);
     let mut payloads = Vec::with_capacity(count);
-    let mut units = Vec::new();
     let mut bytes = 0;
-    for packed in pack_registers(client, tape_key, registers)? {
-        let mut instructions = Vec::with_capacity(packed.len());
-        let mut packed_units = Vec::with_capacity(packed.len());
-        let mut packed_payloads = Vec::with_capacity(packed.len());
-        for register in packed {
-            instructions.push(register.instruction);
-            packed_payloads.push(register.payload);
-            packed_units.push(register.unit);
-            bytes += register.bytes;
+    for register in registers {
+        if let Some(unit) = register.unit {
+            client.report(Step::Registering { unit });
         }
-        transactions.push(instructions);
-        payloads.push(packed_payloads);
-        units.push(packed_units);
+        instructions.push(register.instruction);
+        payloads.push(register.payload);
+        bytes += register.bytes;
     }
 
     let register = client
         .timer(operation, Phase::Register)
         .bytes(bytes)
         .chunks(count as u64);
-    let sent = submit_registers(client, tape_key, transactions, &units).await;
+    let sent = submit_registers(client, tape_key, instructions).await;
     register.finish_result(&sent);
+    let signature = sent?;
 
     let mut out = Vec::with_capacity(count);
-    for (packed, signature) in payloads.into_iter().zip(sent?) {
-        for (event, payload) in packed.into_iter().enumerate() {
-            out.push(payload.into_sent(signature, event));
-        }
+    for (event, payload) in payloads.into_iter().enumerate() {
+        out.push(payload.into_sent(signature, event));
     }
 
     Ok(out)
@@ -497,106 +425,6 @@ fn inline_write_data_limit() -> usize {
         .expect("unnamed inline track write size should fit usize")
 }
 
-async fn send_raw<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
-    raw: &[u8],
-    flags: u64,
-) -> Result<WrittenTrack, TapedriveError> {
-    let payer = client.payer()?;
-    let tape_signer = tape_key.keypair();
-    let data = BlobDataSlice::Inline(raw);
-    let key = track_key(name, &data);
-    let object = track_object(name, content_type, logical_size);
-
-    let write_ix = build_track_write_ix(
-        payer.pubkey().into(),
-        tape_key.pubkey().into(),
-        tape_key.address(),
-        BlobInfo {
-            object,
-            data: BlobData::Inline(raw.to_vec()),
-        },
-        flags,
-    )
-    .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?;
-
-    let signature = client
-        .rpc()
-        .send_instructions_with_signers_and_compute_unit_limit(
-            payer,
-            TRACK_WRITE_CU,
-            vec![write_ix],
-            &[tape_signer],
-            client.rpc().rpc().commitment(),
-            true,
-        )
-        .await?;
-
-    let written = fetch_track_written_event(client, &signature).await?;
-    let track_address: Address = written.track;
-    let meta = TrackMeta::inline(raw);
-    let track = CompressedTrack {
-        tape: written.tape,
-        tape_number: written.tape_number,
-        track_number: written.track_number,
-        key,
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags: written.flags,
-        size: meta.size,
-        group: written.group,
-        value_hash: meta.value_hash,
-    };
-
-    debug_assert_eq!(track.get_hash(), written.track_hash);
-
-    Ok(WrittenTrack {
-        address: track_address,
-        track,
-    })
-}
-
-async fn send_blob<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
-    plan: UploadPlan,
-    flags: u64,
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-    let payer = client.payer()?;
-    let tape_signer = tape_key.keypair();
-    let (write_ix, blob, key) =
-        build_blob_write(
-        payer.pubkey().into(),
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        &plan,
-        flags,
-    )?;
-
-    let signature = client
-        .rpc()
-        .send_instructions_with_signers_and_compute_unit_limit(
-            payer,
-            TRACK_WRITE_CU,
-            vec![write_ix],
-            &[tape_signer],
-            client.rpc().rpc().commitment(),
-            true,
-        )
-        .await?;
-
-    resolve_sent_blob(client, SentBlob { signature, event: 0, blob, key, plan }).await
-}
-
 fn build_blob_write(
     payer: Address,
     tape_key: &impl TapeOperator,
@@ -641,100 +469,62 @@ fn track_object(
     }
 }
 
-/// Submit the run and hand back a signature per transaction, in order.
-///
-/// `units` holds each register's unit of its transfer, where it has one, and
-/// the client's progress hears of each as its register goes out.
+/// Submit one register transaction and return once it is processed
 async fn submit_registers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    transactions: Vec<Vec<Instruction>>,
-    units: &[Vec<Option<usize>>],
-) -> Result<Vec<SentTransaction>, TapedriveError> {
+    instructions: Vec<Instruction>,
+) -> Result<SentTransaction, TapedriveError> {
     if client.rpc().rpc().is_tapesvm().await {
-        return tapesvm_submit_registers(client, tape_key, transactions, units).await;
+        return tapesvm_submit_registers(client, tape_key, instructions).await;
     }
 
     let payer = client.payer()?;
-    let tape_signer = tape_key.keypair();
-    let mut signatures = Vec::with_capacity(transactions.len());
-    for (instructions, units) in transactions.into_iter().zip(units) {
-        for unit in units.iter().flatten() {
-            client.report(Step::Registering { unit: *unit });
-        }
-        signatures.push(
-            client
-                .rpc()
-                .send_instructions_with_signers_and_compute_unit_limit(
-                    payer,
-                    register_units(instructions.len()),
-                    instructions,
-                    &[tape_signer],
-                    CommitmentLevel::Processed,
-                    true,
-                )
-                .await?,
-        );
-    }
+    let sent = client
+        .rpc()
+        .send_instructions_with_signers_and_compute_unit_limit(
+            payer,
+            register_units(instructions.len()),
+            instructions,
+            &[tape_key.keypair()],
+            CommitmentLevel::Processed,
+            true,
+        )
+        .await?;
 
-    Ok(signatures)
+    Ok(sent)
 }
 
-/// Submit the run to tapesvm in one round trip, signed against one blockhash
-///
-/// tapesvm runs each send of a JSON-RPC batch before the next, so the run lands in order.
+/// Submit one register transaction to tapesvm, which runs it before it answers
 async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    transactions: Vec<Vec<Instruction>>,
-    units: &[Vec<Option<usize>>],
-) -> Result<Vec<SentTransaction>, TapedriveError> {
+    instructions: Vec<Instruction>,
+) -> Result<SentTransaction, TapedriveError> {
     let payer = client.payer()?;
-    let tape_signer = tape_key.keypair();
-    let mut signatures = Vec::with_capacity(transactions.len());
-    for unit in units.iter().flatten().flatten() {
-        client.report(Step::Registering { unit: *unit });
-    }
     let blockhash = client.rpc().rpc().get_latest_blockhash().await?;
-    let mut signed = Vec::with_capacity(transactions.len());
-    for instructions in transactions {
-        signed.push(sign_transaction(
-            payer,
-            &[tape_signer],
-            register_units(instructions.len()),
-            &instructions,
-            blockhash.hash,
-        )?);
-    }
-    let transactions = signed;
+    let transaction = sign_transaction(
+        payer,
+        &[tape_key.keypair()],
+        register_units(instructions.len()),
+        &instructions,
+        blockhash.hash,
+    )?;
 
-    for (index, sent) in client
-        .rpc()
-        .rpc()
-        .send_transactions(&transactions)
-        .await?
-        .into_iter()
-        .enumerate()
-    {
-        match sent {
-            Ok(txid) => signatures.push(SentTransaction {
-                txid,
-                last_valid: blockhash.last_valid,
-            }),
-            Err(err) => {
-                warn!(
-                    index,
-                    entries = transactions.len(),
-                    verdict = ?parse_tape_error(&err),
-                    %err,
-                    "register run refused",
-                );
-                return Err(TapedriveError::Rpc(err));
-            }
+    let verdicts = client.rpc().rpc().send_transactions(&[transaction]).await?;
+    match verdicts.into_iter().next() {
+        Some(Ok(txid)) => Ok(SentTransaction {
+            txid,
+            last_valid: blockhash.last_valid,
+        }),
+        Some(Err(err)) => {
+            warn!(verdict = ?parse_tape_error(&err), %err, "register refused");
+            Err(TapedriveError::Rpc(err))
         }
+        None => Err(TapedriveError::InvalidArgument(
+            "register send came back with no verdict".into(),
+        )),
     }
-
-    Ok(signatures)
 }
 
 /// The compute budget of a transaction that holds `count` registers
@@ -806,17 +596,6 @@ fn check_event(track: &CompressedTrack, written: &TrackWritten) -> Result<(), Ta
         ));
     }
     Ok(())
-}
-
-async fn fetch_track_written_event<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    signature: &SentTransaction,
-) -> Result<TrackWritten, TapedriveError> {
-    fetch_track_written_events(client, signature)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or(TapedriveError::NotFound)
 }
 
 /// Every track a confirmed transaction wrote, in instruction order
@@ -891,9 +670,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::TrackFlags;
+    use tape_core::types::{BlockHeight, TapeNumber, TrackNumber};
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::tx::Txid;
     use tape_peer_http::HttpApi;
@@ -904,9 +685,11 @@ mod tests {
 
     use super::{
         build_track_write_ix, inline_write_fits, pack_registers, prepare_blob_register,
-        prepare_raw_register, read_after_confirmation, register_units, sign_transaction, Address,
-        BlobData, BlobInfo, Blockhash, ContentType, Duration, PreparedRegister, RpcError,
-        StorageUnits, Tapedrive, MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
+        prepare_raw_register, raw_written, read_after_confirmation, register_units,
+        sign_transaction, track_key, Address, BlobData, BlobDataSlice, BlobInfo, Blockhash,
+        CompressedTrack, ContentType, Duration, PreparedRegister, RpcError, SentRaw, SentRegister,
+        SentTransaction, StorageUnits, TapedriveError, Tapedrive, TrackMeta, TrackWritten,
+        MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
     };
 
     // a register's event is read as soon as it confirms
@@ -1087,5 +870,64 @@ mod tests {
 
         check_packed(&client, &tape_key, &packed, 8);
         assert!(packed.len() < 8, "{} transactions for 8 registers", packed.len());
+    }
+
+    const NOTE_NAME: &[u8] = b"note.txt";
+    const NOTE: &[u8] = b"a short note";
+
+    /// One inline register of the note, as it stands once its transaction is sent
+    fn sent_note(client: &Tapedrive<LiteSvmRpc, HttpApi>, tape_key: &TapeKey) -> SentRaw {
+        let register = prepare_raw_register(
+            client,
+            tape_key,
+            NOTE_NAME,
+            ContentType::TextPlain,
+            StorageUnits::from_bytes(NOTE.len() as u64),
+            NOTE,
+            TrackFlags::NONE,
+        )
+        .expect("register");
+        let signature = SentTransaction {
+            txid: Txid::default(),
+            last_valid: BlockHeight(0),
+        };
+
+        match register.payload.into_sent(signature, 0) {
+            SentRegister::Raw(raw) => raw,
+            SentRegister::Blob(_) => panic!("an inline register is sent as raw"),
+        }
+    }
+
+    // a single inline write refuses an event that wrote another leaf
+    #[test]
+    fn mismatched_event() {
+        let client = packing_client();
+        let tape_key = TapeKey::generate();
+        let meta = TrackMeta::inline(NOTE);
+        let mut event = TrackWritten::zeroed();
+        event.tape = tape_key.address();
+        event.tape_number = TapeNumber(1);
+        event.track_number = TrackNumber(3);
+        let mut leaf = CompressedTrack {
+            tape: event.tape,
+            tape_number: event.tape_number,
+            track_number: event.track_number,
+            key: track_key(NOTE_NAME, &BlobDataSlice::Inline(NOTE)),
+            kind: meta.kind as u64,
+            state: meta.state as u64,
+            flags: event.flags,
+            size: meta.size,
+            group: event.group,
+            value_hash: meta.value_hash,
+        };
+
+        event.track_hash = leaf.get_hash();
+        let written = raw_written(sent_note(&client, &tape_key), &[event]).expect("matching event");
+        assert_eq!(written.track, leaf);
+
+        leaf.value_hash = Default::default();
+        event.track_hash = leaf.get_hash();
+        let refused = raw_written(sent_note(&client, &tape_key), &[event]);
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
     }
 }

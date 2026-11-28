@@ -12,10 +12,10 @@ use tracing::{debug, warn};
 
 use tape_api::compute::{CERTIFY_TRACK_CU, MAX_COMPUTE_UNIT_LIMIT};
 use tape_api::errors::TapeError;
-use tape_api::instruction::build_certify_track_ix;
-use tape_core::prelude::{CompressedTrack, EpochNumber};
+use tape_core::prelude::CompressedTrack;
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::track::types::CompressedTrackProof;
+use tape_crypto::ed25519::Keypair;
 use tape_crypto::tx::Txid;
 use tape_protocol::Api;
 use tape_protocol::api::CertifyRes;
@@ -32,7 +32,7 @@ use crate::track::certify::{
     should_retry_certification, submit_certification_with_proof,
 };
 use crate::track::write::WrittenTrack;
-use crate::transfer::certify::CollectedSignatures;
+use crate::transfer::certify::{CertificationCollector, CollectedSignatures};
 
 use super::error::{stream_error, StreamError};
 use super::mirror::{apply_certified_to_mirror, reseed_mirror};
@@ -112,7 +112,7 @@ pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
         match submitted {
             Ok(signature) => {
                 apply_certified_to_mirror(client, tape_key, mirror, &certified, Some(&proof))
-                    .await?;
+                    .await;
                 return Ok(signature);
             }
             // A stale proof is regenerated; rejected signatures sign a past epoch and need collecting again
@@ -141,7 +141,7 @@ pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
 
     let signatures = has_valid_signatures.then_some(collected);
     certify_submit_with_retry(client, tape_key, written, operation, signatures, banked).await?;
-    apply_certified_to_mirror(client, tape_key, mirror, &certified, None).await?;
+    apply_certified_to_mirror(client, tape_key, mirror, &certified, None).await;
     // The peer-proof path waits for the client's commitment itself.
     Ok(None)
 }
@@ -258,27 +258,11 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
     let mut built = Vec::with_capacity(pending.len());
     let mut instructions = Vec::with_capacity(pending.len());
     for item in pending {
-        let certified = certified_track(&item.written.track);
-        let Ok(proof) = working.proof_for(certified.track_number) else {
+        let Some((certify_ix, build)) = prove_entry(payer, tape_key, &mut working, item) else {
             break;
         };
-        if working
-            .apply_certified_with_proof(certified.track_number, &certified, &proof)
-            .is_err()
-        {
-            break;
-        }
-
-        instructions.push(build_certify_track_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
-            proof,
-            EpochNumber(item.collected.epoch),
-            item.collected.group,
-            item.collected.bitmap,
-            item.collected.aggregated_signature,
-        ));
-        built.push(BuiltCertification { proof, certified });
+        instructions.push(certify_ix);
+        built.push(build);
     }
 
     // The blockhash comes after the proving, so a run the mirror can prove
@@ -337,7 +321,7 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
         }
 
         apply_certified_to_mirror(client, tape_key, mirror, &build.certified, Some(&build.proof))
-            .await?;
+            .await;
         landed = index + 1;
     }
 
@@ -414,7 +398,7 @@ async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
                     signatures.push(signature);
                     for build in &built {
                         apply_certified_to_mirror(client, tape_key, mirror, &build.certified, Some(&build.proof))
-                            .await?;
+                            .await;
                         if let Some(item) = pending.pop_front() {
                             client.report(Step::Done { track: item.written.address });
                         }
@@ -473,25 +457,10 @@ async fn build_certify_pack<Blockchain: Rpc, Cluster: Api>(
     let mut instructions = Vec::with_capacity(MAX_CERTIFIES_PER_TRANSACTION);
     let mut built = Vec::with_capacity(MAX_CERTIFIES_PER_TRANSACTION);
     for item in pending.iter().take(MAX_CERTIFIES_PER_TRANSACTION) {
-        let certified = certified_track(&item.written.track);
-        let Ok(proof) = working.proof_for(certified.track_number) else {
+        let Some((certify_ix, build)) = prove_entry(payer, tape_key, &mut working, item) else {
             break;
         };
-        if working
-            .apply_certified_with_proof(certified.track_number, &certified, &proof)
-            .is_err()
-        {
-            break;
-        }
-        instructions.push(build_certify_track_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
-            proof,
-            EpochNumber(item.collected.epoch),
-            item.collected.group,
-            item.collected.bitmap,
-            item.collected.aggregated_signature,
-        ));
+        instructions.push(certify_ix);
         // The size check is all a sign needs, so any blockhash measures it.
         let units = certify_units(instructions.len());
         if instructions.len() > 1
@@ -501,9 +470,31 @@ async fn build_certify_pack<Blockchain: Rpc, Cluster: Api>(
             instructions.pop();
             break;
         }
-        built.push(BuiltCertification { proof, certified });
+        built.push(build);
     }
     Ok((instructions, built))
+}
+
+/// Prove one entry on a working copy of the mirror and build its certify, or nothing when the copy cannot prove it
+fn prove_entry(
+    payer: &Keypair,
+    tape_key: &impl TapeOperator,
+    working: &mut ArchiveMirror,
+    item: &ChunkCertification,
+) -> Option<(Instruction, BuiltCertification)> {
+    let certified = certified_track(&item.written.track);
+    let proof = working.proof_for(certified.track_number).ok()?;
+    working
+        .apply_certified_with_proof(certified.track_number, &certified, &proof)
+        .ok()?;
+    let certify_ix = CertificationCollector::build_certify_instruction(
+        payer.pubkey().into(),
+        tape_key.pubkey().into(),
+        proof,
+        &item.collected,
+    );
+
+    Some((certify_ix, BuiltCertification { proof, certified }))
 }
 
 /// The compute budget of a transaction that holds `count` certifies
@@ -575,7 +566,7 @@ async fn recertify_after_conflict<Blockchain: Rpc, Cluster: Api>(
         match submitted {
             Ok(signature) => {
                 apply_certified_to_mirror(client, tape_key, mirror, certified, Some(&proof))
-                    .await?;
+                    .await;
                 return Ok(ConflictRetry::Certified(signature));
             }
             Err(err) if should_retry_certification(&err) => {

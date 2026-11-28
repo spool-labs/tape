@@ -1,20 +1,27 @@
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
+use tape_core::track::data::{track_key, BlobDataSlice, TrackMeta};
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::prelude::Address;
 use tape_protocol::{api::CertifyRes, Api};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tracing::debug;
 
 use crate::error::TapedriveError;
+use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Phase};
+use crate::object::delete::delete_file;
+use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::{store_reader, write_bytes};
 use crate::track::helpers::{encrypt_if_private, get_write_size, is_encrypted_write};
-use crate::track::plan::UploadPlan;
+use crate::track::plan::{check_plan_matches, encode_blob, UploadPlan};
 use crate::track::register::inline_write_fits;
-use crate::track::write::{write_stored_track, WrittenTrack};
+use crate::track::resume::{coded_key, finish_coded_track};
+use crate::track::upload::upload_with_retry;
+use crate::track::write::{write_encoded_track, write_stored_track, ObjectWrite, WrittenTrack};
 use crate::tapedrive::Tapedrive;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
@@ -85,7 +92,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let (written, plan) = self
             .write_owned_blob(bucket, name, content_type, data)
             .await?;
-        let receipts = self.upload(&written, &plan).await?;
+        let receipts = upload_with_retry(self, &written, &plan, Operation::Upload).await?;
         Ok((written, receipts))
     }
 
@@ -154,6 +161,54 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         Ok(written.track.address())
     }
+
+    /// Write a named object track, resuming or overwriting an existing one.
+    ///
+    /// `existing` is the object's current track address, if the caller has it
+    /// (e.g. the gateway's resolved object). A matching incomplete track is
+    /// finished, a matching complete one is skipped, a different one is
+    /// overwritten and deleted, and an absent one is written fresh. Callers
+    /// that hold the address avoid a find_track scan on the hot path. `plan`
+    /// is a plan from `content_etag_named` for these bytes, which spares the encode.
+    pub async fn write_or_resume_track_as(
+        &self,
+        operator: &impl TapeOperator,
+        name: impl AsRef<[u8]>,
+        content_type: ContentType,
+        data: &[u8],
+        existing: Option<Address>,
+        plan: Option<UploadPlan>,
+    ) -> Result<ObjectWrite, TapedriveError> {
+        let name = name.as_ref();
+        let flags = self.write_options.flags;
+
+        let stored = encrypt_if_private(
+            operator, flags, name, content_type, data).await?;
+
+        let written = resume_or_write_track(
+            self,
+            operator,
+            &stored.name,
+            stored.content_type,
+            stored.payload.as_slice(),
+            stored.encrypted_by.keep_if_unchanged(existing),
+            stored.encrypted_by.keep_if_unchanged(plan),
+            flags,
+        )
+        .await?;
+
+        stored.encrypted_by
+            .check_landed(&written.track)?;
+
+        Ok(written)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectWriteMode {
+    Inline,
+    Blob,
+    Stream,
 }
 
 /// Read an object of the declared size into memory
@@ -176,13 +231,6 @@ async fn read_object<Reader: AsyncRead + Unpin>(
     Ok(data)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObjectWriteMode {
-    Inline,
-    Blob,
-    Stream,
-}
-
 /// Pick how an object is written. One above the profile's largest track streams.
 fn object_write_mode(name: &[u8], size: StorageUnits, profile: ErasureCode) -> ObjectWriteMode {
     let bytes = size.to_bytes();
@@ -194,6 +242,92 @@ fn object_write_mode(name: &[u8], size: StorageUnits, profile: ErasureCode) -> O
     } else {
         ObjectWriteMode::Blob
     }
+}
+
+/// Resume, skip, overwrite, or write a single named track.
+///
+/// `existing` is where the caller located this object's current track, if any:
+/// the resolved object for the gateway, find_track for an SDK append. A
+/// matching certified track is returned as is; a matching registered track is
+/// finished (upload the missing slices, then certify); a missing track is
+/// written fresh. A track whose content differs is overwritten: the new
+/// content is written and the old track deleted.
+async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    name: &[u8],
+    content_type: ContentType,
+    data: &[u8],
+    existing: Option<Address>,
+    plan: Option<UploadPlan>,
+    flags: u64,
+) -> Result<ObjectWrite, TapedriveError> {
+    let Some(track_address) = existing else {
+        return write_stored_track(client, operator, name, content_type, data, plan, flags).await;
+    };
+
+    let existing_track = match client.get_track(&track_address).await {
+        Ok(track) => track,
+        // The located track is gone or never landed: write fresh.
+        Err(TapedriveError::NotFound) => {
+            return write_stored_track(client, operator, name, content_type, data, plan, flags)
+                .await;
+        }
+        Err(other) => return Err(other),
+    };
+
+    // Recover the expected identity the register path produces (via
+    // BlobDataSlice::meta), plus the coded upload plan needed to finish. Inline
+    // tracks certify at register, so a matching inline track is already complete.
+    let (expected_key, expected_value_hash, coded_plan) = if inline_write_fits(name, data.len()) {
+        let slice = BlobDataSlice::Inline(data);
+        let meta = TrackMeta::inline(data);
+        (track_key(name, &slice), meta.value_hash, None)
+    } else {
+        let plan = match plan {
+            Some(plan) => {
+                check_plan_matches(&plan, data)?;
+                plan
+            }
+            None => encode_blob(client, data.to_vec(), Operation::Write).await?,
+        };
+        let (key, meta) = coded_key(name, &plan)?;
+        (key, meta.value_hash, Some(plan))
+    };
+
+    if existing_track.key == expected_key && existing_track.value_hash == expected_value_hash {
+        // Same content: an inline track is certified at register, so a match is
+        // already complete; a coded track is finished in place (skip if certified,
+        // else upload + certify).
+        return match coded_plan {
+            Some(plan) => {
+                let commitment = plan.commitment_hash;
+                let size = StorageUnits::from_bytes(data.len() as u64);
+                client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
+                finish_coded_track(client, operator, existing_track, &plan, Operation::Write, LONE_UNIT)
+                    .await
+                    .map(|track| ObjectWrite::coded(track, commitment))
+            }
+            None => Ok(ObjectWrite::inline(existing_track)),
+        };
+    }
+
+    // Different content under this name. The identity encode is the write's
+    // encode too.
+    let written =
+        write_encoded_track(client, operator, name, content_type, data, coded_plan, flags).await?;
+    // Delete the old file, with the chunks of a large one; best-effort, never
+    // fails the write that already landed. A failure leaves it for a later
+    // overwrite or sweep. The new file is one track, so it shares no chunk
+    // with the old one. An immutable old track stays, and the name now
+    // resolves to the new one.
+    if existing_track.is_immutable() {
+        return Ok(written);
+    }
+    if let Err(error) = delete_file(client, operator, existing_track).await {
+        debug!(%error, %track_address, "overwrite delete failed; old file left for a later delete");
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

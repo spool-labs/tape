@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use tape_peer_http::{HttpApi, HttpApiBuilder};
 use tape_peer_manager::PeerManager;
-use tape_rpc::Rpc;
+use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::RpcClient;
 use tape_api::program::tapedrive;
 use tape_core::prelude::{CompressedTrack, StorageUnits};
@@ -36,8 +36,8 @@ use crate::stream::{
 };
 use crate::track::helpers::encrypt_if_private;
 use crate::track::network_params;
-use crate::track::resume::write_or_resume;
-use crate::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
+use crate::track::resume::resume_track;
+use crate::track::write::{write_stored_track, UNNAMED_TRACK, UNTYPED_TRACK};
 
 /// High-level client for the Tapedrive storage network.
 ///
@@ -432,6 +432,45 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = read_into(self, manifest, writer).await;
         timer.finish_result(&result);
         result
+    }
+}
+
+/// One-call write that reserves a fresh tape, or writes to the one already there.
+///
+/// A missing tape is reserved and written normally. An existing tape gets the
+/// track appended, unless the client asks to resume: then the tape is listed
+/// first, and a track that holds this content is finished or returned.
+/// Backs the one-call write and write_named entry points.
+async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &TapeKey,
+    name: &[u8],
+    content_type: ContentType,
+    data: &[u8],
+    epochs: u64,
+    flags: u64,
+) -> Result<CompressedTrack, TapedriveError> {
+    match client.get_tape(&tape_key.address()).await {
+        Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => {
+            let capacity = StorageUnits::from_bytes(data.len() as u64);
+            let reserve_capacity = capacity + StorageUnits::mb(1);
+
+            let reserve = client.timer(Operation::Write, Phase::Reserve);
+            let reserved = client.reserve(tape_key, reserve_capacity, epochs).await;
+            reserve.finish_result(&reserved);
+            reserved?;
+
+            write_stored_track(client, tape_key, name, content_type, data, None, flags)
+                .await
+                .map(|written| written.track)
+        }
+        Ok(_) if !client.write_options.resume => {
+            write_stored_track(client, tape_key, name, content_type, data, None, flags)
+                .await
+                .map(|written| written.track)
+        }
+        Ok(_) => resume_track(client, tape_key, name, content_type, data, flags).await,
+        Err(other) => Err(other),
     }
 }
 

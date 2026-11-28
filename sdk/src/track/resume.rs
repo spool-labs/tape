@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use tokio::time::sleep;
-use tracing::debug;
 
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, StorageUnits, TrackNumber};
@@ -16,20 +15,18 @@ use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
 use tape_protocol::Api;
 use tape_retry::Backoff;
-use tape_rpc::{Rpc, RpcError};
+use tape_rpc::Rpc;
 
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
-use crate::keys::tape_key::TapeKey;
-use crate::metrics::{Operation, Phase};
-use crate::object::delete::delete_file;
+use crate::metrics::Operation;
 use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::{certify_with_retry, completion_poll_config};
-use crate::track::plan::{check_plan_matches, encode_blob, plan_blob, UploadPlan};
+use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
 use crate::track::register::inline_write_fits;
 use crate::track::upload::upload_with_retry;
-use crate::track::write::{write_encoded_track, write_stored_track, ObjectWrite, WrittenTrack};
+use crate::track::write::{write_encoded_track, write_stored_track, WrittenTrack};
 
 /// Tracks one listing page of a resumed write asks for
 const RESUME_LIST_PAGE: u32 = 1024;
@@ -94,57 +91,38 @@ impl TapeContents {
         Self { tracks, flags, tape_number }
     }
 
+    /// Find the track that holds an inline write of these bytes under `name`
+    pub(crate) fn find_inline(
+        &self,
+        tape: Address,
+        name: &[u8],
+        data: &[u8],
+        flags: u64,
+    ) -> Option<CompressedTrack> {
+        let flags = self.track_flags(flags);
+        let content = inline_content_address(tape, self.tape_number, name, data, flags);
+
+        self.tracks.get(&content).copied()
+    }
+
+    /// Find the track that holds a coded write of this plan under `name`
+    pub(crate) fn find_coded(
+        &self,
+        tape: Address,
+        name: &[u8],
+        plan: &UploadPlan,
+        flags: u64,
+    ) -> Result<Option<CompressedTrack>, TapedriveError> {
+        let flags = self.track_flags(flags);
+        let content = coded_content_address(tape, self.tape_number, name, plan, flags)?;
+
+        Ok(self.tracks.get(&content).copied())
+    }
+
     /// A write lands with the tape's flags added, and a content-address
     /// lookup has to match that
     pub(crate) fn track_flags(&self, flags: u64) -> u64 {
         flags | self.flags
-    }
-
-    pub(crate) fn tape_number(&self) -> TapeNumber {
-        self.tape_number
-    }
-
-    pub(crate) fn find(&self, content: &Hash) -> Option<CompressedTrack> {
-        self.tracks.get(content).copied()
-    }
-}
-
-/// One-call write that reserves a fresh tape, or writes to the one already there.
-///
-/// A missing tape is reserved and written normally. An existing tape gets the
-/// track appended, unless the client asks to resume: then the tape is listed
-/// first, and a track that holds this content is finished or returned.
-/// Backs the one-call write and write_named entry points.
-pub(crate) async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &TapeKey,
-    name: &[u8],
-    content_type: ContentType,
-    data: &[u8],
-    epochs: u64,
-    flags: u64,
-) -> Result<CompressedTrack, TapedriveError> {
-    match client.get_tape(&tape_key.address()).await {
-        Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => {
-            let capacity = StorageUnits::from_bytes(data.len() as u64);
-            let reserve_capacity = capacity + StorageUnits::mb(1);
-
-            let reserve = client.timer(Operation::Write, Phase::Reserve);
-            let reserved = client.reserve(tape_key, reserve_capacity, epochs).await;
-            reserve.finish_result(&reserved);
-            reserved?;
-
-            write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await
-                .map(|written| written.track)
-        }
-        Ok(_) if !client.write_options.resume => {
-            write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await
-                .map(|written| written.track)
-        }
-        Ok(_) => resume_track(client, tape_key, name, content_type, data, flags).await,
-        Err(other) => Err(other),
     }
 }
 
@@ -164,8 +142,7 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
 
     if inline_write_fits(name, data.len()) {
         // Inline tracks certify at register, so one found is complete.
-        let content = inline_content_address(tape, contents.tape_number(), name, data, flags);
-        return match contents.find(&content) {
+        return match contents.find_inline(tape, name, data, flags) {
             Some(existing) => Ok(existing),
             None => write_stored_track(client, tape_key, name, content_type, data, None, flags)
                 .await
@@ -174,8 +151,7 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
     }
 
     let plan = encode_blob(client, data.to_vec(), Operation::Write).await?;
-    let content = coded_content_address(tape, contents.tape_number(), name, &plan, flags)?;
-    match contents.find(&content) {
+    match contents.find_coded(tape, name, &plan, flags)? {
         Some(existing) => {
             let size = StorageUnits::from_bytes(data.len() as u64);
             client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
@@ -185,92 +161,6 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
             .await
             .map(|written| written.track),
     }
-}
-
-/// Resume, skip, overwrite, or write a single named track.
-///
-/// `existing` is where the caller located this object's current track, if any:
-/// the resolved object for the gateway, find_track for an SDK append. A
-/// matching certified track is returned as is; a matching registered track is
-/// finished (upload the missing slices, then certify); a missing track is
-/// written fresh. A track whose content differs is overwritten: the new
-/// content is written and the old track deleted.
-pub(crate) async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    operator: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    data: &[u8],
-    existing: Option<Address>,
-    plan: Option<UploadPlan>,
-    flags: u64,
-) -> Result<ObjectWrite, TapedriveError> {
-    let Some(track_address) = existing else {
-        return write_stored_track(client, operator, name, content_type, data, plan, flags).await;
-    };
-
-    let existing_track = match client.get_track(&track_address).await {
-        Ok(track) => track,
-        // The located track is gone or never landed: write fresh.
-        Err(TapedriveError::NotFound) => {
-            return write_stored_track(client, operator, name, content_type, data, plan, flags)
-                .await;
-        }
-        Err(other) => return Err(other),
-    };
-
-    // Recover the expected identity the register path produces (via
-    // BlobDataSlice::meta), plus the coded upload plan needed to finish. Inline
-    // tracks certify at register, so a matching inline track is already complete.
-    let (expected_key, expected_value_hash, coded_plan) = if inline_write_fits(name, data.len()) {
-        let slice = BlobDataSlice::Inline(data);
-        let meta = TrackMeta::inline(data);
-        (track_key(name, &slice), meta.value_hash, None)
-    } else {
-        let plan = match plan {
-            Some(plan) => {
-                check_plan_matches(&plan, data)?;
-                plan
-            }
-            None => encode_blob(client, data.to_vec(), Operation::Write).await?,
-        };
-        let (key, value_hash) = coded_key(name, &plan)?;
-        (key, value_hash, Some(plan))
-    };
-
-    if existing_track.key == expected_key && existing_track.value_hash == expected_value_hash {
-        // Same content: an inline track is certified at register, so a match is
-        // already complete; a coded track is finished in place (skip if certified,
-        // else upload + certify).
-        return match coded_plan {
-            Some(plan) => {
-                let commitment = plan.commitment_hash;
-                let size = StorageUnits::from_bytes(data.len() as u64);
-                client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
-                finish_coded_track(client, operator, existing_track, &plan, Operation::Write, LONE_UNIT)
-                    .await
-                    .map(|track| ObjectWrite::coded(track, commitment))
-            }
-            None => Ok(ObjectWrite::inline(existing_track)),
-        };
-    }
-
-    // Different content under this name. The identity encode is the write's
-    // encode too.
-    let written =
-        write_encoded_track(client, operator, name, content_type, data, coded_plan, flags).await?;
-    // Delete the old file, with the chunks of a large one; best-effort, never
-    // fails the write that already landed. A failure leaves it for a later
-    // overwrite or sweep. The new file is one track, so it shares no chunk
-    // with the old one. An immutable old track stays, and the name now
-    // resolves to the new one.
-    if existing_track.is_immutable() {
-        return Ok(written);
-    }
-    if let Err(error) = delete_file(client, operator, existing_track).await {
-        debug!(%error, %track_address, "overwrite delete failed; old file left for a later delete");
-    }
-    Ok(written)
 }
 
 /// Complete a matching but incomplete coded track in place: return it if already
@@ -311,11 +201,8 @@ pub(crate) fn coded_content_address(
     plan: &UploadPlan,
     flags: u64,
 ) -> Result<Hash, TapedriveError> {
-    let slice = BlobDataSlice::Coded(plan_blob(plan));
-    let meta = slice
-        .meta(plan.profile)
-        .ok_or_else(|| TapedriveError::Encoding("coded blob has no commitment".into()))?;
-    Ok(content_address(tape, tape_number, track_key(name, &slice), &meta, flags))
+    let (key, meta) = coded_key(name, plan)?;
+    Ok(content_address(tape, tape_number, key, &meta, flags))
 }
 
 /// The content address of an inline track for `name` holding these bytes
@@ -330,13 +217,16 @@ pub(crate) fn inline_content_address(
     content_address(tape, tape_number, key, &TrackMeta::inline(data), flags)
 }
 
-/// The logical key and value hash of a coded track for `name` registered with this plan
-fn coded_key(name: &[u8], plan: &UploadPlan) -> Result<(Hash, Hash), TapedriveError> {
+/// The logical key and metadata of a coded track for `name` registered with this plan
+pub(crate) fn coded_key(
+    name: &[u8],
+    plan: &UploadPlan,
+) -> Result<(Hash, TrackMeta), TapedriveError> {
     let slice = BlobDataSlice::Coded(plan_blob(plan));
     let meta = slice
         .meta(plan.profile)
         .ok_or_else(|| TapedriveError::Encoding("coded blob has no commitment".into()))?;
-    Ok((track_key(name, &slice), meta.value_hash))
+    Ok((track_key(name, &slice), meta))
 }
 
 /// The content address a track with this key and content gets on `tape`

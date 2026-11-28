@@ -48,11 +48,11 @@ pub(crate) async fn apply_certified_to_mirror<Blockchain: Rpc, Cluster: Api>(
     mirror: &Mutex<ArchiveMirror>,
     certified: &CompressedTrack,
     proof: Option<&CompressedTrackProof>,
-) -> Result<(), TapedriveError> {
+) {
     let applied = {
         let mut mirror = mirror.lock().await;
         if !mirror.covers(certified.track_number) {
-            return Ok(());
+            return;
         }
         match proof {
             Some(proof) => {
@@ -62,14 +62,13 @@ pub(crate) async fn apply_certified_to_mirror<Blockchain: Rpc, Cluster: Api>(
         }
     };
     if applied.is_ok() {
-        return Ok(());
+        return;
     }
 
     match reseed_mirror(client, tape_key).await {
         Ok(reseeded) => *mirror.lock().await = reseeded,
         Err(err) => warn!(tape = %tape_key.address(), %err, "mirror reseed failed; later proofs fall back"),
     }
-    Ok(())
 }
 
 /// Build a replacement mirror from refetched chain state. The certify stage

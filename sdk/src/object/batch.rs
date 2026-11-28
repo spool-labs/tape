@@ -22,7 +22,7 @@ use crate::stream::mirror::append_to_mirror;
 use crate::tapedrive::Tapedrive;
 use crate::track::helpers::{encrypt_if_private, EncryptedBy};
 use crate::track::certify::{collect_certification, confirm_certifies};
-use crate::track::plan::{UploadPlan, encode_blob};
+use crate::track::plan::{UploadPlan, check_plan_matches, encode_blob};
 use crate::track::register::{
     PreparedRegister, ResolvedRegister, SentRegister, inline_write_fits, pack_registers,
     prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
@@ -352,12 +352,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         }
         let bytes_written = object.data.len() as u64;
         let plan = match object.plan {
-            Some(plan) if plan.storage_units == StorageUnits::from_bytes(bytes_written) => plan,
-            Some(_) => {
-                return Err(TapedriveError::InvalidArgument(format!(
-                    "batch upload plan size does not match {}",
-                    object.name
-                )));
+            Some(plan) => {
+                check_plan_matches(&plan, &object.data)?;
+                plan
             }
             None => {
                 self.report(Step::Encoding { unit: index });
@@ -647,7 +644,11 @@ fn validate_batch(objects: &[ObjectBatchItem], profile: ErasureCode) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_api::instruction::MAX_INLINE_WRITE;
     use tape_core::encoding::{RepParams, TAPENET_PROFILE};
+
+    use crate::testing::{blob, Cluster};
+    use crate::track::plan::content_etag;
 
     fn item(name: &str, bytes: usize) -> ObjectBatchItem {
         ObjectBatchItem {
@@ -682,5 +683,27 @@ mod tests {
 
         assert!(validate_batch(&object, TAPENET_PROFILE).is_ok());
         assert!(validate_batch(&object, mirror).is_err());
+    }
+
+    // a plan of other bytes is refused, even at the same size
+    #[tokio::test]
+    async fn unpaired_plan() {
+        let client = Cluster::new().client;
+        let data = blob(MAX_INLINE_WRITE * 4);
+        let computed = content_etag(TAPENET_PROFILE, data.clone()).await.expect("etag");
+        let mut altered = data.clone();
+        altered[0] ^= 0xFF;
+        let planned = |data: Vec<u8>| ObjectBatchItem {
+            name: "asset.bin".into(),
+            data,
+            content_type: ContentType::Unknown,
+            plan: computed.plan.clone(),
+        };
+
+        let paired = client.prepare_object(0, planned(data)).await;
+        let unpaired = client.prepare_object(0, planned(altered)).await;
+
+        assert!(matches!(paired, Ok(PreparedItem::Coded { .. })));
+        assert!(matches!(unpaired, Err(TapedriveError::Encoding(_))));
     }
 }

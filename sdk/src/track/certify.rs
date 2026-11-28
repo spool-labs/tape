@@ -5,13 +5,11 @@ use std::time::Duration;
 use futures::stream::StreamExt;
 use thiserror::Error;
 use tokio::time::sleep;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use tape_api::compute::CERTIFY_TRACK_CU;
 use tape_api::errors::TapeError;
-use tape_api::instruction::build_certify_track_ix;
-use tape_core::prelude::{CompressedTrack, EpochNumber, TrackState};
-use tape_core::track::mirror::ArchiveMirror;
+use tape_core::prelude::{CompressedTrack, TrackState};
 use tape_core::track::types::CompressedTrackProof;
 use tape_crypto::prelude::Address;
 use tape_protocol::api::{CertifyRes, GetTrackReq};
@@ -42,61 +40,6 @@ pub(crate) async fn certify_with_retry<Blockchain: Rpc, Cluster: Api>(
     let result = wait_for_certified_track(client, &written.address).await;
     visible.finish_result(&result);
     result
-}
-
-/// Certify a written track with a proof from a mirror seeded before its
-/// register, skipping the peer proof query. The submit waits for the
-/// client's commitment, so success means the certify is durable. Retryable
-/// failures fall back to the peer-proof path, which keeps the collected
-/// signatures and refetches the proof.
-pub(crate) async fn certify_with_mirror<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    mirror: &ArchiveMirror,
-    written: &WrittenTrack,
-    operation: Operation,
-    banked: &[CertifyRes],
-) -> Result<(), TapedriveError> {
-    let collected = match collect_certification(client, written, operation, banked).await {
-        Ok(collected) => collected,
-        Err(err) if should_retry_certification(&err) => {
-            debug!(error = %err, "signature collection failed; falling back to peer proofs");
-            return certify_submit_with_retry(client, tape_key, written, operation, None, banked)
-                .await;
-        }
-        Err(err) => return Err(err),
-    };
-
-    let Ok(proof) = mirror.proof_for(written.track.track_number) else {
-        return certify_submit_with_retry(
-            client,
-            tape_key,
-            written,
-            operation,
-            Some(collected),
-            banked,
-        )
-        .await;
-    };
-
-    let submitted = submit_certification_with_proof(
-        client,
-        tape_key,
-        proof,
-        &collected,
-        client.rpc().rpc().commitment(),
-        operation,
-    )
-    .await;
-    match submitted {
-        Ok(_) => Ok(()),
-        Err(err) if should_retry_certification(&err) => {
-            warn!(error = %err, track = %written.address, "mirror-proof certify failed; falling back to peer proofs");
-            let collected = (!needs_fresh_signatures(&err)).then_some(collected);
-            certify_submit_with_retry(client, tape_key, written, operation, collected, banked).await
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// Submit certification with retry, without waiting for peer visibility.
@@ -229,14 +172,11 @@ pub(crate) async fn submit_certification_with_proof<Blockchain: Rpc, Cluster: Ap
     let payer = client.payer()?;
     let tape_signer = tape_key.keypair();
 
-    let certify_ix = build_certify_track_ix(
+    let certify_ix = CertificationCollector::build_certify_instruction(
         payer.pubkey().into(),
         tape_key.pubkey().into(),
         proof,
-        EpochNumber(collected.epoch),
-        collected.group,
-        collected.bitmap,
-        collected.aggregated_signature,
+        collected,
     );
 
     let submit = client.timer(operation, Phase::CertifySubmit);
