@@ -18,6 +18,14 @@ path = "src/bin/upload-file/main.rs"
 name = "invalidate-track"
 path = "src/bin/invalidate-track/main.rs"
 
+[[bin]]
+name = "blacklist-track"
+path = "src/bin/blacklist-track/main.rs"
+
+[[bin]]
+name = "cycle-stake"
+path = "src/bin/cycle-stake/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
