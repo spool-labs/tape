@@ -19,7 +19,9 @@ use crate::object::types::ObjectReceipt;
 use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::{store_reader, write_bytes};
-use crate::track::helpers::{encrypt_if_private, get_write_size, is_encrypted_write};
+use crate::track::helpers::{
+    can_store_name, encrypt_if_private, get_write_size, is_encrypted_write,
+};
 use crate::track::plan::{check_plan_matches, encode_blob, plan_blob, UploadPlan};
 use crate::track::register::{inline_write_fits, to_key_input};
 use crate::track::resume::{finish_coded_track, get_coded_meta};
@@ -46,6 +48,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
         let name = name.as_ref();
         let flags = self.write_options.flags;
+        // a name that can't be stored is refused before the reader is read
+        if !is_encrypted_write(bucket, flags, name)? {
+            can_store_name(name)?;
+        }
         let profile = self.params().await?.profile;
         // the stored size picks the shape, and a stream needs the reader unread
         let stored_size = get_write_size(bucket, flags, name, size)?;
@@ -349,8 +355,31 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_api::instruction::MAX_INLINE_WRITE;
+    use std::io::Cursor;
+    use tape_api::instruction::{MAX_INLINE_WRITE, MAX_NAME_LEN};
     use tape_core::encoding::{RepParams, TAPENET_PROFILE};
+
+    use crate::testing::Cluster;
+
+    // an object under a plain name too long to store is refused before the reader is read or any request
+    #[tokio::test]
+    async fn long_name() {
+        let cluster = Cluster::new();
+        let bucket = TapeKey::generate();
+        let long = vec![b'a'; MAX_NAME_LEN + 1];
+        let payload = vec![0x5Au8; 128];
+        let size = StorageUnits::from_bytes(payload.len() as u64);
+        let mut unread = Cursor::new(payload);
+
+        let refused = cluster
+            .client
+            .store_named_object(&bucket, &long, ContentType::Unknown, size, &mut unread)
+            .await;
+
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        assert_eq!(unread.position(), 0);
+        assert!(cluster.shelf.lock().expect("shelf").requests.is_empty());
+    }
 
     #[test]
     fn write_mode() {

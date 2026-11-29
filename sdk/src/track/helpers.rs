@@ -136,12 +136,25 @@ pub(crate) fn get_write_size(
     }
 }
 
+/// Refuse a name that goes on chain as given and is longer than `MAX_NAME_LEN` bytes
+pub(crate) fn can_store_name(name: &[u8]) -> Result<(), TapedriveError> {
+    let length = name.len();
+    if length > MAX_NAME_LEN {
+        return Err(TapedriveError::InvalidArgument(format!(
+            "name takes {length} bytes, and the limit is {MAX_NAME_LEN}"
+        )));
+    }
+
+    Ok(())
+}
+
 /// Encrypt a private write the SDK holds whole, and return a public one as given
 ///
 /// A private write is encrypted when the operator gives a read key, and a
 /// name that key can't store is refused. With no read key the bytes are
 /// stored as given, and a private write is refused unless they are an
-/// encrypted object already.
+/// encrypted object already. A name stored as given is refused when it is
+/// too long.
 ///
 /// A large file takes the hash of its name as its `file_key_hash`. With no
 /// name, an object the SDK encrypted takes the hash of its fixed header, and
@@ -157,6 +170,7 @@ where
     Data: AsRef<[u8]> + Into<Vec<u8>> + Send,
 {
     let Some(read_key) = find_read_key(operator, flags)? else {
+        can_store_name(name)?;
         let encrypted_by = to_encrypted_by(flags, is_encrypted_object(data.as_ref()))?;
         let file_key_hash = match name.is_empty() {
             true => None,
@@ -195,7 +209,8 @@ where
 ///
 /// An encrypted write takes its salt from `digest` when one came and a
 /// random salt otherwise, and is stored at its encrypted size. A private
-/// name the key can't store is refused before the reader is read.
+/// name the key can't store is refused before the reader is read, and so is
+/// a name too long to store as given.
 ///
 /// A large file takes the hash of its name as its `file_key_hash`. With no
 /// name it takes one only when a digest came: the hash of the payload for
@@ -221,6 +236,7 @@ where
         }
     }
     let Some(read_key) = find_read_key(operator, flags)? else {
+        can_store_name(name)?;
         let head = read_head(&mut reader).await?;
         let is_encrypted = is_well_formed(&head, EncryptedLength(size.to_bytes()));
         let encrypted_by = to_encrypted_by(flags, is_encrypted)?;
@@ -887,5 +903,36 @@ mod tests {
         assert_eq!(unread.position(), 0);
         assert!(inside.expect("a name under the folder"));
         assert!(!public.expect("a public write"));
+    }
+
+    // a name stored as given passes at the limit and is refused one byte over it, and a reader is left unread
+    #[tokio::test]
+    async fn name_length() {
+        let owner = TapeKey::generate();
+        let keyless = delegate();
+        let public = TrackFlags::NONE;
+        let content_type = ContentType::TextPlain;
+        let fitting = vec![b'a'; MAX_NAME_LEN];
+        let long = vec![b'a'; MAX_NAME_LEN + 1];
+        let reason = format!("name takes {} bytes, and the limit is {MAX_NAME_LEN}", long.len());
+        let object = encrypted_object().await;
+        let size = to_size(PLAIN);
+        let mut unread = Cursor::new(PLAIN.to_vec());
+
+        let fits = encrypt_bytes(&owner, public, &fitting, PLAIN).await;
+        let asked_long = can_store_name(&long);
+        let bytes_long = encrypt_bytes(&owner, public, &long, PLAIN).await;
+        let given_long = encrypt_bytes(&keyless, TrackFlags::PRIVATE, &long, &object).await;
+        let reader_long =
+            encrypt_reader_if_private(&owner, public, &long, content_type, size, None, &mut unread)
+                .await;
+
+        assert!(fits.is_ok());
+        assert!(can_store_name(UNNAMED_TRACK).is_ok());
+        assert!(matches!(asked_long, Err(TapedriveError::InvalidArgument(told)) if told == reason));
+        assert!(matches!(bytes_long, Err(TapedriveError::InvalidArgument(_))));
+        assert!(matches!(given_long, Err(TapedriveError::InvalidArgument(_))));
+        assert!(matches!(reader_long, Err(TapedriveError::InvalidArgument(_))));
+        assert_eq!(unread.position(), 0);
     }
 }

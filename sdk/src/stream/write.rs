@@ -438,8 +438,11 @@ async fn verify_stream_drained<Reader: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use bytemuck::Zeroable;
 
+    use tape_api::instruction::MAX_NAME_LEN;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::types::{EpochNumber, TapeNumber};
     use tape_crypto::address::Address;
@@ -470,6 +473,25 @@ mod tests {
             assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
             assert!(cluster.shelf.lock().expect("shelf").requests.is_empty());
         }
+    }
+
+    // a stream under a plain name too long to store is refused before the reader is read or any request
+    #[tokio::test]
+    async fn long_name() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let long = vec![b'a'; MAX_NAME_LEN + 1];
+        let reason = format!("name takes {} bytes, and the limit is {MAX_NAME_LEN}", long.len());
+        let payload = vec![0x5Au8; 1024];
+        let size = StorageUnits::from_bytes(payload.len() as u64);
+        let mut unread = Cursor::new(payload);
+
+        let refused =
+            write_stream(&cluster.client, &cassette, &long, UNTYPED_TRACK, size, &mut unread).await;
+
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(told)) if told == reason));
+        assert_eq!(unread.position(), 0);
+        assert!(cluster.shelf.lock().expect("shelf").requests.is_empty());
     }
 
     fn make_tape(capacity_bytes: u64, used_bytes: u64, next_track_number: u64) -> Tape {

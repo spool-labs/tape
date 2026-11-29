@@ -23,7 +23,9 @@ use crate::metrics::{Operation, Phase};
 use crate::stream::manifest::max_track_size;
 use crate::stream::write::write_reader;
 use crate::tapedrive::Tapedrive;
-use crate::track::helpers::{encrypt_if_private, get_write_size, is_encrypted_write};
+use crate::track::helpers::{
+    can_store_name, encrypt_if_private, get_write_size, is_encrypted_write,
+};
 use crate::track::resume::resume_track;
 use crate::track::write::write_stored_track;
 
@@ -56,8 +58,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         path: &Path,
     ) -> Result<Address, TapedriveError> {
         let flags = self.write_options.flags;
-        // a name the key can't store is refused before the file is touched
-        is_encrypted_write(operator, flags, name)?;
+        // a name that can't be stored is refused before the file is touched
+        if !is_encrypted_write(operator, flags, name)? {
+            can_store_name(name)?;
+        }
 
         let size = StorageUnits::from_bytes(metadata(path).await?.len());
         let profile = self.params().await?.profile;
@@ -227,6 +231,29 @@ mod tests {
             refused,
             Err(TapedriveError::Privacy(PrivacyError::NameTooLong { .. }))
         ));
+    }
+
+    // a plain name at the limit reaches the file, and one a byte longer is refused before the file is touched
+    #[tokio::test]
+    async fn long_plain_name() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let fitting = vec![b'a'; MAX_NAME_LEN];
+        let long = vec![b'a'; MAX_NAME_LEN + 1];
+        let missing = Path::new("no-such-file");
+
+        let reached = cluster
+            .client
+            .put_file(&cassette, &fitting, UNTYPED_TRACK, missing)
+            .await;
+        let refused = cluster
+            .client
+            .put_file(&cassette, &long, UNTYPED_TRACK, missing)
+            .await;
+
+        assert!(matches!(reached, Err(TapedriveError::Io(_))));
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        assert!(cluster.shelf.lock().expect("shelf").requests.is_empty());
     }
 
     // a private write with no read key is stored as given, so a plain file is refused
