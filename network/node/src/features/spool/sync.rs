@@ -158,7 +158,7 @@ struct ReceivedPayloads {
 #[cfg(test)]
 mod tests {
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{CompressedTrack, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
     use tape_core::types::EpochNumber;
     use tape_crypto::Hash;
     use tape_recover::attempt::Method;
@@ -172,11 +172,13 @@ mod tests {
         let track = CompressedTrack {
             tape: Address::default(),
             tape_number: Default::default(),
-            key: Hash::default(),
+            key_hash: Hash::default(),
             track_number: Default::default(),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
             flags: 0,
+            reserved: [0; 4],
             size: StorageUnits(payload.len() as u64),
             group: VirtualGroup(0),
             value_hash: hash(payload),

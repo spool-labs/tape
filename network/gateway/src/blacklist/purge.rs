@@ -77,7 +77,7 @@ mod tests {
     use tape_core::system::BlacklistEntry;
     use tape_core::tape::TapeFlags;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::CompressedTrack;
+    use tape_core::track::types::{CompressedTrack, KeyKind};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::Hash;
     use tape_node::config::gateway::GatewayCacheConfig;
@@ -96,10 +96,12 @@ mod tests {
             tape,
             tape_number,
             track_number: TrackNumber(0),
-            key: Hash::new_unique(),
-            kind: 0,
+            key_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: 0,
             state: 1,
             flags: 0,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(3),
             group: VirtualGroup(0),
             value_hash: Hash::new_unique(),

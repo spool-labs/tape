@@ -60,16 +60,32 @@ mod tests {
     use tape_core::track::types::{
         CompressedTrack,
         CompressedTrackProof,
+        KeyKind,
         TrackFlags,
-        TrackKind,
         TrackState,
+        ValueKind,
     };
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, MerkleTree};
     use tape_crypto::Hash;
     use tape_test::*;
 
+    const JUNK: [u8; 4] = [0, 0, 0, 1];
+
     #[test]
     fn test_delete_track() {
+        delete_case([0; 4], None);
+    }
+
+    // a leaf with a byte set in `reserved` is refused, though its hash matches,
+    // and the tape is left as it was
+    #[test]
+    fn junk_reserved() {
+        delete_case(JUNK, Some(TapeError::BadProof.into()));
+    }
+
+    // The delegate deletes the one track of a tape. The proof's leaf carries
+    // these `reserved` bytes.
+    fn delete_case(reserved: [u8; 4], error: Option<ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
         let delegate = Pubkey::new_unique();
@@ -81,14 +97,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size,
             group: VirtualGroup(7),
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved,
         };
         let track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -132,6 +150,20 @@ mod tests {
         ];
 
         let env = test_env();
+        if let Some(error) = error {
+            env.process_instruction(
+                &instruction,
+                &accounts,
+                &[
+                    Check::err(error),
+                    Check::account(&Pubkey::from(tape_address))
+                        .data(tape.pack().as_ref())
+                        .build(),
+                ],
+            );
+            return;
+        }
+
         env.process_instruction(
             &instruction,
             &accounts,
@@ -164,14 +196,16 @@ mod tests {
             let track = CompressedTrack {
                 tape: tape_address,
                 tape_number: TapeNumber(0),
-                key: Hash::new_unique(),
                 track_number,
-                kind: TrackKind::Coded as u64,
-                state: state as u64,
-                flags: TrackFlags::IMMUTABLE,
                 size: StorageUnits::mb(250),
                 group: VirtualGroup(7),
+                key_hash: Hash::new_unique(),
                 value_hash: Hash::new_unique(),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: state as u8,
+                flags: TrackFlags::IMMUTABLE as u8,
+                reserved: [0; 4],
             };
             let track_hash = track.get_hash();
             let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -238,14 +272,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Invalidated as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::mb(250),
             group: VirtualGroup(7),
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Invalidated as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();

@@ -3,9 +3,9 @@
 use bytes::Bytes;
 use tape_core::bls::BlsSignature;
 use tape_core::prelude::{BlobData, CompressedTrack, EpochNumber, SpoolIndex, TrackNumber};
-use tape_core::types::{RoundNumber, StorageUnits};
+use tape_core::types::{ContentType, RoundNumber, StorageUnits};
 use tape_core::spooler::GroupIndex;
-use tape_core::track::types::CompressedTrackProof;
+use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_crypto::prelude::{Address, Hash};
 
 use crate::api::types::{
@@ -87,12 +87,24 @@ pub enum FindTrackVersion {
 #[derive(Clone, Debug)]
 pub struct FindTrackReq {
     pub tape: Address,
-    pub key: Hash,
+    pub key_hash: Hash,
+    pub key_kind: KeyKind,
     pub version: FindTrackVersion,
 }
 
 #[derive(Clone, Debug)]
 pub struct FindTrackRes {
+    pub track: CompressedTrack,
+}
+
+#[derive(Clone, Debug)]
+pub struct FindTrackByNameReq {
+    pub tape: Address,
+    pub name: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FindTrackByNameRes {
     pub track: CompressedTrack,
 }
 
@@ -144,6 +156,17 @@ pub struct GetTrackProofReq {
 #[derive(Clone, Debug)]
 pub struct GetTrackProofRes {
     pub proof: CompressedTrackProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct GetTrackNameReq {
+    pub track: Address,
+}
+
+#[derive(Clone, Debug)]
+pub struct GetTrackNameRes {
+    pub name: Vec<u8>,
+    pub content_type: ContentType,
 }
 
 #[derive(Clone, Debug)]
@@ -245,10 +268,12 @@ pub enum PeerReq {
     GetTrack(GetTrackReq),
     GetTrackByNumber(GetTrackByNumberReq),
     FindTrack(FindTrackReq),
+    FindTrackByName(FindTrackByNameReq),
     ListTracksByTape(ListTracksByTapeReq),
     ListObjects(ListObjectsReq),
     GetTrackData(GetTrackDataReq),
     GetTrackProof(GetTrackProofReq),
+    GetTrackName(GetTrackNameReq),
     SyncSlices(SyncSlicesReq),
     SyncTrackData(SyncTrackDataReq),
     Repair(RepairReq),
@@ -265,10 +290,12 @@ pub enum PeerRes {
     GetTrack(Result<GetTrackRes, ApiError>),
     GetTrackByNumber(Result<GetTrackByNumberRes, ApiError>),
     FindTrack(Result<FindTrackRes, ApiError>),
+    FindTrackByName(Result<FindTrackByNameRes, ApiError>),
     ListTracksByTape(Result<ListTracksByTapeRes, ApiError>),
     ListObjects(Result<ListObjectsRes, ApiError>),
     GetTrackData(Result<GetTrackDataRes, ApiError>),
     GetTrackProof(Result<GetTrackProofRes, ApiError>),
+    GetTrackName(Result<GetTrackNameRes, ApiError>),
     SyncSlices(Result<SyncSlicesRes, ApiError>),
     SyncTrackData(Result<SyncTrackDataRes, ApiError>),
     Repair(Result<RepairRes, ApiError>),

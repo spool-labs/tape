@@ -3,7 +3,7 @@ use tape_api::program::prelude::*;
 use tape_api::event::PoolAdvanced;
 use bytemuck::bytes_of;
 use tape_core::track::data::TrackMeta;
-use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
 
 use crate::track::helpers::append_track;
 
@@ -98,7 +98,7 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
 
     let span_bytes = bytes_of(&closing_span);
     let meta = TrackMeta {
-        kind: TrackKind::Inline,
+        value_kind: ValueKind::Inline,
         state: TrackState::Certified,
         size: StorageUnits::from_bytes(span_bytes.len() as u64),
         value_hash: closing_span.value_hash(),
@@ -109,6 +109,7 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         history_tape,
         slot_hashes_info,
         history_address,
+        KeyKind::System,
         closing_span.key(),
         meta,
         TrackFlags::NONE,
@@ -160,10 +161,17 @@ fn compute_member_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::size_of;
     use solana_account::Account;
     use tape_api::state::Committee;
     use tape_core::staking::StakingPool;
+    use tape_core::track::TRACK_TREE_HEIGHT;
+    use tape_core::track::archive::TrackArchive;
+    use tape_core::track::types::CompressedTrack;
+    use tape_crypto::merkle::MerkleTree;
     use tape_test::*;
+
+    use crate::track::helpers::select_group;
 
     const COMMITTEE_SIZE: u64 = 128;
     const POOL_SCHEDULE_SIZE: usize = 4;
@@ -207,6 +215,8 @@ mod tests {
             .pack_with(&members)
     }
 
+    // an advance pays the node its share and closes its rate span into a leaf
+    // of the history tape, with `KeyKind::System` and the span's own key
     #[test]
     fn advance() {
         let fee_payer = Pubkey::new_unique();
@@ -280,6 +290,27 @@ mod tests {
         expected_node.pool.rewards = TAPE(270);
         expected_node.pool.commission = TAPE(30);
 
+        let closing_span = node.rate_span(node_address, curr);
+        let track_number = TrackNumber(0);
+        let group = select_group(&system, history_address, history_tape.id, track_number, Hash::default())
+            .expect("a virtual group");
+        let track = CompressedTrack {
+            tape: history_address,
+            tape_number: history_tape.id,
+            track_number,
+            size: StorageUnits::from_bytes(size_of::<RateSpan>() as u64),
+            group,
+            key_hash: closing_span.key(),
+            value_hash: closing_span.value_hash(),
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
+        };
+        let mut expected_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
+        expected_tree.add_leaf_hash(track.get_hash()).unwrap();
+
         let env = test_env();
         env.process_instruction(
             &instruction,
@@ -294,6 +325,17 @@ mod tests {
                     .build(),
                 Check::account(&Pubkey::from(node_address))
                     .data(expected_node.pack().as_ref())
+                    .build(),
+                Check::account(&Pubkey::from(history_address))
+                    .data(Tape {
+                        used: track.size,
+                        tracks: TrackArchive {
+                            num_tracks: 1,
+                            next_number: TrackNumber(1),
+                            tree: expected_tree,
+                        },
+                        ..history_tape
+                    }.pack().as_ref())
                     .build(),
             ],
         );

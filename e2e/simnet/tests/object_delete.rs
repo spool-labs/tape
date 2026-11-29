@@ -12,10 +12,10 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 
 use rpc_litesvm::LiteSvmRpc;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_core::types::{BasisPoints, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::hash::hash;
+use tape_crypto::hash::{hash, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestGateway,
     run_simnet_test,
@@ -270,7 +270,7 @@ async fn replace_by_s3(owner: &Client, gateway: &TestGateway, bucket: &Bucket) -
 /// Case d: the SDK's delete of an object past one track that the SDK wrote leaves its tape empty
 async fn delete_by_sdk(owner: &Client, harness: &SimnetHarness, cassette: &TapeKey) -> Outcome {
     let tape = cassette.address();
-    owner
+    let object = owner
         .put_object(cassette, OBJECT_KEY, &payload(LARGE_BYTES, 6), Some(OBJECT_TYPE))
         .await
         .expect("put the object through the SDK");
@@ -282,6 +282,7 @@ async fn delete_by_sdk(owner: &Client, harness: &SimnetHarness, cassette: &TapeK
         .wait_ingest_current(INGEST_TIMEOUT)
         .await
         .expect("nodes ingested the object");
+    assert_file_leaves(owner, tape, object, KeyKind::Name, hash(OBJECT_KEY.as_bytes())).await;
     owner
         .delete_object(cassette, OBJECT_KEY)
         .await
@@ -296,7 +297,8 @@ async fn delete_unnamed(owner: &Client, harness: &SimnetHarness, cassette: &Tape
     let tape = cassette.address();
     let folder = tempdir().expect("scratch folder");
     let path = folder.path().join("reel.bin");
-    write(&path, payload(LARGE_BYTES, 7)).expect("write the file to disk");
+    let body = payload(LARGE_BYTES, 7);
+    write(&path, &body).expect("write the file to disk");
     let file = owner
         .put_file(cassette, UNNAMED_TRACK, UNTYPED_TRACK, &path)
         .await
@@ -308,6 +310,10 @@ async fn delete_unnamed(owner: &Client, harness: &SimnetHarness, cassette: &Tape
         .wait_ingest_current(INGEST_TIMEOUT)
         .await
         .expect("nodes ingested the file");
+    // a public file with no name is known by the hash of its payload
+    assert_file_leaves(owner, tape, file, KeyKind::Value, hash(&body)).await;
+    let read = owner.read_bytes(&file).await.expect("read the file by its address");
+    assert!(read == body, "the file with no name should read back whole by its address");
     owner
         .delete_object_as(cassette, file)
         .await
@@ -352,6 +358,38 @@ async fn delete_copy(owner: &Client, harness: &SimnetHarness, cassette: &TapeKey
     assert_eq!(hash(&kept), hash(&body), "the object should read back whole after the copy is deleted");
 
     outcome
+}
+
+/// Check the leaves of a file past one track that has its tape to itself
+///
+/// The file track holds the `key_kind` and the `key_hash` its write gives. The
+/// two chunk tracks hold `Chunk` and the file track's `key_hash`.
+async fn assert_file_leaves(
+    owner: &Client,
+    tape: Address,
+    file: Address,
+    key_kind: KeyKind,
+    key_hash: Hash,
+) {
+    let file_track = owner.get_track(&file).await.expect("read the file track");
+    assert_eq!(file_track.key_kind_enum(), Some(key_kind), "the file track's key_kind");
+    assert_eq!(file_track.key_hash, key_hash, "the file track's key_hash");
+
+    let (tracks, _) = owner
+        .list_tracks_by_tape(&tape, None, TRACK_LIMIT)
+        .await
+        .expect("list the tape's tracks");
+    let mut chunks = 0;
+    for track in tracks {
+        if track.track_number == file_track.track_number {
+            continue;
+        }
+        let number = track.track_number;
+        assert_eq!(track.key_kind_enum(), Some(KeyKind::Chunk), "track {number} should be a chunk track");
+        assert_eq!(track.key_hash, key_hash, "chunk track {number} should carry its file track's key_hash");
+        chunks += 1;
+    }
+    assert_eq!(chunks, LARGE_TRACKS - 1, "the file should have two chunk tracks");
 }
 
 /// Put an object past one track through S3 and return its tape's track count once the write queue has drained
@@ -421,14 +459,16 @@ async fn list_tracks(owner: &Client, tape: Address, expected: u64) -> String {
     }
 }
 
-/// Describe each track by its number, its size, and whether the object key resolves to it
+/// Describe each track by its number, its `key_kind` and its size
 fn describe_tracks(tracks: &[CompressedTrack]) -> String {
-    let object_key = hash(OBJECT_KEY.as_bytes());
     let mut described = Vec::new();
     for track in tracks {
-        let role = match track.key == object_key {
-            true => "named",
-            false => "unnamed",
+        let role = match track.key_kind_enum() {
+            Some(KeyKind::Name) => "name",
+            Some(KeyKind::Value) => "value",
+            Some(KeyKind::Chunk) => "chunk",
+            Some(KeyKind::System) => "system",
+            None => "unknown",
         };
         let size = track.size.human();
         described.push(format!("{} {role} {size}", track.track_number));

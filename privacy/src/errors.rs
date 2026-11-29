@@ -35,7 +35,7 @@ pub enum PrivacyError {
     )]
     LandedPlain,
 
-    #[error("the tape's object listing holds no name for this track")]
+    #[error("a node holds no name for this track")]
     NameNotListed,
 
     #[error(transparent)]

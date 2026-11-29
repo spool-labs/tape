@@ -1,7 +1,8 @@
-//! A cluster in memory for the tests of this crate: one peer that lists objects and serves inline tracks
+//! A cluster in memory for the tests of this crate: one peer that lists objects and serves inline tracks, and a liar beside it when a test asks for one
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytemuck::Zeroable;
@@ -16,7 +17,7 @@ use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::{Member, Spool};
 use tape_core::thresholds::TrustModel;
 use tape_core::track::data::BlobData;
-use tape_core::track::types::{CompressedTrack, TrackKind, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
 use tape_core::types::coin::TAPE;
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
@@ -28,9 +29,9 @@ use tape_peer_manager::PeerManager;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::share::share_file::open_share_file;
 use tape_protocol::api::{
-    ApiError, FindTrackReq, FindTrackRes, FindTrackVersion, GetTrackDataRes, GetTrackRes,
-    ListObjectsReq, ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem,
-    PeerReq, PeerRes,
+    ApiError, FindTrackByNameReq, FindTrackByNameRes, FindTrackReq, FindTrackRes,
+    FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes, ListObjectsReq,
+    ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem, PeerReq, PeerRes,
 };
 use tape_protocol::ProtocolState;
 use tape_rpc_client::RpcClient;
@@ -47,31 +48,58 @@ pub const LIST_OBJECTS: &str = "list_objects";
 pub const LIST_TRACKS: &str = "list_tracks_by_tape";
 pub const GET_TRACK: &str = "get_track";
 pub const FIND_TRACK: &str = "find_track";
+pub const FIND_TRACK_BY_NAME: &str = "find_track_by_name";
+pub const GET_TRACK_NAME: &str = "get_track_name";
 pub const GET_TRACK_DATA: &str = "get_track_data";
 pub const OTHER: &str = "other";
 
+/// The liar's first answer took this long, so a query ranks it ahead of a peer never timed
+const LIAR_LATENCY: Duration = Duration::from_millis(1);
+
 pub type Client = Tapedrive<LiteSvmRpc, MemoryApi>;
 
-/// The peer holds these objects and tracks, and notes the kind of every request
+/// The peer holds these objects, tracks and names, and notes the kind of every request
 #[derive(Default)]
 pub struct Shelf {
     pub objects: Vec<ObjectListItem>,
     pub tracks: Vec<CompressedTrack>,
     pub data: HashMap<Address, BlobData>,
+    pub names: HashMap<Address, Vec<u8>>,
     pub requests: Vec<&'static str>,
 }
 
-/// A client that talks to one peer
+/// A client that talks to one peer, or to a liar and then to that peer
 pub struct Cluster {
     pub client: Client,
     pub shelf: Arc<Mutex<Shelf>>,
+    pub liar: Arc<Mutex<Shelf>>,
 }
 
 impl Cluster {
     pub fn new() -> Self {
+        Self::start(None)
+    }
+
+    /// Start a cluster of two peers, where a query asks the liar first and the honest peer after it
+    pub fn with_liar() -> Self {
+        let liar = Address::new_unique();
+        let mut cluster = Self::start(Some(liar));
+        // a query asks a timed peer ahead of one never timed, and a fan-out of one asks them in turn
+        cluster.client.reputation.record_success(liar, LIAR_LATENCY);
+        cluster.client.read_options.query_fan_out = 1;
+
+        cluster
+    }
+
+    fn start(liar_node: Option<Address>) -> Self {
         let shelf = Arc::new(Mutex::new(Shelf::default()));
+        let liar = Arc::new(Mutex::new(Shelf::default()));
         let held = shelf.clone();
-        let handler = move |_: Address, request: PeerReq| answer(&held, request);
+        let told = liar.clone();
+        let handler = move |asked: Address, request: PeerReq| match Some(asked) == liar_node {
+            true => answer(&told, request),
+            false => answer(&held, request),
+        };
         let api = MemoryApi::new(handler);
 
         let node = Address::new_unique();
@@ -81,6 +109,9 @@ impl Cluster {
         state.current.epoch.id = EpochNumber(1);
         state.current.epoch.total_groups = 1;
         state.current.committee.push(Member::new(node, TAPE(1)));
+        if let Some(liar_node) = liar_node {
+            state.current.committee.push(Member::new(liar_node, TAPE(1)));
+        }
         let mut group = Group {
             id: GroupIndex(0),
             epoch: EpochNumber(1),
@@ -101,7 +132,7 @@ impl Cluster {
             None,
         );
 
-        Self { client, shelf }
+        Self { client, shelf, liar }
     }
 
     /// List an object under a stored name, at a stored size
@@ -127,17 +158,27 @@ impl Cluster {
         address
     }
 
-    /// Count the requests of one kind
-    pub fn count(&self, kind: &str) -> usize {
-        let shelf = self.shelf.lock().expect("shelf");
-        let mut count = 0;
-        for request in &shelf.requests {
-            if *request == kind {
-                count += 1;
-            }
-        }
+    /// Hold a name for a track, as a node does for a track written with one
+    pub fn hold_name(&self, track: Address, name: &[u8]) {
+        let mut shelf = self.shelf.lock().expect("shelf");
+        shelf.names.insert(track, name.to_vec());
+    }
 
-        count
+    /// Make the liar hold a track under a name, with no data for it
+    pub fn hold_lie(&self, track: CompressedTrack, name: &[u8]) {
+        let mut liar = self.liar.lock().expect("liar");
+        liar.names.insert(track.address(), name.to_vec());
+        liar.tracks.push(track);
+    }
+
+    /// Count the requests of one kind the honest peer got
+    pub fn count(&self, kind: &str) -> usize {
+        count_requests(&self.shelf, kind)
+    }
+
+    /// Count the requests of one kind the liar got
+    pub fn count_lies(&self, kind: &str) -> usize {
+        count_requests(&self.liar, kind)
     }
 }
 
@@ -163,24 +204,33 @@ pub fn listed(name: &[u8], size: StorageUnits) -> ObjectListItem {
         data_tape: Address::default(),
         track_number: TrackNumber(0),
         track: Address::default(),
-        kind: TrackKind::Inline as u64,
+        value_kind: ValueKind::Inline as u64,
         content_type: ContentType::Unknown,
     }
 }
 
-/// A certified inline track that holds these bytes under a key
-pub fn inline_track(tape: Address, key: Hash, number: u64, flags: u64, bytes: &[u8]) -> CompressedTrack {
+/// A certified inline track that holds these bytes under a `key_hash` of one `key_kind`
+pub fn inline_track(
+    tape: Address,
+    key_kind: KeyKind,
+    key_hash: Hash,
+    number: u64,
+    flags: u64,
+    bytes: &[u8],
+) -> CompressedTrack {
     CompressedTrack {
         tape,
         tape_number: TapeNumber(1),
         track_number: TrackNumber(number),
-        key,
-        kind: TrackKind::Inline as u64,
-        state: TrackState::Certified as u64,
-        flags,
         size: StorageUnits::from_bytes(bytes.len() as u64),
         group: VirtualGroup(0),
+        key_hash,
         value_hash: hash(bytes),
+        key_kind: key_kind as u8,
+        value_kind: ValueKind::Inline as u8,
+        state: TrackState::Certified as u8,
+        flags: u8::try_from(flags).expect("flags fit a leaf"),
+        reserved: [0; 4],
     }
 }
 
@@ -219,6 +269,19 @@ pub fn entries(chunk_count: TrackNumber, total_size: StorageUnits, profile: Eras
         .collect()
 }
 
+/// Count the requests of one kind a shelf noted
+fn count_requests(shelf: &Mutex<Shelf>, kind: &str) -> usize {
+    let shelf = shelf.lock().expect("shelf");
+    let mut count = 0;
+    for request in &shelf.requests {
+        if *request == kind {
+            count += 1;
+        }
+    }
+
+    count
+}
+
 /// Answer one request from the shelf, and note its kind
 fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
     let mut shelf = shelf.lock().expect("shelf");
@@ -237,6 +300,12 @@ fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
         }
         PeerReq::FindTrack(request) => {
             PeerRes::FindTrack(find_track(&shelf.tracks, &request))
+        }
+        PeerReq::FindTrackByName(request) => {
+            PeerRes::FindTrackByName(find_track_by_name(&shelf, &request))
+        }
+        PeerReq::GetTrackName(request) => {
+            PeerRes::GetTrackName(get_track_name(&shelf.names, request.track))
         }
         PeerReq::GetTrackData(request) => {
             PeerRes::GetTrackData(get_track_data(&shelf.data, request.track))
@@ -266,6 +335,8 @@ fn get_kind(request: &PeerReq) -> &'static str {
         PeerReq::ListTracksByTape(_) => LIST_TRACKS,
         PeerReq::GetTrack(_) => GET_TRACK,
         PeerReq::FindTrack(_) => FIND_TRACK,
+        PeerReq::FindTrackByName(_) => FIND_TRACK_BY_NAME,
+        PeerReq::GetTrackName(_) => GET_TRACK_NAME,
         PeerReq::GetTrackData(_) => GET_TRACK_DATA,
         PeerReq::PutSlice(_)
         | PeerReq::GetSlice(_)
@@ -377,11 +448,14 @@ fn get_track(tracks: &[CompressedTrack], address: Address) -> Result<GetTrackRes
     Err(ApiError::NotFound)
 }
 
-/// Find the track with the highest number under a key
+/// Find the track with the highest number under a `key_hash` of the `key_kind` asked for
 fn find_track(tracks: &[CompressedTrack], request: &FindTrackReq) -> Result<FindTrackRes, ApiError> {
     let mut found: Option<CompressedTrack> = None;
     for track in tracks {
-        if track.tape != request.tape || track.key != request.key {
+        let is_match = track.tape == request.tape
+            && track.key_hash == request.key_hash
+            && track.key_kind_enum() == Some(request.key_kind);
+        if !is_match {
             continue;
         }
         let is_asked = match (&request.version, found) {
@@ -396,6 +470,48 @@ fn find_track(tracks: &[CompressedTrack], request: &FindTrackReq) -> Result<Find
 
     match found {
         Some(track) => Ok(FindTrackRes { track }),
+        None => Err(ApiError::NotFound),
+    }
+}
+
+/// Find the track with the highest number that the shelf holds this name for
+///
+/// The shelf goes by the names it was told, as a node goes by its name
+/// index, so a name held for the wrong track is answered with that track.
+fn find_track_by_name(
+    shelf: &Shelf,
+    request: &FindTrackByNameReq,
+) -> Result<FindTrackByNameRes, ApiError> {
+    let mut found: Option<CompressedTrack> = None;
+    for track in &shelf.tracks {
+        let is_named = shelf.names.get(&track.address()) == Some(&request.name);
+        if track.tape != request.tape || !is_named {
+            continue;
+        }
+        let is_latest = match found {
+            Some(held) => track.track_number > held.track_number,
+            None => true,
+        };
+        if is_latest {
+            found = Some(*track);
+        }
+    }
+
+    match found {
+        Some(track) => Ok(FindTrackByNameRes { track }),
+        None => Err(ApiError::NotFound),
+    }
+}
+
+fn get_track_name(
+    names: &HashMap<Address, Vec<u8>>,
+    address: Address,
+) -> Result<GetTrackNameRes, ApiError> {
+    match names.get(&address) {
+        Some(name) => Ok(GetTrackNameRes {
+            name: name.clone(),
+            content_type: ContentType::Unknown,
+        }),
         None => Err(ApiError::NotFound),
     }
 }

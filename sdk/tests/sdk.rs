@@ -18,7 +18,7 @@ use tape_core::track::data::BlobData;
 use tape_core::track::archive::TrackArchive;
 use tape_core::track::TRACK_TREE_HEIGHT;
 use tape_core::track::types::{
-    CompressedTrack, CompressedTrackProof, TrackFlags, TrackKind, TrackState,
+    CompressedTrack, CompressedTrackProof, KeyKind, TrackFlags, TrackState, ValueKind,
 };
 use tape_core::types::coin::TAPE;
 use tape_core::types::network::NetworkAddress;
@@ -37,9 +37,9 @@ use tape_privacy::object::errors::ObjectError;
 use tape_privacy::object::metadata::{Metadata, METADATA_BYTES};
 use tape_privacy::object::types::PlaintextLength;
 use tape_protocol::api::{
-    ApiError, FindTrackVersion, FindTrackRes, GetTrackByNumberRes, GetTrackDataRes,
-    GetTrackProofRes, GetTrackRes, ListObjectsRes, ListTracksByTapeRes, ObjectListItem, PeerReq,
-    PeerRes,
+    ApiError, FindTrackByNameRes, FindTrackVersion, FindTrackRes, GetTrackByNumberRes,
+    GetTrackDataRes, GetTrackProofRes, GetTrackRes, ListObjectsRes, ListTracksByTapeRes,
+    ObjectListItem, PeerReq, PeerRes,
 };
 use tape_protocol::ProtocolState;
 
@@ -49,7 +49,6 @@ use tape_sdk::stream::manifest::{max_track_size, ChunkEntry, ChunkManifest, MANI
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_sdk::track::write::WrittenTrack;
 
 /// A two-segment stream read asks for the name, the manifest data, and each segment's track and data
 const STREAM_ROUND_TRIPS: usize = 6;
@@ -75,6 +74,8 @@ fn unexpected_peer_response(request: &PeerReq) -> PeerRes {
         PeerReq::GetTrack(_) => PeerRes::GetTrack(Err(unexpected_error())),
         PeerReq::GetTrackByNumber(_) => PeerRes::GetTrackByNumber(Err(unexpected_error())),
         PeerReq::FindTrack(_) => PeerRes::FindTrack(Err(unexpected_error())),
+        PeerReq::FindTrackByName(_) => PeerRes::FindTrackByName(Err(unexpected_error())),
+        PeerReq::GetTrackName(_) => PeerRes::GetTrackName(Err(unexpected_error())),
         PeerReq::ListTracksByTape(_) => PeerRes::ListTracksByTape(Err(unexpected_error())),
         PeerReq::ListObjects(_) => PeerRes::ListObjects(Err(unexpected_error())),
         PeerReq::GetTrackData(_) => PeerRes::GetTrackData(Err(unexpected_error())),
@@ -172,7 +173,11 @@ fn setup() -> Fixture {
                     .unwrap()
                     .values()
                     .copied()
-                    .filter(|track| track.tape == req.tape && track.key == req.key)
+                    .filter(|track| {
+                        track.tape == req.tape
+                            && track.key_hash == req.key_hash
+                            && track.key_kind_enum() == Some(req.key_kind)
+                    })
                     .collect::<Vec<_>>();
                 matches.sort_by_key(|track| track.track_number.0);
 
@@ -188,6 +193,27 @@ fn setup() -> Fixture {
                     None => PeerRes::FindTrack(Err(ApiError::NotFound)),
                 }
             }
+            PeerReq::FindTrackByName(req) => {
+                let key_hash = hash::hash(&req.name);
+                let mut matches = tracks
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .copied()
+                    .filter(|track| {
+                        track.tape == req.tape
+                            && track.key_hash == key_hash
+                            && track.key_kind_enum() == Some(KeyKind::Name)
+                    })
+                    .collect::<Vec<_>>();
+                matches.sort_by_key(|track| track.track_number.0);
+
+                match matches.pop() {
+                    Some(track) => PeerRes::FindTrackByName(Ok(FindTrackByNameRes { track })),
+                    None => PeerRes::FindTrackByName(Err(ApiError::NotFound)),
+                }
+            }
+            PeerReq::GetTrackName(_) => unexpected_peer_response(&req),
             PeerReq::ListTracksByTape(req) => {
                 let mut tracks = tracks
                     .lock()
@@ -351,6 +377,8 @@ fn request_kind(request: &PeerReq) -> &'static str {
         PeerReq::GetTrack(_) => "get_track",
         PeerReq::GetTrackByNumber(_) => "get_track_by_number",
         PeerReq::FindTrack(_) => "find_track",
+        PeerReq::FindTrackByName(_) => "find_track_by_name",
+        PeerReq::GetTrackName(_) => "get_track_name",
         PeerReq::ListTracksByTape(_) => "list_tracks_by_tape",
         PeerReq::ListObjects(_) => "list_objects",
         PeerReq::GetTrackData(_) => "get_track_data",
@@ -410,9 +438,10 @@ fn make_tape(authority: Address) -> Tape {
     tape
 }
 
+/// A certified inline `Name` track whose `key_hash` is the hash of its name
 fn make_raw_track(
     tape: Address,
-    key: Hash,
+    key_hash: Hash,
     track_number: u64,
     raw: &[u8],
 ) -> (CompressedTrack, BlobData) {
@@ -420,14 +449,16 @@ fn make_raw_track(
     let track = CompressedTrack {
         tape,
         tape_number: TapeNumber(1),
-        key,
         track_number: TrackNumber(track_number),
-        kind: TrackKind::Inline as u64,
-        state: TrackState::Certified as u64,
-        flags: TrackFlags::NONE,
         size: StorageUnits::from_bytes(bytes.len() as u64),
         group: VirtualGroup(0),
+        key_hash,
         value_hash: hash::hash(&bytes),
+        key_kind: KeyKind::Name as u8,
+        value_kind: ValueKind::Inline as u8,
+        state: TrackState::Certified as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
     };
     (track, BlobData::Inline(bytes))
 }
@@ -442,7 +473,7 @@ fn object_item(name: &[u8], track_number: TrackNumber) -> ObjectListItem {
         data_tape: Address::new([0x44; 32]),
         track_number,
         track: Address::new([0x55; 32]),
-        kind: TrackKind::Inline as u64,
+        value_kind: ValueKind::Inline as u64,
         content_type: ContentType::TextPlain,
     }
 }
@@ -471,12 +502,12 @@ async fn track_queries() {
     let tape_authority = Keypair::new(&mut rng);
     let tape_address: Address = tape_pda(tape_authority.pubkey().into()).0;
 
-    let key_a = hash::hash(b"track-a");
-    let key_b = hash::hash(b"track-b");
+    let key_hash_a = hash::hash(b"track-a");
+    let key_hash_b = hash::hash(b"track-b");
 
-    let (track0, data0) = make_raw_track(tape_address, key_a, 0, b"v0");
-    let (track1, data1) = make_raw_track(tape_address, key_b, 1, b"v1");
-    let (track2, data2) = make_raw_track(tape_address, key_a, 2, b"v2");
+    let (track0, data0) = make_raw_track(tape_address, key_hash_a, 0, b"v0");
+    let (track1, data1) = make_raw_track(tape_address, key_hash_b, 1, b"v1");
+    let (track2, data2) = make_raw_track(tape_address, key_hash_a, 2, b"v2");
 
     let address0 = fixture.insert_track(track0, data0);
     fixture.insert_track(track1, data1);
@@ -490,21 +521,28 @@ async fn track_queries() {
         .get_track_by_number(&tape_address, TrackNumber(1))
         .await
         .unwrap();
-    assert_eq!(by_number.key, key_b);
+    assert_eq!(by_number.key_hash, key_hash_b);
 
     let latest = fixture
         .client
-        .find_track(&tape_address, key_a, FindTrackVersion::Latest)
+        .find_track(&tape_address, key_hash_a, KeyKind::Name, FindTrackVersion::Latest)
         .await
         .unwrap();
     assert_eq!(latest.track_number, TrackNumber(2));
 
     let exact = fixture
         .client
-        .find_track(&tape_address, key_a, FindTrackVersion::Number(TrackNumber(0)))
+        .find_track(&tape_address, key_hash_a, KeyKind::Name, FindTrackVersion::Number(TrackNumber(0)))
         .await
         .unwrap();
     assert_eq!(exact.track_number, TrackNumber(0));
+
+    let by_name = fixture
+        .client
+        .find_track_by_name(&tape_address, b"track-a")
+        .await
+        .unwrap();
+    assert_eq!(by_name.track_number, TrackNumber(2));
 
     let (tracks, next_cursor) = fixture
         .client
@@ -565,10 +603,10 @@ async fn read_raw_track() {
     let mut rng = rand::thread_rng();
     let tape_authority = Keypair::new(&mut rng);
     let tape_address: Address = tape_pda(tape_authority.pubkey().into()).0;
-    let key = hash::hash(b"raw-track");
+    let key_hash = hash::hash(b"raw-track");
     let raw = b"hello raw track";
 
-    let (track, data) = make_raw_track(tape_address, key, 0, raw);
+    let (track, data) = make_raw_track(tape_address, key_hash, 0, raw);
     let address = fixture.insert_track(track, data);
 
     let read = fixture.client.read(&address).await.unwrap();
@@ -627,7 +665,7 @@ async fn object_round_trips() {
     let read = fixture.client.get_object(&tape, "notes.md").await.expect("read object");
 
     assert_eq!(read, b"small object");
-    assert_eq!(*fixture.requests.lock().unwrap(), vec!["find_track", "get_track_data"]);
+    assert_eq!(*fixture.requests.lock().unwrap(), vec!["find_track_by_name", "get_track_data"]);
 }
 
 // reading a stream by name fetches its manifest once and then only its segments
@@ -641,8 +679,8 @@ async fn stream_round_trips() {
     let mut entries = Vec::new();
     let mut offset = 0;
     for (number, segment) in segments.iter().enumerate() {
-        let key = hash::hash(&number.to_le_bytes());
-        let (track, data) = make_raw_track(tape, key, number as u64, segment);
+        let key_hash = hash::hash(&number.to_le_bytes());
+        let (track, data) = make_raw_track(tape, key_hash, number as u64, segment);
         fixture.insert_track(track, data);
         entries.push(ChunkEntry {
             track: track.address(),
@@ -656,7 +694,7 @@ async fn stream_round_trips() {
         total_size: StorageUnits::from_bytes(offset),
         chunk_count: TrackNumber(entries.len() as u64),
         chunk_size: StorageUnits::from_bytes(full as u64),
-        key: hash::hash(b"movie.bin"),
+        file_key_hash: hash::hash(b"movie.bin"),
         chunks: entries,
     };
     let manifest_bytes = manifest.to_bytes().expect("encode manifest");
@@ -667,7 +705,7 @@ async fn stream_round_trips() {
 
     assert!(read == segments.concat(), "the stream reads back whole");
     let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.iter().filter(|kind| **kind == "find_track").count(), 1);
+    assert_eq!(requests.iter().filter(|kind| **kind == "find_track_by_name").count(), 1);
     assert_eq!(requests.iter().filter(|kind| **kind == "get_track_data").count(), 3);
     assert_eq!(requests.len(), STREAM_ROUND_TRIPS);
 }
@@ -678,10 +716,10 @@ async fn verify_raw_track() {
     let mut rng = rand::thread_rng();
     let tape_authority = Keypair::new(&mut rng);
     let tape_address: Address = tape_pda(tape_authority.pubkey().into()).0;
-    let key = hash::hash(b"verify-raw-track");
+    let key_hash = hash::hash(b"verify-raw-track");
     let raw = b"verified data";
 
-    let (track, data) = make_raw_track(tape_address, key, 0, raw);
+    let (track, data) = make_raw_track(tape_address, key_hash, 0, raw);
     let address = fixture.insert_track(track, data);
 
     assert!(fixture.client.verify(&address, raw).await.unwrap());
@@ -692,20 +730,16 @@ async fn verify_raw_track() {
 async fn certified_receipt() {
     let fixture = setup();
     let tape_key = TapeKey::generate();
-    let key = hash::hash(b"certified");
-    let (track, _) = make_raw_track(tape_key.address(), key, 0, b"done");
-    let written = WrittenTrack {
-        address: track.address(),
-        track,
-    };
+    let key_hash = hash::hash(b"certified");
+    let (track, _) = make_raw_track(tape_key.address(), key_hash, 0, b"done");
 
     let certified = fixture
         .client
-        .certify_with_receipts(&tape_key, &written, &[])
+        .certify_with_receipts(&tape_key, &track, &[])
         .await
         .expect("certified tracks are complete");
 
-    assert_eq!(certified.track_number, written.track.track_number);
+    assert_eq!(certified.track_number, track.track_number);
     assert!(certified.is_certified());
 }
 
@@ -756,12 +790,12 @@ fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: 
     let encryption_key =
         EncryptionKey::from_cassette(cassette.keypair().secret_key()).expect("encryption key");
     let top = encryption_key.top_key(&cassette.address()).expect("top key");
-    let key = top.descend(name).expect("path key").content_key().expect("content key");
+    let content_key = top.descend(name).expect("path key").content_key().expect("content key");
     let mut metadata = [0u8; METADATA_BYTES];
     metadata[..size_of::<u16>()].copy_from_slice(&u16::from(content_type).to_le_bytes());
     let length = PlaintextLength(plain.len() as u64);
     let mut encrypted = Vec::new();
-    encrypt_payload(&key, &Metadata(metadata), plain, length, &mut encrypted).expect("encrypt");
+    encrypt_payload(&content_key, &Metadata(metadata), plain, length, &mut encrypted).expect("encrypt");
 
     encrypted
 }
@@ -774,8 +808,8 @@ async fn private_round_trips() {
     let read_key = cassette.derive_read_key().expect("derive").expect("read key");
     let stored_name = read_key.encrypt_name(PRIVATE_NAME).expect("encrypt name");
     let encrypted = encrypt_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::TextMarkdown);
-    let key = hash::hash(stored_name.as_bytes());
-    let (track, data) = make_raw_track(cassette.address(), key, 0, &encrypted);
+    let key_hash = hash::hash(stored_name.as_bytes());
+    let (track, data) = make_raw_track(cassette.address(), key_hash, 0, &encrypted);
     let address = fixture.insert_track(track, data);
     let mut by_name = Vec::new();
     let mut by_address = Vec::new();
@@ -795,7 +829,10 @@ async fn private_round_trips() {
     assert_eq!(by_address, PRIVATE_NOTE);
     assert_eq!(meta.size, StorageUnits::from_bytes(PRIVATE_NOTE.len() as u64));
     assert_eq!(meta.content_type, ContentType::TextMarkdown);
-    assert_eq!(*fixture.requests.lock().unwrap().first().expect("a request"), "find_track");
+    assert_eq!(
+        *fixture.requests.lock().unwrap().first().expect("a request"),
+        "find_track_by_name"
+    );
 }
 
 // a private read of plain bytes, or with another name's key, fails with an object error and writes nothing

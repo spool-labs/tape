@@ -4,13 +4,15 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tape_rpc::Rpc;
 use tokio::time::{Instant as TokioInstant, sleep};
 use tape_api::program::tapedrive::TrackAddress;
-use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_crypto::address::Address;
+use tape_crypto::hash::hash;
 use tape_crypto::Hash;
 use tape_core::types::TrackNumber;
 use tape_protocol::api::{
-    ApiError, FindTrackReq, FindTrackRes, FindTrackVersion, GetTrackByNumberReq,
-    GetTrackByNumberRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
+    ApiError, FindTrackByNameReq, FindTrackByNameRes, FindTrackReq, FindTrackRes,
+    FindTrackVersion, GetTrackByNumberReq, GetTrackByNumberRes, GetTrackNameReq,
+    GetTrackNameRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
     ListTracksByTapeReq, ListTracksByTapeRes,
 };
 use tape_protocol::Api;
@@ -36,14 +38,32 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         query_track_by_number(self, tape, track_number).await
     }
 
-    /// Find a track by logical key under a tape.
+    /// Find a track by its `key_hash` and `key_kind` under a tape.
+    ///
+    /// A file track and its chunk tracks hold the same `key_hash`, so the
+    /// `key_kind` says which of them is asked for.
     pub async fn find_track(
         &self,
         tape: &Address,
-        key: Hash,
+        key_hash: Hash,
+        key_kind: KeyKind,
         version: FindTrackVersion,
     ) -> Result<CompressedTrack, TapedriveError> {
-        query_find_track(self, tape, key, version).await
+        query_find_track(self, tape, key_hash, key_kind, version).await
+    }
+
+    /// Find the latest track written under a name on a tape.
+    ///
+    /// The name is the name on chain: plaintext for a public track and
+    /// ciphertext for a private one. The answer is checked against the
+    /// name: the leaf sits on this tape, its `key_kind` is `Name` and its
+    /// `key_hash` is the hash of the name.
+    pub async fn find_track_by_name(
+        &self,
+        tape: &Address,
+        name: &[u8],
+    ) -> Result<CompressedTrack, TapedriveError> {
+        query_find_track_by_name(self, tape, name).await
     }
 
     /// List tracks on a tape, ordered by track number, with pagination.
@@ -249,7 +269,8 @@ pub async fn query_track_by_number<Blockchain: Rpc, Cluster: Api>(
 pub async fn query_find_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape: &Address,
-    key: Hash,
+    key_hash: Hash,
+    key_kind: KeyKind,
     version: FindTrackVersion,
 ) -> Result<CompressedTrack, TapedriveError> {
     query_ladder(
@@ -257,7 +278,8 @@ pub async fn query_find_track<Blockchain: Rpc, Cluster: Api>(
         |node| {
             let req = FindTrackReq {
                 tape: *tape,
-                key,
+                key_hash,
+                key_kind,
                 version: version.clone(),
             };
             async move { client.api.find_track(node, &req).await }
@@ -266,6 +288,77 @@ pub async fn query_find_track<Blockchain: Rpc, Cluster: Api>(
     )
     .await
     .map(|res| res.track)
+}
+
+pub async fn query_find_track_by_name<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape: &Address,
+    name: &[u8],
+) -> Result<CompressedTrack, TapedriveError> {
+    let key_hash = hash(name);
+    let found = query_ladder(
+        client,
+        |node| {
+            let req = FindTrackByNameReq {
+                tape: *tape,
+                name: name.to_vec(),
+            };
+            async move { client.api.find_track_by_name(node, &req).await }
+        },
+        // The peer picks the leaf it sends, so one that stands for another name is passed over.
+        |res: FindTrackByNameRes| async move {
+            let is_named = res.track.tape == *tape
+                && res.track.key_kind_enum() == Some(KeyKind::Name)
+                && res.track.key_hash == key_hash;
+            match is_named {
+                true => Ok(Some(res)),
+                false => Ok(None),
+            }
+        },
+    )
+    .await;
+
+    match found {
+        Ok(res) => Ok(res.track),
+        Err(error) => Err(to_wrong_answer(
+            error,
+            "a node answered a lookup by name with a track of another name",
+        )),
+    }
+}
+
+/// Get the name a `Name` track was written under, plaintext or ciphertext
+///
+/// `key_hash` is the leaf's, and a name that hashes to another value is
+/// passed over. A node that holds no name for the track answers not found.
+pub async fn query_track_name<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    track: &Address,
+    key_hash: Hash,
+) -> Result<Vec<u8>, TapedriveError> {
+    let found = query_ladder(
+        client,
+        |node| {
+            let req = GetTrackNameReq { track: *track };
+            async move { client.api.get_track_name(node, &req).await }
+        },
+        // The peer picks the name it sends, so one that belongs to another track is passed over.
+        |res: GetTrackNameRes| async move {
+            match hash(&res.name) == key_hash {
+                true => Ok(Some(res)),
+                false => Ok(None),
+            }
+        },
+    )
+    .await;
+
+    match found {
+        Ok(res) => Ok(res.name),
+        Err(error) => Err(to_wrong_answer(
+            error,
+            "a node answered with the name of another track",
+        )),
+    }
 }
 
 pub async fn query_tracks_by_tape<Blockchain: Rpc, Cluster: Api>(
@@ -321,4 +414,118 @@ pub async fn query_track_proof<Blockchain: Rpc, Cluster: Api>(
     )
     .await
     .map(|res| res.proof)
+}
+
+/// Give a lookup its own error when every answer it got was passed over
+fn to_wrong_answer(error: TapedriveError, reason: &str) -> TapedriveError {
+    // the ladder reports an answer its caller passed over as a stale proof
+    if matches!(error, TapedriveError::Peer(ApiError::StaleTrackProof)) {
+        return TapedriveError::InvalidArgument(reason.into());
+    }
+
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_core::track::types::TrackFlags;
+
+    use crate::testing::{inline_track, Cluster, FIND_TRACK, FIND_TRACK_BY_NAME};
+
+    use super::*;
+
+    const NAME: &[u8] = b"films/a.bin";
+    const BYTES: &[u8] = b"stored bytes";
+
+    /// Hold a public inline track of `BYTES` under `NAME`, as a node does once it lands
+    fn hold_named(cluster: &Cluster, tape: Address, key_kind: KeyKind, key_hash: Hash) -> CompressedTrack {
+        let track = inline_track(tape, key_kind, key_hash, 0, TrackFlags::NONE, BYTES);
+        let address = cluster.hold(track, BYTES);
+        cluster.hold_name(address, NAME);
+
+        track
+    }
+
+    // a lookup by name gives the `Name` leaf whose `key_hash` is the hash of the name, in one request
+    #[tokio::test]
+    async fn named_leaf() {
+        let cluster = Cluster::new();
+        let tape = Address::new_unique();
+        let held = hold_named(&cluster, tape, KeyKind::Name, hash(NAME));
+
+        let found = cluster.client.find_track_by_name(&tape, NAME).await;
+        let missing = cluster.client.find_track_by_name(&tape, b"films/b.bin").await;
+
+        assert_eq!(found.expect("lookup by name"), held);
+        assert!(matches!(missing, Err(TapedriveError::NotFound)));
+        assert_eq!(cluster.count(FIND_TRACK_BY_NAME), 2);
+        assert_eq!(cluster.count(FIND_TRACK), 0);
+    }
+
+    // a lookup by name refuses a leaf whose `key_hash` is the hash of another name
+    #[tokio::test]
+    async fn other_key_hash() {
+        let cluster = Cluster::new();
+        let tape = Address::new_unique();
+        hold_named(&cluster, tape, KeyKind::Name, hash(b"films/b.bin"));
+
+        let refused = cluster.client.find_track_by_name(&tape, NAME).await;
+
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+    }
+
+    // a lookup by name refuses a leaf of another `key_kind`, also when it holds the hash of the name
+    #[tokio::test]
+    async fn other_key_kind() {
+        let kinds = [KeyKind::Value, KeyKind::Chunk, KeyKind::System];
+
+        for key_kind in kinds {
+            let cluster = Cluster::new();
+            let tape = Address::new_unique();
+            hold_named(&cluster, tape, key_kind, hash(NAME));
+
+            let refused = cluster.client.find_track_by_name(&tape, NAME).await;
+
+            assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        }
+    }
+
+    // a lookup by name passes over a node that answers with a leaf of another name, and takes the next node's leaf
+    #[tokio::test]
+    async fn lying_node() {
+        let cluster = Cluster::with_liar();
+        let tape = Address::new_unique();
+        let held = hold_named(&cluster, tape, KeyKind::Name, hash(NAME));
+        let other_key_hash = hash(b"films/b.bin");
+        let other = inline_track(tape, KeyKind::Name, other_key_hash, 1, TrackFlags::NONE, BYTES);
+        cluster.hold_lie(other, NAME);
+
+        let found = cluster.client.find_track_by_name(&tape, NAME).await;
+
+        assert_eq!(found.expect("lookup by name"), held);
+        assert_eq!(cluster.count_lies(FIND_TRACK_BY_NAME), 1);
+        assert_eq!(cluster.count(FIND_TRACK_BY_NAME), 1);
+    }
+
+    // a lookup by `key_hash` gives the leaf of the `key_kind` asked for, file track or chunk track
+    #[tokio::test]
+    async fn asked_key_kind() {
+        let cluster = Cluster::new();
+        let tape = Address::new_unique();
+        let key_hash = hash(NAME);
+        let flags = TrackFlags::NONE;
+        let file = inline_track(tape, KeyKind::Name, key_hash, 0, flags, BYTES);
+        let chunk = inline_track(tape, KeyKind::Chunk, key_hash, 1, flags, BYTES);
+        cluster.hold(file, BYTES);
+        cluster.hold(chunk, BYTES);
+        let latest = FindTrackVersion::Latest;
+
+        let by_name = cluster.client.find_track(&tape, key_hash, KeyKind::Name, latest.clone()).await;
+        let by_chunk = cluster.client.find_track(&tape, key_hash, KeyKind::Chunk, latest.clone()).await;
+        let by_value = cluster.client.find_track(&tape, key_hash, KeyKind::Value, latest).await;
+
+        assert_eq!(by_name.expect("file track"), file);
+        assert_eq!(by_chunk.expect("chunk track"), chunk);
+        assert!(matches!(by_value, Err(TapedriveError::NotFound)));
+    }
 }

@@ -18,7 +18,7 @@ mod tests {
     use super::*;
     use crate::erasure::MAX_GROUP_SIZE;
     use crate::spooler::VirtualGroup;
-    use crate::track::types::{TrackFlags, TrackKind, TrackState};
+    use crate::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use crate::types::{StorageUnits, StripeCount};
     use tape_crypto::address::Address;
 
@@ -27,13 +27,15 @@ mod tests {
             tape: Address::from([1u8; 32]),
             tape_number: 1u64.into(),
             track_number: 1u64.into(),
-            key: Hash::from([2u8; 32]),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(17),
             group: VirtualGroup::from(0),
+            key_hash: Hash::from([2u8; 32]),
             value_hash,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         }
     }
 

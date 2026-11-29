@@ -69,7 +69,8 @@ pub fn check_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
         tape_authority: tape.authority,
         tape_delegate: tape.delegate,
         nonce: tape.nonce,
-        track_key: track.key,
+        key_hash: track.key_hash,
+        key_kind: track.key_kind_enum(),
         reader,
         now: unix_now(),
     };

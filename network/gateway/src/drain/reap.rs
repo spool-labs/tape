@@ -117,7 +117,7 @@ mod tests {
 
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{ContentType, EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::Hash;
     use tape_store::types::TapeInfo;
@@ -130,11 +130,13 @@ mod tests {
         CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: flags as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group: VirtualGroup(0),
             value_hash: Hash::new_unique(),

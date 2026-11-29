@@ -16,7 +16,7 @@ use crate::metrics::{Operation, Phase};
 use crate::tapedrive::Tapedrive;
 use crate::track::helpers::encrypt_owned;
 use crate::track::network_params;
-use crate::track::register::inline_write_fits;
+use crate::track::register::{inline_write_fits, to_key_input};
 use crate::transfer::uploader::SliceWithProof;
 
 #[derive(Clone)]
@@ -90,7 +90,9 @@ pub async fn content_etag_named<Data>(
 where
     Data: AsRef<[u8]> + Send + 'static,
 {
-    if inline_write_fits(name, data.as_ref().len()) {
+    // the write's length goes by the name's length alone, so no content type and size are needed here
+    let key_input = to_key_input(name, ContentType::Unknown, StorageUnits::zero());
+    if inline_write_fits(key_input.as_slice(), data.as_ref().len()) {
         return Ok(ContentEtag {
             etag: hash(data.as_ref()),
             plan: None,
@@ -144,8 +146,8 @@ pub(crate) fn check_plan_matches(plan: &UploadPlan, data: &[u8]) -> Result<(), T
     Ok(())
 }
 
-/// The on-chain blob encoding a plan registers as; also the input to a coded
-/// track's logical key.
+/// The on-chain blob encoding a plan registers as. Its hash is a coded
+/// track's `value_hash`, and the `key_hash` of one written with no name.
 pub(crate) fn plan_blob(plan: &UploadPlan) -> BlobEncoding {
     BlobEncoding {
         size: plan.storage_units,
@@ -200,7 +202,8 @@ mod tests {
 
     use super::{
         check_plan_matches, content_etag, content_etag_named, hash, inline_write_fits,
-        prepare_plan, private_content_etag, ContentType, ErasureCode, Hash, ReadKey,
+        prepare_plan, private_content_etag, to_key_input, ContentType, ErasureCode, Hash,
+        ReadKey, StorageUnits,
     };
 
     // a reused plan writes exactly what a fresh encode would have
@@ -277,7 +280,8 @@ mod tests {
     async fn named_etag_follows_the_trailer_budget() {
         let name = b"obj-23-4643.txt";
         let data = blob(MAX_INLINE_WRITE);
-        assert!(!inline_write_fits(name, data.len()));
+        let key_input = to_key_input(name, ContentType::Unknown, StorageUnits::zero());
+        assert!(!inline_write_fits(key_input.as_slice(), data.len()));
 
         let unnamed = content_etag(TAPENET_PROFILE, data.clone()).await.expect("etag");
         assert!(unnamed.plan.is_none());
@@ -323,9 +327,12 @@ mod tests {
         let cassette = TapeKey::generate();
         let encrypted = encrypt(&cassette, NOTE);
 
+        let stored = encrypted.name.as_bytes();
+        let key_input = to_key_input(stored, ContentType::Unknown, StorageUnits::zero());
+
         let computed = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
 
-        assert!(inline_write_fits(encrypted.name.as_bytes(), encrypted.data.len()));
+        assert!(inline_write_fits(key_input.as_slice(), encrypted.data.len()));
         assert_eq!(computed, hash(&encrypted.data));
     }
 

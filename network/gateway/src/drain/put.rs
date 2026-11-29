@@ -136,7 +136,7 @@ pub fn is_same_privacy(
 mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::TapeFlags;
-    use tape_core::track::types::{TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackState, ValueKind};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
 
     use super::*;
@@ -146,11 +146,13 @@ mod tests {
         CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: flags as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group: VirtualGroup(0),
             value_hash: Hash::new_unique(),

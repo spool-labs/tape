@@ -291,7 +291,7 @@ mod tests {
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{EpochNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber};
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::Hash;
@@ -325,11 +325,13 @@ mod tests {
         CompressedTrack {
             tape: addr(0),
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(4096),
             group,
             value_hash: Hash::new_unique(),
@@ -479,7 +481,7 @@ mod tests {
         seed(&ctx, addr(2), track(other_group));
         ctx.store
             .put_track(addr(3), CompressedTrack {
-                kind: TrackKind::Inline as u64,
+                value_kind: ValueKind::Inline as u8,
                 ..track(own_group())
             })
             .expect("put track");
@@ -521,7 +523,7 @@ mod tests {
         let ctx = test_context().await;
         hold(&ctx, SPOOL);
         seed(&ctx, addr(1), CompressedTrack {
-            flags: TrackFlags::PRIVATE,
+            flags: TrackFlags::PRIVATE as u8,
             ..track(own_group())
         });
         let tracks = vec![addr(1)];
@@ -560,7 +562,7 @@ mod tests {
     // an inline track this node keeps the payload of
     fn seed_inline(ctx: &TestContext, track_address: Address, track: CompressedTrack, payload: &[u8]) {
         let track = CompressedTrack {
-            kind: TrackKind::Inline as u64,
+            value_kind: ValueKind::Inline as u8,
             ..track
         };
         ctx.store.put_track(track_address, track).expect("put track");
@@ -610,7 +612,7 @@ mod tests {
         let ctx = test_context().await;
         hold(&ctx, SPOOL);
         seed_inline(&ctx, addr(1), track(own_group()), &[1; 4]);
-        seed_inline(&ctx, addr(2), CompressedTrack { flags: TrackFlags::PRIVATE, ..track(own_group()) }, &[2; 4]);
+        seed_inline(&ctx, addr(2), CompressedTrack { flags: TrackFlags::PRIVATE as u8, ..track(own_group()) }, &[2; 4]);
         seed_entry(&ctx.store, ctx.node_address(), TrackNumber(0), BlacklistEntry::track(addr(1)));
         let tracks = vec![addr(1), addr(2)];
 

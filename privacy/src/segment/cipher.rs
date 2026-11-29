@@ -198,7 +198,7 @@ mod tests {
         ObjectHeader::new(
             SegmentSize(64),
             PlaintextLength(128),
-            test_key().key_hash(),
+            test_key().get_hash(),
             Salt([0x44; SALT_BYTES]),
         )
     }
@@ -284,10 +284,10 @@ mod tests {
         segment_bytes.segment_bytes = SegmentSize(65);
         let mut plaintext_length = header();
         plaintext_length.plaintext_length = PlaintextLength(64);
-        let mut key_hash = header();
-        key_hash.key_hash = Hash([0x77; 32]);
+        let mut content_key_hash = header();
+        content_key_hash.content_key_hash = Hash([0x77; 32]);
 
-        [segment_bytes, plaintext_length, key_hash]
+        [segment_bytes, plaintext_length, content_key_hash]
     }
 
     // the cipher is AES-256-GCM-SIV as RFC 8452 appendix C.2 and C.3 pin it

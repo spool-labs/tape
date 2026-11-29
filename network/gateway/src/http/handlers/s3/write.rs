@@ -10,7 +10,6 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_api::program::tapedrive::TrackAddress;
 use tape_core::share::{unix_now, ShareToken, ALL_TRACKS};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{ContentType, StorageUnits};
@@ -28,7 +27,7 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::load_ed25519_keypair;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::bootstrap::Reputation;
-use tape_sdk::object::{ObjectBatchItem, ObjectBatchReceipt};
+use tape_sdk::object::{ObjectBatchItem, ObjectReceipt};
 use tape_sdk::track::plan::UploadPlan;
 use tape_sdk::config::WriteOptions;
 use tape_sdk::{ReadOptions, Tapedrive};
@@ -78,13 +77,13 @@ impl S3WriteContext {
         })
     }
 
-    /// Sign a share token as the tape's delegate, for one reader on one track key
+    /// Sign a share token as the tape's delegate, for one reader on one `key_hash`
     ///
     /// Nodes accept it only for tapes that delegate to this key; the caller checks that first.
     pub fn issue_share_token(
         &self,
         tape: Address,
-        track_key: Hash,
+        key_hash: Hash,
         reader: NetworkTlsPubkey,
         nonce: Hash,
         expiry: i64,
@@ -92,7 +91,7 @@ impl S3WriteContext {
         Ok(ShareToken::issue(
             &self.delegate_keypair()?,
             tape,
-            track_key,
+            key_hash,
             reader,
             nonce,
             expiry,
@@ -204,11 +203,13 @@ impl S3WriteContext {
         // The canonical ETag, the same one the object index will record, so
         // a client is never told one value now and served another once the
         // index catches up.
-        let written = client
+        let name = std::str::from_utf8(name)
+            .map_err(|error| TapedriveError::InvalidArgument(format!("object name: {error}")))?;
+        let receipt = client
             .write_or_resume_track_as(&operator, name, content_type, data, existing, plan)
             .await?;
 
-        Ok((written.etag, written.track.address()))
+        Ok((receipt.etag, receipt.address))
     }
 
     /// Write a run of in-memory objects to `tape` as the delegate in one batch, one receipt per object in order
@@ -220,7 +221,7 @@ impl S3WriteContext {
         tape: Address,
         objects: Vec<ObjectBatchItem>,
         flags: u64,
-    ) -> Result<Vec<ObjectBatchReceipt>, TapedriveError>
+    ) -> Result<Vec<ObjectReceipt>, TapedriveError>
     where
         Db: Store,
         Cluster: Api,

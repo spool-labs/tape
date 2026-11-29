@@ -57,16 +57,32 @@ mod tests {
     use tape_core::track::types::{
         CompressedTrack,
         CompressedTrackProof,
+        KeyKind,
         TrackFlags,
-        TrackKind,
         TrackState,
+        ValueKind,
     };
     use tape_crypto::hash::hash;
     use tape_crypto::merkle::{MerkleTree, create_proof_from_leaf_hashes};
     use tape_test::*;
 
+    const JUNK: [u8; 4] = [0, 0, 0, 1];
+
     #[test]
     fn remove_from_blacklist() {
+        remove_case([0; 4], None);
+    }
+
+    // a leaf with a byte set in `reserved` is refused, though its hash matches,
+    // and the tape is left as it was
+    #[test]
+    fn junk_reserved() {
+        remove_case(JUNK, Some(TapeError::BadProof.into()));
+    }
+
+    // A node removes the one entry of its blacklist tape. The proof's leaf
+    // carries these `reserved` bytes.
+    fn remove_case(reserved: [u8; 4], error: Option<ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
         let node_address = Pubkey::new_unique();
@@ -78,14 +94,16 @@ mod tests {
         let track = CompressedTrack {
             tape: blacklist_address,
             tape_number: blacklist_tape_number(NodeId(9)),
-            key: entry.key(),
             track_number,
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(entry_size),
             group: VirtualGroup(7),
+            key_hash: entry.key(),
             value_hash: hash(bytemuck::bytes_of(&entry)),
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved,
         };
         let track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -131,6 +149,20 @@ mod tests {
         ];
 
         let env = test_env();
+        if let Some(error) = error {
+            env.process_instruction(
+                &instruction,
+                &accounts,
+                &[
+                    Check::err(error),
+                    Check::account(&Pubkey::from(blacklist_address))
+                        .data(tape.pack().as_ref())
+                        .build(),
+                ],
+            );
+            return;
+        }
+
         env.process_instruction(
             &instruction,
             &accounts,

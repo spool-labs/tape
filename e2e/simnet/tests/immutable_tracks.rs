@@ -13,7 +13,7 @@ use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::share::ALL_TRACKS;
 use tape_core::tape::TapeFlags;
-use tape_core::track::types::{CompressedTrack, TrackFlags};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -259,9 +259,9 @@ async fn immutable_tracks_inner() {
         .write_named_blob(&vault, "vault/late.bin", ContentType::Unknown, &late)
         .await
         .expect("register only");
-    assert!(registered.track.is_immutable() && registered.track.is_registered());
+    assert!(registered.is_immutable() && registered.is_registered());
     wait_tracks(&owner, &vault_tape, 5).await;
-    let deleted = owner.delete(&vault, registered.address).await;
+    let deleted = owner.delete(&vault, registered.address()).await;
     assert!(matches!(deleted, Err(TapedriveError::Immutable)), "registered delete: {deleted:?}");
 
     let finished = resuming
@@ -269,7 +269,7 @@ async fn immutable_tracks_inner() {
         .await
         .expect("resume the registered write");
     assert!(finished.is_certified());
-    assert_eq!(finished.address(), registered.address);
+    assert_eq!(finished.address(), registered.address());
     wait_tracks(&owner, &vault_tape, 5).await;
     assert_eq!(read_private(&reader, &vault_key, "vault/late.bin").await, late);
 
@@ -286,8 +286,9 @@ async fn immutable_tracks_inner() {
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
         .expect("nodes ingested the second write");
+    let stored_page_hash = hash(stored_page.as_bytes());
     let latest = owner
-        .find_track(&vault_tape, hash(stored_page.as_bytes()), FindTrackVersion::Latest)
+        .find_track(&vault_tape, stored_page_hash, KeyKind::Name, FindTrackVersion::Latest)
         .await
         .expect("name resolves");
     assert_eq!(latest.address(), moved);

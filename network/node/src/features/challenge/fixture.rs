@@ -7,7 +7,7 @@ use tape_core::snapshot::replay::{ReplayTrack, ReplayableEvent};
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
-use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::coin::TAPE;
 use tape_core::types::{
     EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber,
@@ -118,10 +118,12 @@ fn track_row(seed: u8, number: u64, group: VirtualGroup, state: TrackState) -> C
         tape: tape_at(seed),
         tape_number: tape_number(seed),
         track_number: TrackNumber(number),
-        key: hash(&[seed, number as u8]),
-        kind: TrackKind::Inline as u64,
-        state: state as u64,
-        flags: TrackFlags::NONE,
+        key_hash: hash(&[seed, number as u8]),
+        key_kind: KeyKind::Name as u8,
+        value_kind: ValueKind::Inline as u8,
+        state: state as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
         size: StorageUnits::zero(),
         group,
         value_hash: Hash::default(),
@@ -181,7 +183,7 @@ pub fn coded(
         leaves,
     };
     let track = CompressedTrack {
-        kind: TrackKind::Coded as u64,
+        value_kind: ValueKind::Coded as u8,
         size: blob.size,
         value_hash: blob.get_hash(),
         ..track_row(seed, number, group, TrackState::Certified)

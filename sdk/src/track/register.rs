@@ -13,8 +13,10 @@ use tape_api::instruction::{build_track_write_ix, track_write_ix_len, MAX_INLINE
 use tape_blocks::{parse_event_data, TapedriveEvent};
 use tape_core::prelude::{BlobEncoding, CompressedTrack, StorageUnits};
 use tape_core::track::data::{
-    track_key, BlobData, BlobDataSlice, BlobInfo, TrackMeta, TrackObjectInfo,
+    get_key_hash, BlobData, BlobDataSlice, BlobInfo, KeyInput, KeyInputSlice, TrackMeta,
+    TrackObjectInfo,
 };
+use tape_core::track::types::KeyKind;
 use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Hash};
 use tape_protocol::Api;
@@ -31,7 +33,6 @@ use crate::metrics::{Operation, Phase};
 use crate::progress::Step;
 use crate::tapedrive::Tapedrive;
 use crate::track::plan::{plan_blob, UploadPlan};
-use crate::track::write::WrittenTrack;
 
 /// Most registers one transaction holds, by its compute budget
 const MAX_REGISTERS_PER_TRANSACTION: usize = (MAX_COMPUTE_UNIT_LIMIT / TRACK_WRITE_CU) as usize;
@@ -75,8 +76,8 @@ impl SentRegister {
 
 /// A register whose event came back, whichever shape it registered.
 pub(crate) enum ResolvedRegister {
-    Raw(WrittenTrack),
-    Blob(WrittenTrack, Box<UploadPlan>),
+    Raw(CompressedTrack),
+    Blob(CompressedTrack, Box<UploadPlan>),
 }
 
 /// A submitted inline-track registration whose confirmed event has not yet
@@ -85,11 +86,9 @@ pub(crate) enum ResolvedRegister {
 pub(crate) struct SentRaw {
     signature: SentTransaction,
     event: usize,
-    key: Hash,
-    kind: u64,
-    state: u64,
-    size: StorageUnits,
-    value_hash: Hash,
+    key_kind: KeyKind,
+    key_hash: Hash,
+    meta: TrackMeta,
 }
 
 /// A registered blob whose transaction has been sent but whose TrackWritten
@@ -98,37 +97,44 @@ pub(crate) struct SentBlob {
     signature: SentTransaction,
     event: usize,
     blob: BlobEncoding,
-    key: Hash,
+    key_kind: KeyKind,
+    key_hash: Hash,
     plan: UploadPlan,
 }
 
-pub(crate) fn inline_write_fits(name: &[u8], payload_len: usize) -> bool {
-    let object_name_len = (!name.is_empty()).then_some(name.len());
-
-    track_write_ix_len(payload_len, object_name_len)
+/// Report whether a write of this many bytes with this key input goes inline
+pub(crate) fn inline_write_fits(key_input: KeyInputSlice<'_>, payload_len: usize) -> bool {
+    track_write_ix_len(payload_len, key_input)
         .is_some_and(|len| len <= inline_write_data_limit())
+}
+
+/// Give the key input of a one-track write: its name, or nothing for a write with no name
+pub(crate) fn to_key_input(
+    name: &[u8],
+    content_type: ContentType,
+    logical_size: StorageUnits,
+) -> KeyInput {
+    if name.is_empty() {
+        return KeyInput::Value(None);
+    }
+
+    KeyInput::Name(TrackObjectInfo {
+        name: name.to_vec(),
+        content_type,
+        logical_size,
+    })
 }
 
 /// Register an inline track and wait for its event
 pub(crate) async fn register_raw<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
+    key_input: KeyInput,
     raw: &[u8],
     operation: Operation,
     flags: u64,
-) -> Result<WrittenTrack, TapedriveError> {
-    let register = prepare_raw_register(
-        client,
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        raw,
-        flags,
-    )?;
+) -> Result<CompressedTrack, TapedriveError> {
+    let register = prepare_raw_register(client, tape_key, key_input, raw, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
     let resolved = resolve_registers(client, sent).await?;
 
@@ -144,24 +150,13 @@ pub(crate) async fn register_raw<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
+    key_input: KeyInput,
     plan: UploadPlan,
     operation: Operation,
     flags: u64,
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
-    let sent = register_blob_processed(
-        client,
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        plan,
-        operation,
-        flags,
-    )
-    .await?;
+) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
+    let sent =
+        register_blob_processed(client, tape_key, key_input, plan, operation, flags).await?;
 
     resolve_sent_blob(client, sent).await
 }
@@ -170,22 +165,12 @@ pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn register_blob_processed<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
+    key_input: KeyInput,
     plan: UploadPlan,
     operation: Operation,
     flags: u64,
 ) -> Result<SentBlob, TapedriveError> {
-    let register = prepare_blob_register(
-        client,
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        plan,
-        flags,
-    )?;
+    let register = prepare_blob_register(client, tape_key, key_input, plan, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
 
     match sent.into_iter().next() {
@@ -200,23 +185,19 @@ pub(crate) async fn register_blob_processed<Blockchain: Rpc, Cluster: Api>(
 pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
+    key_input: KeyInput,
     raw: &[u8],
     flags: u64,
 ) -> Result<PreparedRegister, TapedriveError> {
     let payer = client.payer()?;
-    let data = BlobDataSlice::Inline(raw);
     let meta = TrackMeta::inline(raw);
-    let key = track_key(name, &data);
-    let object = track_object(name, content_type, logical_size);
+    let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), meta.value_hash);
     let instruction = build_track_write_ix(
         payer.pubkey().into(),
         tape_key.pubkey().into(),
         tape_key.address(),
         BlobInfo {
-            object,
+            key_input,
             data: BlobData::Inline(raw.to_vec()),
         },
         flags,
@@ -226,11 +207,9 @@ pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
     Ok(PreparedRegister {
         instruction,
         payload: RegisterPayload::Raw {
-            key,
-            kind: meta.kind as u64,
-            state: meta.state as u64,
-            size: meta.size,
-            value_hash: meta.value_hash,
+            key_kind,
+            key_hash,
+            meta,
         },
         bytes: raw.len() as u64,
         unit: None,
@@ -241,29 +220,22 @@ pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
 pub(crate) fn prepare_blob_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
+    key_input: KeyInput,
     plan: UploadPlan,
     flags: u64,
 ) -> Result<PreparedRegister, TapedriveError> {
     let payer = client.payer()?;
     let bytes = plan.storage_units.to_bytes();
-    let (instruction, blob, key) = build_blob_write(
-        payer.pubkey().into(),
-        tape_key,
-        name,
-        content_type,
-        logical_size,
-        &plan,
-        flags,
-    )?;
+    let blob = plan_blob(&plan);
+    let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), blob.get_hash());
+    let instruction = build_blob_write(payer.pubkey().into(), tape_key, key_input, blob, flags)?;
 
     Ok(PreparedRegister {
         instruction,
         payload: RegisterPayload::Blob {
             blob: Box::new(blob),
-            key,
+            key_kind,
+            key_hash,
             plan: Box::new(plan),
         },
         bytes,
@@ -377,7 +349,7 @@ pub(crate) async fn resolve_registers<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn resolve_sent_blob<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     sent: SentBlob,
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
+) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let events = fetch_track_written_events(client, &sent.signature).await?;
     blob_written(sent, &events)
 }
@@ -386,15 +358,14 @@ pub(crate) async fn resolve_sent_blob<Blockchain: Rpc, Cluster: Api>(
 /// event carries the flags, since the tape adds its own to the write's.
 enum RegisterPayload {
     Raw {
-        key: Hash,
-        kind: u64,
-        state: u64,
-        size: StorageUnits,
-        value_hash: Hash,
+        key_kind: KeyKind,
+        key_hash: Hash,
+        meta: TrackMeta,
     },
     Blob {
         blob: Box<BlobEncoding>,
-        key: Hash,
+        key_kind: KeyKind,
+        key_hash: Hash,
         plan: Box<UploadPlan>,
     },
 }
@@ -402,71 +373,52 @@ enum RegisterPayload {
 impl RegisterPayload {
     fn into_sent(self, signature: SentTransaction, event: usize) -> SentRegister {
         match self {
-            RegisterPayload::Raw { key, kind, state, size, value_hash } => {
+            RegisterPayload::Raw { key_kind, key_hash, meta } => {
                 SentRegister::Raw(SentRaw {
                     signature,
                     event,
-                    key,
-                    kind,
-                    state,
-                    size,
-                    value_hash,
+                    key_kind,
+                    key_hash,
+                    meta,
                 })
             }
-            RegisterPayload::Blob { blob, key, plan } => SentRegister::Blob(Box::new(
-                SentBlob { signature, event, blob: *blob, key, plan: *plan },
-            )),
+            RegisterPayload::Blob { blob, key_kind, key_hash, plan } => {
+                SentRegister::Blob(Box::new(SentBlob {
+                    signature,
+                    event,
+                    blob: *blob,
+                    key_kind,
+                    key_hash,
+                    plan: *plan,
+                }))
+            }
         }
     }
 }
 
 fn inline_write_data_limit() -> usize {
-    track_write_ix_len(MAX_INLINE_WRITE, None)
+    track_write_ix_len(MAX_INLINE_WRITE, KeyInputSlice::Value(None))
         .expect("unnamed inline track write size should fit usize")
 }
 
 fn build_blob_write(
     payer: Address,
     tape_key: &impl TapeOperator,
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
-    plan: &UploadPlan,
+    key_input: KeyInput,
+    blob: BlobEncoding,
     flags: u64,
-) -> Result<(Instruction, BlobEncoding, Hash), TapedriveError> {
-    let blob = plan_blob(plan);
-
-    let key = track_key(name, &BlobDataSlice::Coded(blob));
-    let object = track_object(name, content_type, logical_size);
-    let write_ix = build_track_write_ix(
+) -> Result<Instruction, TapedriveError> {
+    build_track_write_ix(
         payer,
         tape_key.pubkey().into(),
         tape_key.address(),
         BlobInfo {
-            object,
+            key_input,
             data: BlobData::Coded(blob),
         },
         flags,
     )
-    .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?;
-
-    Ok((write_ix, blob, key))
-}
-
-fn track_object(
-    name: &[u8],
-    content_type: ContentType,
-    logical_size: StorageUnits,
-) -> Option<TrackObjectInfo> {
-    if name.is_empty() {
-        None
-    } else {
-        Some(TrackObjectInfo {
-            name: name.to_vec(),
-            content_type,
-            logical_size,
-        })
-    }
+    .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))
 }
 
 /// Submit one register transaction and return once it is processed
@@ -533,59 +485,55 @@ fn register_units(count: usize) -> u32 {
 }
 
 /// Build an inline register's track from its transaction's events
-fn raw_written(sent: SentRaw, events: &[TrackWritten]) -> Result<WrittenTrack, TapedriveError> {
+fn raw_written(sent: SentRaw, events: &[TrackWritten]) -> Result<CompressedTrack, TapedriveError> {
     let written = events.get(sent.event).ok_or(TapedriveError::NotFound)?;
-    let track = CompressedTrack {
-        tape: written.tape,
-        tape_number: written.tape_number,
-        track_number: written.track_number,
-        key: sent.key,
-        kind: sent.kind,
-        state: sent.state,
-        flags: written.flags,
-        size: sent.size,
-        group: written.group,
-        value_hash: sent.value_hash,
-    };
-    check_event(&track, written)?;
-    Ok(WrittenTrack {
-        address: written.track,
-        track,
-    })
+    build_leaf(written, sent.key_kind, sent.key_hash, sent.meta)
 }
 
 /// Build a coded register's track from its transaction's events
 fn blob_written(
     sent: SentBlob,
     events: &[TrackWritten],
-) -> Result<(WrittenTrack, UploadPlan), TapedriveError> {
+) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let written = events.get(sent.event).ok_or(TapedriveError::NotFound)?;
-    let track_address: Address = written.track;
     let meta = BlobDataSlice::Coded(sent.blob).meta(sent.plan.profile)
         .ok_or(TapedriveError::InvalidArgument("invalid blob commitment".into()))?;
 
+    let track = build_leaf(written, sent.key_kind, sent.key_hash, meta)?;
+
+    Ok((track, sent.plan))
+}
+
+/// Build the leaf a register wrote from its event, which carries the flags the track landed with
+fn build_leaf(
+    written: &TrackWritten,
+    key_kind: KeyKind,
+    key_hash: Hash,
+    meta: TrackMeta,
+) -> Result<CompressedTrack, TapedriveError> {
+    // the event carries 64-bit flags, and a leaf holds one byte of them
+    let Ok(flags) = u8::try_from(written.flags) else {
+        return Err(TapedriveError::InvalidArgument(
+            "track written event carries flags a leaf can't hold".into(),
+        ));
+    };
     let track = CompressedTrack {
         tape: written.tape,
         tape_number: written.tape_number,
         track_number: written.track_number,
-        key: sent.key,
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags: written.flags,
         size: meta.size,
         group: written.group,
+        key_hash,
         value_hash: meta.value_hash,
+        key_kind: key_kind as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags,
+        reserved: [0; 4],
     };
-
     check_event(&track, written)?;
 
-    Ok((
-        WrittenTrack {
-            address: track_address,
-            track,
-        },
-        sent.plan,
-    ))
+    Ok(track)
 }
 
 /// Refuse an event that wrote some other leaf than the register built
@@ -672,10 +620,12 @@ mod tests {
 
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
+    use tape_api::instruction::parse_track_write;
     use tape_core::encoding::TAPENET_PROFILE;
-    use tape_core::track::types::TrackFlags;
+    use tape_core::track::types::{TrackFlags, TrackState, ValueKind};
     use tape_core::types::{BlockHeight, TapeNumber, TrackNumber};
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::hash::hash;
     use tape_crypto::tx::Txid;
     use tape_peer_http::HttpApi;
 
@@ -684,10 +634,11 @@ mod tests {
     use crate::track::plan::prepare_plan;
 
     use super::{
-        build_track_write_ix, inline_write_fits, pack_registers, prepare_blob_register,
-        prepare_raw_register, raw_written, read_after_confirmation, register_units,
-        sign_transaction, track_key, Address, BlobData, BlobDataSlice, BlobInfo, Blockhash,
-        CompressedTrack, ContentType, Duration, PreparedRegister, RpcError, SentRaw, SentRegister,
+        blob_written, build_track_write_ix, inline_write_fits, pack_registers, plan_blob,
+        prepare_blob_register, prepare_raw_register, raw_written, read_after_confirmation,
+        register_units, sign_transaction, to_key_input, Address, BlobData, BlobInfo, Blockhash,
+        CompressedTrack, ContentType, Duration, Hash, KeyInput, KeyInputSlice, KeyKind,
+        PreparedRegister, RegisterPayload, RpcError, SentBlob, SentRaw, SentRegister,
         SentTransaction, StorageUnits, TapedriveError, Tapedrive, TrackMeta, TrackWritten,
         MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
     };
@@ -758,7 +709,7 @@ mod tests {
                 Address::from([2; 32]),
                 Address::from([3; 32]),
                 BlobInfo {
-                    object: None,
+                    key_input: KeyInput::Value(None),
                     data: BlobData::Inline(blob(len)),
                 },
                 TrackFlags::NONE,
@@ -770,17 +721,35 @@ mod tests {
 
     #[test]
     fn inline_budget() {
-        let name = b"object/name";
+        let named = named_input(b"object/name");
+        let name = named.as_slice();
         let max_named_payload = (0..=MAX_INLINE_WRITE)
             .rev()
             .find(|payload_len| inline_write_fits(name, *payload_len))
             .expect("named inline payload should have some capacity");
 
-        assert!(inline_write_fits(b"", MAX_INLINE_WRITE));
+        assert!(inline_write_fits(KeyInputSlice::Value(None), MAX_INLINE_WRITE));
         assert!(!inline_write_fits(name, MAX_INLINE_WRITE));
         assert!(max_named_payload < MAX_INLINE_WRITE);
         assert!(inline_write_fits(name, max_named_payload));
         assert!(!inline_write_fits(name, max_named_payload + 1));
+    }
+
+    // a hash from the writer takes its own bytes of the inline budget, for a file track and a chunk track
+    #[test]
+    fn hash_budget() {
+        let given = hash(b"file");
+        let room = MAX_INLINE_WRITE - size_of::<Hash>();
+
+        for key_input in [KeyInputSlice::Value(Some(given)), KeyInputSlice::Chunk(given)] {
+            assert!(inline_write_fits(key_input, room));
+            assert!(!inline_write_fits(key_input, room + 1));
+        }
+    }
+
+    /// The key input of a one-track write under a name, with no content type
+    fn named_input(name: &[u8]) -> KeyInput {
+        to_key_input(name, ContentType::Unknown, StorageUnits::zero())
     }
 
     fn packing_client() -> Tapedrive<LiteSvmRpc, HttpApi> {
@@ -820,17 +789,14 @@ mod tests {
         let registers = (0..32)
             .map(|index| {
                 let plan = prepare_plan(TAPENET_PROFILE, &blob(4 * 1024)).expect("plan");
-                prepare_blob_register(
-                    &client,
-                    &tape_key,
+                let key_input = to_key_input(
                     format!("site/assets/object-{index:02}.bin").as_bytes(),
                     ContentType::Unknown,
                     StorageUnits::from_bytes(4 * 1024),
-                    plan,
-                    TrackFlags::NONE,
-                )
-                .expect("register")
-                .for_unit(index)
+                );
+                prepare_blob_register(&client, &tape_key, key_input, plan, TrackFlags::NONE)
+                    .expect("register")
+                    .for_unit(index)
             })
             .collect();
 
@@ -846,23 +812,21 @@ mod tests {
         let client = packing_client();
         let tape_key = TapeKey::generate();
         let name = b"a.txt";
+        let named = named_input(name);
         let size = (0..=MAX_INLINE_WRITE)
             .rev()
-            .find(|size| inline_write_fits(name, *size))
+            .find(|size| inline_write_fits(named.as_slice(), *size))
             .expect("an inline size");
         let registers = (0..8)
             .map(|index| {
-                prepare_raw_register(
-                    &client,
-                    &tape_key,
+                let key_input = to_key_input(
                     name,
                     ContentType::TextPlain,
                     StorageUnits::from_bytes(size as u64),
-                    &blob(size),
-                    TrackFlags::NONE,
-                )
-                .expect("register")
-                .for_unit(index)
+                );
+                prepare_raw_register(&client, &tape_key, key_input, &blob(size), TrackFlags::NONE)
+                    .expect("register")
+                    .for_unit(index)
             })
             .collect();
 
@@ -877,25 +841,76 @@ mod tests {
 
     /// One inline register of the note, as it stands once its transaction is sent
     fn sent_note(client: &Tapedrive<LiteSvmRpc, HttpApi>, tape_key: &TapeKey) -> SentRaw {
-        let register = prepare_raw_register(
-            client,
-            tape_key,
-            NOTE_NAME,
-            ContentType::TextPlain,
-            StorageUnits::from_bytes(NOTE.len() as u64),
-            NOTE,
-            TrackFlags::NONE,
-        )
-        .expect("register");
-        let signature = SentTransaction {
-            txid: Txid::default(),
-            last_valid: BlockHeight(0),
-        };
+        let size = StorageUnits::from_bytes(NOTE.len() as u64);
+        let key_input = to_key_input(NOTE_NAME, ContentType::TextPlain, size);
 
-        match register.payload.into_sent(signature, 0) {
+        sent_raw(client, tape_key, key_input, NOTE)
+    }
+
+    /// One inline register with a key input, as it stands once its transaction is sent
+    fn sent_raw(
+        client: &Tapedrive<LiteSvmRpc, HttpApi>,
+        tape_key: &TapeKey,
+        key_input: KeyInput,
+        raw: &[u8],
+    ) -> SentRaw {
+        let flags = TrackFlags::NONE;
+        let register = prepare_raw_register(client, tape_key, key_input.clone(), raw, flags)
+            .expect("register");
+        check_sent(&register, &key_input);
+
+        match register.payload.into_sent(sent_signature(), 0) {
             SentRegister::Raw(raw) => raw,
             SentRegister::Blob(_) => panic!("an inline register is sent as raw"),
         }
+    }
+
+    /// One coded register with a key input, as it stands once its transaction is sent
+    fn sent_blob(
+        client: &Tapedrive<LiteSvmRpc, HttpApi>,
+        tape_key: &TapeKey,
+        key_input: KeyInput,
+        data: &[u8],
+    ) -> SentBlob {
+        let plan = prepare_plan(TAPENET_PROFILE, data).expect("plan");
+        let flags = TrackFlags::NONE;
+        let register = prepare_blob_register(client, tape_key, key_input.clone(), plan, flags)
+            .expect("register");
+        check_sent(&register, &key_input);
+
+        match register.payload.into_sent(sent_signature(), 0) {
+            SentRegister::Blob(blob) => *blob,
+            SentRegister::Raw(_) => panic!("a coded register is sent as a blob"),
+        }
+    }
+
+    fn sent_signature() -> SentTransaction {
+        SentTransaction {
+            txid: Txid::default(),
+            last_valid: BlockHeight(0),
+        }
+    }
+
+    /// Check that a register's instruction carries its key input and states the `key_kind` its leaf is rebuilt with
+    fn check_sent(register: &PreparedRegister, key_input: &KeyInput) {
+        let (header, parsed) = parse_track_write(&register.instruction.data[1..]).expect("parse");
+        let key_kind = match &register.payload {
+            RegisterPayload::Raw { key_kind, .. } => *key_kind,
+            RegisterPayload::Blob { key_kind, .. } => *key_kind,
+        };
+
+        assert_eq!(header.key_kind, key_kind as u8);
+        assert_eq!(parsed.key_input.to_owned(), *key_input);
+    }
+
+    /// The event the program gives for the write of a leaf at track 3 of the tape
+    fn written_event(tape_key: &TapeKey) -> TrackWritten {
+        let mut event = TrackWritten::zeroed();
+        event.tape = tape_key.address();
+        event.tape_number = TapeNumber(1);
+        event.track_number = TrackNumber(3);
+
+        event
     }
 
     // a single inline write refuses an event that wrote another leaf
@@ -904,30 +919,119 @@ mod tests {
         let client = packing_client();
         let tape_key = TapeKey::generate();
         let meta = TrackMeta::inline(NOTE);
-        let mut event = TrackWritten::zeroed();
-        event.tape = tape_key.address();
-        event.tape_number = TapeNumber(1);
-        event.track_number = TrackNumber(3);
-        let mut leaf = CompressedTrack {
-            tape: event.tape,
-            tape_number: event.tape_number,
-            track_number: event.track_number,
-            key: track_key(NOTE_NAME, &BlobDataSlice::Inline(NOTE)),
-            kind: meta.kind as u64,
-            state: meta.state as u64,
-            flags: event.flags,
-            size: meta.size,
-            group: event.group,
-            value_hash: meta.value_hash,
-        };
+        let mut event = written_event(&tape_key);
+        let mut leaf = expected_leaf(&event, KeyKind::Name, hash(NOTE_NAME), meta);
 
         event.track_hash = leaf.get_hash();
         let written = raw_written(sent_note(&client, &tape_key), &[event]).expect("matching event");
-        assert_eq!(written.track, leaf);
+        assert_eq!(written, leaf);
 
         leaf.value_hash = Default::default();
         event.track_hash = leaf.get_hash();
         let refused = raw_written(sent_note(&client, &tape_key), &[event]);
         assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+    }
+
+    // an event with a flag past the leaf's flags byte is refused
+    #[test]
+    fn wide_flags() {
+        let client = packing_client();
+        let tape_key = TapeKey::generate();
+        let mut event = written_event(&tape_key);
+        event.flags = 1 << u8::BITS;
+
+        let refused = raw_written(sent_note(&client, &tape_key), &[event]);
+
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+    }
+
+    // an inline write sends each key input's `key_kind`, and its leaf holds the `key_hash` of that row
+    #[test]
+    fn inline_key_hashes() {
+        let client = packing_client();
+        let tape_key = TapeKey::generate();
+        let meta = TrackMeta::inline(NOTE);
+        let given = hash(b"a large file");
+        let size = StorageUnits::from_bytes(NOTE.len() as u64);
+        let rows = [
+            (to_key_input(NOTE_NAME, ContentType::TextPlain, size), KeyKind::Name, hash(NOTE_NAME)),
+            (KeyInput::Value(None), KeyKind::Value, hash(NOTE)),
+            (KeyInput::Value(Some(given)), KeyKind::Value, given),
+            (KeyInput::Chunk(given), KeyKind::Chunk, given),
+        ];
+
+        for (key_input, key_kind, key_hash) in rows {
+            let sent = sent_raw(&client, &tape_key, key_input, NOTE);
+            let mut event = written_event(&tape_key);
+            event.track_hash = expected_leaf(&event, key_kind, key_hash, meta).get_hash();
+
+            let written = raw_written(sent, &[event]).expect("matching event");
+
+            assert_eq!(written.key_kind_enum(), Some(key_kind));
+            assert_eq!(written.key_hash, key_hash);
+            assert_eq!(written.value_hash, hash(NOTE));
+            assert!(written.is_inline());
+        }
+    }
+
+    // a coded write sends each key input's `key_kind`, and a write with no name takes the hash of its encoding
+    #[test]
+    fn coded_key_hashes() {
+        let client = packing_client();
+        let tape_key = TapeKey::generate();
+        let data = blob(MAX_INLINE_WRITE * 4);
+        let plan = prepare_plan(TAPENET_PROFILE, &data).expect("plan");
+        let encoding_hash = plan_blob(&plan).get_hash();
+        let given = hash(b"a large file");
+        let size = StorageUnits::from_bytes(data.len() as u64);
+        let meta = TrackMeta {
+            value_kind: ValueKind::Coded,
+            size,
+            state: TrackState::Registered,
+            value_hash: encoding_hash,
+        };
+        let rows = [
+            (to_key_input(NOTE_NAME, ContentType::Unknown, size), KeyKind::Name, hash(NOTE_NAME)),
+            (KeyInput::Value(None), KeyKind::Value, encoding_hash),
+            (KeyInput::Value(Some(given)), KeyKind::Value, given),
+            (KeyInput::Chunk(given), KeyKind::Chunk, given),
+        ];
+
+        for (key_input, key_kind, key_hash) in rows {
+            let sent = sent_blob(&client, &tape_key, key_input, &data);
+            let mut event = written_event(&tape_key);
+            event.track_hash = expected_leaf(&event, key_kind, key_hash, meta).get_hash();
+
+            let (written, _) = blob_written(sent, &[event]).expect("matching event");
+
+            assert_eq!(written.key_kind_enum(), Some(key_kind));
+            assert_eq!(written.key_hash, key_hash);
+            assert_eq!(written.value_hash, encoding_hash);
+            assert!(written.is_coded());
+        }
+        assert_ne!(encoding_hash, plan.commitment_hash);
+    }
+
+    /// The leaf the program writes for a register, built by hand from the event
+    fn expected_leaf(
+        event: &TrackWritten,
+        key_kind: KeyKind,
+        key_hash: Hash,
+        meta: TrackMeta,
+    ) -> CompressedTrack {
+        CompressedTrack {
+            tape: event.tape,
+            tape_number: event.tape_number,
+            track_number: event.track_number,
+            size: meta.size,
+            group: event.group,
+            key_hash,
+            value_hash: meta.value_hash,
+            key_kind: key_kind as u8,
+            value_kind: meta.value_kind as u8,
+            state: meta.state as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
+        }
     }
 }

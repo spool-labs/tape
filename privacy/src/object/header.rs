@@ -43,8 +43,8 @@ const CIPHER_AT: usize = VERSION_AT + VERSION_BYTES;
 const RESERVED_AT: usize = CIPHER_AT + CIPHER_BYTES;
 const SEGMENT_SIZE_AT: usize = RESERVED_AT + RESERVED_BYTES;
 const PLAINTEXT_LENGTH_AT: usize = SEGMENT_SIZE_AT + SEGMENT_SIZE_BYTES;
-const KEY_HASH_AT: usize = PLAINTEXT_LENGTH_AT + PLAINTEXT_LENGTH_BYTES;
-const SALT_AT: usize = KEY_HASH_AT + HASH_BYTES;
+const CONTENT_KEY_HASH_AT: usize = PLAINTEXT_LENGTH_AT + PLAINTEXT_LENGTH_BYTES;
+const SALT_AT: usize = CONTENT_KEY_HASH_AT + HASH_BYTES;
 
 const RESERVED: [u8; RESERVED_BYTES] = [0; RESERVED_BYTES];
 const HEADER_LENGTH: u64 = HEADER_BYTES as u64;
@@ -59,7 +59,7 @@ const EMPTY_PAYLOAD_SEGMENTS: SegmentCount = SegmentCount(1);
 pub struct ObjectHeader {
     pub segment_bytes: SegmentSize,
     pub plaintext_length: PlaintextLength,
-    pub key_hash: Hash,
+    pub content_key_hash: Hash,
     pub salt: Salt,
 }
 
@@ -68,13 +68,13 @@ impl ObjectHeader {
     pub fn new(
         segment_bytes: SegmentSize,
         plaintext_length: PlaintextLength,
-        key_hash: Hash,
+        content_key_hash: Hash,
         salt: Salt,
     ) -> Self {
         Self {
             segment_bytes,
             plaintext_length,
-            key_hash,
+            content_key_hash,
             salt,
         }
     }
@@ -135,9 +135,10 @@ impl ObjectHeader {
         out[RESERVED_AT..SEGMENT_SIZE_AT].copy_from_slice(&RESERVED);
         out[SEGMENT_SIZE_AT..PLAINTEXT_LENGTH_AT]
             .copy_from_slice(&segment_bytes);
-        out[PLAINTEXT_LENGTH_AT..KEY_HASH_AT]
+        out[PLAINTEXT_LENGTH_AT..CONTENT_KEY_HASH_AT]
             .copy_from_slice(&plaintext_length);
-        out[KEY_HASH_AT..SALT_AT].copy_from_slice(&self.key_hash.0);
+        out[CONTENT_KEY_HASH_AT..SALT_AT]
+            .copy_from_slice(&self.content_key_hash.0);
         out[SALT_AT..].copy_from_slice(&self.salt.0);
 
         out
@@ -177,12 +178,12 @@ impl ObjectHeader {
         }
 
         let mut plaintext_length = [0u8; PLAINTEXT_LENGTH_BYTES];
-        let stored = &bytes[PLAINTEXT_LENGTH_AT..KEY_HASH_AT];
+        let stored = &bytes[PLAINTEXT_LENGTH_AT..CONTENT_KEY_HASH_AT];
         plaintext_length.copy_from_slice(stored);
         let plaintext_length = u64::from_le_bytes(plaintext_length);
 
-        let mut key_hash = [0u8; HASH_BYTES];
-        key_hash.copy_from_slice(&bytes[KEY_HASH_AT..SALT_AT]);
+        let mut content_key_hash = [0u8; HASH_BYTES];
+        content_key_hash.copy_from_slice(&bytes[CONTENT_KEY_HASH_AT..SALT_AT]);
 
         let mut salt = [0u8; SALT_BYTES];
         salt.copy_from_slice(&bytes[SALT_AT..]);
@@ -190,7 +191,7 @@ impl ObjectHeader {
         Ok(Self {
             segment_bytes,
             plaintext_length: PlaintextLength(plaintext_length),
-            key_hash: Hash(key_hash),
+            content_key_hash: Hash(content_key_hash),
             salt: Salt(salt),
         })
     }
@@ -320,7 +321,7 @@ mod tests {
 
     use crate::segment::types::MAX_SEGMENT_BYTES;
 
-    const KEY_HASH: Hash = Hash([0x5A; HASH_BYTES]);
+    const CONTENT_KEY_HASH: Hash = Hash([0x5A; HASH_BYTES]);
     const SALT: Salt = Salt([0xA5; SALT_BYTES]);
     const SMALL: SegmentSize = SegmentSize(64);
     const SAMPLE_LENGTH: u64 = 3_000_000;
@@ -350,7 +351,7 @@ mod tests {
         ObjectHeader::new(
             DEFAULT_SEGMENT_BYTES,
             plaintext_length,
-            KEY_HASH,
+            CONTENT_KEY_HASH,
             SALT,
         )
     }
@@ -358,7 +359,7 @@ mod tests {
     fn small(plaintext_length: u64) -> ObjectHeader {
         let plaintext_length = PlaintextLength(plaintext_length);
 
-        ObjectHeader::new(SMALL, plaintext_length, KEY_HASH, SALT)
+        ObjectHeader::new(SMALL, plaintext_length, CONTENT_KEY_HASH, SALT)
     }
 
     fn encrypted(

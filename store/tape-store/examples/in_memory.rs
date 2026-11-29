@@ -9,7 +9,7 @@
 
 use tape_store_memory::MemoryStore;
 use tape_core::spooler::VirtualGroup;
-use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::{SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_recover::state::SpoolState;
@@ -20,11 +20,13 @@ fn sample_track(tape: Address, track_number: u64) -> CompressedTrack {
     CompressedTrack {
         tape,
         tape_number: TapeNumber(1),
-        key: Hash::new_unique(),
+        key_hash: Hash::new_unique(),
         track_number: TrackNumber(track_number),
-        kind: TrackKind::Inline as u64,
-        state: TrackState::Certified as u64,
-        flags: TrackFlags::NONE,
+        key_kind: KeyKind::Name as u8,
+        value_kind: ValueKind::Inline as u8,
+        state: TrackState::Certified as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
         size: StorageUnits::from_bytes(1024),
         group: VirtualGroup(3),
         value_hash: Hash::new_unique(),

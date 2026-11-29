@@ -230,7 +230,7 @@ mod tests {
     use std::sync::Arc;
 
     use tape_store_memory::MemoryStore;
-    use tape_core::track::types::{TrackFlags, TrackKind};
+    use tape_core::track::types::{TrackFlags, ValueKind};
     use tape_core::types::{EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_store::types::{ObjectListEntry, TapeInfo};
 
@@ -246,7 +246,7 @@ mod tests {
             tape_number: TapeNumber(1),
             track_number: TrackNumber(track_number),
             track: Address::default(),
-            kind: TrackKind::Inline as u64,
+            value_kind: ValueKind::Inline as u64,
             content_type: ContentType::TextHtml,
         }
     }
@@ -298,7 +298,7 @@ mod tests {
             tape_number: TAPE_NUMBER,
             track_number: TrackNumber(1),
             track: Address::new_unique(),
-            kind: 0,
+            value_kind: 0,
             content_type: ContentType::TextHtml,
         };
         store.put_object_entry(tape, name, entry).expect("index entry");

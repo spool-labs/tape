@@ -101,7 +101,7 @@ where
         track_number,
     };
     let number = track_number.0;
-    match records.adopt_track(tape.address, written, landed.key, now).await? {
+    match records.adopt_track(tape.address, written, landed.key_hash, now).await? {
         Adopted::Planned(track) => info!(tape = %tape.address, number, %track, "found a planned track that landed"),
         Adopted::Duplicate(track) => warn!(tape = %tape.address, number, %track, "found a track that landed twice; deleting the copy"),
         Adopted::Unknown(track) => warn!(tape = %tape.address, number, %track, "found a track matching nothing recorded; leaving it"),

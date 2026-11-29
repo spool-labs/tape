@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
 use tape_crypto::prelude::Address;
 use tape_protocol::api::{CertifyRes, GetTrackDataReq};
@@ -18,7 +19,6 @@ use crate::metrics::{Operation, Phase};
 use crate::progress::Step;
 use crate::tapedrive::Tapedrive;
 use crate::track::plan::UploadPlan;
-use crate::track::write::WrittenTrack;
 use crate::track::{bootstrap_network_state, params_of};
 use crate::transfer::uploader::{DistributedUploader, SliceWithProof, UploadProgress};
 
@@ -30,7 +30,7 @@ const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
 ) -> Result<Vec<CertifyRes>, TapedriveError> {
@@ -40,12 +40,12 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     loop {
         match upload(client, written, plan, operation, &mut progress).await {
             Ok(receipts) => {
-                client.report(Step::Certifying { track: written.address });
+                client.report(Step::Certifying { track: written.address() });
                 return Ok(receipts);
             }
             Err(err) if should_retry_upload(&err) => {
-                ensure_on_tape(client, &written.track).await?;
-                warn!(error = %err, track = %written.address, "upload attempt failed; retrying");
+                ensure_on_tape(client, written).await?;
+                warn!(error = %err, track = %written.address(), "upload attempt failed; retrying");
                 match backoff.next_delay() {
                     Some(delay) => sleep(delay).await,
                     None => return Err(err),
@@ -63,7 +63,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
 /// failure falls back to waiting for quorum before trying again.
 pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
     progress: &mut UploadProgress,
@@ -121,7 +121,7 @@ pub(crate) fn write_retry_config() -> RetryConfig {
 
 async fn upload_once<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     slices: Vec<SliceWithProof>,
     operation: Operation,
     progress: &mut UploadProgress,
@@ -136,8 +136,8 @@ async fn upload_once<Blockchain: Rpc, Cluster: Api>(
     let state = state?;
 
     let uploader = DistributedUploader::new(
-        written.address,
-        written.track.group,
+        written.address(),
+        written.group,
         slices,
         &state,
         client.write_options.slice_concurrency,
@@ -163,13 +163,13 @@ async fn upload_once<Blockchain: Rpc, Cluster: Api>(
 
 async fn wait_for_visibility<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     operation: Operation,
 ) -> Result<(), TapedriveError> {
     let state = bootstrap_network_state(client, Some(operation)).await?;
-    let track_address = written.address;
+    let track_address = written.address();
 
-    let group_peers = state.group_peers(written.track.group);
+    let group_peers = state.group_peers(written.group);
     let required = params_of(&state)?.thresholds.certify as usize;
 
     let mut seen = HashSet::new();

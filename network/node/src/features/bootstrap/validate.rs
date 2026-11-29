@@ -197,7 +197,7 @@ mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::{blacklist_tape_number, snapshot_tape_number, user_tape_number};
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{NodeId, SlotNumber, StorageUnits, TrackNumber};
     use tape_crypto::{Address, Hash};
     use tape_store::ops::{ObjectInfoOps, TapeOps, TrackOps};
@@ -221,10 +221,12 @@ mod tests {
             tape,
             tape_number,
             track_number,
-            key: Hash::default(),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_hash: Hash::default(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits(1),
             group: VirtualGroup::from(0),
             value_hash: Hash::default(),

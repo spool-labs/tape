@@ -86,6 +86,7 @@ mod tests {
 
     use tape_store_memory::MemoryStore;
     use tape_core::spooler::VirtualGroup;
+    use tape_core::track::types::KeyKind;
     use tape_core::types::StorageUnits;
     use tape_crypto::Hash;
 
@@ -99,11 +100,13 @@ mod tests {
         let track = CompressedTrack {
             tape,
             tape_number: TAPE_NUMBER,
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(number),
-            kind: 0,
+            key_kind: KeyKind::Name as u8,
+            value_kind: 0,
             state: 1,
             flags: 0,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(PAYLOAD.len() as u64),
             group: VirtualGroup(0),
             value_hash: Hash::new_unique(),

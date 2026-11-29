@@ -18,24 +18,24 @@ use crate::types::TrackNumber;
 /// Local replica of a track tree covering leaves appended by this client
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchiveMirror {
-    // First track number appended through the mirror
+    /// First track number appended through the mirror
     base_number: TrackNumber,
-    // That track's position in the tree
+    /// That track's position in the tree
     base_index: u64,
-    // Frontier snapshot taken at seed time, before any mirrored appends
+    /// Frontier snapshot taken at seed time, before any mirrored appends
     base_subtrees: [Hash; TRACK_TREE_HEIGHT],
 
-    // Live tree kept in lockstep with the chain
+    /// Live tree kept in lockstep with the chain
     tree: MerkleTree<TRACK_TREE_HEIGHT>,
-    // Track number the next mirrored append must carry
+    /// Track number the next mirrored append must carry
     next_number: TrackNumber,
 
-    // Current leaf state for every mirrored track
+    /// Current leaf state for every mirrored track
     tracks: Vec<CompressedTrack>,
 
-    // Per-level hashes for every node touching the appended window, updated
-    // on each append and certify so proofs read siblings instead of
-    // rehashing the window
+    /// Per-level hashes for every node touching the appended window, updated
+    /// on each append and certify so proofs read siblings instead of
+    /// rehashing the window
     levels: Vec<Vec<Hash>>,
 }
 
@@ -225,7 +225,7 @@ mod tests {
     use tape_crypto::hash::hashv;
 
     use crate::spooler::VirtualGroup;
-    use crate::track::types::{TrackFlags, TrackKind, TrackState};
+    use crate::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use crate::types::{StorageUnits, TapeNumber};
 
     use super::*;
@@ -239,13 +239,15 @@ mod tests {
             tape: tape_address(),
             tape_number: TapeNumber(1),
             track_number,
-            key: hashv(&[b"key", &track_number.pack()]),
-            kind: TrackKind::Coded.into(),
-            state: TrackState::Registered.into(),
-            flags: TrackFlags::NONE,
             size: StorageUnits(1024),
             group: VirtualGroup(3),
+            key_hash: hashv(&[b"key", &track_number.pack()]),
             value_hash: hashv(&[b"registered", &track_number.pack()]),
+            key_kind: KeyKind::Name.into(),
+            value_kind: ValueKind::Coded.into(),
+            state: TrackState::Registered.into(),
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         }
     }
 
@@ -475,7 +477,7 @@ mod tests {
         append_both(&mut archive, &mut mirror, &track);
 
         let mut updated = certified(&track);
-        updated.key = hashv(&[b"other"]);
+        updated.key_hash = hashv(&[b"other"]);
 
         assert_eq!(
             mirror.apply_certified(track.track_number, &updated),

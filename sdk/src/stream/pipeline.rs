@@ -9,8 +9,10 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_api::state::Tape;
 use tape_core::prelude::{CompressedTrack, ErasureCode};
+use tape_core::track::data::{KeyInput, KeyInputSlice};
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::types::{StorageUnits, TrackNumber};
+use tape_crypto::hash::Hash;
 use tape_protocol::Api;
 use tape_protocol::api::CertifyRes;
 use tape_rpc::Rpc;
@@ -25,7 +27,6 @@ use crate::track::plan::{encode_blob, UploadPlan};
 use crate::track::register::{register_blob_processed, resolve_sent_blob};
 use crate::track::resume::{finish_coded_track, TapeContents};
 use crate::track::upload::upload_with_retry;
-use crate::track::write::{WrittenTrack, UNTYPED_TRACK};
 
 use super::certify::{certify_chunk_run, ChunkCertification};
 use super::error::stream_error;
@@ -60,7 +61,8 @@ const CERTIFY_SEGMENT: usize = 8;
 /// chunks strictly in track order behind the uploads. A local mirror of the tape's
 /// track tree supplies certify proofs without per-chunk refetches. Stage
 /// errors cancel the whole pipeline; incomplete tracks are left for the
-/// recovery worker. Every chunk track is registered under `chunk_name`.
+/// recovery worker. Every chunk track carries `file_key_hash`, the `key_hash`
+/// of the stream's file track.
 pub(crate) async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -69,7 +71,7 @@ pub(crate) async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     chunk_count: TrackNumber,
     profile: ErasureCode,
     contents: Option<&TapeContents>,
-    chunk_name: &[u8],
+    file_key_hash: Hash,
     chunk_sources: Chunks,
 ) -> Result<Vec<ChunkEntry>, TapedriveError>
 where
@@ -131,7 +133,7 @@ where
     let register_stage = async move {
         let mut resumed = Vec::new();
         while let Some((chunk_index, plan)) = encoded_receiver.recv().await {
-            if let Some(existing) = held_segment(client, tape_key, contents, chunk_name, &plan)? {
+            if let Some(existing) = held_segment(client, tape_key, contents, file_key_hash, &plan)? {
                 let finished = finish_held_segment(
                     client, tape_key, mirror, &register_tree, existing, &plan, chunk_index,
                 )
@@ -142,14 +144,11 @@ where
             }
 
             let lease = register_tree.clone().read_owned().await;
-            let logical_size = plan.storage_units;
             client.report(Step::Registering { unit: chunk_index });
             let sent = register_blob_processed(
                 client,
                 tape_key,
-                chunk_name,
-                UNTYPED_TRACK,
-                logical_size,
+                KeyInput::Chunk(file_key_hash),
                 plan,
                 Operation::WriteStream,
                 client.write_options.flags,
@@ -191,14 +190,9 @@ where
                     let (chunk_index, (written, plan), lease) = resolved?;
                     append_to_mirror(client, tape_key, mirror, &written).await?;
                     drop(lease);
-                    client.report(Step::Storing { unit: chunk_index, track: written.address });
-                    let entry = chunk_entry(
-                        chunk_index,
-                        chunk_count,
-                        size,
-                        profile,
-                        written.address,
-                    );
+                    let address = written.address();
+                    client.report(Step::Storing { unit: chunk_index, track: address });
+                    let entry = chunk_entry(chunk_index, chunk_count, size, profile, address);
                     let registered = RegisteredChunk {
                         entry: entry.map_err(stream_error)?,
                         written,
@@ -283,7 +277,7 @@ where
                 Some((pending, collected)) => {
                     let pending: PendingChunk = pending;
                     segment.push(ChunkCertification {
-                        written: pending.written.clone(),
+                        written: pending.written,
                         collected,
                         receipts: pending.receipts.clone(),
                     });
@@ -340,14 +334,14 @@ where
 // A registered chunk whose encoded slices still need to be stored.
 struct RegisteredChunk {
     entry: ChunkEntry,
-    written: WrittenTrack,
+    written: CompressedTrack,
     plan: UploadPlan,
 }
 
 // Chunks are internal fragments addressed by track number, never by name.
 struct PendingChunk {
     pub entry: ChunkEntry,
-    pub written: WrittenTrack,
+    pub written: CompressedTrack,
     pub receipts: Vec<CertifyRes>,
 }
 
@@ -421,13 +415,14 @@ fn held_segment<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     contents: Option<&TapeContents>,
-    chunk_name: &[u8],
+    file_key_hash: Hash,
     plan: &UploadPlan,
 ) -> Result<Option<CompressedTrack>, TapedriveError> {
     let Some(contents) = contents else {
         return Ok(None);
     };
-    contents.find_coded(tape_key.address(), chunk_name, plan, client.write_options.flags)
+    let chunk = KeyInputSlice::Chunk(file_key_hash);
+    contents.find_coded(tape_key.address(), chunk, plan, client.write_options.flags)
 }
 
 /// Finish a segment the tape already holds, holding the tree while an uncertified one certifies

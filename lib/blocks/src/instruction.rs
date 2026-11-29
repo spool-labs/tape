@@ -15,8 +15,8 @@ use tape_core::snapshot::replay::ReplayTrackObject;
 use tape_core::staking::RateSpan;
 use tape_core::bls::BlsPubkey;
 use tape_core::system::{BlacklistEntry, NodePreferences};
-use tape_core::track::data::{track_key, BlobData};
-use tape_core::track::types::CompressedTrackProof;
+use tape_core::track::data::{get_key_hash, BlobData, KeyInputSlice};
+use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
@@ -103,7 +103,8 @@ pub enum RawInstruction {
     },
     TrackWrite {
         authority: Address,
-        key: Hash,
+        key_kind: KeyKind,
+        key_hash: Hash,
         object: Option<ReplayTrackObject>,
         value: BlobData,
     },
@@ -278,7 +279,8 @@ pub enum ParsedInstruction {
     TrackWrite {
         authority: Address,
         track: Address,
-        key: Hash,
+        key_kind: KeyKind,
+        key_hash: Hash,
         object: Option<ReplayTrackObject>,
         value: BlobData,
         event: TrackWritten,
@@ -540,19 +542,16 @@ pub fn parse_raw_instruction(
             // The leaf's flags come from the TrackWritten event, which adds the tape's.
             let (_header, blob) = ix::parse_track_write(&ix_data[1..])
                 .map_err(|e| ParseError::Deserialization(e.to_string()))?;
-            let key = track_key(blob.name(), &blob.data);
-            let object = blob.object.map(|object| ReplayTrackObject {
-                name: object.name.to_vec(),
-                content_type: object.content_type,
-                logical_size: object.logical_size,
-            });
             let value = blob.data.to_owned();
-            value
+            let meta = value
                 .meta(profile)
                 .ok_or(ParseError::Deserialization("invalid track commitment".to_string()))?;
+            let (key_kind, key_hash) = get_key_hash(blob.key_input, meta.value_hash);
+            let object = to_replay_object(blob.key_input);
             Ok(Some(RawInstruction::TrackWrite {
                 authority,
-                key,
+                key_kind,
+                key_hash,
                 object,
                 value,
             }))
@@ -776,6 +775,19 @@ pub fn parse_raw_instruction(
     }
 }
 
+// Only a named write carries a content type and a logical size.
+fn to_replay_object(key_input: KeyInputSlice<'_>) -> Option<ReplayTrackObject> {
+    let KeyInputSlice::Name(object) = key_input else {
+        return None;
+    };
+
+    Some(ReplayTrackObject {
+        name: object.name.to_vec(),
+        content_type: object.content_type,
+        logical_size: object.logical_size,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,10 +798,12 @@ mod tests {
     use tape_api::instruction::{
         build_finalize_group_ix, build_register_node_ix, build_set_bls_pubkey_ix,
         build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
-        build_vote_assignment_ix, build_vote_snapshot_ix,
+        build_track_write_ix, build_vote_assignment_ix, build_vote_snapshot_ix,
     };
     use tape_core::bls::BlsPubkey;
     use tape_core::system::{NodeKind, NodePreferences};
+    use tape_core::track::data::{BlobInfo, KeyInput, TrackObjectInfo};
+    use tape_core::track::types::TrackFlags;
     use tape_core::types::network::NetworkAddress;
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_core::types::BasisPoints;
@@ -800,9 +814,12 @@ mod tests {
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::GroupIndex;
     use tape_core::system::VoteKind;
-    use tape_core::types::{EpochNumber, SpoolBitmap, StorageUnits};
+    use tape_core::types::{ContentType, EpochNumber, SpoolBitmap, StorageUnits};
     use tape_crypto::address::Address;
+    use tape_crypto::hash::hash;
     use tape_crypto::Hash;
+
+    const PAYLOAD: &[u8] = b"payload";
 
     fn compiled_instruction(
         instruction: &Instruction,
@@ -824,6 +841,57 @@ mod tests {
             },
             account_keys,
         )
+    }
+
+    fn parse_write(key_input: KeyInput) -> RawInstruction {
+        let blob = BlobInfo {
+            key_input,
+            data: BlobData::Inline(PAYLOAD.to_vec()),
+        };
+        let write_ix = build_track_write_ix(
+            Address::new_unique(),
+            Address::new_unique(),
+            Address::new_unique(),
+            blob,
+            TrackFlags::NONE,
+        )
+        .expect("track write instruction");
+        let (ix, keys) = compiled_instruction(&write_ix);
+
+        parse_raw_instruction(&ix, &keys, TAPENET_PROFILE)
+            .expect("parse")
+            .expect("a track write")
+    }
+
+    // a write parses to the `key_kind` and `key_hash` the program gives its leaf, and only a name carries an object
+    #[test]
+    fn write_key_kinds() {
+        let name = b"photos/cat.jpg";
+        let given = Hash::new_unique();
+        let object = TrackObjectInfo {
+            name: name.to_vec(),
+            content_type: ContentType::ImageJpeg,
+            logical_size: StorageUnits::from_bytes(PAYLOAD.len() as u64),
+        };
+        let cases = [
+            (KeyInput::Name(object), KeyKind::Name, hash(name)),
+            (KeyInput::Value(None), KeyKind::Value, hash(PAYLOAD)),
+            (KeyInput::Value(Some(given)), KeyKind::Value, given),
+            (KeyInput::Chunk(given), KeyKind::Chunk, given),
+        ];
+
+        for (key_input, expected_kind, expected_hash) in cases {
+            let is_named = matches!(key_input, KeyInput::Name(_));
+
+            let parsed = parse_write(key_input);
+            let RawInstruction::TrackWrite { key_kind, key_hash, object, .. } = parsed else {
+                panic!("expected RawInstruction::TrackWrite");
+            };
+
+            assert_eq!(key_kind, expected_kind);
+            assert_eq!(key_hash, expected_hash);
+            assert_eq!(object.is_some(), is_named);
+        }
     }
 
     // registration parse keys the node PDA and carries the ix metadata

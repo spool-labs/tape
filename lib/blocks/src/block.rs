@@ -283,8 +283,8 @@ mod tests {
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::track::blob::BlobEncoding;
     use tape_core::types::coin::TAPE;
-    use tape_core::track::data::{BlobData, BlobInfo};
-    use tape_core::track::types::TrackFlags;
+    use tape_core::track::data::{BlobData, BlobInfo, KeyInput};
+    use tape_core::track::types::{KeyKind, TrackFlags};
     use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber};
     use tape_crypto::address::Address;
     use tape_crypto::hash::hash;
@@ -369,7 +369,8 @@ mod tests {
             tx_id: None,
             raw_instructions: vec![RawInstruction::TrackWrite {
                 authority: Address::new_unique(),
-                key: Hash::default(),
+                key_kind: KeyKind::Value,
+                key_hash: Hash::default(),
                 object: None,
                 value: BlobData::Coded(BlobEncoding {
                     size: 1_024u64.into(),
@@ -397,7 +398,8 @@ mod tests {
             tx_id: None,
             raw_instructions: vec![RawInstruction::TrackWrite {
                 authority: Address::new_unique(),
-                key: Hash::default(),
+                key_kind: KeyKind::Value,
+                key_hash: Hash::default(),
                 object: None,
                 value: BlobData::Coded(BlobEncoding {
                     size: 1_024u64.into(),
@@ -550,14 +552,14 @@ mod tests {
 
         let inner_data = b"inner raw";
         let outer_data = b"outer raw";
-        let inner_key = hash(inner_data);
-        let outer_key = hash(outer_data);
+        let inner_key_hash = hash(inner_data);
+        let outer_key_hash = hash(outer_data);
         let inner_ix = build_track_write_ix(
             fee_payer,
             authority,
             tape,
             BlobInfo {
-                object: None,
+                key_input: KeyInput::Value(None),
                 data: BlobData::Inline(inner_data.to_vec()),
             },
             TrackFlags::NONE,
@@ -568,7 +570,7 @@ mod tests {
             authority,
             tape,
             BlobInfo {
-                object: None,
+                key_input: KeyInput::Value(None),
                 data: BlobData::Inline(outer_data.to_vec()),
             },
             TrackFlags::NONE,
@@ -654,15 +656,17 @@ mod tests {
 
         assert_eq!(instructions.len(), 2);
         match &instructions[0] {
-            RawInstruction::TrackWrite { key, value, .. } => {
-                assert_eq!(*key, inner_key);
+            RawInstruction::TrackWrite { key_kind, key_hash, value, .. } => {
+                assert_eq!(*key_kind, KeyKind::Value);
+                assert_eq!(*key_hash, inner_key_hash);
                 assert!(matches!(value, BlobData::Inline(bytes) if bytes == b"inner raw"));
             }
             _ => panic!("expected CPI TrackWrite first"),
         }
         match &instructions[1] {
-            RawInstruction::TrackWrite { key, value, .. } => {
-                assert_eq!(*key, outer_key);
+            RawInstruction::TrackWrite { key_kind, key_hash, value, .. } => {
+                assert_eq!(*key_kind, KeyKind::Value);
+                assert_eq!(*key_hash, outer_key_hash);
                 assert!(matches!(value, BlobData::Inline(bytes) if bytes == b"outer raw"));
             }
             _ => panic!("expected top-level TrackWrite second"),
@@ -672,15 +676,15 @@ mod tests {
         assert_eq!(merged.len(), 2);
 
         match &merged[0] {
-            ParsedInstruction::TrackWrite { key, event, .. } => {
-                assert_eq!(*key, inner_key);
+            ParsedInstruction::TrackWrite { key_hash, event, .. } => {
+                assert_eq!(*key_hash, inner_key_hash);
                 assert_eq!(event.track_number, 7u64.into());
             }
             _ => panic!("expected merged CPI TrackWrite first"),
         }
         match &merged[1] {
-            ParsedInstruction::TrackWrite { key, event, .. } => {
-                assert_eq!(*key, outer_key);
+            ParsedInstruction::TrackWrite { key_hash, event, .. } => {
+                assert_eq!(*key_hash, outer_key_hash);
                 assert_eq!(event.track_number, 8u64.into());
             }
             _ => panic!("expected merged top-level TrackWrite second"),
@@ -721,13 +725,13 @@ mod tests {
         combined_keys.extend(readonly.iter().copied());
 
         let inner_data = b"inner alt";
-        let inner_key = hash(inner_data);
+        let inner_key_hash = hash(inner_data);
         let inner_ix = build_track_write_ix(
             fee_payer,
             authority,
             tape,
             BlobInfo {
-                object: None,
+                key_input: KeyInput::Value(None),
                 data: BlobData::Inline(inner_data.to_vec()),
             },
             TrackFlags::NONE,
@@ -795,8 +799,8 @@ mod tests {
 
         assert_eq!(instructions.len(), 1);
         match &instructions[0] {
-            RawInstruction::TrackWrite { key, value, .. } => {
-                assert_eq!(*key, inner_key);
+            RawInstruction::TrackWrite { key_hash, value, .. } => {
+                assert_eq!(*key_hash, inner_key_hash);
                 assert!(matches!(value, BlobData::Inline(bytes) if bytes == b"inner alt"));
             }
             other => panic!("expected inner TrackWrite, got {other:?}"),
@@ -805,8 +809,8 @@ mod tests {
         let merged = merge(instructions, events).expect("merge inner CPI with event");
         assert_eq!(merged.len(), 1);
         match &merged[0] {
-            ParsedInstruction::TrackWrite { key, event, .. } => {
-                assert_eq!(*key, inner_key);
+            ParsedInstruction::TrackWrite { key_hash, event, .. } => {
+                assert_eq!(*key_hash, inner_key_hash);
                 assert_eq!(event.track_number, 21u64.into());
             }
             _ => panic!("expected merged inner TrackWrite"),

@@ -160,7 +160,7 @@ mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::{snapshot_tape_number, TapeFlags};
     use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
@@ -224,11 +224,13 @@ mod tests {
         let track = CompressedTrack {
             tape: snapshot_tape,
             tape_number: TapeNumber(1),
-            key: snapshot_chunk_key(epoch, group, ChunkNumber(0)),
+            key_hash: snapshot_chunk_key(epoch, group, ChunkNumber(0)),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: blob.size,
             group,
             value_hash: blob.get_hash(),

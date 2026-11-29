@@ -4,6 +4,7 @@ use futures::stream::{self, FuturesOrdered, StreamExt, TryStreamExt};
 use tokio::sync::{Mutex, mpsc};
 
 use tape_rpc::Rpc;
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::track::types::CompressedTrack;
@@ -15,6 +16,7 @@ use tape_protocol::{Api, api::CertifyRes};
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
+use crate::object::types::ObjectReceipt;
 use crate::progress::{Step, UnitKind};
 use crate::stream::certify::{ChunkCertification, certify_chunk_run};
 use crate::stream::manifest::max_track_size;
@@ -26,9 +28,9 @@ use crate::track::plan::{UploadPlan, check_plan_matches, encode_blob};
 use crate::track::register::{
     PreparedRegister, ResolvedRegister, SentRegister, inline_write_fits, pack_registers,
     prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
+    to_key_input,
 };
 use crate::track::upload::upload_with_retry;
-use crate::track::write::WrittenTrack;
 use crate::transfer::certify::CollectedSignatures;
 
 pub const MAX_OBJECT_BATCH_ITEMS: usize = 32;
@@ -45,14 +47,6 @@ pub struct ObjectBatchItem {
     pub data: Vec<u8>,
     pub content_type: ContentType,
     pub plan: Option<UploadPlan>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectBatchReceipt {
-    pub name: String,
-    pub address: Address,
-    pub bytes_written: u64,
-    pub etag: Hash,
 }
 
 /// A batch as it goes on chain, after the encryption step
@@ -91,7 +85,7 @@ enum PreparedItem {
 /// One object whose register landed, with what it still has to store.
 struct ResolvedItem {
     index: usize,
-    written: WrittenTrack,
+    written: CompressedTrack,
     plan: Option<Box<UploadPlan>>,
 }
 
@@ -105,7 +99,7 @@ struct StoredItem {
 }
 
 struct StoredCertification {
-    written: WrittenTrack,
+    written: CompressedTrack,
     receipts: Vec<CertifyRes>,
     collected: Option<CollectedSignatures>,
 }
@@ -128,7 +122,7 @@ pub struct ObjectBatchVerification {
 /// Final coded-track certification remains in `verification`.
 #[must_use = "coded batch objects may still require certification"]
 pub struct StoredObjectBatch {
-    pub receipts: Vec<ObjectBatchReceipt>,
+    pub receipts: Vec<ObjectReceipt>,
     pub verification: ObjectBatchVerification,
 }
 
@@ -147,7 +141,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         &self,
         bucket: &impl TapeOperator,
         objects: Vec<ObjectBatchItem>,
-    ) -> Result<Vec<ObjectBatchReceipt>, TapedriveError> {
+    ) -> Result<Vec<ObjectReceipt>, TapedriveError> {
         let batch = self.prepare_batch(bucket, objects).await?;
         if batch.objects.is_empty() {
             return Ok(Vec::new());
@@ -307,7 +301,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 .ok_or_else(|| TapedriveError::InvalidArgument("batch receipt was lost".into()))?;
             label.encrypted_by.check_landed(&item.track)?;
             if let Some(slot) = receipts.get_mut(item.index) {
-                *slot = Some(ObjectBatchReceipt {
+                *slot = Some(ObjectReceipt {
                     name: label.name.clone(),
                     address: item.address,
                     bytes_written: label.bytes_written,
@@ -319,7 +313,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             }
         }
         // Certifies prove against the mirror in track order.
-        pending.sort_by_key(|certification| certification.written.track.track_number);
+        pending.sort_by_key(|certification| certification.written.track_number);
 
         let receipts = receipts
             .into_iter()
@@ -342,7 +336,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         index: usize,
         object: ObjectBatchItem,
     ) -> Result<PreparedItem, TapedriveError> {
-        if inline_write_fits(object.name.as_bytes(), object.data.len()) {
+        let size = StorageUnits::from_bytes(object.data.len() as u64);
+        let key_input = to_key_input(object.name.as_bytes(), object.content_type, size);
+        if inline_write_fits(key_input.as_slice(), object.data.len()) {
             return Ok(PreparedItem::Inline {
                 index,
                 name: object.name,
@@ -377,27 +373,17 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         item: PreparedItem,
     ) -> Result<PreparedRegister, TapedriveError> {
         let register = match item {
-            PreparedItem::Inline { index, name, content_type, data } => prepare_raw_register(
-                self,
-                bucket,
-                name.as_bytes(),
-                content_type,
-                StorageUnits::from_bytes(data.len() as u64),
-                &data,
-                self.write_options.flags,
-            )?
-            .for_unit(index),
+            PreparedItem::Inline { index, name, content_type, data } => {
+                let size = StorageUnits::from_bytes(data.len() as u64);
+                let key_input = to_key_input(name.as_bytes(), content_type, size);
+                prepare_raw_register(self, bucket, key_input, &data, self.write_options.flags)?
+                    .for_unit(index)
+            }
             PreparedItem::Coded { index, name, content_type, bytes_written, plan } => {
-                prepare_blob_register(
-                    self,
-                    bucket,
-                    name.as_bytes(),
-                    content_type,
-                    StorageUnits::from_bytes(bytes_written),
-                    *plan,
-                    self.write_options.flags,
-                )?
-                .for_unit(index)
+                let size = StorageUnits::from_bytes(bytes_written);
+                let key_input = to_key_input(name.as_bytes(), content_type, size);
+                prepare_blob_register(self, bucket, key_input, *plan, self.write_options.flags)?
+                    .for_unit(index)
             }
         };
         Ok(register)
@@ -465,10 +451,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     let Some(transaction) = transaction else { continue };
                     for item in transaction? {
                         append_to_mirror(self, bucket, mirror, &item.written).await?;
-                        self.report(Step::Storing { unit: item.index, track: item.written.address });
+                        let address = item.written.address();
+                        self.report(Step::Storing { unit: item.index, track: address });
                         // An inline object is whole and certified once its register lands.
                         if item.plan.is_none() {
-                            self.report(Step::Done { track: item.written.address });
+                            self.report(Step::Done { track: address });
                         }
                         if resolved.send(item).await.is_err() {
                             return Ok(());
@@ -525,8 +512,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         should_collect: bool,
     ) -> Result<StoredItem, TapedriveError> {
         let ResolvedItem { index, written, plan } = item;
-        let track = written.track;
-        let address = written.address;
+        let track = written;
+        let address = written.address();
         let Some(plan) = plan else {
             let etag = track.value_hash;
             return Ok(StoredItem { index, track, address, etag, certification: None });

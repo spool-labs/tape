@@ -7,7 +7,7 @@ use tape_core::encoding::ErasureCode;
 use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack, ReplayTrackObject, ReplayableEvent};
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::data::BlobDataSlice;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
@@ -261,7 +261,8 @@ fn capture_instruction(
             raw_track: None,
         },
         ParsedInstruction::TrackWrite {
-            key,
+            key_kind,
+            key_hash,
             object,
             value,
             event,
@@ -271,7 +272,8 @@ fn capture_instruction(
             tx_id,
             actor,
             event,
-            *key,
+            *key_kind,
+            *key_hash,
             object.clone(),
             value.as_slice(),
             profile,
@@ -426,6 +428,7 @@ fn capture_instruction(
             tx_id,
             actor,
             event,
+            KeyKind::System,
             entry.key(),
             None,
             BlobDataSlice::Inline(bytes_of(entry)),
@@ -439,6 +442,7 @@ fn capture_instruction(
             tx_id,
             actor,
             track_event,
+            KeyKind::System,
             span.key(),
             None,
             BlobDataSlice::Inline(bytes_of(span)),
@@ -479,7 +483,8 @@ fn capture_track(
     tx_id: Txid,
     actor: Option<Address>,
     event: &TrackWritten,
-    key: Hash,
+    key_kind: KeyKind,
+    key_hash: Hash,
     object: Option<ReplayTrackObject>,
     data: BlobDataSlice<'_>,
     profile: ErasureCode,
@@ -488,17 +493,23 @@ fn capture_track(
         .meta(profile)
         .ok_or_else(|| ParseError::Deserialization("invalid track payload".into()))?;
 
+    // The leaf holds its flags in one byte. The event carries 64 bits.
+    let flags = u8::try_from(event.flags)
+        .map_err(|_| ParseError::EventMismatch("unexpected TrackWritten flags"))?;
+
     let state = CompressedTrack {
         tape: event.tape,
         tape_number: event.tape_number,
-        key,
         track_number: event.track_number,
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags: event.flags,
         size: meta.size,
         group: event.group,
+        key_hash,
         value_hash: meta.value_hash,
+        key_kind: key_kind as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags,
+        reserved: [0; 4],
     };
 
     if state.address() != event.track {
@@ -671,7 +682,9 @@ mod tests {
     use tape_core::system::{BlacklistEntry, NodePreferences};
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{
+        CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
+    };
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber,
@@ -682,7 +695,7 @@ mod tests {
     use tape_crypto::Hash;
 
     use super::{capture_block, CaptureOutput};
-    use crate::ParsedInstruction;
+    use crate::{ParseError, ParsedInstruction};
 
     const TAPE_NONCE: Hash = Hash([7u8; 32]);
 
@@ -707,7 +720,8 @@ mod tests {
 
     fn track_written_event(
         tape: Address,
-        key: Hash,
+        key_kind: KeyKind,
+        key_hash: Hash,
         value: &BlobData,
         track_number: TrackNumber,
         group: VirtualGroup,
@@ -718,14 +732,16 @@ mod tests {
         let state = CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key,
             track_number,
-            kind: meta.kind as u64,
-            state: meta.state as u64,
-            flags,
             size: meta.size,
             group,
+            key_hash,
             value_hash: meta.value_hash,
+            key_kind: key_kind as u8,
+            value_kind: meta.value_kind as u8,
+            state: meta.state as u8,
+            flags: flags as u8,
+            reserved: [0; 4],
         };
         let track = state.address();
 
@@ -743,13 +759,23 @@ mod tests {
 
     fn blob_track_write_instruction(_track: Address, tape: Address, epoch: EpochNumber) -> ParsedInstruction {
         let value = BlobData::Coded(default_blob());
-        let key = Hash::new_unique();
-        let event = track_written_event(tape, key, &value, TrackNumber(7), VirtualGroup(3), epoch, TrackFlags::NONE);
+        let key_hash = Hash::new_unique();
+        let event = track_written_event(
+            tape,
+            KeyKind::Name,
+            key_hash,
+            &value,
+            TrackNumber(7),
+            VirtualGroup(3),
+            epoch,
+            TrackFlags::NONE,
+        );
 
         ParsedInstruction::TrackWrite {
             authority: Address::new_unique(),
             track: event.track,
-            key,
+            key_kind: KeyKind::Name,
+            key_hash,
             object: None,
             value,
             event,
@@ -770,13 +796,23 @@ mod tests {
 
     fn raw_track_write_instruction(tape: Address, epoch: EpochNumber) -> ParsedInstruction {
         let value = BlobData::Inline(vec![0xAB; 4 * 1024]);
-        let key = Hash::new_unique();
-        let event = track_written_event(tape, key, &value, TrackNumber(8), VirtualGroup(4), epoch, TrackFlags::NONE);
+        let key_hash = Hash::new_unique();
+        let event = track_written_event(
+            tape,
+            KeyKind::Name,
+            key_hash,
+            &value,
+            TrackNumber(8),
+            VirtualGroup(4),
+            epoch,
+            TrackFlags::NONE,
+        );
 
         ParsedInstruction::TrackWrite {
             authority: Address::new_unique(),
             track: event.track,
-            key,
+            key_kind: KeyKind::Name,
+            key_hash,
             object: None,
             value,
             event,
@@ -790,7 +826,16 @@ mod tests {
         epoch: EpochNumber,
     ) -> ParsedInstruction {
         let value = BlobData::Inline(bytes_of(&entry).to_vec());
-        let event = track_written_event(tape, entry.key(), &value, TrackNumber(9), VirtualGroup(6), epoch, TrackFlags::NONE);
+        let event = track_written_event(
+            tape,
+            KeyKind::System,
+            entry.key(),
+            &value,
+            TrackNumber(9),
+            VirtualGroup(6),
+            epoch,
+            TrackFlags::NONE,
+        );
 
         ParsedInstruction::AddToBlacklist { node, entry, event }
     }
@@ -1012,8 +1057,9 @@ mod tests {
                 assert_eq!(track.state.tape, tape);
                 assert_eq!(track.state.track_number, TrackNumber(8));
                 assert_eq!(u64::from(track.state.group), 4);
-                assert_eq!(track.state.kind, TrackKind::Inline as u64);
-                assert_eq!(track.state.state, TrackState::Certified as u64);
+                assert_eq!(track.state.key_kind, KeyKind::Name as u8);
+                assert_eq!(track.state.value_kind, ValueKind::Inline as u8);
+                assert_eq!(track.state.state, TrackState::Certified as u8);
                 assert!(track.blob.is_none());
                 track.state.address()
             }
@@ -1031,12 +1077,22 @@ mod tests {
         let tape = Address::new_unique();
         let flags = TrackFlags::PRIVATE | TrackFlags::IMMUTABLE;
         let value = BlobData::Coded(default_blob());
-        let key = Hash::new_unique();
-        let event = track_written_event(tape, key, &value, TrackNumber(7), VirtualGroup(3), EpochNumber(9), flags);
+        let key_hash = Hash::new_unique();
+        let event = track_written_event(
+            tape,
+            KeyKind::Name,
+            key_hash,
+            &value,
+            TrackNumber(7),
+            VirtualGroup(3),
+            EpochNumber(9),
+            flags,
+        );
         let instruction = ParsedInstruction::TrackWrite {
             authority: Address::new_unique(),
             track: event.track,
-            key,
+            key_kind: KeyKind::Name,
+            key_hash,
             object: None,
             value,
             event,
@@ -1046,11 +1102,71 @@ mod tests {
 
         match &captured.events[0].record.event {
             ReplayableEvent::Track(track) => {
-                assert_eq!(track.state.flags, flags);
+                assert_eq!(u64::from(track.state.flags), flags);
                 assert_eq!(track.state.address(), event.track);
             }
             _ => panic!("expected ReplayableEvent::Track"),
         }
+    }
+
+    // a `key_kind` other than the one the chain hashed gives another track address
+    #[test]
+    fn wrong_key_kind() {
+        let tape = Address::new_unique();
+        let value = BlobData::Inline(vec![0xAB; 64]);
+        let key_hash = value.get_hash();
+        let event = track_written_event(
+            tape,
+            KeyKind::Value,
+            key_hash,
+            &value,
+            TrackNumber(7),
+            VirtualGroup(3),
+            EpochNumber(9),
+            TrackFlags::NONE,
+        );
+        let instruction = ParsedInstruction::TrackWrite {
+            authority: Address::new_unique(),
+            track: event.track,
+            key_kind: KeyKind::Chunk,
+            key_hash,
+            object: None,
+            value,
+            event,
+        };
+
+        let result = capture_block(
+            EpochNumber(9),
+            None,
+            SlotNumber(5),
+            &[instruction],
+            &[Txid::default()],
+            TAPENET_PROFILE,
+        );
+
+        assert!(matches!(result, Err(ParseError::EventMismatch(_))));
+    }
+
+    // event flags that do not fit the leaf's byte are refused
+    #[test]
+    fn wide_flags() {
+        let tape = Address::new_unique();
+        let mut instruction = raw_track_write_instruction(tape, EpochNumber(9));
+        let ParsedInstruction::TrackWrite { event, .. } = &mut instruction else {
+            panic!("expected ParsedInstruction::TrackWrite");
+        };
+        event.flags = 1 << u8::BITS;
+
+        let result = capture_block(
+            EpochNumber(9),
+            None,
+            SlotNumber(5),
+            &[instruction],
+            &[Txid::default()],
+            TAPENET_PROFILE,
+        );
+
+        assert!(matches!(result, Err(ParseError::EventMismatch(_))));
     }
 
     #[test]
@@ -1070,10 +1186,11 @@ mod tests {
             ReplayableEvent::Track(track) => {
                 assert_eq!(track.state.tape, tape);
                 assert_eq!(track.state.track_number, TrackNumber(9));
-                assert_eq!(track.state.key, entry.key());
+                assert_eq!(track.state.key_kind, KeyKind::System as u8);
+                assert_eq!(track.state.key_hash, entry.key());
                 assert_eq!(u64::from(track.state.group), 6);
-                assert_eq!(track.state.kind, TrackKind::Inline as u64);
-                assert_eq!(track.state.state, TrackState::Certified as u64);
+                assert_eq!(track.state.value_kind, ValueKind::Inline as u8);
+                assert_eq!(track.state.state, TrackState::Certified as u8);
                 assert_eq!(
                     track.state.size,
                     StorageUnits::from_bytes(bytes_of(&entry).len() as u64)

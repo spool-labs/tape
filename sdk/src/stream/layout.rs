@@ -1,12 +1,8 @@
-//! Cuts a stream into chunk tracks: their count, offsets, sizes, entries and name
+//! Cuts a stream into chunk tracks: their count, offsets, sizes and entries
 
 use tape_core::prelude::ErasureCode;
-use tape_core::share::{to_marker_name, MARKER_NAME_BYTES};
 use tape_core::types::{StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
-use tape_crypto::hash::hash;
-
-use crate::error::TapedriveError;
 
 use super::error::StreamError;
 use super::manifest::{max_track_size, ChunkEntry};
@@ -20,21 +16,6 @@ pub(crate) fn validate_stream_size(size: StorageUnits) -> Result<(), StreamError
     }
 
     Ok(())
-}
-
-/// The name a stream's chunk tracks are written under
-///
-/// It is the marker name of the stream's file track, whose key is the hash
-/// of the stream's name. A stream with no name has no key before its chunks
-/// are written, so its caller gives it a hidden name first.
-pub(crate) fn to_chunk_name(name: &[u8]) -> Result<[u8; MARKER_NAME_BYTES], TapedriveError> {
-    if name.is_empty() {
-        return Err(TapedriveError::InvalidArgument(
-            "a stream with no name is written from memory or from a file on disk".into(),
-        ));
-    }
-
-    Ok(to_marker_name(hash(name)))
 }
 
 /// Compute the number of chunks required for a stream.
@@ -100,7 +81,6 @@ mod tests {
 
     use crate::stream::manifest::{build_manifest, ChunkManifest};
     use crate::testing::entries;
-    use crate::track::write::UNNAMED_TRACK;
 
     use super::*;
 
@@ -127,18 +107,6 @@ mod tests {
 
         let bytes = manifest.to_bytes().expect("serialize manifest");
         assert_eq!(ChunkManifest::from_bytes(&bytes, small).expect("valid manifest"), manifest);
-    }
-
-    // a private stream's chunks take the marker name of the file, and every other chunk stays unnamed
-    #[test]
-    fn chunk_names() {
-        let name = b"stored/name";
-
-        let chunk = to_chunk_name(name).expect("chunk name");
-        let unnamed = to_chunk_name(UNNAMED_TRACK);
-
-        assert_eq!(chunk, to_marker_name(hash(name)));
-        assert!(matches!(unnamed, Err(TapedriveError::InvalidArgument(_))));
     }
 
     // empty streams are rejected before chunk planning.

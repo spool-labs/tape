@@ -40,9 +40,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// a private write must then already be an encrypted object.
     ///
     /// An empty name writes a file with no name. A large file with no name
-    /// takes a hash pass on a blocking thread first. Stored as given, it
-    /// goes under the hidden name of its content hash. Encrypted, it takes
-    /// its hidden name from the encrypted object's fixed header. A large
+    /// takes a hash pass on a blocking thread first. Stored as given, its
+    /// file track takes the hash of its bytes as its `key_hash`. Encrypted,
+    /// it takes the hash of the encrypted object's fixed header. A large
     /// file the SDK encrypts takes the hash pass even with a name, since its
     /// salt comes from it. The same file under the same name and content
     /// type gives the same stored bytes either way, so a write with
@@ -81,7 +81,7 @@ async fn put_file_stream<Blockchain: Rpc, Cluster: Api>(
     size: StorageUnits,
 ) -> Result<Address, TapedriveError> {
     let flags = client.write_options.flags;
-    // a file the SDK encrypts takes its salt from the hash pass, and a file with no name its hidden name
+    // a file the SDK encrypts takes its salt from the hash pass, and a file with no name its file track's `key_hash`
     let digest = match (is_encrypted_write(operator, flags, name)?, name.is_empty()) {
         // a refused pass reads as the object error an encrypted write gives for it
         (true, true) | (true, false) => {
@@ -131,10 +131,7 @@ async fn store_file_track<Blockchain: Rpc, Cluster: Api>(
     if client.write_options.resume {
         return resume_track(client, operator, name, content_type, data, flags).await;
     }
-    let written =
-        write_stored_track(client, operator, name, content_type, data, None, flags).await?;
-
-    Ok(written.track)
+    write_stored_track(client, operator, name, content_type, data, None, flags).await
 }
 
 /// Run the hash pass over a file on disk, on a blocking thread

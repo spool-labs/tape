@@ -159,7 +159,7 @@ mod tests {
     use tape_store_memory::MemoryStore;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::tape::TapeFlags;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber, WallTime};
     use tape_crypto::Hash;
     use tape_recover::track::MissingTrack;
@@ -196,11 +196,13 @@ mod tests {
         let info = CompressedTrack {
             tape,
             tape_number,
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group,
             value_hash: Hash::new_unique(),

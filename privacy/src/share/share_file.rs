@@ -268,7 +268,7 @@ mod tests {
     // sign a token for one reader on a tape
     fn issue_token(
         tape: Address,
-        track_key: Hash,
+        key_hash: Hash,
         reader: &Keypair,
     ) -> ShareToken {
         let signer = Keypair::from_secret(SecretKey::from_bytes([9; 32]));
@@ -277,7 +277,7 @@ mod tests {
         ShareToken::issue(
             &signer,
             tape,
-            track_key,
+            key_hash,
             reader,
             Hash::default(),
             EXPIRY,
@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(key.path(), PATH);
         assert_eq!(stored, by_owner);
         assert_eq!(plain, FILE);
-        assert_eq!(shared_content.key_hash(), owner_content.key_hash());
+        assert_eq!(shared_content.get_hash(), owner_content.get_hash());
     }
 
     // the key of a shared folder covers no name outside it

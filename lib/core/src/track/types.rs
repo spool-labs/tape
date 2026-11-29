@@ -25,18 +25,36 @@ use super::archive::TRACK_TREE_HEIGHT;
 pub const TRACK_LEAF: &[u8; 8] = b"TRACK\0\0\0";
 pub const TRACK_CONTENT: &[u8; 8] = b"CONTENT\0";
 
-#[repr(u64)]
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
-pub enum TrackKind {
-    Inline = 0,
-    Coded,
+pub enum KeyKind {
+    /// A string like a file path, or an object name, that identifies a value
+    Name = 1,
+    /// The track's value, or hash of it, when the track has no name
+    Value = 2,
+    /// A chunk of a larger object
+    Chunk = 3,
+    /// A system track where the name or value is not meaningful
+    System = 4,
 }
 
-#[repr(u64)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+pub enum ValueKind {
+    /// A track whose data travels in a transaction
+    Inline = 0,
+    /// A track whose data is erasure coded into slices
+    Coded = 1,
+}
+
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
 pub enum TrackState {
+    /// A track that has been declared by a user, but not yet certified as available
     Registered = 0,
+    /// A track that the network has certified as available
     Certified,
+    /// A track that has been found to be invalid after registration
     Invalidated,
 }
 
@@ -72,19 +90,26 @@ pub struct CompressedTrack {
     pub tape: Address,
     pub tape_number: TapeNumber,
     pub track_number: TrackNumber,
-    pub key: Hash,
-    pub kind: u64,
-    pub state: u64,
-    pub flags: u64,
     pub size: StorageUnits,
     pub group: VirtualGroup,
+    pub key_hash: Hash,
     pub value_hash: Hash,
+    pub key_kind: u8,
+    pub value_kind: u8,
+    pub state: u8,
+    pub flags: u8,
+    pub reserved: [u8; 4],
 }
 
 impl CompressedTrack {
     #[inline(always)]
-    pub fn kind_enum(&self) -> Option<TrackKind> {
-        TrackKind::try_from(self.kind).ok()
+    pub fn key_kind_enum(&self) -> Option<KeyKind> {
+        KeyKind::try_from(self.key_kind).ok()
+    }
+
+    #[inline(always)]
+    pub fn value_kind_enum(&self) -> Option<ValueKind> {
+        ValueKind::try_from(self.value_kind).ok()
     }
 
     #[inline(always)]
@@ -94,12 +119,12 @@ impl CompressedTrack {
 
     #[inline(always)]
     pub fn is_inline(&self) -> bool {
-        matches!(self.kind_enum(), Some(TrackKind::Inline))
+        matches!(self.value_kind_enum(), Some(ValueKind::Inline))
     }
 
     #[inline(always)]
     pub fn is_coded(&self) -> bool {
-        matches!(self.kind_enum(), Some(TrackKind::Coded))
+        matches!(self.value_kind_enum(), Some(ValueKind::Coded))
     }
 
     #[inline(always)]
@@ -119,12 +144,12 @@ impl CompressedTrack {
 
     #[inline(always)]
     pub fn is_private(&self) -> bool {
-        TrackFlags::is_private(self.flags)
+        TrackFlags::is_private(u64::from(self.flags))
     }
 
     #[inline(always)]
     pub fn is_immutable(&self) -> bool {
-        TrackFlags::is_immutable(self.flags)
+        TrackFlags::is_immutable(u64::from(self.flags))
     }
 
     #[inline(always)]
@@ -133,20 +158,23 @@ impl CompressedTrack {
             TRACK_LEAF,
             &self.content_address().to_bytes(),
             &self.track_number.pack(),
-            &self.state.to_le_bytes(),
+            &u64::from(self.state).to_le_bytes(),
             &self.group.pack(),
         ])
     }
 
     #[inline(always)]
     pub fn content_address(&self) -> Hash {
+        // A leaf written before `key_kind` existed hashed a `u64` kind here, and keeps its hashes
+        let kinds = [self.value_kind, self.key_kind, 0, 0, 0, 0, 0, 0];
+
         hashv(&[
             TRACK_CONTENT,
             &self.tape.to_bytes(),
             &self.tape_number.pack(),
-            &self.key.to_bytes(),
-            &self.kind.to_le_bytes(),
-            &self.flags.to_le_bytes(),
+            &self.key_hash.to_bytes(),
+            &kinds,
+            &u64::from(self.flags).to_le_bytes(),
             &self.size.pack(),
             &self.value_hash.to_bytes(),
         ])
@@ -215,12 +243,23 @@ impl CompressedTrackProof {
         let mut tree = *tree;
         tree.ensure_initialized();
 
-        let track_hash = self.state.get_hash();
+        let track_hash = self.get_leaf_hash()?;
         if tree.verify_hash(position, &self.proof, track_hash)? {
             Ok(track_hash)
         } else {
             Err(MerkleError::InvalidProof)
         }
+    }
+
+    /// Hash the leaf for a check against a tree. A leaf with a byte set in `reserved` is refused
+    #[inline(always)]
+    pub fn get_leaf_hash(&self) -> Result<Hash, MerkleError> {
+        // No hash covers `reserved`, so junk there would pass with the leaf
+        if u32::from_le_bytes(self.state.reserved) != 0 {
+            return Err(MerkleError::InvalidProof);
+        }
+
+        Ok(self.state.get_hash())
     }
 
     #[inline(always)]
@@ -242,18 +281,171 @@ impl CompressedTrackProof {
 mod tests {
     use super::*;
 
+    // The 152-byte leaf gave the hashes with `key_kind` 0, before the field existed.
+    // The last two pin `key_kind` as byte 1 of the kinds word.
+    const PINNED_LEAVES: [PinnedLeaf; 14] = [
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 0,
+            state: 0,
+            content_address: "ab01dde13b8f626b5908eb3a08e7fa628c59c463c8f78a2ade78b7b2b78d6b85",
+            leaf_hash: "f85badf78261c07b345cc0059e31fa06796662d52a7f6a4f4cfd02b17f38ba2d",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 1,
+            state: 0,
+            content_address: "e3d7606ca2a26ff2dbcaa9c74a04d3dd318e8dfe3d6f91c8ac00f24668f97ef7",
+            leaf_hash: "3df9d25c7647e95bd42b950ec67986a356ce8a1b332417b91e72047402285102",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 2,
+            state: 0,
+            content_address: "91deb958cf050553eb53edd0de0702eaed20e9a37453144cba1092b80f8f62c2",
+            leaf_hash: "9155f0ce9030de35295bbea93f36e92fa58d5e910b1dccb0b4d415dab18e51f2",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 3,
+            state: 0,
+            content_address: "f737414719d09d7d00a3d0057d8ed9caa8f8fa99473ef9f5d22e88cf838cd4af",
+            leaf_hash: "4d2ef3586919449492d57daaf46701b9698d9c1345b1b0b46bd5dc65a057b5d7",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 0,
+            state: 1,
+            content_address: "ab01dde13b8f626b5908eb3a08e7fa628c59c463c8f78a2ade78b7b2b78d6b85",
+            leaf_hash: "7727b4069bb40cc8e1b7fff643c99e0f9777075bdc0c4c1d834bb4e853f489bc",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 0,
+            flags: 3,
+            state: 2,
+            content_address: "f737414719d09d7d00a3d0057d8ed9caa8f8fa99473ef9f5d22e88cf838cd4af",
+            leaf_hash: "34b125c1c97659515ed61fec6b586885de61241f05e25b00453f43229b5db594",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 0,
+            state: 0,
+            content_address: "fb4d598add8007b40943f24eda2b3230e4395556cd776a2463bbd16366339fe0",
+            leaf_hash: "c4518cfa15bfb90aa2898596056bc2b4e48a39f854502054621132a09e3907e4",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 1,
+            state: 0,
+            content_address: "992652cdba9b28b38d8c3a1cd15f98b7a6e9b349ad38fdb8abc1dcc884f93fcd",
+            leaf_hash: "55fea68278a4c149b3bc199d7e5cab120df2212c9bed48c501f31b84756b8571",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 2,
+            state: 0,
+            content_address: "8dd0dd229437c4b1ee9d0829c30bbf3e9bb68a3c0e3c7b8f743e7e0b2e8f966a",
+            leaf_hash: "a48e7e3ed277c07e92f8ace8b7dcdeeb478fa65ed33762b20eaa5969721d5598",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 3,
+            state: 0,
+            content_address: "826ff189bef535d621f828565c51bf79af86e50bbf0e75ac7cbb25fa1539282c",
+            leaf_hash: "1e824bf20307ef50d90d08837f8433a6e3a3b9f882e2f83537be874650f98086",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 0,
+            state: 1,
+            content_address: "fb4d598add8007b40943f24eda2b3230e4395556cd776a2463bbd16366339fe0",
+            leaf_hash: "b42b9eb86fa9f3025566ada150e210605220efc7b8927166cc67a4a8ffbe1fd7",
+        },
+        PinnedLeaf {
+            key_kind: 0,
+            value_kind: 1,
+            flags: 3,
+            state: 2,
+            content_address: "826ff189bef535d621f828565c51bf79af86e50bbf0e75ac7cbb25fa1539282c",
+            leaf_hash: "7c4ba029ed6e7dce79a9f081acf91518de1c6c2885901b3df119a6bb885ff4ae",
+        },
+        PinnedLeaf {
+            key_kind: 1,
+            value_kind: 0,
+            flags: 0,
+            state: 0,
+            content_address: "81ec1b2fbc2c403d47ec8e67f055ca5de1bf3912352d4c620cd82b2fe1d3e69b",
+            leaf_hash: "59111e63fcac94dc559d2719eb1b156c1c70b0520f17fd9f6dce6ebc72f2df24",
+        },
+        PinnedLeaf {
+            key_kind: 3,
+            value_kind: 1,
+            flags: 0,
+            state: 0,
+            content_address: "f2e228ff21913820314a8c014dedad5f7f097f120ddfc88ae10f9c5fa88af975",
+            leaf_hash: "8ac2d79046a0e607e8652da22649e590a3f736d06b1d41a2a1c91d8083fa47b6",
+        },
+    ];
+
+    struct PinnedLeaf {
+        key_kind: u8,
+        value_kind: u8,
+        flags: u8,
+        state: u8,
+        content_address: &'static str,
+        leaf_hash: &'static str,
+    }
+
+    fn pinned_track(pinned: &PinnedLeaf) -> CompressedTrack {
+        CompressedTrack {
+            tape: Address::new([0x11; 32]),
+            tape_number: TapeNumber(5),
+            track_number: TrackNumber(7),
+            size: StorageUnits::from_bytes(4096),
+            group: VirtualGroup(3),
+            key_hash: Hash([0x22; 32]),
+            value_hash: Hash([0x33; 32]),
+            key_kind: pinned.key_kind,
+            value_kind: pinned.value_kind,
+            state: pinned.state,
+            flags: pinned.flags,
+            reserved: [0; 4],
+        }
+    }
+
+    fn to_hex(hash: Hash) -> String {
+        let mut out = String::new();
+        for byte in hash.to_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
     fn public_track() -> CompressedTrack {
         CompressedTrack {
             tape: Address::new_unique(),
             tape_number: TapeNumber(5),
             track_number: TrackNumber(7),
-            key: Hash::new_unique(),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(4096),
             group: VirtualGroup(3),
+            key_hash: Hash::new_unique(),
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         }
     }
 
@@ -262,7 +454,7 @@ mod tests {
     fn zeroed_is_public() {
         let track = CompressedTrack::zeroed();
 
-        assert_eq!(track.flags, TrackFlags::NONE);
+        assert_eq!(u64::from(track.flags), TrackFlags::NONE);
         assert!(!track.is_private());
     }
 
@@ -271,7 +463,7 @@ mod tests {
     fn flags_in_hash() {
         let public = public_track();
         let mut private = public;
-        private.flags = TrackFlags::PRIVATE;
+        private.flags = TrackFlags::PRIVATE as u8;
 
         assert_ne!(public.get_hash(), private.get_hash());
         assert!(private.is_private());
@@ -291,9 +483,9 @@ mod tests {
     #[test]
     fn unknown_flag_stays_public() {
         let mut track = public_track();
-        track.flags = 1 << 40;
+        track.flags = 1 << 7;
 
-        assert!(!TrackFlags::is_known(track.flags));
+        assert!(!TrackFlags::is_known(u64::from(track.flags)));
         assert!(!track.is_private());
         assert!(!track.is_immutable());
     }
@@ -302,7 +494,7 @@ mod tests {
     #[test]
     fn immutable_flag() {
         let mut track = public_track();
-        track.flags = TrackFlags::IMMUTABLE;
+        track.flags = TrackFlags::IMMUTABLE as u8;
 
         assert!(TrackFlags::is_known(TrackFlags::PRIVATE | TrackFlags::IMMUTABLE));
         assert!(track.is_immutable());
@@ -315,7 +507,7 @@ mod tests {
     fn content_address_ignores_position() {
         let track = public_track();
 
-        let certified = CompressedTrack { state: TrackState::Certified as u64, ..track };
+        let certified = CompressedTrack { state: TrackState::Certified as u8, ..track };
         let moved = CompressedTrack { group: VirtualGroup(9), ..track };
         let rewritten = CompressedTrack { track_number: TrackNumber(4), ..track };
 
@@ -332,10 +524,10 @@ mod tests {
         let changed = [
             CompressedTrack { tape: Address::new_unique(), ..track },
             CompressedTrack { tape_number: TapeNumber(6), ..track },
-            CompressedTrack { key: Hash::new_unique(), ..track },
-            CompressedTrack { kind: TrackKind::Inline as u64, ..track },
-            CompressedTrack { flags: TrackFlags::PRIVATE, ..track },
-            CompressedTrack { flags: TrackFlags::IMMUTABLE, ..track },
+            CompressedTrack { key_hash: Hash::new_unique(), ..track },
+            CompressedTrack { value_kind: ValueKind::Inline as u8, ..track },
+            CompressedTrack { flags: TrackFlags::PRIVATE as u8, ..track },
+            CompressedTrack { flags: TrackFlags::IMMUTABLE as u8, ..track },
             CompressedTrack { size: StorageUnits::from_bytes(4097), ..track },
             CompressedTrack { value_hash: Hash::new_unique(), ..track },
         ];
@@ -345,11 +537,37 @@ mod tests {
         }
     }
 
+    // a leaf's key kind is part of its content address
+    #[test]
+    fn key_kind_in_address() {
+        let unset = pinned_track(&PINNED_LEAVES[0]);
+
+        for key_kind in [KeyKind::Name, KeyKind::Value, KeyKind::Chunk] {
+            let track = CompressedTrack { key_kind: key_kind as u8, ..unset };
+
+            assert_eq!(track.key_kind_enum(), Some(key_kind));
+            assert_ne!(track.content_address(), unset.content_address());
+            assert_ne!(track.get_hash(), unset.get_hash());
+        }
+    }
+
+    // a leaf written before `key_kind` existed keeps its content address and its
+    // leaf hash, and a leaf with `key_kind` set hashes it as byte 1 of the kinds word
+    #[test]
+    fn pinned_hashes() {
+        for pinned in &PINNED_LEAVES {
+            let track = pinned_track(pinned);
+
+            assert_eq!(to_hex(track.content_address()), pinned.content_address);
+            assert_eq!(to_hex(track.get_hash()), pinned.leaf_hash);
+        }
+    }
+
     // packing round-trips every field
     #[test]
     fn pack_roundtrip() {
         let mut track = public_track();
-        track.flags = TrackFlags::PRIVATE;
+        track.flags = TrackFlags::PRIVATE as u8;
 
         let restored = CompressedTrack::unpack(track.pack());
 

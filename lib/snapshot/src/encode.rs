@@ -9,7 +9,7 @@ use tape_core::snapshot::replay::SnapshotLog;
 use tape_core::spooler::VirtualGroup;
 use tape_core::tape::snapshot_tape_number;
 use tape_core::track::blob::BlobEncoding;
-use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::{ChunkNumber, EpochNumber, StorageUnits, StripeCount, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
@@ -98,10 +98,12 @@ where
                 tape: snapshot_tape,
                 tape_number: snapshot_tape_number(epoch),
                 track_number,
-                key: snapshot_chunk_key(epoch, group, chunk),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_hash: snapshot_chunk_key(epoch, group, chunk),
+                key_kind: KeyKind::System as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: built.blob.size,
                 group,
                 value_hash: built.blob.get_hash(),
@@ -350,7 +352,7 @@ mod tests {
         for (index, c) in chunks.iter().enumerate() {
             assert_eq!(c.track.track_number, TrackNumber(index as u64));
             assert_eq!(c.track.tape, tape);
-            assert_eq!(c.track.key, snapshot_chunk_key(epoch, c.group, c.chunk));
+            assert_eq!(c.track.key_hash, snapshot_chunk_key(epoch, c.group, c.chunk));
             assert_eq!(c.track.value_hash, c.blob.get_hash());
         }
     }

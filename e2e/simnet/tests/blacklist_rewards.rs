@@ -6,7 +6,7 @@ use tape_api::program::tapedrive::{blacklist_pda, TrackAddress};
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::{BlacklistEntry, Member};
 use tape_core::track::data::TrackMeta;
-use tape_core::track::types::{CompressedTrack, TrackFlags};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::coin::TAPE;
 use tape_core::types::{BasisPoints, EpochNumber, StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::Address;
@@ -243,10 +243,12 @@ fn blacklist_track(
         tape: blacklist,
         tape_number,
         track_number,
-        key: entry.key(),
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags: TrackFlags::NONE,
+        key_hash: entry.key(),
+        key_kind: KeyKind::System as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
         size: meta.size,
         group: VirtualGroup(0),
         value_hash: meta.value_hash,

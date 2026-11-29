@@ -114,7 +114,7 @@ pub fn process_certify_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     ).map_err(|_| TapeError::BadSignature)?;
 
     let mut updated_track = track;
-    updated_track.state = TrackState::Certified as u64;
+    updated_track.state = TrackState::Certified as u8;
     tape.update_track(&proof, &updated_track)
         .map_err(|_| TapeError::BadProof)?;
 
@@ -139,14 +139,16 @@ mod tests {
     use tape_core::track::types::{
         CompressedTrack,
         CompressedTrackProof,
+        KeyKind,
         TrackFlags,
-        TrackKind,
+        ValueKind,
     };
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, MerkleTree};
     use tape_crypto::Hash;
     use tape_test::*;
 
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const JUNK: [u8; 4] = [0, 0, 0, 1];
 
     // happy-path BLS-aggregate certification of a track
     #[test]
@@ -181,11 +183,12 @@ mod tests {
             ..permissionless_system()
         };
 
-        certify_track(system, VirtualGroup(7), TrackNumber(0), &signers(14), None);
+        certify_track(system, VirtualGroup(7), TrackNumber(0), [0; 4], &signers(14), None);
         certify_track(
             system,
             VirtualGroup(7),
             TrackNumber(0),
+            [0; 4],
             &signers(13),
             Some(TapeError::NoQuorum.into()),
         );
@@ -200,7 +203,20 @@ mod tests {
             ..permissionless_system()
         };
 
-        certify_track(system, VirtualGroup(0), TrackNumber(41), &signers(14), None);
+        certify_track(system, VirtualGroup(0), TrackNumber(41), [0; 4], &signers(14), None);
+    }
+
+    // a leaf with a byte set in `reserved` is refused, though its hash matches
+    // and its group signed that hash
+    #[test]
+    fn junk_reserved() {
+        let system = System {
+            live_group_count: 1,
+            ..permissionless_system()
+        };
+        let refused = Some(TapeError::BadProof.into());
+
+        certify_track(system, VirtualGroup(0), TrackNumber(0), JUNK, &signers(14), refused);
     }
 
     fn signers(count: usize) -> Vec<usize> {
@@ -213,15 +229,16 @@ mod tests {
             ..base
         };
 
-        certify_track(system, VirtualGroup(0), TrackNumber(0), signed, error);
+        certify_track(system, VirtualGroup(0), TrackNumber(0), [0; 4], signed, error);
     }
 
     // Certify the one track of a tape. It sits at the tree's first position
-    // whatever its number.
+    // whatever its number, and the proof's leaf carries these `reserved` bytes.
     fn certify_track(
         base: System,
         virtual_group: VirtualGroup,
         track_number: TrackNumber,
+        reserved: [u8; 4],
         signed: &[usize],
         error: Option<ProgramError>,
     ) {
@@ -249,14 +266,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::mb(250),
             group: virtual_group,
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved,
         };
         let old_track_hash = track.get_hash();
 
@@ -272,7 +291,7 @@ mod tests {
 
         let mut expected_tree = track_tree;
         let mut updated_track = track;
-        updated_track.state = TrackState::Certified as u64;
+        updated_track.state = TrackState::Certified as u8;
         let new_track_hash = updated_track.get_hash();
         expected_tree
             .update_leaf_hash(position as u64, &proof, old_track_hash, new_track_hash)
@@ -373,14 +392,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::mb(250),
             group: VirtualGroup(group_id.0),
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let old_track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();

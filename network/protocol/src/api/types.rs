@@ -9,7 +9,7 @@ use tape_core::{
 };
 pub use tape_core::system::VoteCandidate;
 use tape_core::prelude::{BlobData, EpochNumber, SpoolIndex, TrackNumber};
-use tape_core::track::types::{PackedTrack, PackedTrackProof};
+use tape_core::track::types::{KeyKind, PackedTrack, PackedTrackProof};
 use tape_core::types::{ContentType, RoundNumber, SlotNumber, SpoolBitmap, StorageUnits};
 use bytes::Bytes;
 use tape_crypto::prelude::{Address, Hash};
@@ -363,8 +363,20 @@ pub struct TrackResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct FindTrackRequest {
-    pub key: Hash,
+    pub key_hash: Hash,
+    pub key_kind: u8,
     pub version: FindTrackVersion,
+}
+
+impl FindTrackRequest {
+    pub fn key_kind_enum(&self) -> Option<KeyKind> {
+        KeyKind::try_from(self.key_kind).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct FindTrackByNameRequest {
+    pub name: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
@@ -397,7 +409,7 @@ pub struct ObjectListItem {
     pub data_tape: Address,
     pub track_number: TrackNumber,
     pub track: Address,
-    pub kind: u64,
+    pub value_kind: u64,
     pub content_type: ContentType,
 }
 
@@ -417,6 +429,12 @@ pub struct TrackDataResponse {
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct TrackProofResponse {
     pub proof: PackedTrackProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct TrackNameResponse {
+    pub name: Vec<u8>,
+    pub content_type: ContentType,
 }
 
 /// Body of a challenge round's proofs from one holder to one group peer.
@@ -824,6 +842,51 @@ mod tests {
 
         let bytes = wincode::serialize(&resp).unwrap();
         let decoded: TrackDataResponse = wincode::deserialize(&bytes).unwrap();
+        assert_eq!(resp, decoded);
+    }
+
+    // a lookup by key hash carries its `key_kind` byte, and a byte with no variant reads as none
+    #[test]
+    fn find_request() {
+        let req = FindTrackRequest {
+            key_hash: Hash::from([0x77; 32]),
+            key_kind: KeyKind::Chunk.into(),
+            version: FindTrackVersion::Number(TrackNumber(9)),
+        };
+
+        let bytes = wincode::serialize(&req).expect("encode");
+        let decoded: FindTrackRequest = wincode::deserialize(&bytes).expect("decode");
+
+        assert_eq!(req, decoded);
+        assert_eq!(decoded.key_kind_enum(), Some(KeyKind::Chunk));
+        let unknown = FindTrackRequest { key_kind: 0, ..decoded };
+        assert_eq!(unknown.key_kind_enum(), None);
+    }
+
+    // a name survives the wire as raw bytes, so a ciphertext name needs no text encoding
+    #[test]
+    fn find_by_name() {
+        let req = FindTrackByNameRequest {
+            name: vec![0x00, 0xFF, 0x80, b'/', 0xC3],
+        };
+
+        let bytes = wincode::serialize(&req).expect("encode");
+        let decoded: FindTrackByNameRequest = wincode::deserialize(&bytes).expect("decode");
+
+        assert_eq!(req, decoded);
+    }
+
+    // a track's name comes back with its content type
+    #[test]
+    fn track_name() {
+        let resp = TrackNameResponse {
+            name: b"photos/june.png".to_vec(),
+            content_type: ContentType::ImagePng,
+        };
+
+        let bytes = wincode::serialize(&resp).expect("encode");
+        let decoded: TrackNameResponse = wincode::deserialize(&bytes).expect("decode");
+
         assert_eq!(resp, decoded);
     }
 

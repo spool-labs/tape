@@ -204,7 +204,7 @@ pub fn decode_blacklist_entry(
     let entry = try_from_bytes::<BlacklistEntry>(bytes).map_err(|_| {
         NodeError::Store(format!("invalid blacklist entry data for {track_address}"))
     })?;
-    if !entry.is_valid() || track.key != entry.key() || track.value_hash != entry.key() {
+    if !entry.is_valid() || track.key_hash != entry.key() || track.value_hash != entry.key() {
         return Err(NodeError::Store(format!(
             "invalid blacklist entry hash for {track_address}"
         )));
@@ -279,7 +279,7 @@ pub(crate) mod tests {
     use bytemuck::bytes_of;
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{TapeNumber, TrackNumber};
     use tape_store::ops::{TrackDataOps, TrackOps};
     use tape_store_memory::MemoryStore;
@@ -304,10 +304,12 @@ pub(crate) mod tests {
             tape: blacklist,
             tape_number: TapeNumber(1),
             track_number,
-            key: entry.key(),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_hash: entry.key(),
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(size_of::<BlacklistEntry>() as u64),
             group: VirtualGroup(0),
             value_hash: entry.key(),

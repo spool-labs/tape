@@ -183,7 +183,7 @@ impl Tape {
 
     pub fn invalidate_track(&mut self, proof: &CompressedTrackProof) -> ProgramResult {
         let mut updated_track = proof.state;
-        updated_track.state = TrackState::Invalidated as u64;
+        updated_track.state = TrackState::Invalidated as u8;
 
         self.update_track(proof, &updated_track)?;
 

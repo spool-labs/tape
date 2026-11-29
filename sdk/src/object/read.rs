@@ -1,31 +1,32 @@
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_core::track::data::BlobData;
-use tape_core::track::types::CompressedTrack;
-use tape_crypto::hash::hash;
+use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_crypto::prelude::Address;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::content_key::ContentKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_protocol::Api;
-use tape_protocol::api::{with_file_name, with_share_token, FindTrackVersion};
+use tape_protocol::api::with_file_name;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::privacy::DecryptingWriter;
-use super::types::ListObjectsQuery;
 use crate::error::{from_io_error, restore_object_error, TapedriveError};
 use crate::metrics::{Operation, Phase};
 use crate::stream::manifest::ChunkManifest;
 use crate::stream::read::{read_manifest_bytes, read_manifest_into};
 use crate::tapedrive::Tapedrive;
 use crate::track::write::UNNAMED_TRACK;
-use crate::track::{fetch_track_data, ReadRole};
+use crate::track::{query_track_name, ReadRole};
+
+/// A private read refuses a chunk track with this reason
+const CHUNK_TRACK_REFUSED: &str =
+    "a chunk track holds one piece of a large file, read the file by its file track";
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Read a named object from a bucket.
     pub async fn get_object(&self, bucket: &Address, name: &str) -> Result<Vec<u8>, TapedriveError> {
-        let track = self.lookup_object(bucket, name).await?;
+        let track = self.find_track_by_name(bucket, name.as_bytes()).await?;
         let address = track.address();
         let bytes = self
             .read_known(&address, track, Operation::ReadTrack, ReadRole::Lone)
@@ -58,7 +59,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         name: &str,
         mut writer: Writer,
     ) -> Result<u64, TapedriveError> {
-        let track = self.lookup_object(bucket, name).await?;
+        let track = self.find_track_by_name(bucket, name.as_bytes()).await?;
         let address = track.address();
         let bytes = self
             .read_known(&address, track, Operation::ReadTrack, ReadRole::Lone)
@@ -91,21 +92,20 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let stored = key.encrypt_name(name)?.into_bytes();
         let content_key = key.content_key(name)?;
         let tape = key.tape();
-        let track_key = hash(&stored);
+        let file_name = to_file_name(stored.clone());
         let read = async {
-            let track = self
-                .find_track(&tape, track_key, FindTrackVersion::Latest)
-                .await?;
+            let track = self.find_track_by_name(&tape, &stored).await?;
             decrypt_track(self, track, content_key, writer).await
         };
 
-        with_file_name(to_file_name(stored), read).await
+        with_file_name(file_name, read).await
     }
 
     /// Read a private track by its address and write its plaintext into an async sink
     ///
     /// `name` is the plain name the track was written under, empty for a
-    /// write with no name. A stream is read by its manifest track.
+    /// write with no name. A stream is read by its manifest track, and a
+    /// `Chunk` track is refused.
     pub async fn read_private_into<Writer: AsyncWrite + Unpin>(
         &self,
         key: &ReadKey,
@@ -117,6 +117,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let content_key = key.content_key(name)?;
         let read = async {
             let record = self.get_track(track).await?;
+            if record.key_kind_enum() == Some(KeyKind::Chunk) {
+                return Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into()));
+            }
             decrypt_track(self, record, content_key, writer).await
         };
 
@@ -125,13 +128,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     /// Read a private track by its address alone and write its plaintext into an async sink
     ///
-    /// A track written with no name is recognised from its key, with no
-    /// listing. Any other track takes its plain name from the tape's object
-    /// listing, and the read fails with `PrivacyError::NameNotListed` when
-    /// the listing holds none. A stream is read by its manifest track.
+    /// The leaf's `key_kind` says how the track is opened. A `Value` track
+    /// was written with no name and takes the content key of an unnamed
+    /// object. A `Name` track takes its name from a node, and the read fails
+    /// with `PrivacyError::NameNotListed` when a node holds none. A stream
+    /// is read by its file track, and a `Chunk` track is refused.
     ///
-    /// A key that covers only a path decrypts no track written with no name,
-    /// so its read takes the name from the listing at once.
+    /// A read key that covers only a path decrypts no track written with
+    /// no name, so its read of one fails with `PrivacyError::OutsidePath`.
     pub async fn read_private_track_into<Writer: AsyncWrite + Unpin>(
         &self,
         key: &ReadKey,
@@ -139,13 +143,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         writer: Writer,
     ) -> Result<PlainObjectMeta, TapedriveError> {
         let record = self.get_track(track).await?;
-        // nodes serve a path token nothing until a file name is presented,
-        // so only the key of a whole tape asks them whether a track has one
-        let is_unnamed = key.path().is_empty() && is_unnamed_track(self, track, &record).await?;
-        let stored = match is_unnamed {
-            true => UNNAMED_TRACK.to_vec(),
-            false => find_listed_name(self, key, &record).await?,
-        };
+        let stored = get_stored_name(self, &record).await?;
         let name = key.decrypt_name(&stored)?;
         let content_key = key.content_key(&name)?;
         let read = decrypt_track(self, record, content_key, writer);
@@ -193,81 +191,54 @@ async fn decrypt_track<Blockchain: Rpc, Cluster: Api, Writer: AsyncWrite + Unpin
     Ok(decrypting.finish().map_err(PrivacyError::Object)?)
 }
 
-/// Report whether a track was written with no name
-///
-/// The key of such a track is made from its content: the hash of an inline
-/// payload, or the commitment of a coded one. The key of a named track is
-/// the hash of its name.
-async fn is_unnamed_track<Blockchain: Rpc, Cluster: Api>(
+/// Get the name on chain a private read by address goes by, which is empty for a track written with none
+async fn get_stored_name<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    address: &Address,
-    record: &CompressedTrack,
-) -> Result<bool, TapedriveError> {
-    if record.is_inline() {
-        return Ok(record.key == record.value_hash);
-    }
-
-    let fetch = fetch_track_data(client, *address, record.group, Operation::ReadTrack);
-    let token = client.read_options.share_token;
-    let BlobData::Coded(blob) = with_share_token(token, fetch).await? else {
-        return Err(TapedriveError::InvalidArgument(
-            "expected blob track data".into(),
-        ));
-    };
-    if blob.get_hash() != record.value_hash {
-        return Err(TapedriveError::CommitmentMismatch);
-    }
-
-    Ok(blob.commitment == record.key)
-}
-
-/// Find the stored name the tape's object listing holds for a named track
-///
-/// The listing starts at the key's stored path, so the key of a shared path
-/// walks only the names at and under that path.
-async fn find_listed_name<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    key: &ReadKey,
     record: &CompressedTrack,
 ) -> Result<Vec<u8>, TapedriveError> {
-    let stored_path = key.encrypt_name(key.path())?.into_bytes();
-    let mut query = ListObjectsQuery::new(&stored_path);
-    loop {
-        let page = client.list_objects(&record.tape, query).await?;
-        for object in page.objects {
-            if hash(&object.name) == record.key {
-                return Ok(object.name);
-            }
-        }
+    match record.key_kind_enum() {
+        Some(KeyKind::Value) => Ok(UNNAMED_TRACK.to_vec()),
+        Some(KeyKind::Name) => get_track_name(client, record).await,
+        Some(KeyKind::Chunk) => Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into())),
+        Some(KeyKind::System) | None => Err(TapedriveError::InvalidArgument(
+            "the track's `key_kind` is neither `Name` nor `Value`, so no content key opens it".into(),
+        )),
+    }
+}
 
-        match (page.is_truncated, page.next_cursor) {
-            (true, Some(cursor)) => query = ListObjectsQuery::new(&stored_path).with_cursor(cursor),
-            (true, None) | (false, _) => return Err(PrivacyError::NameNotListed.into()),
-        }
+/// Get the name a node holds for a `Name` track, checked against the leaf's `key_hash`
+async fn get_track_name<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    record: &CompressedTrack,
+) -> Result<Vec<u8>, TapedriveError> {
+    match query_track_name(client, &record.address(), record.key_hash).await {
+        Ok(name) => Ok(name),
+        Err(TapedriveError::NotFound) => Err(PrivacyError::NameNotListed.into()),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use bytemuck::Zeroable;
-    use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::types::{TrackFlags, TrackKind};
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::track::types::TrackFlags;
     use tape_core::types::{ContentType, StorageUnits, TrackNumber};
-    use tape_crypto::hash::Hash;
+    use tape_crypto::hash::hash;
     use tape_privacy::encrypt::object::{encrypt_object, EncryptedObject};
+    use tape_privacy::object::header::FIXED_HEADER_BYTES;
 
     use crate::keys::operator::TapeOperator;
     use crate::keys::tape_key::TapeKey;
-    use crate::testing::{inline_track, share_folder, Cluster, GET_TRACK_DATA, LIST_OBJECTS};
+    use crate::stream::manifest::{max_track_size, ChunkEntry, MANIFEST_VERSION};
+    use crate::testing::{
+        inline_track, share_folder, Cluster, GET_TRACK_DATA, GET_TRACK_NAME, LIST_OBJECTS,
+    };
 
     use super::*;
 
     const FOLDER: &[u8] = b"notes";
     const NAME: &[u8] = b"notes/a.txt";
     const NOTE: &[u8] = b"a short note";
-
-    /// A node lists this many objects in one page
-    const LIST_PAGE: usize = 1_000;
 
     fn read_key(cassette: &TapeKey) -> ReadKey {
         cassette
@@ -283,29 +254,32 @@ mod tests {
         encrypt_object(&key, name, ContentType::TextPlain, NOTE).expect("encrypt")
     }
 
-    /// Hold the track of a private write under a plain name, and return its address
+    /// The `Name` leaf of a private write of `NOTE` under a plain name
+    fn named_leaf(cassette: &TapeKey, object: &EncryptedObject) -> CompressedTrack {
+        let key_hash = hash(object.name.as_bytes());
+        let flags = TrackFlags::PRIVATE;
+
+        inline_track(cassette.address(), KeyKind::Name, key_hash, 0, flags, &object.data)
+    }
+
+    /// Hold the track of a private write under a plain name with the name a node keeps for it, and return its address
     fn hold_named(cluster: &Cluster, cassette: &TapeKey, name: &[u8]) -> Address {
         let object = encrypt(cassette, name);
-        let key = hash(object.name.as_bytes());
-        let track = inline_track(cassette.address(), key, 0, TrackFlags::PRIVATE, &object.data);
+        let address = cluster.hold(named_leaf(cassette, &object), &object.data);
+        cluster.hold_name(address, object.name.as_bytes());
+
+        address
+    }
+
+    /// Hold the track of a private write of `NOTE` with no name, and return its address
+    fn hold_unnamed(cluster: &Cluster, cassette: &TapeKey) -> Address {
+        let object = encrypt(cassette, UNNAMED_TRACK);
+        let key_hash = hash(&object.data);
+        let flags = TrackFlags::PRIVATE;
+        let track =
+            inline_track(cassette.address(), KeyKind::Value, key_hash, 1, flags, &object.data);
 
         cluster.hold(track, &object.data)
-    }
-
-    /// List the object of a private write under a plain name
-    fn list_named(cluster: &Cluster, cassette: &TapeKey, name: &[u8]) {
-        let object = encrypt(cassette, name);
-        let size = StorageUnits::from_bytes(object.data.len() as u64);
-        cluster.list(object.name.as_bytes(), size);
-    }
-
-    /// A coded track under a key, with the blob a node keeps for it
-    fn coded_track(tape: Address, key: Hash, blob: &BlobEncoding) -> CompressedTrack {
-        let mut track = inline_track(tape, key, 0, TrackFlags::PRIVATE, NOTE);
-        track.kind = TrackKind::Coded as u64;
-        track.value_hash = blob.get_hash();
-
-        track
     }
 
     // a private read by plain name decrypts an encrypted object held as a track
@@ -327,13 +301,12 @@ mod tests {
         assert_eq!(meta.content_type, ContentType::TextPlain);
     }
 
-    // a named track decrypts by its address alone, with its name taken from the listing
+    // a `Name` track decrypts by its address alone, with its name taken from a node and no listing
     #[tokio::test]
     async fn named_track() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let address = hold_named(&cluster, &cassette, NAME);
-        list_named(&cluster, &cassette, NAME);
         let mut plain = Vec::new();
 
         let meta = cluster
@@ -345,43 +318,16 @@ mod tests {
         assert_eq!(plain, NOTE);
         assert_eq!(meta.size, StorageUnits::from_bytes(NOTE.len() as u64));
         assert_eq!(meta.content_type, ContentType::TextPlain);
-        assert_eq!(cluster.count(LIST_OBJECTS), 1);
+        assert_eq!(cluster.count(GET_TRACK_NAME), 1);
+        assert_eq!(cluster.count(LIST_OBJECTS), 0);
     }
 
-    // a name past the first page of the listing is found on a later one
+    // a read key for a folder or for one file reads a `Name` track under its path by address
     #[tokio::test]
-    async fn later_page() {
+    async fn path_keys() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let address = hold_named(&cluster, &cassette, NAME);
-        list_named(&cluster, &cassette, NAME);
-        // `!` sorts ahead of every byte an encrypted name holds
-        for index in 0..LIST_PAGE {
-            cluster.list(format!("!{index:04}").as_bytes(), StorageUnits::from_bytes(1));
-        }
-        let mut plain = Vec::new();
-
-        cluster
-            .client
-            .read_private_track_into(&read_key(&cassette), &address, &mut plain)
-            .await
-            .expect("read by address");
-
-        assert_eq!(plain, NOTE);
-        assert_eq!(cluster.count(LIST_OBJECTS), 2);
-    }
-
-    // a key for a folder or for one file starts the listing at its stored path, past the rows ahead of it
-    #[tokio::test]
-    async fn path_start() {
-        let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
-        let address = hold_named(&cluster, &cassette, NAME);
-        list_named(&cluster, &cassette, NAME);
-        // `!` sorts ahead of every byte an encrypted name holds
-        for index in 0..LIST_PAGE {
-            cluster.list(format!("!{index:04}").as_bytes(), StorageUnits::from_bytes(1));
-        }
         let folder = share_folder(&read_key(&cassette), FOLDER);
         let file = share_folder(&read_key(&cassette), NAME);
         let mut by_folder = Vec::new();
@@ -392,7 +338,6 @@ mod tests {
             .read_private_track_into(&folder, &address, &mut by_folder)
             .await
             .expect("read with the folder's key");
-        let folder_listings = cluster.count(LIST_OBJECTS);
         cluster
             .client
             .read_private_track_into(&file, &address, &mut by_file)
@@ -401,19 +346,16 @@ mod tests {
 
         assert_eq!(by_folder, NOTE);
         assert_eq!(by_file, NOTE);
-        assert_eq!(folder_listings, 1);
-        assert_eq!(cluster.count(LIST_OBJECTS), 2);
+        assert_eq!(cluster.count(GET_TRACK_NAME), 2);
+        assert_eq!(cluster.count(LIST_OBJECTS), 0);
     }
 
-    // a track written with no name decrypts with no listing
+    // a `Value` track decrypts under the content key of an unnamed object, and no node is asked for a name
     #[tokio::test]
     async fn unnamed_track() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
-        let object = encrypt(&cassette, UNNAMED_TRACK);
-        let key = hash(&object.data);
-        let track = inline_track(cassette.address(), key, 0, TrackFlags::PRIVATE, &object.data);
-        let address = cluster.hold(track, &object.data);
+        let address = hold_unnamed(&cluster, &cassette);
         let mut plain = Vec::new();
 
         cluster
@@ -422,18 +364,54 @@ mod tests {
             .await
             .expect("read by address");
 
-        assert!(object.name.is_empty());
         assert_eq!(plain, NOTE);
+        assert_eq!(cluster.count(GET_TRACK_NAME), 0);
         assert_eq!(cluster.count(LIST_OBJECTS), 0);
     }
 
-    // a named track the listing holds no name for fails with its own error and writes nothing
+    // the file track of a large file with no name reads by address, with the `key_hash` its writer gave
+    #[tokio::test]
+    async fn unnamed_file() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let tape = cassette.address();
+        let flags = TrackFlags::PRIVATE;
+        let object = encrypt(&cassette, UNNAMED_TRACK);
+        let file_key_hash = hash(&object.data[..FIXED_HEADER_BYTES]);
+        let size = StorageUnits::from_bytes(object.data.len() as u64);
+        let chunk = inline_track(tape, KeyKind::Chunk, file_key_hash, 0, flags, &object.data);
+        let manifest = ChunkManifest {
+            version: MANIFEST_VERSION,
+            total_size: size,
+            chunk_count: TrackNumber(1),
+            chunk_size: StorageUnits::from_bytes(max_track_size(TAPENET_PROFILE) as u64),
+            file_key_hash,
+            chunks: vec![ChunkEntry { track: chunk.address(), offset: StorageUnits::zero(), size }],
+        };
+        let manifest = manifest.to_bytes().expect("manifest bytes");
+        let file = inline_track(tape, KeyKind::Value, file_key_hash, 1, flags, &manifest);
+        cluster.hold(chunk, &object.data);
+        let address = cluster.hold(file, &manifest);
+        let mut plain = Vec::new();
+
+        cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &address, &mut plain)
+            .await
+            .expect("read by address");
+
+        assert_ne!(file.key_hash, file.value_hash);
+        assert_eq!(plain, NOTE);
+        assert_eq!(cluster.count(GET_TRACK_NAME), 0);
+    }
+
+    // a `Name` track a node holds no name for fails with its own error and writes nothing
     #[tokio::test]
     async fn name_not_listed() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
-        let address = hold_named(&cluster, &cassette, NAME);
-        list_named(&cluster, &cassette, b"notes/other.txt");
+        let object = encrypt(&cassette, NAME);
+        let address = cluster.hold(named_leaf(&cassette, &object), &object.data);
         let mut plain = Vec::new();
 
         let refused = cluster
@@ -448,20 +426,58 @@ mod tests {
         assert!(plain.is_empty());
     }
 
-    // a key for a folder takes a track's name from the listing, and asks no node whether a track has one
+    // a name a node holds for another track is refused, and no track data is fetched
+    #[tokio::test]
+    async fn swapped_name() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let object = encrypt(&cassette, NAME);
+        let other = encrypt(&cassette, b"notes/other.txt");
+        let address = cluster.hold(named_leaf(&cassette, &object), &object.data);
+        cluster.hold_name(address, other.name.as_bytes());
+        let mut plain = Vec::new();
+
+        let refused = cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &address, &mut plain)
+            .await;
+
+        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        assert!(plain.is_empty());
+        assert_eq!(cluster.count(GET_TRACK_DATA), 0);
+    }
+
+    // a node that answers with the name of another track is passed over, and the next node's name opens the track
+    #[tokio::test]
+    async fn lying_node() {
+        let cluster = Cluster::with_liar();
+        let cassette = TapeKey::generate();
+        let object = encrypt(&cassette, NAME);
+        let other = encrypt(&cassette, b"notes/other.txt");
+        let track = named_leaf(&cassette, &object);
+        let address = cluster.hold(track, &object.data);
+        cluster.hold_name(address, object.name.as_bytes());
+        cluster.hold_lie(track, other.name.as_bytes());
+        let mut plain = Vec::new();
+
+        cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &address, &mut plain)
+            .await
+            .expect("read by address");
+
+        assert_eq!(plain, NOTE);
+        assert_eq!(cluster.count_lies(GET_TRACK_NAME), 1);
+        assert_eq!(cluster.count(GET_TRACK_NAME), 1);
+    }
+
+    // a read key for a folder opens a `Name` track under it, and no `Value` track
     #[tokio::test]
     async fn shared_folder() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let address = hold_named(&cluster, &cassette, NAME);
-        list_named(&cluster, &cassette, NAME);
-        let blob = BlobEncoding {
-            commitment: hash(b"commitment"),
-            ..BlobEncoding::zeroed()
-        };
-        let mut unnamed = coded_track(cassette.address(), blob.commitment, &blob);
-        unnamed.track_number = TrackNumber(1);
-        let unnamed_address = cluster.hold_data(unnamed, BlobData::Coded(blob));
+        let unnamed_address = hold_unnamed(&cluster, &cassette);
         let key = share_folder(&read_key(&cassette), FOLDER);
         let mut plain = Vec::new();
 
@@ -479,36 +495,91 @@ mod tests {
         assert_eq!(plain, NOTE);
         assert!(matches!(
             refused,
-            Err(TapedriveError::Privacy(PrivacyError::NameNotListed))
+            Err(TapedriveError::Privacy(PrivacyError::OutsidePath))
         ));
         assert_eq!(cluster.count(GET_TRACK_DATA), fetched);
     }
 
-    // a coded track is unnamed when its key is the commitment of its blob
+    // a `Chunk` track is refused with a clear error, and neither a name nor track data is asked for
     #[tokio::test]
-    async fn coded_key() {
+    async fn chunk_track() {
         let cluster = Cluster::new();
-        let tape = Address::new_unique();
-        let blob = BlobEncoding {
-            commitment: hash(b"commitment"),
-            ..BlobEncoding::zeroed()
+        let cassette = TapeKey::generate();
+        let object = encrypt(&cassette, NAME);
+        let mut chunk = named_leaf(&cassette, &object);
+        chunk.key_kind = KeyKind::Chunk as u8;
+        let address = cluster.hold(chunk, &object.data);
+        cluster.hold_name(address, object.name.as_bytes());
+        let mut plain = Vec::new();
+
+        let refused = cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &address, &mut plain)
+            .await;
+
+        let Err(TapedriveError::InvalidArgument(reason)) = refused else {
+            panic!("a chunk track is refused");
         };
-        let unnamed = coded_track(tape, blob.commitment, &blob);
-        let mut named = coded_track(tape, hash(b"stored name"), &blob);
-        named.track_number = TrackNumber(1);
-        let mut swapped = unnamed;
-        swapped.track_number = TrackNumber(2);
-        swapped.value_hash = hash(b"another blob");
-        let unnamed_address = cluster.hold_data(unnamed, BlobData::Coded(blob));
-        let named_address = cluster.hold_data(named, BlobData::Coded(blob));
-        let swapped_address = cluster.hold_data(swapped, BlobData::Coded(blob));
+        assert!(reason.contains("chunk track"), "{reason}");
+        assert!(plain.is_empty());
+        assert_eq!(cluster.count(GET_TRACK_NAME), 0);
+        assert_eq!(cluster.count(GET_TRACK_DATA), 0);
+    }
 
-        let is_unnamed = is_unnamed_track(&cluster.client, &unnamed_address, &unnamed).await;
-        let is_named = is_unnamed_track(&cluster.client, &named_address, &named).await;
-        let refused = is_unnamed_track(&cluster.client, &swapped_address, &swapped).await;
+    // a private read that takes the plain name refuses a `Chunk` track with the error the read by address gives, and fetches no track data
+    #[tokio::test]
+    async fn named_chunk() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let object = encrypt(&cassette, NAME);
+        let mut chunk = named_leaf(&cassette, &object);
+        chunk.key_kind = KeyKind::Chunk as u8;
+        let address = cluster.hold(chunk, &object.data);
+        let mut plain = Vec::new();
 
-        assert!(is_unnamed.expect("unnamed track"));
-        assert!(!is_named.expect("named track"));
-        assert!(matches!(refused, Err(TapedriveError::CommitmentMismatch)));
+        let by_address = cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &address, &mut Vec::new())
+            .await;
+        let by_name = cluster
+            .client
+            .read_private_into(&read_key(&cassette), &address, NAME, &mut plain)
+            .await;
+
+        let Err(TapedriveError::InvalidArgument(expected)) = by_address else {
+            panic!("a chunk track is refused by address");
+        };
+        let Err(TapedriveError::InvalidArgument(reason)) = by_name else {
+            panic!("a chunk track is refused under a plain name");
+        };
+        assert_eq!(reason, expected);
+        assert!(plain.is_empty());
+        assert_eq!(cluster.count(GET_TRACK_DATA), 0);
+    }
+
+    // a `System` track and a leaf with no `key_kind` are refused before any track data is fetched
+    #[tokio::test]
+    async fn other_key_kinds() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let object = encrypt(&cassette, NAME);
+        let mut system = named_leaf(&cassette, &object);
+        system.key_kind = KeyKind::System as u8;
+        let mut unset = named_leaf(&cassette, &object);
+        unset.key_kind = 0;
+        unset.track_number = TrackNumber(1);
+
+        for track in [system, unset] {
+            let address = cluster.hold(track, &object.data);
+            cluster.hold_name(address, object.name.as_bytes());
+
+            let refused = cluster
+                .client
+                .read_private_track_into(&read_key(&cassette), &address, &mut Vec::new())
+                .await;
+
+            assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        }
+        assert_eq!(cluster.count(GET_TRACK_DATA), 0);
     }
 }

@@ -200,7 +200,8 @@ pub fn merge(
 
             RawInstruction::TrackWrite {
                 authority,
-                key,
+                key_kind,
+                key_hash,
                 object,
                 value,
             } => {
@@ -215,7 +216,8 @@ pub fn merge(
                 ParsedInstruction::TrackWrite {
                     authority,
                     track: event.track,
-                    key,
+                    key_kind,
+                    key_hash,
                     object,
                     value,
                     event,
@@ -941,7 +943,8 @@ mod tests {
             RawInstruction::AdvanceEpoch,
             RawInstruction::TrackWrite {
                 authority: owner,
-                key: Hash::default(),
+                key_kind: KeyKind::Value,
+                key_hash: Hash::default(),
                 object: None,
                 value: BlobData::Coded(BlobEncoding {
                     size: StorageUnits::mb(100),
@@ -1000,7 +1003,8 @@ mod tests {
         vec![
             RawInstruction::TrackWrite {
                 authority: Address::new_unique(),
-                key: Hash::default(),
+                key_kind: KeyKind::Value,
+                key_hash: Hash::default(),
                 object: None,
                 value: BlobData::Coded(BlobEncoding {
                     size: StorageUnits::mb(1_024),
@@ -1064,7 +1068,8 @@ mod tests {
             (
                 RawInstruction::TrackWrite {
                     authority: Address::new_unique(),
-                    key: Hash::default(),
+                    key_kind: KeyKind::Value,
+                    key_hash: Hash::default(),
                     object: None,
                     value: BlobData::Coded(BlobEncoding {
                         size: StorageUnits::mb(1_024),
@@ -1093,7 +1098,7 @@ mod tests {
                 TapedriveEvent::TrackDeleted(TrackDeleted {
                     track: delete_track,
                     tape: delete_tape,
-                    key: Hash::default(),
+                    key_hash: Hash::default(),
                     size: StorageUnits::mb(1_024),
                 }),
             ),

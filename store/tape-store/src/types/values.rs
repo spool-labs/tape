@@ -163,8 +163,8 @@ pub struct ObjectListEntry {
     pub track_number: TrackNumber,
     /// Address of the object-representing track
     pub track: Address,
-    /// Storage kind discriminator (`TrackKind::Inline` / `TrackKind::Coded`)
-    pub kind: u64,
+    /// Storage kind discriminator (`ValueKind::Inline` / `ValueKind::Coded`)
+    pub value_kind: u64,
     /// Hot content type; precise custom strings are deferred to the data plane
     pub content_type: ContentType,
 }
@@ -588,7 +588,7 @@ mod tests {
             tape_number: TapeNumber(1),
             track_number: TrackNumber(3),
             track: Address::new([8u8; 32]),
-            kind: 1,
+            value_kind: 1,
             content_type: ContentType::ImageJpeg,
         };
         let bytes = wincode::serialize(&entry).unwrap();

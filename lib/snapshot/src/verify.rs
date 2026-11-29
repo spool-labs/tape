@@ -4,14 +4,15 @@
 use bytemuck::Zeroable;
 
 use tape_core::track::archive::TrackArchive;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
 
 use crate::SnapshotError;
 
 /// Verify that `tracks` is exactly the chunk-track set committed by `committed`
 /// (the snapshot tape's on-chain [`TrackArchive`]). Rebuilds the archive from the
 /// tracks in `track_number` order and compares the resulting merkle root and
-/// count, so a peer cannot add, drop, reorder, or alter a chunk track.
+/// count, so a peer cannot add, drop, reorder, or alter a chunk track. A track
+/// with a byte set in `reserved` is refused by the check its proof gets on chain.
 pub fn verify_snapshot_track_set(
     tracks: &[CompressedTrack],
     committed: &TrackArchive,
@@ -28,9 +29,15 @@ pub fn verify_snapshot_track_set(
 
     let mut rebuilt = TrackArchive::zeroed();
     for track in sorted {
-        // `append` enforces contiguous track numbers starting at zero.
+        // No hash covers `reserved`, so each leaf takes the check a proof gets on chain.
+        let proof = CompressedTrackProof { state: *track, proof: Zeroable::zeroed() };
+        let leaf = proof
+            .get_leaf_hash()
+            .map_err(|_| SnapshotError::ReservedSet)?;
+
+        // `append_hash` enforces contiguous track numbers starting at zero.
         rebuilt
-            .append(track)
+            .append_hash(track.track_number, leaf)
             .map_err(|_| SnapshotError::Contiguity)?;
     }
 
@@ -46,7 +53,7 @@ mod tests {
     use super::*;
 
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
@@ -55,11 +62,13 @@ mod tests {
         CompressedTrack {
             tape: Address::from([7u8; 32]),
             tape_number: TapeNumber(7),
-            key: Hash::default(),
+            key_hash: Hash::default(),
             track_number: TrackNumber(n),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(64),
             group: VirtualGroup(n),
             value_hash: Hash::default(),
@@ -107,6 +116,22 @@ mod tests {
         assert!(matches!(
             verify_snapshot_track_set(&tampered, &archive),
             Err(SnapshotError::RootMismatch)
+        ));
+    }
+
+    // a track with a byte set in `reserved` is refused, though the root matches
+    #[test]
+    fn junk_reserved() {
+        let tracks: Vec<_> = (0..5).map(track).collect();
+        let archive = committed(&tracks);
+
+        let mut junk = tracks.clone();
+        junk[2].reserved = [0, 0, 0, 1];
+
+        assert_eq!(junk[2].get_hash(), tracks[2].get_hash());
+        assert!(matches!(
+            verify_snapshot_track_set(&junk, &archive),
+            Err(SnapshotError::ReservedSet)
         ));
     }
 }

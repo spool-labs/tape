@@ -2,14 +2,13 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::{blacklist_pda, history_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
-use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::{ReplayTrack, ReplayableEvent};
 use tape_core::tape::{
     blacklist_tape_number, history_tape_number, snapshot_tape_number, tape_index, tape_namespace,
     TapeFlags, TapeNamespace,
 };
 use tape_core::track::data::BlobData;
-use tape_core::track::types::{CompressedTrack, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -438,8 +437,8 @@ fn put_named_object_entry<Db: Store>(
         return Ok(());
     };
 
-    // A fragment is a piece of its file and never lists under a name of its own.
-    if is_marker_name(&object.name) {
+    // Only a leaf whose `key_kind` is `Name` lists under a name.
+    if !matches!(replay.state.key_kind_enum(), Some(KeyKind::Name)) {
         return Ok(());
     }
 
@@ -462,7 +461,7 @@ fn put_named_object_entry<Db: Store>(
         tape_number: replay.state.tape_number,
         track_number: replay.state.track_number,
         track,
-        kind: replay.state.kind,
+        value_kind: u64::from(replay.state.value_kind),
         content_type: object.content_type,
     };
 
@@ -556,7 +555,7 @@ fn set_certified<Db: Store>(
     let Some(mut track_info) = store.get_track(track).map_err(store_error)? else {
         return Ok(());
     };
-    track_info.state = TrackState::Certified as u64;
+    track_info.state = TrackState::Certified as u8;
     store.put_track(track, track_info).map_err(store_error)?;
 
     let Some(info) = store.get_object_info(track).map_err(store_error)? else {
@@ -738,7 +737,7 @@ fn invalidate_track<Db: Store>(
         // the track -> name reverse lookup when the track is eventually removed.
         remove_object_listing_for_track(store, track, &info)?;
         remove_track_entries(store, track, info.group, profile)?;
-        info.state = TrackState::Invalidated as u64;
+        info.state = TrackState::Invalidated as u8;
         store.put_track(track, info).map_err(store_error)?;
     }
 
@@ -761,14 +760,13 @@ mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
-    use tape_core::share::to_marker_name;
     use tape_core::snapshot::replay::{ReplayTrack, ReplayTrackObject, ReplayableEvent};
     use bytemuck::Zeroable;
     use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
     use tape_core::tape::{blacklist_tape_number, TapeFlags};
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits, StripeCount,
@@ -862,11 +860,13 @@ mod tests {
             state: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: Hash::new_unique(),
+                key_hash: Hash::new_unique(),
                 track_number,
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Registered as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Value as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Registered as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: blob.size,
                 group: VirtualGroup::from(4),
                 value_hash: blob.get_hash(),
@@ -882,11 +882,13 @@ mod tests {
             state: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: Hash::new_unique(),
+                key_hash: Hash::new_unique(),
                 track_number,
-                kind: TrackKind::Inline as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Value as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits::from_bytes(4 * 1024),
                 group: VirtualGroup::from(5),
                 value_hash: Hash::new_unique(),
@@ -957,11 +959,13 @@ mod tests {
         CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Value as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group,
             value_hash: Hash::new_unique(),
@@ -1019,8 +1023,8 @@ mod tests {
         let track_info = store.get_track(track).unwrap().unwrap();
         assert_eq!(track_info.tape, tape);
         assert_eq!(track_info.track_number, track_number);
-        assert_eq!(track_info.kind, TrackKind::Coded as u64);
-        assert_eq!(track_info.state, TrackState::Certified as u64);
+        assert_eq!(track_info.value_kind, ValueKind::Coded as u8);
+        assert_eq!(track_info.state, TrackState::Certified as u8);
         assert_eq!(track_info.size, StorageUnits::mb(2));
         assert_eq!(track_info.group, VirtualGroup::from(4));
         match &events[1] {
@@ -1059,8 +1063,9 @@ mod tests {
             ReplayableEvent::Track(replay) => {
                 // Listing hides what a GET would 404 on, so a named object only
                 // appears once its track is certified.
-                replay.state.state = TrackState::Certified as u64;
-                replay.state.key = hash(&name);
+                replay.state.state = TrackState::Certified as u8;
+                replay.state.key_kind = KeyKind::Name as u8;
+                replay.state.key_hash = hash(&name);
                 replay.object = Some(ReplayTrackObject {
                     name: name.clone(),
                     content_type: ContentType::ImageJpeg,
@@ -1103,7 +1108,7 @@ mod tests {
         assert_eq!(page.objects[0].1.data_tape, tape);
         assert_eq!(page.objects[0].1.track_number, track_number);
         assert_eq!(page.objects[0].1.track, track);
-        assert_eq!(page.objects[0].1.kind, TrackKind::Coded as u64);
+        assert_eq!(page.objects[0].1.value_kind, ValueKind::Coded as u64);
         assert_eq!(page.objects[0].1.content_type, ContentType::ImageJpeg);
 
         let metadata = store.get_object_metadata(track).unwrap().unwrap();
@@ -1126,30 +1131,33 @@ mod tests {
         assert!(store.get_object_metadata(track).unwrap().is_some());
     }
 
-    // a write under a fragment's marker name stores its track and no object rows
+    // a `Chunk` or `Value` leaf stores its track, with no name index row and no per-track name row
     #[test]
-    fn marker_unlisted() {
+    fn unnamed_unlisted() {
         let store = test_store();
         let tape = Address::new_unique();
-        let name = to_marker_name(hash(b"photos/cat.jpg")).to_vec();
+        let name = b"photos/cat.jpg".to_vec();
 
-        let mut track_event = make_raw_track(tape, TrackNumber(11), EpochNumber(7));
-        if let ReplayableEvent::Track(replay) = &mut track_event {
-            replay.state.key = hash(&name);
-            replay.object = Some(ReplayTrackObject {
-                name: name.clone(),
-                content_type: ContentType::ImageJpeg,
-                logical_size: StorageUnits::mb(2),
-            });
+        for (number, key_kind) in [(11, KeyKind::Chunk), (12, KeyKind::Value)] {
+            let mut track_event = make_raw_track(tape, TrackNumber(number), EpochNumber(7));
+            if let ReplayableEvent::Track(replay) = &mut track_event {
+                replay.state.key_kind = key_kind as u8;
+                replay.state.key_hash = hash(&name);
+                replay.object = Some(ReplayTrackObject {
+                    name: name.clone(),
+                    content_type: ContentType::ImageJpeg,
+                    logical_size: StorageUnits::mb(2),
+                });
+            }
+            let track = track_address(&track_event);
+
+            apply(&store, SlotNumber(57), None, &[track_event]).unwrap();
+
+            assert!(store.get_track(track).unwrap().is_some());
+            assert!(store.get_object_info(track).unwrap().is_some());
+            assert!(store.get_object_entry(tape, &name).unwrap().is_none());
+            assert!(store.get_object_metadata(track).unwrap().is_none());
         }
-        let track = track_address(&track_event);
-
-        apply(&store, SlotNumber(57), None, &[track_event]).unwrap();
-
-        assert!(store.get_track(track).unwrap().is_some());
-        assert!(store.get_object_info(track).unwrap().is_some());
-        assert!(store.get_object_entry(tape, &name).unwrap().is_none());
-        assert!(store.get_object_metadata(track).unwrap().is_none());
     }
 
     #[test]
@@ -1166,8 +1174,8 @@ mod tests {
         let track_info = store.get_track(track).unwrap().unwrap();
         assert_eq!(track_info.tape, tape);
         assert_eq!(track_info.track_number, track_number);
-        assert_eq!(track_info.kind, TrackKind::Inline as u64);
-        assert_eq!(track_info.state, TrackState::Certified as u64);
+        assert_eq!(track_info.value_kind, ValueKind::Inline as u8);
+        assert_eq!(track_info.state, TrackState::Certified as u8);
         assert_eq!(track_info.size, StorageUnits::from_bytes(4 * 1024));
 
         assert_eq!(

@@ -63,7 +63,9 @@ mod tests {
     use solana_account::Account;
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::{user_tape_number, TapeFlags};
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{
+        CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
+    };
     use tape_crypto::hash::hashv;
     use tape_test::*;
 
@@ -110,13 +112,15 @@ mod tests {
                 tape: tape_address,
                 tape_number: tape.id,
                 track_number: TrackNumber(number),
-                key: Hash([number as u8; 32]),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags,
                 size: StorageUnits::mb(1),
                 group: VirtualGroup(0),
+                key_hash: Hash([number as u8; 32]),
                 value_hash: Hash([0x22; 32]),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: flags as u8,
+                reserved: [0; 4],
             };
             tape.write_track(&track).expect("write track");
         }

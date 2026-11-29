@@ -24,7 +24,7 @@ use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
 
 /// Wire-format version for the framed snapshot binary.
-pub const SNAPSHOT_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 2;
 
 #[cfg(feature = "wincode")]
 const SNAPSHOT_FRAME_LIMIT: usize = 4 * 1024 * 1024;
@@ -246,7 +246,7 @@ pub enum ReplayableEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
 pub struct ReplayTrack {
-    /// Compressed track record (key, kind, state, size, spool group, value hash).
+    /// Compressed track record (key hash, kinds, state, size, spool group, value hash).
     pub state: CompressedTrack,
     /// Epoch in which the track was written.
     pub epoch: EpochNumber,
@@ -397,7 +397,7 @@ impl SnapshotLog {
 mod tests {
     use bytemuck::Zeroable;
     use crate::spooler::{GroupIndex, VirtualGroup};
-    use crate::track::types::{TrackFlags, TrackKind, TrackState};
+    use crate::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_crypto::hash::Hash;
     #[cfg(feature = "wincode")]
     #[cfg(feature = "wincode")]
@@ -411,14 +411,16 @@ mod tests {
             state: CompressedTrack {
                 tape: Address::from([1u8; 32]),
                 tape_number: 1u64.into(),
-                key: Hash::default(),
                 track_number: 0u64.into(),
-                kind: TrackKind::Inline as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
                 size: 1u64.into(),
                 group: VirtualGroup::from(0),
+                key_hash: Hash::default(),
                 value_hash: Hash::default(),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
             },
             epoch: EpochNumber(10),
             blob: None,
@@ -440,14 +442,16 @@ mod tests {
             state: CompressedTrack {
                 tape: Address::from([2u8; 32]),
                 tape_number: 2u64.into(),
-                key: Hash::from([3u8; 32]),
                 track_number: 1u64.into(),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Registered as u64,
-                flags: TrackFlags::NONE,
                 size: 1024u64.into(),
                 group: VirtualGroup::from(1),
+                key_hash: Hash::from([3u8; 32]),
                 value_hash: Hash::from([4u8; 32]),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Registered as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
             },
             epoch: EpochNumber(11),
             blob: Some(BlobEncoding {

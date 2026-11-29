@@ -241,7 +241,8 @@ impl Api for GatewayApi {
         req: &FindTrackReq,
     ) -> Result<FindTrackRes, ApiError> {
         let wire_req = FindTrackRequest {
-            key: req.key,
+            key_hash: req.key_hash,
+            key_kind: req.key_kind.into(),
             version: req.version.clone(),
         };
         let bytes = self
@@ -250,6 +251,24 @@ impl Api for GatewayApi {
         let wire: TrackResponse =
             wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
         Ok(FindTrackRes {
+            track: CompressedTrack::unpack(wire.track),
+        })
+    }
+
+    async fn find_track_by_name(
+        &self,
+        _node: Address,
+        req: &FindTrackByNameReq,
+    ) -> Result<FindTrackByNameRes, ApiError> {
+        let wire_req = FindTrackByNameRequest {
+            name: req.name.clone(),
+        };
+        let bytes = self
+            .post_wincode(find_track_by_name_url(&req.tape.to_string()), &wire_req)
+            .await?;
+        let wire: TrackResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(FindTrackByNameRes {
             track: CompressedTrack::unpack(wire.track),
         })
     }
@@ -327,6 +346,22 @@ impl Api for GatewayApi {
             wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
         Ok(GetTrackProofRes {
             proof: CompressedTrackProof::unpack(wire.proof),
+        })
+    }
+
+    async fn get_track_name(
+        &self,
+        _node: Address,
+        req: &GetTrackNameReq,
+    ) -> Result<GetTrackNameRes, ApiError> {
+        let bytes = self
+            .get_bytes(track_name_url(&req.track.to_string()))
+            .await?;
+        let wire: TrackNameResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(GetTrackNameRes {
+            name: wire.name,
+            content_type: wire.content_type,
         })
     }
 

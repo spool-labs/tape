@@ -5,9 +5,9 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
-use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
 use tape_core::track::data::BlobData;
+use tape_core::track::types::KeyKind;
 use tape_core::types::SlotNumber;
 use tape_protocol::Api;
 use tape_store::ops::{MetaOps, TrackDataOps};
@@ -178,7 +178,7 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> StoreManager<Db, Cluste
             let Some(object) = replay.object.as_ref() else {
                 continue;
             };
-            if is_marker_name(&object.name) {
+            if !matches!(replay.state.key_kind_enum(), Some(KeyKind::Name)) {
                 continue;
             }
             let track = replay.state.address();
@@ -269,7 +269,7 @@ mod tests {
     use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack, ReplayableEvent};
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_recover::state::SpoolState;
     use tape_crypto::address::Address;
@@ -321,11 +321,13 @@ mod tests {
                 state: CompressedTrack {
                     tape: Address::from([0x11; 32]),
                     tape_number: TapeNumber(1),
-                    key: Hash::default(),
+                    key_hash: Hash::default(),
                     track_number: TrackNumber(0),
-                    kind: TrackKind::Inline as u64,
-                    state: TrackState::Certified as u64,
-                    flags: TrackFlags::NONE,
+                    key_kind: KeyKind::Value as u8,
+                    value_kind: ValueKind::Inline as u8,
+                    state: TrackState::Certified as u8,
+                    flags: TrackFlags::NONE as u8,
+                    reserved: [0; 4],
                     size: StorageUnits(1),
                     group: VirtualGroup::from(0),
                     value_hash: Hash::default(),

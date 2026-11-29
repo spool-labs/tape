@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tape_protocol::api::{
-    Api, ApiError, CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackReq, FindTrackRes,
-    GetHealthReq, GetHealthRes, GetSliceReq, GetSliceRes, GetSliceWindowReq, GetSliceWindowRes,
-    GetTrackByNumberReq, GetTrackByNumberRes, GetTrackDataReq, GetTrackDataRes, GetTrackProofReq,
+    Api, ApiError, CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackByNameReq,
+    FindTrackByNameRes, FindTrackReq, FindTrackRes, GetHealthReq, GetHealthRes, GetSliceReq,
+    GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes,
+    GetTrackDataReq, GetTrackDataRes, GetTrackNameReq, GetTrackNameRes, GetTrackProofReq,
     GetTrackProofRes, GetTrackReq, GetTrackRes, InvalidateReq, InvalidateRes, ListObjectsReq,
     ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, PeerReq, PeerRes,
     PutSliceReq, PutSliceRes, RepairReq, RepairRes, SyncSlicesReq, SyncSlicesRes,
@@ -33,10 +34,12 @@ impl MemoryApi {
             PeerReq::GetTrack(_) => PeerRes::GetTrack(Err(not_impl())),
             PeerReq::GetTrackByNumber(_) => PeerRes::GetTrackByNumber(Err(not_impl())),
             PeerReq::FindTrack(_) => PeerRes::FindTrack(Err(not_impl())),
+            PeerReq::FindTrackByName(_) => PeerRes::FindTrackByName(Err(not_impl())),
             PeerReq::ListTracksByTape(_) => PeerRes::ListTracksByTape(Err(not_impl())),
             PeerReq::ListObjects(_) => PeerRes::ListObjects(Err(not_impl())),
             PeerReq::GetTrackData(_) => PeerRes::GetTrackData(Err(not_impl())),
             PeerReq::GetTrackProof(_) => PeerRes::GetTrackProof(Err(not_impl())),
+            PeerReq::GetTrackName(_) => PeerRes::GetTrackName(Err(not_impl())),
             PeerReq::SyncSlices(_) => PeerRes::SyncSlices(Err(not_impl())),
             PeerReq::SyncTrackData(_) => PeerRes::SyncTrackData(Err(not_impl())),
             PeerReq::Repair(_) => PeerRes::Repair(Err(not_impl())),
@@ -99,7 +102,11 @@ impl Api for MemoryApi {
     }
 
     async fn find_track(&self, node: Address, req: &FindTrackReq) -> Result<FindTrackRes, ApiError> {
-        dispatch!(self, node, FindTrackReq { tape: req.tape, key: req.key, version: req.version.clone() }, FindTrack)
+        dispatch!(self, node, FindTrackReq { tape: req.tape, key_hash: req.key_hash, key_kind: req.key_kind, version: req.version.clone() }, FindTrack)
+    }
+
+    async fn find_track_by_name(&self, node: Address, req: &FindTrackByNameReq) -> Result<FindTrackByNameRes, ApiError> {
+        dispatch!(self, node, FindTrackByNameReq { tape: req.tape, name: req.name.clone() }, FindTrackByName)
     }
 
     async fn list_tracks_by_tape(&self, node: Address, req: &ListTracksByTapeReq) -> Result<ListTracksByTapeRes, ApiError> {
@@ -131,6 +138,10 @@ impl Api for MemoryApi {
 
     async fn get_track_proof(&self, node: Address, req: &GetTrackProofReq) -> Result<GetTrackProofRes, ApiError> {
         dispatch!(self, node, GetTrackProofReq { track: req.track }, GetTrackProof)
+    }
+
+    async fn get_track_name(&self, node: Address, req: &GetTrackNameReq) -> Result<GetTrackNameRes, ApiError> {
+        dispatch!(self, node, GetTrackNameReq { track: req.track }, GetTrackName)
     }
 
     async fn sync_slices(&self, node: Address, req: &SyncSlicesReq) -> Result<SyncSlicesRes, ApiError> {
@@ -193,7 +204,7 @@ mod tests {
     use tape_core::bls::BlsSignature;
     use tape_core::spooler::GroupIndex;
     use tape_core::system::VoteKind;
-    use tape_core::types::{EpochNumber, RoundNumber, SpoolIndex};
+    use tape_core::types::{ContentType, EpochNumber, RoundNumber, SpoolIndex};
     use tape_crypto::Hash;
     use tape_protocol::api::{ChallengeData, ChallengeProof, VoteCandidate};
 
@@ -303,6 +314,52 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    // a lookup by name reaches the handler with the tape and the name bytes
+    #[tokio::test]
+    async fn find_by_name() {
+        let client = MemoryApi::new(move |node, req| match req {
+            PeerReq::FindTrackByName(req) => {
+                assert_eq!(node, address(7));
+                assert_eq!(req.tape, address(4));
+                assert_eq!(req.name, vec![0x00, 0xFF, b'/']);
+                PeerRes::FindTrackByName(Err(ApiError::NotFound))
+            }
+            _ => PeerRes::FindTrackByName(Err(ApiError::Other("unexpected".into()))),
+        });
+        let request = FindTrackByNameReq {
+            tape: address(4),
+            name: vec![0x00, 0xFF, b'/'],
+        };
+
+        let found = client.find_track_by_name(address(7), &request).await;
+
+        assert!(matches!(found, Err(ApiError::NotFound)));
+    }
+
+    // a request for a track's name returns the handler's name and content type
+    #[tokio::test]
+    async fn track_name() {
+        let client = MemoryApi::new(move |node, req| match req {
+            PeerReq::GetTrackName(req) => {
+                assert_eq!(node, address(7));
+                assert_eq!(req.track, address(9));
+                PeerRes::GetTrackName(Ok(GetTrackNameRes {
+                    name: b"photos/june.png".to_vec(),
+                    content_type: ContentType::ImagePng,
+                }))
+            }
+            _ => PeerRes::GetTrackName(Err(ApiError::Other("unexpected".into()))),
+        });
+
+        let named = client
+            .get_track_name(address(7), &GetTrackNameReq { track: address(9) })
+            .await
+            .expect("name");
+
+        assert_eq!(named.name, b"photos/june.png".to_vec());
+        assert_eq!(named.content_type, ContentType::ImagePng);
     }
 
     #[tokio::test]

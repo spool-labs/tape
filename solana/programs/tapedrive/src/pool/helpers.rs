@@ -21,7 +21,7 @@ pub fn resolve_rate(
         .map_err(|_| TapeError::RateMissing)?;
 
     if track.state.tape != history_address
-        || track.state.key != span.key()
+        || track.state.key_hash != span.key()
         || track.state.size != StorageUnits::from_bytes(core::mem::size_of::<RateSpan>() as u64)
         || track.state.value_hash != span.value_hash()
         || !track.state.is_inline()

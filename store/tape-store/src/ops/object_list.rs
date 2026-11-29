@@ -254,7 +254,7 @@ mod tests {
             tape_number: TAPE_NUMBER,
             track_number: TrackNumber(n),
             track: Address::new_unique(),
-            kind: 1,
+            value_kind: 1,
             content_type: ContentType::Unknown,
         }
     }

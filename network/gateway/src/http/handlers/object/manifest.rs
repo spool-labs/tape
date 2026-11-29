@@ -233,7 +233,7 @@ mod tests {
             total_size: StorageUnits::from_bytes(450),
             chunk_count: TrackNumber(5),
             chunk_size: StorageUnits::from_bytes(100),
-            key: Hash::default(),
+            file_key_hash: Hash::default(),
             chunks: [(0, 100), (100, 100), (200, 100), (300, 100), (400, 50)]
                 .into_iter()
                 .map(|(offset, size)| ChunkEntry {

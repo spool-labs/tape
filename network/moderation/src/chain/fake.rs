@@ -7,7 +7,7 @@ use tape_api::program::tapedrive::TrackAddress;
 use tape_blacklist::list::List;
 use tape_core::spooler::VirtualGroup;
 use tape_core::system::BlacklistEntry;
-use tape_core::track::data::TrackMeta;
+use tape_core::track::data::{get_key_hash, KeyInputSlice, TrackMeta};
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::coin::{SOL, TAPE};
 use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
@@ -18,7 +18,7 @@ use tape_sdk::stream::manifest::MAX_TRACKS_PER_TAPE;
 
 use crate::chain::error::ChainError;
 use crate::chain::tape_chain::{PayerBalances, TapeChain, TapeStatus};
-use crate::publisher::writer::{inline_key, TrackWriter, WrittenTrack};
+use crate::publisher::writer::{TrackWriter, WrittenTrack};
 use crate::records::rows::ListTape;
 use crate::types::ids::TrackCount;
 
@@ -281,17 +281,20 @@ impl TrackWriter for FakeChain {
 /// The leaf the chain holds for an unnamed inline track of these bytes
 fn inline_track(tape: Address, track_number: TrackNumber, bytes: &[u8]) -> CompressedTrack {
     let meta = TrackMeta::inline(bytes);
+    let (key_kind, key_hash) = get_key_hash(KeyInputSlice::Value(None), meta.value_hash);
     CompressedTrack {
         tape,
         tape_number: TapeNumber(1),
         track_number,
-        key: inline_key(bytes),
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags: TrackFlags::NONE,
         size: meta.size,
         group: VirtualGroup(0),
+        key_hash,
         value_hash: meta.value_hash,
+        key_kind: key_kind as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
     }
 }
 

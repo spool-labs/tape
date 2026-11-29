@@ -34,10 +34,12 @@ pub trait Api: Send + Sync + 'static {
     async fn get_track(&self, node: Address, req: &GetTrackReq) -> Result<GetTrackRes, ApiError>;
     async fn get_track_by_number(&self, node: Address, req: &GetTrackByNumberReq) -> Result<GetTrackByNumberRes, ApiError>;
     async fn find_track(&self, node: Address, req: &FindTrackReq) -> Result<FindTrackRes, ApiError>;
+    async fn find_track_by_name(&self, node: Address, req: &FindTrackByNameReq) -> Result<FindTrackByNameRes, ApiError>;
     async fn list_tracks_by_tape(&self, node: Address, req: &ListTracksByTapeReq) -> Result<ListTracksByTapeRes, ApiError>;
     async fn list_objects(&self, node: Address, req: &ListObjectsReq) -> Result<ListObjectsRes, ApiError>;
     async fn get_track_data(&self, node: Address, req: &GetTrackDataReq) -> Result<GetTrackDataRes, ApiError>;
     async fn get_track_proof(&self, node: Address, req: &GetTrackProofReq) -> Result<GetTrackProofRes, ApiError>;
+    async fn get_track_name(&self, node: Address, req: &GetTrackNameReq) -> Result<GetTrackNameRes, ApiError>;
     async fn sync_slices(&self, node: Address, req: &SyncSlicesReq) -> Result<SyncSlicesRes, ApiError>;
     async fn sync_track_data(&self, node: Address, req: &SyncTrackDataReq) -> Result<SyncTrackDataRes, ApiError>;
     async fn repair(&self, node: Address, req: &RepairReq) -> Result<RepairRes, ApiError>;

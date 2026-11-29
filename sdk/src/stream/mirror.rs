@@ -3,6 +3,7 @@
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::track::types::CompressedTrackProof;
@@ -12,21 +13,20 @@ use tape_rpc::Rpc;
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::tapedrive::Tapedrive;
-use crate::track::write::WrittenTrack;
 
 /// Mirror a resolved register, reseeding from chain state when the register sequence moved on
 pub(crate) async fn append_to_mirror<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
 ) -> Result<(), TapedriveError> {
     {
         let mut guard = mirror.lock().await;
-        if written.track.track_number < guard.next_number() {
+        if written.track_number < guard.next_number() {
             return Ok(());
         }
-        if guard.append(&written.track).is_ok() {
+        if guard.append(written).is_ok() {
             return Ok(());
         }
     }
@@ -35,7 +35,7 @@ pub(crate) async fn append_to_mirror<Blockchain: Rpc, Cluster: Api>(
     *mirror.lock().await = reseeded;
     debug!(
         tape = %tape_key.address(),
-        track = %written.address,
+        track = %written.address(),
         "mirror could not follow a foreign register; later proofs come from storage nodes"
     );
     Ok(())

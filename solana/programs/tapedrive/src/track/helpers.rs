@@ -5,7 +5,7 @@ use tape_api::event::{TrackDeleted, TrackWritten};
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::tape::TapeFlags;
 use tape_core::track::data::TrackMeta;
-use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_crypto::hash::hashv;
 use tape_crypto::Hash;
 
@@ -14,7 +14,8 @@ pub fn append_track(
     tape: &mut Tape,
     slot_hashes_info: &AccountInfo<'_>,
     tape_address: Address,
-    key: Hash,
+    key_kind: KeyKind,
+    key_hash: Hash,
     meta: TrackMeta,
     flags: u64,
 ) -> ProgramResult {
@@ -35,17 +36,23 @@ pub fn append_track(
     // A private or immutable tape makes every track written to it the same.
     let flags = flags | TapeFlags::track_flags(tape.flags);
 
+    // The leaf holds its flags in one byte. The event keeps all 64 bits.
+    let leaf_flags = u8::try_from(flags)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
+
     let track = CompressedTrack {
         tape: tape_address,
         tape_number: tape.id,
         track_number,
-        key,
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags,
         size: meta.size,
         group,
+        key_hash,
         value_hash: meta.value_hash,
+        key_kind: key_kind as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags: leaf_flags,
+        reserved: [0; 4],
     };
 
     let track_address = track.address();
@@ -75,7 +82,7 @@ pub fn delete_track(
 ) -> ProgramResult {
     let track_address = proof.state.address();
     let size = proof.state.size;
-    let key = proof.state.key;
+    let key_hash = proof.state.key_hash;
 
     tape.delete_track(&proof)
         .map_err(|_| TapeError::BadProof)?;
@@ -83,7 +90,7 @@ pub fn delete_track(
     TrackDeleted {
         track: track_address,
         tape: tape_address,
-        key,
+        key_hash,
         size,
     }
     .log();

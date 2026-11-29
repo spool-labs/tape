@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(large.segment_bytes, DEFAULT_SEGMENT_BYTES);
         assert_eq!(small.segment_bytes, SEGMENT_BYTES);
         assert_eq!(small.plaintext_length, plaintext_length());
-        assert_eq!(small.key_hash, key.key_hash());
+        assert_eq!(small.content_key_hash, key.get_hash());
     }
 
     // a reader with more or fewer bytes than the given length is refused

@@ -19,13 +19,14 @@ use tape_crypto::Hash;
 use tape_crypto::merkle::{MerkleLeafTree, hash_leaf};
 use tape_protocol::Api;
 use tape_protocol::api::{
-    BINARY_CONTENT, FindTrackRequest, ListTracksByTapeRequest, ListTracksByTapeResponse,
-    ListObjectsRequest, ListObjectsResponse, ObjectListItem, TrackDataResponse,
-    TrackProofResponse, TrackResponse, ops::FindTrackVersion,
+    BINARY_CONTENT, FindTrackByNameRequest, FindTrackRequest, ListTracksByTapeRequest,
+    ListTracksByTapeResponse, ListObjectsRequest, ListObjectsResponse, ObjectListItem,
+    TrackDataResponse, TrackNameResponse, TrackProofResponse, TrackResponse,
+    ops::FindTrackVersion,
 };
 use tape_store::ops::{
-    ObjectInfoOps, ObjectListOps, TapeOps, TrackDataOps, TrackOps, object_has_left,
-    track_has_left,
+    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, TapeOps, TrackDataOps, TrackOps,
+    object_has_left, track_has_left,
 };
 use tape_store::types::{ObjectInfo, TapeInfo};
 
@@ -235,6 +236,63 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, BINARY_CONTENT)], body))
 }
 
+/// Give the name and content type a track was written with
+pub async fn get_track_name<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    State(state): State<AppState<Db, Cluster, Blockchain>>,
+    MaybeStakedPeer(staked_peer): MaybeStakedPeer,
+    Path(track_id): Path<String>,
+) -> Result<impl IntoResponse, RouteError> {
+
+    let track_addr = parse_track(&track_id)?;
+
+    if local_access_threshold(&state).0 > 0 && staked_peer.is_none() {
+        return Err(RouteError::Forbidden("staked peer required".into()));
+    }
+
+    let track = resolve_track(&state, track_addr)?
+        .ok_or(RouteError::NotFound)?;
+
+    // The name row outlives an invalidate, and the object listing has no entry for the track.
+    if track.is_invalidated() {
+        return Err(RouteError::NotFound);
+    }
+
+    // The name row of a deleted track stays until the sweep, as its leaf does.
+    let info = state.context.store.get_object_info(track_addr).map_err(store_error)?;
+    if matches!(info, Some(ObjectInfo::Deleted { .. })) {
+        return Err(RouteError::NotFound);
+    }
+
+    // The name row of a track that left its tape stays until the sweep too.
+    let in_store = state.context.store.get_tape(track.tape).map_err(store_error)?;
+    let tape_row = state.context.pending.apply_to_tape(track.tape, in_store);
+    if track_has_left(tape_row.as_ref(), &track) {
+        return Err(RouteError::NotFound);
+    }
+
+    let stored = state
+        .context
+        .store
+        .get_object_metadata(track_addr)
+        .map_err(store_error)?;
+
+    // A track that is confirmed and not yet final has no row, and its pending
+    // registration holds the name.
+    let response = match stored {
+        Some(row) => TrackNameResponse { name: row.name, content_type: row.content_type },
+        None => {
+            let object = state.context.pending.get_track_object(track_addr);
+            let object = object.ok_or(RouteError::NotFound)?;
+            TrackNameResponse { name: object.name, content_type: object.content_type }
+        }
+    };
+
+    let body = wincode::serialize(&response)
+        .map_err(|error| RouteError::Internal(format!("serialize track name response: {error}")))?;
+
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, BINARY_CONTENT)], body))
+}
+
 pub async fn get_track_by_number<Db: Store, Cluster: Api, Blockchain: Rpc>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Path((tape_id, track_number)): Path<(String, u64)>,
@@ -270,6 +328,10 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let request: FindTrackRequest = wincode::deserialize(&body)
         .map_err(|error| RouteError::BadRequest(format!("find track request: {error}")))?;
 
+    let key_kind = request
+        .key_kind_enum()
+        .ok_or_else(|| RouteError::BadRequest("find track request: unknown key_kind".into()))?;
+
     let pending_tracks = state.context.pending
         .registered_tracks_by_tape(tape);
 
@@ -290,10 +352,12 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
             .map_err(store_error)?,
         None => Vec::new(),
     };
+    // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
     let mut matches =
         merge_pending_tape_tracks(&state, tape_row.as_ref(), disk_tracks, pending_tracks)?
         .into_iter()
-        .filter(|track| track.key == request.key)
+        .filter(|track| track.key_hash == request.key_hash)
+        .filter(|track| track.key_kind_enum() == Some(key_kind))
         .collect::<Vec<_>>();
 
     matches.sort_by_key(|track| track.track_number.0);
@@ -305,6 +369,68 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
         }
     }
     .ok_or(RouteError::NotFound)?;
+
+    let body = wincode::serialize(&TrackResponse {
+        track: track.pack(),
+    })
+    .map_err(|error| RouteError::Internal(format!("serialize track response: {error}")))?;
+
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, BINARY_CONTENT)], body))
+}
+
+/// Find the newest track written under a name on a tape
+pub async fn find_track_by_name<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    State(state): State<AppState<Db, Cluster, Blockchain>>,
+    MaybeStakedPeer(staked_peer): MaybeStakedPeer,
+    Path(tape_id): Path<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, RouteError> {
+
+    let tape = parse_tape(&tape_id)?;
+
+    if local_access_threshold(&state).0 > 0 && staked_peer.is_none() {
+        return Err(RouteError::Forbidden("staked peer required".into()));
+    }
+
+    let request: FindTrackByNameRequest = wincode::deserialize(&body)
+        .map_err(|error| RouteError::BadRequest(format!("find track by name request: {error}")))?;
+
+    // The row has the number of the tape at this address now, with a pending
+    // close, rewind or renew folded in.
+    let in_store = state.context.store.get_tape(tape).map_err(store_error)?;
+    let tape_row = state.context.pending.apply_to_tape(tape, in_store);
+
+    // The name index holds final tracks only. A write that is confirmed and
+    // not yet final resolves through the pending tracks, certified or not, so
+    // a read by name works as soon as the write is confirmed. The pending
+    // tracks are read before the store, since a write moves from them to it.
+    let confirmed = state
+        .context
+        .pending
+        .get_named_track(tape, tape_row.as_ref(), &request.name);
+
+    let entry = state
+        .context
+        .store
+        .get_object_entry(tape, &request.name)
+        .map_err(store_error)?;
+    let stored = match entry {
+        Some(entry) => resolve_track(&state, entry.track)?,
+        None => None,
+    };
+
+    // The higher track number is the newer write under the name. A track that
+    // left its tape is hidden until the sweep removes its rows.
+    let mut newest: Option<CompressedTrack> = None;
+    for track in [stored, confirmed].into_iter().flatten() {
+        if track_has_left(tape_row.as_ref(), &track) {
+            continue;
+        }
+        if newest.is_none_or(|found| track.track_number > found.track_number) {
+            newest = Some(track);
+        }
+    }
+    let track = newest.ok_or(RouteError::NotFound)?;
 
     let body = wincode::serialize(&TrackResponse {
         track: track.pack(),
@@ -454,7 +580,7 @@ pub async fn list_objects<Db: Store, Cluster: Api, Blockchain: Rpc>(
             data_tape: entry.data_tape,
             track_number: entry.track_number,
             track: entry.track,
-            kind: entry.kind,
+            value_kind: entry.value_kind,
             content_type: entry.content_type,
         });
     }
@@ -520,20 +646,25 @@ fn store_error(error: impl core::fmt::Display) -> RouteError {
 mod tests {
     use bytemuck::Zeroable;
     use tape_peer_manager::PeerNode;
+    use tape_core::snapshot::replay::{ReplayTrack, ReplayTrackObject, ReplayableEvent};
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::archive::TrackArchive;
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{EpochNumber, SlotNumber, StorageUnits, TapeNumber};
+    use tape_core::types::{ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber};
+    use tape_crypto::hash::hash;
     use tape_recover::state::SpoolState;
     use tape_store::ops::{SpoolOps, TapeOps, TrackOps};
     use tape_store::types::TapeInfo;
 
     use super::*;
     use crate::features::http::auth::StakedPeer;
+    use crate::features::store::apply::{apply_slot, DeletePolicy};
     use crate::harness::{NodeHarness, TestContext};
+
+    const NAME: &[u8] = b"photos/a.jpg";
 
     async fn call_get_track_data(
         ctx: &TestContext,
@@ -620,10 +751,12 @@ mod tests {
             tape,
             tape_number: TapeNumber(1),
             track_number: TrackNumber(0),
-            key: Hash::from([1u8; 32]),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_hash: Hash::from([1u8; 32]),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(64),
             group: VirtualGroup(0),
             value_hash: Hash::from([2u8; 32]),
@@ -717,7 +850,7 @@ mod tests {
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
     }
 
-    /// Five tracks on one tape, sharing a key, with the tape's cursor past them.
+    /// Five tracks on one tape, sharing a `key_hash`, with the tape's cursor past them.
     fn seed_tape(ctx: &TestContext) -> (Address, Vec<CompressedTrack>) {
         let tape = Address::new_unique();
         ctx.store
@@ -742,10 +875,12 @@ mod tests {
                 tape,
                 tape_number: TapeNumber(1),
                 track_number: TrackNumber(number),
-                key: Hash::from([1u8; 32]),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_hash: Hash::from([1u8; 32]),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits::from_bytes(64),
                 group: VirtualGroup(0),
                 value_hash: Hash::from([2u8; 32]),
@@ -889,7 +1024,8 @@ mod tests {
         flag_deleted(&ctx, &tracks[4]);
 
         let request = wincode::serialize(&FindTrackRequest {
-            key: tracks[0].key,
+            key_hash: tracks[0].key_hash,
+            key_kind: KeyKind::Name as u8,
             version: FindTrackVersion::Latest,
         })
         .expect("encode");
@@ -918,10 +1054,12 @@ mod tests {
             tape,
             tape_number: TapeNumber(1),
             track_number: TrackNumber(0),
-            key: Hash::from([1u8; 32]),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_hash: Hash::from([1u8; 32]),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(64),
             group: VirtualGroup(0),
             value_hash: Hash::from([2u8; 32]),
@@ -1002,7 +1140,7 @@ mod tests {
 
         let pending = CompressedTrack {
             track_number: TrackNumber(1),
-            key: Hash::from([3u8; 32]),
+            key_hash: Hash::from([3u8; 32]),
             ..stored
         };
         ctx.pending.apply_register(
@@ -1122,7 +1260,7 @@ mod tests {
 
         let track = CompressedTrack {
             tape_number: TapeNumber(2),
-            key: Hash::from([3u8; 32]),
+            key_hash: Hash::from([3u8; 32]),
             ..old_tracks[0]
         };
         ctx.store.put_track(track.address(), track).expect("put track");
@@ -1131,7 +1269,8 @@ mod tests {
         assert!(matches!(track_by_number(&ctx, tape, 1).await, Err(RouteError::NotFound)));
 
         let request = wincode::serialize(&FindTrackRequest {
-            key: old_tracks[0].key,
+            key_hash: old_tracks[0].key_hash,
+            key_kind: KeyKind::Name as u8,
             version: FindTrackVersion::Latest,
         })
         .expect("encode");
@@ -1155,5 +1294,353 @@ mod tests {
         let mut archive = TrackArchive::zeroed();
         archive.append(&track).expect("append");
         archive.verify(&proof).expect("the new tape's tree accepts the proof");
+    }
+
+    async fn find(
+        ctx: &TestContext,
+        tape: Address,
+        request: FindTrackRequest,
+    ) -> Result<CompressedTrack, RouteError> {
+        let request = wincode::serialize(&request).expect("encode");
+        let response = find_track::<_, _, _>(
+            State(AppState { context: ctx.clone() }),
+            MaybeStakedPeer(None),
+            Path(tape.to_string()),
+            Bytes::from(request),
+        )
+        .await?
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        let decoded: TrackResponse = wincode::deserialize(&body).expect("decode");
+        Ok(CompressedTrack::unpack(decoded.track))
+    }
+
+    // a file track and its chunk tracks share a `key_hash`, and a lookup
+    // returns a track of the `key_kind` asked for
+    #[tokio::test]
+    async fn find_by_kind() {
+        let ctx = test_context().await;
+        let file_addr = seed_track(&ctx, false);
+        let file = ctx.store.get_track(file_addr).expect("get track").expect("file track");
+        let mut chunks = Vec::new();
+        for number in [1, 2] {
+            let chunk = CompressedTrack {
+                track_number: TrackNumber(number),
+                key_kind: KeyKind::Chunk as u8,
+                ..file
+            };
+            ctx.store.put_track(chunk.address(), chunk).expect("put track");
+            chunks.push(chunk);
+        }
+        let request = |key_kind: u8, version| FindTrackRequest {
+            key_hash: file.key_hash,
+            key_kind,
+            version,
+        };
+        let latest = FindTrackVersion::Latest;
+        let first = FindTrackVersion::Number(TrackNumber(1));
+
+        let named = find(&ctx, file.tape, request(KeyKind::Name as u8, latest.clone())).await;
+        let chunk = find(&ctx, file.tape, request(KeyKind::Chunk as u8, latest.clone())).await;
+        let numbered = find(&ctx, file.tape, request(KeyKind::Chunk as u8, first.clone())).await;
+        let misnumbered = find(&ctx, file.tape, request(KeyKind::Name as u8, first)).await;
+        let unnamed = find(&ctx, file.tape, request(KeyKind::Value as u8, latest.clone())).await;
+        let unknown = find(&ctx, file.tape, request(0, latest)).await;
+
+        assert_eq!(named.expect("file track"), file);
+        assert_eq!(chunk.expect("newest chunk track"), chunks[1]);
+        assert_eq!(numbered.expect("first chunk track"), chunks[0]);
+        assert!(matches!(misnumbered, Err(RouteError::NotFound)));
+        assert!(matches!(unnamed, Err(RouteError::NotFound)));
+        assert!(matches!(unknown, Err(RouteError::BadRequest(_))));
+    }
+
+    /// A certified inline track written under `name` at one number on tape number 1
+    fn named_write(tape: Address, number: u64, name: &[u8]) -> ReplayTrack {
+        ReplayTrack {
+            state: CompressedTrack {
+                tape,
+                tape_number: TapeNumber(1),
+                track_number: TrackNumber(number),
+                size: StorageUnits::from_bytes(64),
+                group: VirtualGroup(0),
+                key_hash: hash(name),
+                value_hash: Hash::from([2u8; 32]),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
+            },
+            epoch: EpochNumber(1),
+            blob: None,
+            object: Some(ReplayTrackObject {
+                name: name.to_vec(),
+                content_type: ContentType::ImageJpeg,
+                logical_size: StorageUnits::from_bytes(64),
+            }),
+        }
+    }
+
+    /// Apply a write as a final block does, with its name index row and its per-track name row
+    fn store_write(ctx: &TestContext, write: &ReplayTrack) {
+        apply_final(ctx, &[ReplayableEvent::Track(write.clone())]);
+    }
+
+    /// Apply events as a final block does on a storage node
+    fn apply_final(ctx: &TestContext, events: &[ReplayableEvent]) {
+        apply_slot(
+            ctx.store.as_ref(),
+            SlotNumber(20),
+            None,
+            events,
+            ctx.params().profile,
+            DeletePolicy::NextEpoch,
+        )
+        .expect("apply events");
+    }
+
+    /// Hold a write the way a block that is confirmed and not yet final does
+    fn confirm_write(ctx: &TestContext, write: &ReplayTrack) {
+        ctx.pending.apply_register_with_object(
+            SlotNumber(30),
+            write.state.address(),
+            write.state,
+            BlobData::Inline(vec![]),
+            write.object.clone(),
+            None,
+        );
+    }
+
+    async fn track_by_name(
+        ctx: &TestContext,
+        tape: Address,
+        name: &[u8],
+    ) -> Result<CompressedTrack, RouteError> {
+        let request = wincode::serialize(&FindTrackByNameRequest { name: name.to_vec() })
+            .expect("encode");
+        let response = find_track_by_name::<_, _, _>(
+            State(AppState { context: ctx.clone() }),
+            MaybeStakedPeer(None),
+            Path(tape.to_string()),
+            Bytes::from(request),
+        )
+        .await?
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        let decoded: TrackResponse = wincode::deserialize(&body).expect("decode");
+        Ok(CompressedTrack::unpack(decoded.track))
+    }
+
+    async fn name_of(ctx: &TestContext, track: Address) -> Result<TrackNameResponse, RouteError> {
+        let response = get_track_name::<_, _, _>(
+            State(AppState { context: ctx.clone() }),
+            MaybeStakedPeer(None),
+            Path(track.to_string()),
+        )
+        .await?
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        Ok(wincode::deserialize(&body).expect("decode"))
+    }
+
+    // a lookup by name returns the final track the name index holds
+    #[tokio::test]
+    async fn lookup_final() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let write = named_write(tape, 5, NAME);
+        store_write(&ctx, &write);
+
+        let found = track_by_name(&ctx, tape, NAME).await;
+
+        assert_eq!(found.expect("final track"), write.state);
+    }
+
+    // a lookup by name finds a track that is confirmed and not yet final,
+    // before its certify and after it, and the newer write under the name
+    // wins over the final one
+    #[tokio::test]
+    async fn lookup_pending() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let older = named_write(tape, 5, NAME);
+        let mut newer = named_write(tape, 6, NAME);
+        newer.state.value_kind = ValueKind::Coded as u8;
+        newer.state.state = TrackState::Registered as u8;
+        let certified = CompressedTrack { state: TrackState::Certified as u8, ..newer.state };
+
+        confirm_write(&ctx, &newer);
+        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("uncertified"), newer.state);
+
+        ctx.pending.apply_certify(SlotNumber(31), newer.state.address());
+        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("certified"), certified);
+
+        store_write(&ctx, &older);
+        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("newer write"), certified);
+
+        ctx.pending.drop_slot(SlotNumber(30));
+        ctx.pending.drop_slot(SlotNumber(31));
+        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("final write"), older.state);
+    }
+
+    // a lookup by name has nothing for a name no track was written under
+    #[tokio::test]
+    async fn lookup_unknown() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        store_write(&ctx, &named_write(tape, 5, NAME));
+
+        let found = track_by_name(&ctx, tape, b"photos/b.jpg").await;
+
+        assert!(matches!(found, Err(RouteError::NotFound)));
+    }
+
+    // a lookup by name hides a final track and a confirmed one that left the
+    // tape in a rewind, while their rows wait for the sweep
+    #[tokio::test]
+    async fn lookup_left() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let stored = named_write(tape, 5, NAME);
+        let confirmed = named_write(tape, 6, b"photos/b.jpg");
+        store_write(&ctx, &stored);
+        confirm_write(&ctx, &confirmed);
+
+        let mut row = ctx.store.get_tape(tape).expect("get tape").expect("tape row");
+        row.tree_start = TrackNumber(7);
+        ctx.store.put_tape(tape, row).expect("put tape");
+
+        let final_track = track_by_name(&ctx, tape, NAME).await;
+        let confirmed_track = track_by_name(&ctx, tape, b"photos/b.jpg").await;
+
+        assert!(matches!(final_track, Err(RouteError::NotFound)));
+        assert!(matches!(confirmed_track, Err(RouteError::NotFound)));
+        assert!(ctx.store.get_object_entry(tape, NAME).expect("entry").is_some());
+    }
+
+    // a lookup by name finds the write on a tape reserved again at its address,
+    // while a higher-numbered write on the closed tape is still pending
+    #[tokio::test]
+    async fn lookup_reserved_again() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let closed = named_write(tape, 7, NAME);
+        let mut reserved = named_write(tape, 0, NAME);
+        reserved.state.tape_number = TapeNumber(2);
+        let row = TapeInfo::new(TapeNumber(2), 0, EpochNumber(100), TrackNumber(0));
+
+        confirm_write(&ctx, &closed);
+        ctx.pending.apply_close(SlotNumber(31), tape, TapeNumber(1));
+        ctx.pending.apply_reserve(SlotNumber(32), tape, row);
+        confirm_write(&ctx, &reserved);
+
+        let found = track_by_name(&ctx, tape, NAME).await;
+
+        assert_eq!(found.expect("write on the new tape"), reserved.state);
+    }
+
+    // a track's name comes from its per-track row once final, and from its
+    // pending registration before that
+    #[tokio::test]
+    async fn name_found() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let stored = named_write(tape, 5, NAME);
+        let confirmed = named_write(tape, 6, b"photos/b.jpg");
+        store_write(&ctx, &stored);
+        confirm_write(&ctx, &confirmed);
+
+        let final_name = name_of(&ctx, stored.state.address()).await.expect("final name");
+        let pending_name = name_of(&ctx, confirmed.state.address()).await.expect("pending name");
+
+        assert_eq!(final_name.name, NAME);
+        assert_eq!(final_name.content_type, ContentType::ImageJpeg);
+        assert_eq!(pending_name.name, b"photos/b.jpg");
+        assert_eq!(pending_name.content_type, ContentType::ImageJpeg);
+    }
+
+    // a `Chunk` leaf has no name, final or pending, and an address with no
+    // track has none
+    #[tokio::test]
+    async fn name_missing() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let mut stored = named_write(tape, 5, NAME);
+        let mut confirmed = named_write(tape, 6, NAME);
+        stored.state.key_kind = KeyKind::Chunk as u8;
+        confirmed.state.key_kind = KeyKind::Chunk as u8;
+        store_write(&ctx, &stored);
+        confirm_write(&ctx, &confirmed);
+
+        let final_name = name_of(&ctx, stored.state.address()).await;
+        let pending_name = name_of(&ctx, confirmed.state.address()).await;
+        let unknown = name_of(&ctx, Address::new_unique()).await;
+
+        assert!(matches!(final_name, Err(RouteError::NotFound)));
+        assert!(matches!(pending_name, Err(RouteError::NotFound)));
+        assert!(matches!(unknown, Err(RouteError::NotFound)));
+    }
+
+    // a track's name is not found once the track is deleted, invalidated or
+    // has left its tape, while its per-track name row waits for the sweep
+    #[tokio::test]
+    async fn name_hidden() {
+        let ctx = test_context().await;
+        let (tape, _) = seed_tape(&ctx);
+        let deleted = named_write(tape, 5, NAME);
+        let invalidated = named_write(tape, 6, b"photos/b.jpg");
+        let left = named_write(tape, 7, b"photos/c.jpg");
+        let kept = named_write(tape, 8, b"photos/d.jpg");
+        for write in [&deleted, &invalidated, &left, &kept] {
+            store_write(&ctx, write);
+        }
+        let epoch = EpochNumber(3);
+        apply_final(
+            &ctx,
+            &[
+                ReplayableEvent::DeleteTrack { track: deleted.state.address(), epoch },
+                ReplayableEvent::InvalidateTrack { track: invalidated.state.address(), epoch },
+            ],
+        );
+
+        let deleted_name = name_of(&ctx, deleted.state.address()).await;
+        let invalidated_name = name_of(&ctx, invalidated.state.address()).await;
+        let live_name = name_of(&ctx, left.state.address()).await;
+
+        assert!(matches!(deleted_name, Err(RouteError::NotFound)));
+        assert!(matches!(invalidated_name, Err(RouteError::NotFound)));
+        assert_eq!(live_name.expect("name before the rewind").name, b"photos/c.jpg");
+
+        let mut row = ctx.store.get_tape(tape).expect("get tape").expect("tape row");
+        row.tree_start = kept.state.track_number;
+        ctx.store.put_tape(tape, row).expect("put tape");
+
+        let left_name = name_of(&ctx, left.state.address()).await;
+        let kept_name = name_of(&ctx, kept.state.address()).await;
+
+        assert!(matches!(left_name, Err(RouteError::NotFound)));
+        assert_eq!(kept_name.expect("name on the tape").name, b"photos/d.jpg");
+        for write in [&deleted, &invalidated, &left] {
+            let name_row = ctx.store.get_object_metadata(write.state.address()).expect("name row");
+            assert!(name_row.is_some());
+        }
+    }
+
+    // both name routes refuse a caller with no stake once the node sets an
+    // access threshold, as the object listing does
+    #[tokio::test]
+    async fn names_gated() {
+        let ctx = test_context().await;
+        set_access_threshold(&ctx);
+        let (tape, _) = seed_tape(&ctx);
+        let write = named_write(tape, 5, NAME);
+        store_write(&ctx, &write);
+
+        let by_name = track_by_name(&ctx, tape, NAME).await;
+        let name = name_of(&ctx, write.state.address()).await;
+
+        assert!(matches!(by_name, Err(RouteError::Forbidden(_))));
+        assert!(matches!(name, Err(RouteError::Forbidden(_))));
     }
 }

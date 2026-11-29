@@ -176,6 +176,10 @@ where
                 get(track::catalog::get_track_proof::<Db, Cluster, Blockchain>),
             )
             .route(
+                tape_protocol::api::TRACK_NAME_PATH,
+                get(track::catalog::get_track_name::<Db, Cluster, Blockchain>),
+            )
+            .route(
                 tape_protocol::api::TRACK_SLICE_PATH,
                 get(track::slice::get_slice::<Db, Cluster, Blockchain>),
             )
@@ -186,6 +190,11 @@ where
             .route(
                 tape_protocol::api::TAPE_TRACK_FIND_PATH,
                 post(track::catalog::find_track::<Db, Cluster, Blockchain>)
+                    .layer(peer_body_limit),
+            )
+            .route(
+                tape_protocol::api::TAPE_TRACK_FIND_BY_NAME_PATH,
+                post(track::catalog::find_track_by_name::<Db, Cluster, Blockchain>)
                     .layer(peer_body_limit),
             )
             .route(

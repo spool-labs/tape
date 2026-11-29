@@ -1,6 +1,7 @@
 // Failure-injection matrix for write resume, which a client asks for through
 // its write options. Each case leaves a tape in a distinct interrupted state via
-// the staged SDK API (reserve / write_blob / upload / certify), then calls the
+// the staged SDK API (reserve / write_blob / upload / certify), or via a stream
+// write whose source ends early, then calls the
 // one-call `write_named` on a resuming client and asserts it converges to a
 // single certified, readable track without re-spending capacity or duplicating
 // tracks. Resume lists the tape on committee peers and matches the content, so
@@ -13,17 +14,18 @@
 // whole. Both assert the tape returns to its live track count once the old
 // chunks and manifest are gone. Case K deletes an object as the delegate of
 // two tapes and asserts the second tape keeps its track. Case L rewinds a tape
-// in the middle of a stream write.
+// in the middle of a stream write. Case M resumes a large file with no name
+// whose write was dropped part way.
 
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
+use tokio::io::{duplex, AsyncWriteExt};
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::to_marker_name;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::KeyKind;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair;
@@ -45,6 +47,8 @@ const OBJECT_NAME: &str = "resume/obj";
 const EPOCHS: u64 = 40;
 // A stream write that crosses a rewind has to end within this, whatever it returns.
 const STRADDLE_TIMEOUT: Duration = Duration::from_secs(300);
+// A dying stream write's source holds this many bytes ahead of the write.
+const FEED_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[test]
 fn resume_flow() {
@@ -131,7 +135,7 @@ async fn resume_flow_inner() {
             .await
             .expect("A resume completes the write");
         assert!(track.is_coded() && track.is_certified(), "A: coded+certified");
-        assert_eq!(read_track(&sdk, &track, active_timeout).await, data, "A: data roundtrips");
+        assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "A: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
@@ -149,7 +153,7 @@ async fn resume_flow_inner() {
             .await
             .expect("B resume finishes registered track");
         assert!(track.is_certified(), "B: certified after resume");
-        assert_eq!(read_track(&sdk, &track, active_timeout).await, data, "B: data roundtrips");
+        assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "B: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
@@ -169,7 +173,7 @@ async fn resume_flow_inner() {
             .await
             .expect("C resume certifies uploaded track");
         assert!(track.is_certified(), "C: certified after resume");
-        assert_eq!(read_track(&sdk, &track, active_timeout).await, data, "C: data roundtrips");
+        assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "C: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
@@ -191,8 +195,8 @@ async fn resume_flow_inner() {
             )
             .await
             .expect("store object");
-        assert!(written.track.is_coded(), "store: coded");
-        assert!(!written.track.is_certified(), "store: certification pending");
+        assert!(written.is_coded(), "store: coded");
+        assert!(!written.is_certified(), "store: certification pending");
 
         let track = sdk
             .certify_with_receipts(&key, &written, &receipts)
@@ -200,7 +204,7 @@ async fn resume_flow_inner() {
             .expect("certify stored object");
         assert!(track.is_certified(), "store: certified");
         assert_eq!(
-            read_track(&sdk, &track, active_timeout).await,
+            read_track(&sdk, &track.address(), active_timeout).await,
             data,
             "store: data roundtrips"
         );
@@ -248,8 +252,8 @@ async fn resume_flow_inner() {
         assert_eq!(again.content_address(), first.content_address(), "D2: one content");
         assert!(again.is_certified(), "D2: second track certified");
         wait_track_count(&sdk, &key.address(), 2, active_timeout).await;
-        assert_eq!(read_track(&sdk, &first, active_timeout).await, data, "D2: first copy reads");
-        assert_eq!(read_track(&sdk, &again, active_timeout).await, data, "D2: second copy reads");
+        assert_eq!(read_track(&sdk, &first.address(), active_timeout).await, data, "D2: first copy reads");
+        assert_eq!(read_track(&sdk, &again.address(), active_timeout).await, data, "D2: second copy reads");
     }
 
     // Case E: a tape key reused for different content gets a second track,
@@ -266,7 +270,7 @@ async fn resume_flow_inner() {
             .await
             .expect("E: different content appends");
         assert_ne!(second.address(), first.address(), "E: another address");
-        assert_eq!(read_track(&sdk, &second, active_timeout).await, other, "E: new content reads");
+        assert_eq!(read_track(&sdk, &second.address(), active_timeout).await, other, "E: new content reads");
         wait_track_count(&sdk, &key.address(), 2, active_timeout).await;
         assert_eq!(read_track_by_number(&sdk, &key.address(), active_timeout).await, data, "E: original intact");
     }
@@ -291,23 +295,17 @@ async fn resume_flow_inner() {
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
-    // A stream's chunks are registered under the marker name of its file track's key.
-    let chunk_name = to_marker_name(hash(OBJECT_NAME.as_bytes()));
-
-    // Case G: interrupted multi-track stream. Register only chunk 0 (uncertified),
-    // then the resuming stream write finds chunk 0 by its content and finishes
-    // it, writes the remaining chunk, and writes the manifest. A 3-track tape
-    // (two chunks + manifest) reads back.
+    // Case G: interrupted multi-track stream. A stream write registers chunk 0
+    // and dies with it uncertified, then the resuming stream write finds chunk 0
+    // by its content address and finishes it, writes the remaining chunk, and
+    // writes the manifest. A 3-track tape (two chunks + manifest) reads back.
     {
         let key = TapeKey::generate();
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 1024);
         let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);
         sdk.reserve(&key, capacity, EPOCHS).await.expect("G reserve");
 
-        let first = &stream_data[0..MAX_TRACK_SIZE];
-        sdk.write_named_blob(&key, chunk_name, ContentType::Unknown, first)
-            .await
-            .expect("G register chunk 0");
+        leave_first_chunk(&sdk, &key, &stream_data, active_timeout).await;
         wait_track_state(&sdk, &key.address(), TrackWant::Registered, active_timeout).await;
 
         let receipt = resuming
@@ -319,19 +317,17 @@ async fn resume_flow_inner() {
         wait_track_count(&sdk, &key.address(), 3, active_timeout).await;
     }
 
-    // Case H: interrupted reader stream. Register chunk 0, then the resuming
-    // reader stream write reads chunk 0, finds its track, finishes it, and
-    // reads the remaining chunk from the reader before writing the manifest.
+    // Case H: interrupted reader stream. A stream write registers chunk 0 and
+    // dies, then the resuming reader stream write reads chunk 0, finds its
+    // track, finishes it, and reads the remaining chunk from the reader before
+    // writing the manifest.
     {
         let key = TapeKey::generate();
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 2048);
         let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);
         sdk.reserve(&key, capacity, EPOCHS).await.expect("H reserve");
 
-        let first = &stream_data[0..MAX_TRACK_SIZE];
-        sdk.write_named_blob(&key, chunk_name, ContentType::Unknown, first)
-            .await
-            .expect("H register chunk 0");
+        leave_first_chunk(&sdk, &key, &stream_data, active_timeout).await;
         wait_track_state(&sdk, &key.address(), TrackWant::Registered, active_timeout).await;
 
         let size = StorageUnits::from_bytes(stream_data.len() as u64);
@@ -361,17 +357,14 @@ async fn resume_flow_inner() {
                 OBJECT_NAME,
                 ContentType::Unknown,
                 &other,
-                Some(first.track.address()),
+                Some(first.address),
                 None,
             )
             .await
             .expect("I overwrite");
-        assert_ne!(
-            second.track.track_number, first.track.track_number,
-            "I: overwrite writes a new track"
-        );
+        assert_ne!(second.address, first.address, "I: overwrite writes a new track");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
-        assert_eq!(read_track(&sdk, &second.track, active_timeout).await, other, "I: reads overwritten bytes");
+        assert_eq!(read_track(&sdk, &second.address, active_timeout).await, other, "I: reads overwritten bytes");
     }
 
     // Case J: gateway stream overwrite. A multi-track stream re-put under the same
@@ -429,7 +422,7 @@ async fn resume_flow_inner() {
             total_size: kept.size,
             chunk_count: TrackNumber(1),
             chunk_size: StorageUnits::from_bytes(MAX_TRACK_SIZE as u64),
-            key: kept.key,
+            file_key_hash: kept.key_hash,
             chunks: vec![ChunkEntry {
                 track: kept.address(),
                 offset: StorageUnits::zero(),
@@ -442,7 +435,7 @@ async fn resume_flow_inner() {
             .await
             .expect("K write the manifest");
         // The delete reads the manifest back, so it must be readable first.
-        assert_eq!(read_track(&sdk, &listing, active_timeout).await, manifest, "K: manifest reads back");
+        assert_eq!(read_track(&sdk, &listing.address(), active_timeout).await, manifest, "K: manifest reads back");
 
         let operator = TapeDelegate::new(gateway, key.address());
         sdk.delete_object_as(&operator, listing.address()).await.expect("K delete");
@@ -451,7 +444,7 @@ async fn resume_flow_inner() {
         let other_tape = sdk.get_tape(&other_key.address()).await.expect("K second tape");
         assert_eq!(tape.tracks.num_tracks, 0, "K: the manifest track is deleted");
         assert_eq!(other_tape.tracks.num_tracks, 1, "K: the second tape keeps its track");
-        assert_eq!(read_track(&sdk, &kept, active_timeout).await, data, "K: the kept track still reads");
+        assert_eq!(read_track(&sdk, &kept.address(), active_timeout).await, data, "K: the kept track still reads");
     }
 
     // Case L: the owner rewinds the tape while a stream write is under way.
@@ -489,6 +482,44 @@ async fn resume_flow_inner() {
         assert_eq!(got, stream_data, "L: stream roundtrips after the rewind");
     }
 
+    // Case M: interrupted large file with no name. A write from memory is
+    // dropped once the chain holds its first chunk track. The resuming write
+    // finds what landed by its content address, so the tape ends with two
+    // chunk tracks and the file track, and the file reads back by its address.
+    // A repeat of the finished write gives the same file track and no new track.
+    {
+        let tape_key = TapeKey::generate();
+        let tape = tape_key.address();
+        let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 3072);
+        let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);
+        sdk.reserve(&tape_key, capacity, EPOCHS).await.expect("M reserve");
+
+        leave_unnamed_chunk(&sdk, &tape_key, &stream_data, active_timeout).await;
+        let left = sdk.get_tape(&tape).await.expect("M tape after the drop").tracks.num_tracks;
+        assert!(left < 3, "M: the dropped write should leave the file unfinished, it left {left} tracks");
+
+        let receipt = resuming
+            .write_bytes(&tape_key, &stream_data)
+            .await
+            .expect("M resume the file with no name");
+        let account = sdk.get_tape(&tape).await.expect("M tape");
+        assert_eq!(account.tracks.num_tracks, 3, "M: two chunk tracks and the file track, none written twice");
+        // the read waits for a node that has seen the file track, so the leaf is asked for after it
+        let got = read_bytes_retry(&sdk, &receipt.manifest, active_timeout).await;
+        assert!(got == stream_data, "M: the file reads back by its address");
+        let file = sdk.get_track(&receipt.manifest).await.expect("M file track");
+        assert_eq!(file.key_kind_enum(), Some(KeyKind::Value), "M: a file with no name has a `Value` file track");
+        assert_eq!(file.key_hash, hash(&stream_data), "M: the file track holds the hash of the file's bytes");
+
+        let again = resuming
+            .write_bytes(&tape_key, &stream_data)
+            .await
+            .expect("M repeat the finished write");
+        assert_eq!(again.manifest, receipt.manifest, "M: a repeat gives the same file track");
+        let account = sdk.get_tape(&tape).await.expect("M tape after the repeat");
+        assert_eq!(account.tracks.num_tracks, 3, "M: a repeat writes no track");
+    }
+
     harness.stop_all().await.expect("stop runtimes");
 }
 
@@ -502,6 +533,71 @@ fn random_bytes(rng: &mut StdRng, len: usize) -> Vec<u8> {
 enum TrackWant {
     Registered,
     Certified,
+}
+
+/// Leave the first chunk track of a stream write that died: registered, with no certificate
+///
+/// No staged call writes a chunk track, so a stream write does. Its source
+/// ends once the tape lists chunk 0, and the write fails before its second
+/// chunk and its manifest. The chunk track holds the `key_hash` of the file
+/// track the stream would have had.
+async fn leave_first_chunk<B: Rpc, C: Api>(
+    sdk: &Tapedrive<B, C>,
+    tape_key: &TapeKey,
+    stream_data: &[u8],
+    timeout: Duration,
+) {
+    let tape = tape_key.address();
+    let size = StorageUnits::from_bytes(stream_data.len() as u64);
+    let (mut feed, source) = duplex(FEED_BUFFER_BYTES);
+    let upload = sdk.write_named_stream(tape_key, OBJECT_NAME, ContentType::Unknown, size, source);
+    let cut = async {
+        feed.write_all(&stream_data[..MAX_TRACK_SIZE]).await.expect("feed chunk 0");
+        wait_first_track(sdk, &tape, timeout).await;
+        feed.shutdown().await.expect("end the source");
+    };
+    let (died, ()) = tokio::join!(upload, cut);
+    assert!(died.is_err(), "the stream write should die where its source ends");
+
+    let chunk = sdk
+        .get_track_by_number(&tape, TrackNumber(0))
+        .await
+        .expect("the dead write's chunk 0");
+    assert_eq!(chunk.key_kind_enum(), Some(KeyKind::Chunk), "track 0 should be a chunk track");
+    assert_eq!(chunk.key_hash, hash(OBJECT_NAME.as_bytes()), "chunk 0 should carry the file's key_hash");
+}
+
+/// Leave what a write of a large file with no name landed before it was dropped
+///
+/// A file with no name is written from memory, so no source can end early.
+/// The write is dropped once the chain holds its first track, as a client
+/// stopped part way. A node lists a track some time after the chain holds
+/// it, and a whole write can end in between, so the nodes are waited for
+/// after the drop. Track 0 is then a chunk track that holds the `key_hash`
+/// the file track would have had.
+async fn leave_unnamed_chunk<B: Rpc, C: Api>(
+    sdk: &Tapedrive<B, C>,
+    tape_key: &TapeKey,
+    stream_data: &[u8],
+    timeout: Duration,
+) {
+    let tape = tape_key.address();
+    let write = sdk.write_bytes(tape_key, stream_data);
+    let landed = wait_chain_track(sdk, &tape, timeout);
+    tokio::select! {
+        // Safe: the write is dropped where it stands, which is the interruption this case needs
+        ended = write => panic!("the write ended before the chain held its first track: {:?}", ended.err()),
+        // Safe: the wait keeps nothing between two reads of the tape account
+        () = landed => {}
+    }
+    wait_first_track(sdk, &tape, timeout).await;
+
+    let chunk = sdk
+        .get_track_by_number(&tape, TrackNumber(0))
+        .await
+        .expect("the dropped write's chunk 0");
+    assert_eq!(chunk.key_kind_enum(), Some(KeyKind::Chunk), "track 0 should be a chunk track");
+    assert_eq!(chunk.key_hash, hash(stream_data), "chunk 0 should carry the file's key_hash");
 }
 
 /// Wait until track 0 of `tape` is peer-visible in the wanted state. Resume
@@ -547,6 +643,22 @@ async fn wait_first_track<B: Rpc, C: Api>(sdk: &Tapedrive<B, C>, tape: &Address,
     }
 }
 
+/// Wait until the tape account on chain holds a track
+async fn wait_chain_track<B: Rpc, C: Api>(sdk: &Tapedrive<B, C>, tape: &Address, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        if let Ok(account) = sdk.get_tape(tape).await {
+            if account.tracks.num_tracks > 0 {
+                return;
+            }
+        }
+        if start.elapsed() >= timeout {
+            panic!("no track landed on {tape}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Wait until the tape lists exactly `expected` tracks. The listing query races
 /// peers and a not-yet-synced peer can answer with a short list, so poll rather
 /// than assert once; a genuinely wrong count (e.g. a duplicate) never reaches
@@ -578,13 +690,12 @@ async fn wait_track_count<B: Rpc, C: Api>(
 /// epoch-boundary spool migration, so poll rather than read once.
 async fn read_track<B: Rpc, C: Api>(
     sdk: &Tapedrive<B, C>,
-    track: &CompressedTrack,
+    address: &Address,
     timeout: Duration,
 ) -> Vec<u8> {
-    let address = track.address();
     let start = Instant::now();
     loop {
-        match sdk.read(&address).await {
+        match sdk.read(address).await {
             Ok(data) => return data,
             Err(error) if start.elapsed() >= timeout => {
                 panic!("read {address} timed out: {error:?}");
@@ -621,5 +732,5 @@ async fn read_track_by_number<B: Rpc, C: Api>(
         .get_track_by_number(tape, TrackNumber(0))
         .await
         .expect("get track 0");
-    read_track(sdk, &track, timeout).await
+    read_track(sdk, &track.address(), timeout).await
 }

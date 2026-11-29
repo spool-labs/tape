@@ -29,7 +29,7 @@ impl ContentKey {
 
     /// SHA-256 of the key. A header carries it, and decryption with another
     /// key fails on it.
-    pub fn key_hash(&self) -> Hash {
+    pub fn get_hash(&self) -> Hash {
         hash(&self.0)
     }
 }
@@ -47,7 +47,7 @@ mod tests {
     const KEY_BYTE: u8 = 0x11;
 
     // SHA-256 of 32 bytes of 0x11, from a separate SHA-256 tool
-    const KEY_HASH: &str =
+    const CONTENT_KEY_HASH: &str =
         "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc";
 
     // the debug form shows no key byte
@@ -58,11 +58,11 @@ mod tests {
         assert_eq!(format!("{key:?}"), "ContentKey(redacted)");
     }
 
-    // the key hash is the plain SHA-256 of the key bytes
+    // the content key hash is the plain SHA-256 of the key bytes
     #[test]
-    fn key_hash() {
+    fn hash_of_key() {
         let key = ContentKey::new([KEY_BYTE; CONTENT_KEY_BYTES]);
 
-        assert_eq!(hex::encode(key.key_hash().0), KEY_HASH);
+        assert_eq!(hex::encode(key.get_hash().0), CONTENT_KEY_HASH);
     }
 }

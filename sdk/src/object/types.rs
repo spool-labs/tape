@@ -14,6 +14,14 @@ pub struct ObjectMeta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectReceipt {
+    pub name: String,
+    pub address: Address,
+    pub bytes_written: u64,
+    pub etag: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedObject {
     pub name: Vec<u8>,
     pub size: StorageUnits,
@@ -23,7 +31,7 @@ pub struct ListedObject {
     pub data_tape: Address,
     pub track_number: TrackNumber,
     pub track: Address,
-    pub kind: u64,
+    pub value_kind: u64,
     pub content_type: ContentType,
 }
 
@@ -105,7 +113,7 @@ impl From<tape_protocol::api::ObjectListItem> for ListedObject {
             data_tape: value.data_tape,
             track_number: value.track_number,
             track: value.track,
-            kind: value.kind,
+            value_kind: value.value_kind,
             content_type: value.content_type,
         }
     }

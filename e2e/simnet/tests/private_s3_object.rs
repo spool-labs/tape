@@ -7,8 +7,7 @@ use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::to_marker_name;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_core::types::{BasisPoints, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::hash::{hash, Hash};
@@ -419,15 +418,15 @@ async fn private_s3_object_inner() {
     bucket.assert_private(STREAMED_PARTS_KEY, &streamed_parts_body).await;
 
     // The same bytes under the same name, first unmarked and then marked, end up private.
-    let changed_track_key = hash(CHANGED_KEY.as_bytes());
+    let changed_key_hash = hash(CHANGED_KEY.as_bytes());
     let first = bucket.put(CHANGED_KEY, &changed_body, "false").await;
     assert_eq!(first.status(), StatusCode::OK, "the unmarked put should land");
-    let public_track = wait_public_track(&owner, &tape, changed_track_key).await;
+    let public_track = wait_public_track(&owner, &tape, changed_key_hash).await;
     bucket.wait_indexed(public_track.address()).await;
     let second = bucket.put(CHANGED_KEY, &changed_body, "true").await;
     assert_eq!(second.status(), StatusCode::OK, "the marked put of the same bytes should queue");
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
-    while !is_replaced(&owner, &tape, changed_track_key).await {
+    while !is_replaced(&owner, &tape, changed_key_hash).await {
         assert_ne!(
             bucket.get_status(CHANGED_KEY).await,
             StatusCode::OK,
@@ -447,24 +446,28 @@ async fn private_s3_object_inner() {
         CHANGED_KEY,
     ];
     let tracks = wait_tracks(&owner, &tape, &names).await;
-    let public_track_key = hash(PUBLIC_KEY.as_bytes());
+    let public_key_hash = hash(PUBLIC_KEY.as_bytes());
     for track in &tracks {
         // Every other track on the tape is a marked object's own track or one of its chunks.
         assert_eq!(
             track.is_private(),
-            track.key != public_track_key,
+            !is_name_track(track, public_key_hash),
             "track {} should carry the private flag only for a marked object",
             track.track_number
         );
     }
 
-    // A marked stream's chunks carry the marker name of their object, so a token for its path covers them.
+    // A marked stream's chunk tracks carry the `key_hash` of their object's file track, so a token for its path covers them.
     for key in [STREAMED_KEY, STREAMED_PARTS_KEY] {
-        let marker_key = hash(&to_marker_name(hash(key.as_bytes())));
-        assert!(
-            tracks.iter().any(|track| track.key == marker_key),
-            "{key} should have a chunk under its marker name"
-        );
+        let file_key_hash = hash(key.as_bytes());
+        let mut chunks = 0;
+        for track in &tracks {
+            let is_chunk = track.key_kind_enum() == Some(KeyKind::Chunk);
+            if is_chunk && track.key_hash == file_key_hash {
+                chunks += 1;
+            }
+        }
+        assert!(chunks > 0, "{key} should have a chunk track with its file track's key_hash");
     }
 
     // What the gateway stored decrypts with the client's own key.
@@ -479,13 +482,13 @@ async fn private_s3_object_inner() {
     harness.stop_all().await.expect("stop runtimes");
 }
 
-/// Wait until the nodes list a public track under `track_key`, and return it
-async fn wait_public_track(client: &Client, tape: &Address, track_key: Hash) -> CompressedTrack {
+/// Wait until the nodes list a public track under `key_hash`, and return it
+async fn wait_public_track(client: &Client, tape: &Address, key_hash: Hash) -> CompressedTrack {
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     loop {
         if let Ok((tracks, _)) = client.list_tracks_by_tape(tape, None, TRACK_LIMIT).await {
             for track in tracks {
-                if track.key == track_key && !track.is_private() {
+                if is_name_track(&track, key_hash) && !track.is_private() {
                     return track;
                 }
             }
@@ -496,14 +499,14 @@ async fn wait_public_track(client: &Client, tape: &Address, track_key: Hash) -> 
     }
 }
 
-/// Whether every track the nodes list under `track_key` is private, and there is one
-async fn is_replaced(client: &Client, tape: &Address, track_key: Hash) -> bool {
+/// Whether every track the nodes list under `key_hash` is private, and there is one
+async fn is_replaced(client: &Client, tape: &Address, key_hash: Hash) -> bool {
     let Ok((tracks, _)) = client.list_tracks_by_tape(tape, None, TRACK_LIMIT).await else {
         return false;
     };
     let mut found = 0;
     for track in &tracks {
-        if track.key != track_key {
+        if !is_name_track(track, key_hash) {
             continue;
         }
         if !track.is_private() {
@@ -521,8 +524,8 @@ async fn wait_tracks(client: &Client, tape: &Address, names: &[&str]) -> Vec<Com
         if let Ok((tracks, _)) = client.list_tracks_by_tape(tape, None, TRACK_LIMIT).await {
             let mut found = 0;
             for name in names {
-                let track_key = hash(name.as_bytes());
-                if tracks.iter().any(|track| track.key == track_key) {
+                let key_hash = hash(name.as_bytes());
+                if tracks.iter().any(|track| is_name_track(track, key_hash)) {
                     found += 1;
                 }
             }
@@ -534,6 +537,11 @@ async fn wait_tracks(client: &Client, tape: &Address, names: &[&str]) -> Vec<Com
         assert!(Instant::now() < deadline, "tape {tape} should list every object");
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
+}
+
+/// Whether a track is the `Name` track with this `key_hash`, which a chunk track of the same object shares
+fn is_name_track(track: &CompressedTrack, key_hash: Hash) -> bool {
+    track.key_kind_enum() == Some(KeyKind::Name) && track.key_hash == key_hash
 }
 
 /// The text of the first `tag` element in an XML body

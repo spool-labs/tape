@@ -421,7 +421,7 @@ mod tests {
     use serde_json::{json, Value};
     use tape_core::prelude::{VirtualGroup, StorageUnits, TrackNumber};
     use tape_core::types::TapeNumber;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_crypto::hash::hash;
     use tape_crypto::Hash;
     use tape_protocol::api::{
@@ -634,13 +634,15 @@ mod tests {
             tape,
             tape_number: TapeNumber(1),
             track_number: TrackNumber(number),
-            key: hash(&number.to_le_bytes()),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits(size),
             group: VirtualGroup(0),
+            key_hash: hash(&number.to_le_bytes()),
             value_hash: Hash::default(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         }
     }
 
@@ -861,7 +863,7 @@ mod tests {
             total_size: StorageUnits(2 * full + 10),
             chunk_count: TrackNumber(3),
             chunk_size: StorageUnits(full),
-            key: Hash::default(),
+            file_key_hash: Hash::default(),
             chunks: vec![entry(&read, 0), entry(&unread, full), entry(&other_tape, 2 * full)],
         };
         let manifest_bytes = manifest.to_bytes().expect("manifest bytes");

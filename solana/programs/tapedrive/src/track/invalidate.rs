@@ -121,9 +121,10 @@ mod tests {
     use tape_core::track::types::{
         CompressedTrack,
         CompressedTrackProof,
+        KeyKind,
         TrackFlags,
-        TrackKind,
         TrackState,
+        ValueKind,
     };
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, MerkleTree};
     use tape_crypto::Hash;
@@ -131,27 +132,30 @@ mod tests {
 
 
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const JUNK: [u8; 4] = [0, 0, 0, 1];
 
     // a seeded track and the group that signs for it. The track sits at the
     // tree's first position whatever its number.
     struct Case {
         base: System,
-        kind: TrackKind,
+        value_kind: ValueKind,
         state: TrackState,
         size: StorageUnits,
         virtual_group: VirtualGroup,
         track_number: TrackNumber,
+        reserved: [u8; 4],
     }
 
     impl Case {
         fn permissionless() -> Self {
             Self {
                 base: one_group(permissionless_system()),
-                kind: TrackKind::Coded,
+                value_kind: ValueKind::Coded,
                 state: TrackState::Certified,
                 size: StorageUnits::mb(250),
                 virtual_group: VirtualGroup(0),
                 track_number: TrackNumber(0),
+                reserved: [0; 4],
             }
         }
 
@@ -173,13 +177,15 @@ mod tests {
     }
 
     // quorum invalidation of one seeded track, expecting its capacity back
-    fn invalidate_returns_capacity(kind: TrackKind, state: TrackState, size: StorageUnits) {
-        invalidate_case(Case { kind, state, size, ..Case::permissionless() }, &signers(14), None);
+    fn invalidate_returns_capacity(value_kind: ValueKind, state: TrackState, size: StorageUnits) {
+        let case = Case { value_kind, state, size, ..Case::permissionless() };
+
+        invalidate_case(case, &signers(14), None);
     }
 
     // invalidation of one seeded track by the given signer bits
     fn invalidate_case(case: Case, signed: &[usize], error: Option<ProgramError>) {
-        let Case { base, kind, state, size, virtual_group, track_number } = case;
+        let Case { base, value_kind, state, size, virtual_group, track_number, reserved } = case;
         let profile = base.code().unwrap();
 
         let fee_payer = Pubkey::new_unique();
@@ -204,14 +210,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: kind as u64,
-            state: state as u64,
-            flags: TrackFlags::NONE,
             size,
             group: virtual_group,
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: value_kind as u8,
+            state: state as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved,
         };
         let old_track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -226,7 +234,7 @@ mod tests {
 
         let mut expected_tree = track_tree;
         let mut updated_track = track;
-        updated_track.state = TrackState::Invalidated as u64;
+        updated_track.state = TrackState::Invalidated as u8;
         let new_track_hash = updated_track.get_hash();
         expected_tree
             .update_leaf_hash(position as u64, &proof, old_track_hash, new_track_hash)
@@ -319,7 +327,7 @@ mod tests {
     #[test]
     fn invalidate() {
         invalidate_returns_capacity(
-            TrackKind::Coded,
+            ValueKind::Coded,
             TrackState::Certified,
             StorageUnits::mb(250),
         );
@@ -329,7 +337,7 @@ mod tests {
     #[test]
     fn invalidate_inline() {
         invalidate_returns_capacity(
-            TrackKind::Inline,
+            ValueKind::Inline,
             TrackState::Registered,
             StorageUnits::mb(1),
         );
@@ -369,6 +377,17 @@ mod tests {
         invalidate_case(Case::narrow(), &[0, 1, 4], Some(TapeError::BadMember.into()));
     }
 
+    // a leaf with a byte set in `reserved` is refused, though its hash matches
+    // and its group signed that hash
+    #[test]
+    fn junk_reserved() {
+        invalidate_case(
+            Case { reserved: JUNK, ..Case::permissionless() },
+            &signers(14),
+            Some(TapeError::BadProof.into()),
+        );
+    }
+
     // already-invalidated tracks reject re-invalidation
     #[test]
     fn already_invalidated() {
@@ -394,14 +413,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Invalidated as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::mb(250),
             group: VirtualGroup(group_id.0),
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Invalidated as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let old_track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -489,14 +510,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: TapeNumber(0),
-            key: bucket_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::mb(250),
             group: VirtualGroup(group_id.0),
+            key_hash: bucket_hash,
             value_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let old_track_hash = track.get_hash();
         let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();

@@ -1,12 +1,10 @@
 use tape_rpc::Rpc;
-use tape_core::prelude::CompressedTrack;
 use tape_core::types::StorageUnits;
-use tape_crypto::hash::hash;
 use tape_crypto::prelude::Address;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::header::get_plain_size;
 use tape_protocol::Api;
-use tape_protocol::api::{ApiError, FindTrackVersion, ListObjectsReq, ListObjectsRes};
+use tape_protocol::api::{ApiError, ListObjectsReq, ListObjectsRes};
 
 use super::types::{ListObjectsQuery, ListedObject, ObjectListPage, ObjectMeta};
 use crate::error::TapedriveError;
@@ -74,16 +72,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         })
     }
 
-    /// Resolve a name to its representing track (latest version) via `hash(name)`.
-    pub(super) async fn lookup_object(
-        &self,
-        bucket: &Address,
-        name: &str,
-    ) -> Result<CompressedTrack, TapedriveError> {
-        let key = hash(name.as_bytes());
-        self.find_track(bucket, key, FindTrackVersion::Latest).await
-    }
-
     async fn lookup_object_entry(
         &self,
         bucket: &Address,
@@ -142,6 +130,7 @@ fn finish_object_peer_query(last_error: Option<ApiError>, saw_not_found: bool) -
 
 #[cfg(test)]
 mod tests {
+    use tape_crypto::hash::hash;
     use tape_privacy::errors::PrivacyError;
     use tape_privacy::object::errors::ObjectError;
     use tape_privacy::object::header::get_encrypted_size;

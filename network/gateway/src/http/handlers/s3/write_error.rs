@@ -35,7 +35,7 @@ pub fn s3_write_error(error: TapedriveError) -> S3Error {
         TapedriveError::Privacy(PrivacyError::PlainBytes | PrivacyError::LandedPlain) => {
             plain_private_upload()
         }
-        // A private stream stores its chunks under a marker name one byte longer than the object's.
+        // A name grows when it is encrypted, so an object key under the limit can pass it.
         TapedriveError::Privacy(PrivacyError::NameTooLong { length }) => S3Error::InvalidRequest(
             format!("object key takes {length} bytes once encrypted, and the limit is {MAX_NAME_LEN}"),
         ),

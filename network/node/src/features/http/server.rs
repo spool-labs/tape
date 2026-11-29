@@ -159,6 +159,14 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                     )),
             )
             .route(
+                api_routes::TRACK_NAME_PATH,
+                get(handlers::track::catalog::get_track_name::<Db, Cluster, Blockchain>)
+                    .layer(from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    )),
+            )
+            .route(
                 api_routes::TAPE_TRACK_PATH,
                 get(handlers::track::catalog::get_track_by_number::<Db, Cluster, Blockchain>)
                     .layer(from_fn_with_state(
@@ -201,6 +209,15 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
             .route(
                 api_routes::TAPE_TRACK_FIND_PATH,
                 post(handlers::track::catalog::find_track::<Db, Cluster, Blockchain>)
+                    .layer(peer_body_limit)
+                    .layer(from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    )),
+            )
+            .route(
+                api_routes::TAPE_TRACK_FIND_BY_NAME_PATH,
+                post(handlers::track::catalog::find_track_by_name::<Db, Cluster, Blockchain>)
                     .layer(peer_body_limit)
                     .layer(from_fn_with_state(
                         state.clone(),

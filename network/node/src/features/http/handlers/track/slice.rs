@@ -317,13 +317,15 @@ mod tests {
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
     use tape_core::system::BlacklistEntry;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{
+        CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
+    };
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
     };
-    use tape_core::share::{to_marker_name, unix_now, ShareToken};
+    use tape_core::share::{unix_now, ShareToken};
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_crypto::Hash;
@@ -389,11 +391,13 @@ mod tests {
         let track = CompressedTrack {
             tape: snapshot_tape,
             tape_number: TapeNumber(1),
-            key: snapshot_chunk_key(epoch, group, ChunkNumber(0)),
+            key_hash: snapshot_chunk_key(epoch, group, ChunkNumber(0)),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: blob.size,
             group,
             value_hash: blob.get_hash(),
@@ -454,13 +458,19 @@ mod tests {
     }
 
     fn seed_private_track(ctx: &TestContext, authority: Address) -> (Address, SpoolIndex, Address, Hash) {
-        let key = Hash::from([0x6C; 32]);
-        let (track_address, owned_spool, tape) = seed_private_keyed(ctx, authority, key);
+        let key_hash = Hash::from([0x6C; 32]);
+        let (track_address, owned_spool, tape) =
+            seed_private_keyed(ctx, authority, KeyKind::Name, key_hash);
 
-        (track_address, owned_spool, tape, key)
+        (track_address, owned_spool, tape, key_hash)
     }
 
-    fn seed_private_keyed(ctx: &TestContext, authority: Address, key: Hash) -> (Address, SpoolIndex, Address) {
+    fn seed_private_keyed(
+        ctx: &TestContext,
+        authority: Address,
+        key_kind: KeyKind,
+        key_hash: Hash,
+    ) -> (Address, SpoolIndex, Address) {
         let group = VirtualGroup(2);
         let track_number = TrackNumber(3);
         let owned_spool = group.spool_at(4);
@@ -495,11 +505,13 @@ mod tests {
         let track = CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key,
+            key_hash,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::PRIVATE,
+            key_kind: key_kind as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::PRIVATE as u8,
+            reserved: [0; 4],
             size: blob.size,
             group,
             value_hash: blob.get_hash(),
@@ -563,11 +575,16 @@ mod tests {
         .map(IntoResponse::into_response)
     }
 
-    /// Read a private track written under `key` as a reader with a token for the folder
-    async fn folder_read(key: Hash, name: Option<&[u8]>) -> Result<Response, RouteError> {
+    /// Read a private track with the given `key_kind` and `key_hash` as a reader with a token for the folder
+    async fn folder_read(
+        key_kind: KeyKind,
+        key_hash: Hash,
+        name: Option<&[u8]>,
+    ) -> Result<Response, RouteError> {
         let ctx = test_context().await;
         let signer = signing_key();
-        let (track_address, spool, tape) = seed_private_keyed(&ctx, signer.pubkey().address(), key);
+        let (track_address, spool, tape) =
+            seed_private_keyed(&ctx, signer.pubkey().address(), key_kind, key_hash);
         let token = ShareToken::issue(
             &signer,
             tape,
@@ -724,21 +741,19 @@ mod tests {
     // a folder token serves a file in the folder once the reader presents its name
     #[tokio::test]
     async fn folder_token() {
-        let response = folder_read(hash(FOLDER_FILE), Some(FOLDER_FILE))
+        let response = folder_read(KeyKind::Name, hash(FOLDER_FILE), Some(FOLDER_FILE))
             .await
             .expect("folder read");
 
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // a folder token serves a fragment written under the file's marker name
+    // a folder token serves a chunk track that carries its file's `key_hash`
     #[tokio::test]
-    async fn folder_fragment() {
-        let key = hash(&to_marker_name(hash(FOLDER_FILE)));
-
-        let response = folder_read(key, Some(FOLDER_FILE))
+    async fn folder_chunk() {
+        let response = folder_read(KeyKind::Chunk, hash(FOLDER_FILE), Some(FOLDER_FILE))
             .await
-            .expect("fragment read");
+            .expect("chunk read");
 
         assert_eq!(response.status(), StatusCode::OK);
     }
@@ -746,7 +761,7 @@ mod tests {
     // a folder token with no name presented is refused
     #[tokio::test]
     async fn folder_unnamed() {
-        let result = folder_read(hash(FOLDER_FILE), None).await;
+        let result = folder_read(KeyKind::Name, hash(FOLDER_FILE), None).await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
@@ -756,7 +771,7 @@ mod tests {
     async fn folder_sibling() {
         let name = b"photos2/a.jpg";
 
-        let result = folder_read(hash(name), Some(name)).await;
+        let result = folder_read(KeyKind::Name, hash(name), Some(name)).await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
@@ -764,7 +779,49 @@ mod tests {
     // a presented name the track was never written under is refused
     #[tokio::test]
     async fn folder_wrong_name() {
-        let result = folder_read(hash(b"notes/b.txt"), Some(FOLDER_FILE)).await;
+        let result = folder_read(KeyKind::Name, hash(b"notes/b.txt"), Some(FOLDER_FILE)).await;
+
+        assert!(matches!(result, Err(RouteError::Forbidden(_))));
+    }
+
+    /// Read a private track with the given `key_kind` as a reader with a token for its own `key_hash`
+    async fn own_key_read(key_kind: KeyKind) -> Result<Response, RouteError> {
+        let ctx = test_context().await;
+        let signer = signing_key();
+        let key_hash = hash(FOLDER_FILE);
+        let (track_address, spool, tape) =
+            seed_private_keyed(&ctx, signer.pubkey().address(), key_kind, key_hash);
+        let token = ShareToken::issue(
+            &signer,
+            tape,
+            key_hash,
+            reader_identity(),
+            Hash::default(),
+            unix_now() + 3_600,
+        );
+
+        private_read(
+            &ctx,
+            track_address,
+            spool,
+            PeerIdentity::authenticated(reader_identity()),
+            token_headers(&token),
+        )
+        .await
+    }
+
+    // a file token serves the file's chunk track with no name presented
+    #[tokio::test]
+    async fn file_chunk() {
+        let response = own_key_read(KeyKind::Chunk).await.expect("chunk read");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // a token for the `key_hash` of a `Value` leaf is refused
+    #[tokio::test]
+    async fn value_unshared() {
+        let result = own_key_read(KeyKind::Value).await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
@@ -817,11 +874,13 @@ mod tests {
         let track = CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: blob.size,
             group,
             value_hash: blob.get_hash(),
@@ -910,11 +969,13 @@ mod tests {
         let track = CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::from([0x22; 32]),
+            key_hash: Hash::from([0x22; 32]),
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: blob.size,
             group,
             value_hash: blob.get_hash(),
@@ -1087,7 +1148,7 @@ mod tests {
         let ctx = test_context().await;
         let (track_address, owned_spool, _) = seed_writable_track(&ctx);
         let mut track = ctx.store.get_track(track_address).expect("track").expect("track present");
-        track.kind = TrackKind::Inline as u64;
+        track.value_kind = ValueKind::Inline as u8;
         ctx.store.put_track(track_address, track).expect("make the track raw");
 
         let (result, is_polled) = put_tripwire(&ctx, track_address, owned_spool).await;

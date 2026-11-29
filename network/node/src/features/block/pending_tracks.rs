@@ -33,13 +33,13 @@ use std::sync::RwLock;
 use tape_blocks::ParsedInstruction;
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
-use tape_core::share::is_marker_name;
 use tape_core::snapshot::replay::ReplayTrackObject;
 use tape_core::track::data::BlobData;
-use tape_core::track::types::{CompressedTrack, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{ContentType, EpochNumber, SlotNumber, TapeNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
+use tape_store::ops::track_has_left;
 use tape_store::types::TapeInfo;
 
 use crate::features::block::ingestor::ParsedBlock;
@@ -154,7 +154,9 @@ impl PendingTracks {
         object: Option<ReplayTrackObject>,
         block_time: Option<i64>,
     ) {
-        let object = object.filter(|object| !is_marker_name(&object.name));
+        // Only a leaf whose `key_kind` is `Name` resolves by a name.
+        let is_named = matches!(state.key_kind_enum(), Some(KeyKind::Name));
+        let object = if is_named { object } else { None };
 
         self.append(
             track,
@@ -251,7 +253,8 @@ impl PendingTracks {
             match instruction {
                 ParsedInstruction::TrackWrite {
                     track,
-                    key,
+                    key_kind,
+                    key_hash,
                     object,
                     value,
                     event,
@@ -260,17 +263,23 @@ impl PendingTracks {
                     let Some(meta) = value.meta(profile) else {
                         continue;
                     };
+                    // The leaf holds its flags in one byte. The event carries 64 bits.
+                    let Ok(flags) = u8::try_from(event.flags) else {
+                        continue;
+                    };
                     let state = CompressedTrack {
                         tape: event.tape,
                         tape_number: event.tape_number,
                         track_number: event.track_number,
-                        key: *key,
-                        kind: meta.kind as u64,
-                        state: meta.state as u64,
-                        flags: event.flags,
                         size: meta.size,
                         group: event.group,
+                        key_hash: *key_hash,
                         value_hash: meta.value_hash,
+                        key_kind: *key_kind as u8,
+                        value_kind: meta.value_kind as u8,
+                        state: meta.state as u8,
+                        flags,
+                        reserved: [0; 4],
                     };
                     self.apply_register_with_object(
                         block.slot,
@@ -555,6 +564,46 @@ impl PendingTracks {
         None
     }
 
+    /// Return the newest pending registration under a name on `tape`, certified or not
+    ///
+    /// The name map holds each name's pending track numbers, so this reads one
+    /// name's entries and never walks the tape's pending tracks. `tape_row` is
+    /// the row at the tape's address now, and a registration that has left it
+    /// is passed over: one from before a rewind, or on a tape closed since.
+    pub fn get_named_track(
+        &self,
+        tape: Address,
+        tape_row: Option<&TapeInfo>,
+        name: &[u8],
+    ) -> Option<CompressedTrack> {
+        let inner = self.inner.read().expect("pending-tracks lock poisoned");
+        let versions = inner.objects_by_tape.get(&tape)?.get(name)?;
+
+        for (_, track_address) in versions.iter().rev() {
+            let events = inner.events_by_track.get(track_address)?;
+            let Some(state) = Self::apply_events(events, None) else {
+                continue;
+            };
+            if state.tape == tape && !track_has_left(tape_row, &state) {
+                return Some(state);
+            }
+        }
+
+        None
+    }
+
+    /// Return the name, content type and logical size of the pending registration at `track`
+    pub fn get_track_object(&self, track: Address) -> Option<ReplayTrackObject> {
+        let inner = self.inner.read().expect("pending-tracks lock poisoned");
+        let events = inner.events_by_track.get(&track)?;
+        for event in events.iter().rev() {
+            if let EventKind::Register { object, .. } = &event.kind {
+                return object.clone();
+            }
+        }
+        None
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner
             .read()
@@ -603,7 +652,7 @@ impl PendingTracks {
                 }
                 EventKind::Certify => {
                     state = state.map(|mut s| {
-                        s.state = TrackState::Certified as u64;
+                        s.state = TrackState::Certified as u8;
                         s
                     });
                 }
@@ -616,12 +665,10 @@ impl PendingTracks {
 #[cfg(test)]
 mod tests {
     use tape_core::erasure::MAX_GROUP_SIZE;
-    use tape_core::share::to_marker_name;
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::types::{TrackFlags, TrackKind};
+    use tape_core::track::types::{TrackFlags, ValueKind};
     use tape_core::types::{StorageUnits, StripeCount, TapeNumber, TrackNumber};
-    use tape_crypto::hash::hash;
     use tape_crypto::Hash;
 
     use super::*;
@@ -631,10 +678,12 @@ mod tests {
             tape,
             tape_number: TapeNumber(1),
             track_number: TrackNumber(0),
-            key: Hash::new_unique(),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: TrackFlags::NONE,
+            key_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group: VirtualGroup::from(0),
             value_hash: Hash::new_unique(),
@@ -682,7 +731,7 @@ mod tests {
         let pending_view = pending
             .apply_to_track(track, None)
             .expect("track present");
-        assert_eq!(pending_view.state, TrackState::Certified as u64);
+        assert_eq!(pending_view.state, TrackState::Certified as u8);
     }
 
     #[test]
@@ -691,7 +740,7 @@ mod tests {
         let tape = Address::new_unique();
         let track = Address::new_unique();
         let mut in_store = registered_blob(tape);
-        in_store.state = TrackState::Registered as u64;
+        in_store.state = TrackState::Registered as u8;
 
         // Register has already promoted, only the certify event is pending.
         pending.apply_certify(SlotNumber(20), track);
@@ -699,7 +748,7 @@ mod tests {
         let pending_view = pending
             .apply_to_track(track, Some(in_store))
             .expect("track present");
-        assert_eq!(pending_view.state, TrackState::Certified as u64);
+        assert_eq!(pending_view.state, TrackState::Certified as u8);
         assert_eq!(pending_view.tape, in_store.tape);
     }
 
@@ -743,7 +792,7 @@ mod tests {
         let pending_view = pending
             .apply_to_track(track, Some(state))
             .expect("certify still applied");
-        assert_eq!(pending_view.state, TrackState::Certified as u64);
+        assert_eq!(pending_view.state, TrackState::Certified as u8);
     }
 
     #[test]
@@ -781,8 +830,8 @@ mod tests {
         let tape = Address::new_unique();
         let track = Address::new_unique();
         let mut state = registered_blob(tape);
-        state.kind = TrackKind::Inline as u64;
-        state.state = TrackState::Certified as u64;
+        state.value_kind = ValueKind::Inline as u8;
+        state.state = TrackState::Certified as u8;
         let bytes = vec![0xAB; 16];
 
         pending.apply_register(
@@ -839,7 +888,7 @@ mod tests {
         let tracks = pending.registered_tracks_by_tape(tape);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].0, track);
-        assert_eq!(tracks[0].1.state, TrackState::Certified as u64);
+        assert_eq!(tracks[0].1.state, TrackState::Certified as u8);
     }
 
     fn named(name: &[u8], size: u64, content_type: ContentType) -> ReplayTrackObject {
@@ -932,8 +981,8 @@ mod tests {
         let track = Address::new_unique();
         let bytes = b"console.log('ready')".to_vec();
         let mut state = registered_blob(tape);
-        state.kind = TrackKind::Inline as u64;
-        state.state = TrackState::Certified as u64;
+        state.value_kind = ValueKind::Inline as u8;
+        state.state = TrackState::Certified as u8;
         state.size = StorageUnits::from_bytes(bytes.len() as u64);
         state.value_hash = tape_crypto::hash::hash(&bytes);
 
@@ -958,26 +1007,162 @@ mod tests {
         assert_eq!(object.etag, object_etag(&state, None));
     }
 
-    // a registration under a fragment's marker name resolves to no object
+    // a registration of a `Chunk` or `Value` leaf resolves to no object and holds no name
     #[test]
-    fn marker_unnamed() {
+    fn unnamed_kinds() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let name = b"assets/app.js";
+
+        for (slot, key_kind) in [(20, KeyKind::Chunk), (30, KeyKind::Value)] {
+            let track = Address::new_unique();
+            let mut state = registered_blob(tape);
+            state.key_kind = key_kind as u8;
+
+            pending.apply_register_with_object(
+                SlotNumber(slot),
+                track,
+                state,
+                BlobData::Coded(sample_blob()),
+                Some(named(name, 10, ContentType::Unknown)),
+                None,
+            );
+            pending.apply_certify(SlotNumber(slot + 1), track);
+
+            assert!(pending.named_object(tape, name).is_none());
+            assert!(pending.get_named_track(tape, Some(&tape_row(1)), name).is_none());
+            assert!(pending.get_track_object(track).is_none());
+            assert!(pending.apply_to_track(track, None).is_some());
+        }
+    }
+
+    // a name gives its newest pending registration before any certify, and the certify shows once it lands
+    #[test]
+    fn named_uncertified() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let first_track = Address::new_unique();
+        let second_track = Address::new_unique();
+        let first = registered_blob(tape);
+        let mut second = registered_blob(tape);
+        second.track_number = TrackNumber(1);
+        let object = named(b"app.js", 10, ContentType::TextJavascript);
+        let row = tape_row(1);
+
+        pending.apply_register_with_object(
+            SlotNumber(10),
+            first_track,
+            first,
+            BlobData::Coded(sample_blob()),
+            Some(object.clone()),
+            None,
+        );
+        assert!(pending.named_object(tape, b"app.js").is_none());
+        assert_eq!(pending.get_named_track(tape, Some(&row), b"app.js"), Some(first));
+
+        pending.apply_register_with_object(
+            SlotNumber(11),
+            second_track,
+            second,
+            BlobData::Coded(sample_blob()),
+            Some(object),
+            None,
+        );
+        pending.apply_certify(SlotNumber(12), second_track);
+        let mut certified = second;
+        certified.state = TrackState::Certified as u8;
+        assert_eq!(pending.get_named_track(tape, Some(&row), b"app.js"), Some(certified));
+        assert_eq!(pending.get_named_track(tape, Some(&row), b"other.js"), None);
+        assert_eq!(pending.get_named_track(Address::new_unique(), Some(&row), b"app.js"), None);
+
+        pending.drop_slot(SlotNumber(11));
+        assert_eq!(pending.get_named_track(tape, Some(&row), b"app.js"), Some(first));
+    }
+
+    // a name gives the write on the tape reserved again at the address, and
+    // passes over a higher-numbered write on the tape that was closed
+    #[test]
+    fn named_reserved_again() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let closed_track = Address::new_unique();
+        let reserved_track = Address::new_unique();
+        let mut closed = registered_blob(tape);
+        closed.track_number = TrackNumber(7);
+        let mut reserved = registered_blob(tape);
+        reserved.tape_number = TapeNumber(2);
+        let object = named(b"app.js", 10, ContentType::TextJavascript);
+
+        pending.apply_register_with_object(
+            SlotNumber(10),
+            closed_track,
+            closed,
+            BlobData::Coded(sample_blob()),
+            Some(object.clone()),
+            None,
+        );
+        pending.apply_close(SlotNumber(11), tape, TapeNumber(1));
+        pending.apply_reserve(SlotNumber(12), tape, tape_row(2));
+        pending.apply_register_with_object(
+            SlotNumber(13),
+            reserved_track,
+            reserved,
+            BlobData::Coded(sample_blob()),
+            Some(object),
+            None,
+        );
+        let row = pending.apply_to_tape(tape, Some(tape_row(1)));
+
+        assert_eq!(row, Some(tape_row(2)));
+        assert_eq!(pending.get_named_track(tape, row.as_ref(), b"app.js"), Some(reserved));
+        assert_eq!(pending.get_named_track(tape, Some(&tape_row(1)), b"app.js"), Some(closed));
+        assert_eq!(pending.get_named_track(tape, None, b"app.js"), None);
+    }
+
+    // a name gives nothing for a registration from before a rewind of its tape
+    #[test]
+    fn named_rewound() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
-        let name = to_marker_name(hash(b"assets/app.js"));
+        let state = registered_blob(tape);
+        let rewound = TapeInfo { tree_start: TrackNumber(1), ..tape_row(1) };
 
         pending.apply_register_with_object(
-            SlotNumber(20),
+            SlotNumber(10),
+            track,
+            state,
+            BlobData::Coded(sample_blob()),
+            Some(named(b"app.js", 10, ContentType::TextJavascript)),
+            None,
+        );
+
+        assert_eq!(pending.get_named_track(tape, Some(&tape_row(1)), b"app.js"), Some(state));
+        assert_eq!(pending.get_named_track(tape, Some(&rewound), b"app.js"), None);
+    }
+
+    // a pending registration gives its name by the track's address until its slot is dropped
+    #[test]
+    fn object_by_address() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let track = Address::new_unique();
+        let object = named(b"index.html", 321, ContentType::TextHtml);
+
+        pending.apply_register_with_object(
+            SlotNumber(10),
             track,
             registered_blob(tape),
             BlobData::Coded(sample_blob()),
-            Some(named(&name, 10, ContentType::Unknown)),
+            Some(object.clone()),
             None,
         );
-        pending.apply_certify(SlotNumber(21), track);
 
-        assert!(pending.named_object(tape, &name).is_none());
-        assert!(pending.apply_to_track(track, None).is_some());
+        assert_eq!(pending.get_track_object(track), Some(object));
+        assert_eq!(pending.get_track_object(Address::new_unique()), None);
+
+        pending.drop_slot(SlotNumber(10));
+        assert_eq!(pending.get_track_object(track), None);
     }
 
     // a pending registration is found by its tape and number

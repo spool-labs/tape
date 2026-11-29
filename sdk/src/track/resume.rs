@@ -9,7 +9,7 @@ use tape_core::prelude::{CompressedTrack, StorageUnits, TrackNumber};
 use tape_core::spooler::VirtualGroup;
 use tape_core::tape::TapeFlags;
 use tape_core::track::archive::{TrackArchive, TRACK_TREE_HEIGHT};
-use tape_core::track::data::{track_key, BlobDataSlice, TrackMeta};
+use tape_core::track::data::{get_key_hash, BlobDataSlice, KeyInputSlice, TrackMeta};
 use tape_core::types::{ContentType, TapeNumber};
 use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
@@ -24,9 +24,9 @@ use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::{certify_with_retry, completion_poll_config};
 use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
-use crate::track::register::inline_write_fits;
+use crate::track::register::{inline_write_fits, to_key_input};
 use crate::track::upload::upload_with_retry;
-use crate::track::write::{write_encoded_track, write_stored_track, WrittenTrack};
+use crate::track::write::{write_encoded_track, write_stored_track};
 
 /// Tracks one listing page of a resumed write asks for
 const RESUME_LIST_PAGE: u32 = 1024;
@@ -91,30 +91,30 @@ impl TapeContents {
         Self { tracks, flags, tape_number }
     }
 
-    /// Find the track that holds an inline write of these bytes under `name`
+    /// Find the track that holds an inline write of these bytes with this key input
     pub(crate) fn find_inline(
         &self,
         tape: Address,
-        name: &[u8],
+        key_input: KeyInputSlice<'_>,
         data: &[u8],
         flags: u64,
-    ) -> Option<CompressedTrack> {
+    ) -> Result<Option<CompressedTrack>, TapedriveError> {
         let flags = self.track_flags(flags);
-        let content = inline_content_address(tape, self.tape_number, name, data, flags);
+        let content = inline_content_address(tape, self.tape_number, key_input, data, flags)?;
 
-        self.tracks.get(&content).copied()
+        Ok(self.tracks.get(&content).copied())
     }
 
-    /// Find the track that holds a coded write of this plan under `name`
+    /// Find the track that holds a coded write of this plan with this key input
     pub(crate) fn find_coded(
         &self,
         tape: Address,
-        name: &[u8],
+        key_input: KeyInputSlice<'_>,
         plan: &UploadPlan,
         flags: u64,
     ) -> Result<Option<CompressedTrack>, TapedriveError> {
         let flags = self.track_flags(flags);
-        let content = coded_content_address(tape, self.tape_number, name, plan, flags)?;
+        let content = coded_content_address(tape, self.tape_number, key_input, plan, flags)?;
 
         Ok(self.tracks.get(&content).copied())
     }
@@ -139,27 +139,26 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
     let tape = tape_key.address();
     let contents = TapeContents::load(client, tape).await?;
     let flags = contents.track_flags(flags);
+    let size = StorageUnits::from_bytes(data.len() as u64);
+    let key_input = to_key_input(name, content_type, size);
 
-    if inline_write_fits(name, data.len()) {
+    if inline_write_fits(key_input.as_slice(), data.len()) {
         // Inline tracks certify at register, so one found is complete.
-        return match contents.find_inline(tape, name, data, flags) {
+        return match contents.find_inline(tape, key_input.as_slice(), data, flags)? {
             Some(existing) => Ok(existing),
             None => write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await
-                .map(|written| written.track),
+                .await,
         };
     }
 
     let plan = encode_blob(client, data.to_vec(), Operation::Write).await?;
-    match contents.find_coded(tape, name, &plan, flags)? {
+    match contents.find_coded(tape, key_input.as_slice(), &plan, flags)? {
         Some(existing) => {
-            let size = StorageUnits::from_bytes(data.len() as u64);
             client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
             finish_coded_track(client, tape_key, existing, &plan, Operation::Write, LONE_UNIT).await
         }
         None => write_encoded_track(client, tape_key, name, content_type, data, Some(plan), flags)
-            .await
-            .map(|written| written.track),
+            .await,
     }
 }
 
@@ -182,74 +181,75 @@ pub(crate) async fn finish_coded_track<Blockchain: Rpc, Cluster: Api>(
         client.report(Step::Skipped { unit });
         return Ok(existing);
     }
-    let written = WrittenTrack {
-        address: existing.address(),
-        track: existing,
-    };
-    client.report(Step::Storing { unit, track: written.address });
-    let receipts = upload_with_retry(client, &written, plan, operation).await?;
-    let certified = certify_with_retry(client, operator, &written, operation, &receipts).await?;
-    client.report(Step::Done { track: written.address });
+    let address = existing.address();
+    client.report(Step::Storing { unit, track: address });
+    let receipts = upload_with_retry(client, &existing, plan, operation).await?;
+    let certified = certify_with_retry(client, operator, &existing, operation, &receipts).await?;
+    client.report(Step::Done { track: address });
     Ok(certified)
 }
 
-/// The content address of a coded track for `name` registered with this plan
+/// The content address of a coded track registered with this plan and key input
 pub(crate) fn coded_content_address(
     tape: Address,
     tape_number: TapeNumber,
-    name: &[u8],
+    key_input: KeyInputSlice<'_>,
     plan: &UploadPlan,
     flags: u64,
 ) -> Result<Hash, TapedriveError> {
-    let (key, meta) = coded_key(name, plan)?;
-    Ok(content_address(tape, tape_number, key, &meta, flags))
+    let meta = get_coded_meta(plan)?;
+    content_address(tape, tape_number, key_input, &meta, flags)
 }
 
-/// The content address of an inline track for `name` holding these bytes
+/// The content address of an inline track holding these bytes with this key input
 pub(crate) fn inline_content_address(
     tape: Address,
     tape_number: TapeNumber,
-    name: &[u8],
+    key_input: KeyInputSlice<'_>,
     data: &[u8],
     flags: u64,
-) -> Hash {
-    let key = track_key(name, &BlobDataSlice::Inline(data));
-    content_address(tape, tape_number, key, &TrackMeta::inline(data), flags)
+) -> Result<Hash, TapedriveError> {
+    content_address(tape, tape_number, key_input, &TrackMeta::inline(data), flags)
 }
 
-/// The logical key and metadata of a coded track for `name` registered with this plan
-pub(crate) fn coded_key(
-    name: &[u8],
-    plan: &UploadPlan,
-) -> Result<(Hash, TrackMeta), TapedriveError> {
-    let slice = BlobDataSlice::Coded(plan_blob(plan));
-    let meta = slice
+/// Get the metadata of a coded track registered with this plan
+pub(crate) fn get_coded_meta(plan: &UploadPlan) -> Result<TrackMeta, TapedriveError> {
+    BlobDataSlice::Coded(plan_blob(plan))
         .meta(plan.profile)
-        .ok_or_else(|| TapedriveError::Encoding("coded blob has no commitment".into()))?;
-    Ok((track_key(name, &slice), meta))
+        .ok_or_else(|| TapedriveError::Encoding("coded blob has no commitment".into()))
 }
 
-/// The content address a track with this key and content gets on `tape`
+/// The content address a track with this key input and value gets on `tape`
 fn content_address(
     tape: Address,
     tape_number: TapeNumber,
-    key: Hash,
+    key_input: KeyInputSlice<'_>,
     meta: &TrackMeta,
     flags: u64,
-) -> Hash {
-    CompressedTrack {
+) -> Result<Hash, TapedriveError> {
+    let (key_kind, key_hash) = get_key_hash(key_input, meta.value_hash);
+    // a write carries 64-bit flags, and a leaf holds one byte of them
+    let Ok(flags) = u8::try_from(flags) else {
+        return Err(TapedriveError::InvalidArgument(
+            "the write carries flags a leaf can't hold".into(),
+        ));
+    };
+    let track = CompressedTrack {
         tape,
         tape_number,
         track_number: TrackNumber(0),
-        key,
-        kind: meta.kind as u64,
-        state: meta.state as u64,
-        flags,
         size: meta.size,
         group: VirtualGroup(0),
+        key_hash,
         value_hash: meta.value_hash,
-    }
-    .content_address()
+        key_kind: key_kind as u8,
+        value_kind: meta.value_kind as u8,
+        state: meta.state as u8,
+        flags,
+        reserved: [0; 4],
+    };
+
+    Ok(track.content_address())
 }
 
 /// Every track on a tape, in track-number order
@@ -291,29 +291,127 @@ mod tests {
     use tape_api::instruction::MAX_INLINE_WRITE;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
     use tape_core::prelude::{ErasureCode, TrackState};
-    use tape_core::track::types::{TrackFlags, TrackKind};
+    use tape_core::track::types::{KeyKind, TrackFlags, ValueKind};
+    use tape_crypto::hash::hash;
 
     use crate::testing::blob;
     use crate::track::plan::prepare_plan;
 
     use super::{
-        coded_key, listed_root, plan_blob, Address, CompressedTrack, Hash, StorageUnits,
-        TapeNumber, TrackArchive, TrackNumber, VirtualGroup,
+        get_coded_meta, get_key_hash, inline_content_address, listed_root, plan_blob,
+        to_key_input, Address, CompressedTrack, ContentType, Hash, KeyInputSlice, StorageUnits,
+        TapeContents, TapeNumber, TrackArchive, TrackNumber, UploadPlan, VirtualGroup,
     };
+
+    const NAME: &[u8] = b"films/a.bin";
 
     fn listed(number: u64) -> CompressedTrack {
         CompressedTrack {
             tape: Address::default(),
             tape_number: TapeNumber(1),
             track_number: TrackNumber(number),
-            key: Hash::from([number as u8; 32]),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(1),
             group: VirtualGroup(0),
+            key_hash: Hash::from([number as u8; 32]),
             value_hash: Hash::default(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         }
+    }
+
+    /// The registered leaf a coded write of this plan with this key input leaves on a tape
+    fn coded_leaf(tape: Address, key_input: KeyInputSlice<'_>, plan: &UploadPlan) -> CompressedTrack {
+        let meta = get_coded_meta(plan).expect("coded metadata");
+        let (key_kind, key_hash) = get_key_hash(key_input, meta.value_hash);
+
+        CompressedTrack {
+            tape,
+            tape_number: TapeNumber(1),
+            track_number: TrackNumber(0),
+            size: meta.size,
+            group: VirtualGroup(0),
+            key_hash,
+            value_hash: meta.value_hash,
+            key_kind: key_kind as u8,
+            value_kind: meta.value_kind as u8,
+            state: meta.state as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
+        }
+    }
+
+    // a resume finds a file's chunk track under the file's `key_hash`, and takes no named track of the same bytes for it
+    #[test]
+    fn chunk_match() {
+        let tape = Address::new_unique();
+        let plan = prepare_plan(TAPENET_PROFILE, &blob(MAX_INLINE_WRITE * 4)).expect("plan");
+        let named = to_key_input(NAME, ContentType::Unknown, plan.storage_units);
+        let chunk = KeyInputSlice::Chunk(hash(NAME));
+        let other = KeyInputSlice::Chunk(hash(b"films/b.bin"));
+        let flags = TrackFlags::NONE;
+        let held = coded_leaf(tape, chunk, &plan);
+        let contents = TapeContents::from_tracks(vec![held], flags, held.tape_number);
+
+        let by_chunk = contents.find_coded(tape, chunk, &plan, flags).expect("chunk track");
+        let by_name = contents.find_coded(tape, named.as_slice(), &plan, flags).expect("named");
+        let by_other = contents.find_coded(tape, other, &plan, flags).expect("other file");
+
+        assert_eq!(by_chunk, Some(held));
+        assert_eq!(held.key_hash, coded_leaf(tape, named.as_slice(), &plan).key_hash);
+        assert_eq!(by_name, None);
+        assert_eq!(by_other, None);
+    }
+
+    // a resume finds the file track of a large file with no name under the hash its writer gives
+    #[test]
+    fn file_track_match() {
+        let tape = Address::new_unique();
+        let manifest = blob(MAX_INLINE_WRITE / 2);
+        let given = hash(b"a large file");
+        let file = KeyInputSlice::Value(Some(given));
+        let flags = TrackFlags::NONE;
+        let address = |key_input: KeyInputSlice<'_>| {
+            inline_content_address(tape, TapeNumber(1), key_input, &manifest, flags)
+                .expect("content address")
+        };
+
+        let file_track = address(file);
+        let one_track = address(KeyInputSlice::Value(None));
+        let chunk = address(KeyInputSlice::Chunk(given));
+
+        assert_ne!(file_track, one_track);
+        assert_ne!(file_track, chunk);
+        assert_ne!(one_track, chunk);
+    }
+
+    // a leaf with no `key_kind` matches no write
+    #[test]
+    fn unset_key_kind() {
+        let tape = Address::new_unique();
+        let plan = prepare_plan(TAPENET_PROFILE, &blob(MAX_INLINE_WRITE * 4)).expect("plan");
+        let named = to_key_input(NAME, ContentType::Unknown, plan.storage_units);
+        let flags = TrackFlags::NONE;
+        let mut held = coded_leaf(tape, named.as_slice(), &plan);
+        held.key_kind = 0;
+        let contents = TapeContents::from_tracks(vec![held], flags, held.tape_number);
+
+        let found = contents.find_coded(tape, named.as_slice(), &plan, flags).expect("lookup");
+
+        assert_eq!(found, None);
+    }
+
+    // a write with a flag past the leaf's flags byte is refused
+    #[test]
+    fn wide_flags() {
+        let contents = TapeContents::from_tracks(Vec::new(), TrackFlags::NONE, TapeNumber(1));
+        let unnamed = KeyInputSlice::Value(None);
+
+        let refused = contents.find_inline(Address::new_unique(), unnamed, b"bytes", 1 << u8::BITS);
+
+        assert!(refused.is_err());
     }
 
     // a listing rebuilds the root of a tree that was cleared, where track
@@ -348,6 +446,6 @@ mod tests {
         assert!(plan.leaves[width..].iter().all(|leaf| *leaf == Hash::default()));
         assert_eq!(plan_blob(&plan).commitment_root(profile), Some(plan.commitment_hash));
         assert_ne!(plan_blob(&plan).commitment_root(TAPENET_PROFILE), Some(plan.commitment_hash));
-        assert!(coded_key(b"name", &plan).is_ok());
+        assert!(get_coded_meta(&plan).is_ok());
     }
 }

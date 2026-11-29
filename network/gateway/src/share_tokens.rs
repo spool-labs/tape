@@ -8,7 +8,7 @@ use tape_crypto::hash::Hash;
 use tape_protocol::api::decode_share_token;
 use tracing::warn;
 
-/// Configured share tokens, indexed by tape and track key
+/// Configured share tokens, indexed by tape and `key_hash`
 #[derive(Debug, Default)]
 pub struct ConfiguredShareTokens {
     by_track: HashMap<(Address, Hash), ShareToken>,
@@ -21,7 +21,7 @@ impl ConfiguredShareTokens {
         for entry in entries {
             match decode_share_token(entry) {
                 Ok(token) => {
-                    by_track.insert((token.tape, token.track_key), token);
+                    by_track.insert((token.tape, token.key_hash), token);
                 }
                 Err(error) => {
                     warn!(reason = error.reason(), "skipping unparsable share token");
@@ -32,10 +32,10 @@ impl ConfiguredShareTokens {
         Self { by_track }
     }
 
-    /// The token for one track key on one tape, or the tape's all-tracks token
-    pub fn token_for(&self, tape: Address, key: Hash) -> Option<ShareToken> {
+    /// The token for one `key_hash` on one tape, or the tape's all-tracks token
+    pub fn token_for(&self, tape: Address, key_hash: Hash) -> Option<ShareToken> {
         self.by_track
-            .get(&(tape, key))
+            .get(&(tape, key_hash))
             .or_else(|| self.by_track.get(&(tape, ALL_TRACKS)))
             .copied()
     }
@@ -49,29 +49,29 @@ mod tests {
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_protocol::api::encode_share_token;
 
-    fn sample_token(tape: Address, key: Hash) -> ShareToken {
+    fn sample_token(tape: Address, key_hash: Hash) -> ShareToken {
         let signer = Keypair::from_secret(SecretKey::from_bytes([0x21; 32]));
 
         ShareToken::issue(
             &signer,
             tape,
-            key,
+            key_hash,
             NetworkTlsPubkey::new([0x33; 32]),
             Hash::default(),
             1_900_000_000,
         )
     }
 
-    // a lookup by track key finds its configured token
+    // a lookup by `key_hash` finds its configured token
     #[test]
     fn exact_track() {
         let tape = Address::new_unique();
-        let key = Hash([0x44; 32]);
-        let token = sample_token(tape, key);
+        let key_hash = Hash([0x44; 32]);
+        let token = sample_token(tape, key_hash);
 
         let tokens = ConfiguredShareTokens::from_config(&[encode_share_token(&token)]);
 
-        assert_eq!(tokens.token_for(tape, key), Some(token));
+        assert_eq!(tokens.token_for(tape, key_hash), Some(token));
         assert_eq!(tokens.token_for(tape, Hash([0x45; 32])), None);
     }
 
@@ -91,8 +91,8 @@ mod tests {
     #[test]
     fn exact_wins() {
         let tape = Address::new_unique();
-        let key = Hash([0x47; 32]);
-        let exact = sample_token(tape, key);
+        let key_hash = Hash([0x47; 32]);
+        let exact = sample_token(tape, key_hash);
         let all = sample_token(tape, ALL_TRACKS);
 
         let tokens = ConfiguredShareTokens::from_config(&[
@@ -100,7 +100,7 @@ mod tests {
             encode_share_token(&all),
         ]);
 
-        assert_eq!(tokens.token_for(tape, key), Some(exact));
+        assert_eq!(tokens.token_for(tape, key_hash), Some(exact));
     }
 
     // an unparsable entry is skipped and the gateway keeps running

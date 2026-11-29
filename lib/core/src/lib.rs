@@ -25,9 +25,10 @@ pub mod prelude {
     pub use crate::system::{EpochPhase, EpochState, NodeStatus, VoteKind};
     pub use crate::track::blob::BlobEncoding;
     pub use crate::track::data::{
-        BlobData, BlobDataSlice, BlobInfo, BlobInfoSlice, TrackObjectInfo, TrackObjectInfoSlice,
+        BlobData, BlobDataSlice, BlobInfo, BlobInfoSlice, KeyInput, KeyInputSlice,
+        TrackObjectInfo, TrackObjectInfoSlice,
     };
-    pub use crate::track::types::{CompressedTrack, TrackKind, TrackState};
+    pub use crate::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
     pub use crate::types::{
         ChunkNumber, ContentType, EpochNumber, NodeId, SlotNumber, StorageUnits, StripeCount,
         TapeNumber, TrackNumber,

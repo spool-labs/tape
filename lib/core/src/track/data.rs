@@ -5,7 +5,7 @@ use tape_crypto::Hash;
 
 use crate::encoding::ErasureCode;
 use crate::track::blob::BlobEncoding;
-use crate::track::types::{TrackKind, TrackState};
+use crate::track::types::{KeyKind, TrackState, ValueKind};
 use crate::types::{ContentType, StorageUnits};
 
 #[cfg(feature = "wincode")]
@@ -84,7 +84,7 @@ impl<'source> BlobDataSlice<'source> {
                 }
 
                 Some(TrackMeta {
-                    kind: TrackKind::Coded,
+                    value_kind: ValueKind::Coded,
                     size: blob.size,
                     state: TrackState::Registered,
                     value_hash: blob.get_hash(),
@@ -96,7 +96,7 @@ impl<'source> BlobDataSlice<'source> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackMeta {
-    pub kind: TrackKind,
+    pub value_kind: ValueKind,
     pub size: StorageUnits,
     pub state: TrackState,
     pub value_hash: Hash,
@@ -107,7 +107,7 @@ impl TrackMeta {
     #[inline(always)]
     pub fn inline(bytes: &[u8]) -> Self {
         Self {
-            kind: TrackKind::Inline,
+            value_kind: ValueKind::Inline,
             size: StorageUnits::from_bytes(bytes.len() as u64),
             state: TrackState::Certified,
             value_hash: hash(bytes),
@@ -143,11 +143,64 @@ pub struct TrackObjectInfoSlice<'source> {
     pub logical_size: StorageUnits,
 }
 
+impl<'source> TrackObjectInfoSlice<'source> {
+    #[inline(always)]
+    pub fn to_owned(self) -> TrackObjectInfo {
+        TrackObjectInfo {
+            name: self.name.to_vec(),
+            content_type: self.content_type,
+            logical_size: self.logical_size,
+        }
+    }
+}
+
+/// Owned key input of a track write. The track's `key_hash` is made from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
+pub enum KeyInput {
+    /// A name, with the content type and logical size of its object.
+    Name(TrackObjectInfo),
+    /// No name. A large file's file track carries the hash its writer gives.
+    Value(Option<Hash>),
+    /// The `file_key_hash` of the file track a chunk track belongs to.
+    Chunk(Hash),
+}
+
+impl KeyInput {
+    #[inline(always)]
+    pub fn as_slice(&self) -> KeyInputSlice<'_> {
+        match self {
+            Self::Name(object) => KeyInputSlice::Name(object.as_slice()),
+            Self::Value(key_hash) => KeyInputSlice::Value(*key_hash),
+            Self::Chunk(file_key_hash) => KeyInputSlice::Chunk(*file_key_hash),
+        }
+    }
+}
+
+/// Borrowed key input of a track write.
+#[derive(Clone, Copy, Debug)]
+pub enum KeyInputSlice<'source> {
+    Name(TrackObjectInfoSlice<'source>),
+    Value(Option<Hash>),
+    Chunk(Hash),
+}
+
+impl<'source> KeyInputSlice<'source> {
+    #[inline(always)]
+    pub fn to_owned(self) -> KeyInput {
+        match self {
+            Self::Name(object) => KeyInput::Name(object.to_owned()),
+            Self::Value(key_hash) => KeyInput::Value(key_hash),
+            Self::Chunk(file_key_hash) => KeyInput::Chunk(file_key_hash),
+        }
+    }
+}
+
 /// Owned track write envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
 pub struct BlobInfo {
-    pub object: Option<TrackObjectInfo>,
+    pub key_input: KeyInput,
     pub data: BlobData,
 }
 
@@ -155,7 +208,7 @@ impl BlobInfo {
     #[inline(always)]
     pub fn as_slice(&self) -> BlobInfoSlice<'_> {
         BlobInfoSlice {
-            object: self.object.as_ref().map(TrackObjectInfo::as_slice),
+            key_input: self.key_input.as_slice(),
             data: self.data.as_slice(),
         }
     }
@@ -164,7 +217,7 @@ impl BlobInfo {
 /// Borrowed track write envelope.
 #[derive(Clone, Copy, Debug)]
 pub struct BlobInfoSlice<'source> {
-    pub object: Option<TrackObjectInfoSlice<'source>>,
+    pub key_input: KeyInputSlice<'source>,
     pub data: BlobDataSlice<'source>,
 }
 
@@ -172,35 +225,24 @@ impl<'source> BlobInfoSlice<'source> {
     #[inline(always)]
     pub fn to_owned(self) -> BlobInfo {
         BlobInfo {
-            object: self.object.map(|object| TrackObjectInfo {
-                name: object.name.to_vec(),
-                content_type: object.content_type,
-                logical_size: object.logical_size,
-            }),
+            key_input: self.key_input.to_owned(),
             data: self.data.to_owned(),
         }
     }
-
-    #[inline(always)]
-    pub fn name(self) -> &'source [u8] {
-        self.object.map(|object| object.name).unwrap_or_default()
-    }
 }
 
+/// Give a write's `key_kind` and `key_hash` from its key input and the track's `value_hash`.
 #[inline(always)]
-pub fn track_key(name: &[u8], data: &BlobDataSlice<'_>) -> Hash {
-    if !name.is_empty() {
-        return hash(name);
-    }
-
-    match data {
-        BlobDataSlice::Inline(bytes) => hash(bytes),
-        BlobDataSlice::Coded(blob) => blob.commitment,
+pub fn get_key_hash(key_input: KeyInputSlice<'_>, value_hash: Hash) -> (KeyKind, Hash) {
+    match key_input {
+        KeyInputSlice::Name(object) => (KeyKind::Name, hash(object.name)),
+        KeyInputSlice::Value(None) => (KeyKind::Value, value_hash),
+        KeyInputSlice::Value(Some(key_hash)) => (KeyKind::Value, key_hash),
+        KeyInputSlice::Chunk(file_key_hash) => (KeyKind::Chunk, file_key_hash),
     }
 }
 
 #[cfg(test)]
-#[cfg(feature = "wincode")]
 mod tests {
     use super::*;
     use crate::erasure::MAX_GROUP_SIZE;
@@ -216,6 +258,56 @@ mod tests {
         }
     }
 
+    fn sample_object() -> TrackObjectInfo {
+        TrackObjectInfo {
+            name: b"photos/cat.jpg".to_vec(),
+            content_type: ContentType::ImageJpeg,
+            logical_size: StorageUnits::from_bytes(1024),
+        }
+    }
+
+    // a name gives `Name` and the hash of the name, whatever the value is
+    #[test]
+    fn named_key_hash() {
+        let key_input = KeyInput::Name(sample_object());
+        let value_hash = Hash::from([0x44; 32]);
+
+        let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), value_hash);
+
+        assert_eq!(key_kind, KeyKind::Name);
+        assert_eq!(key_hash, hash(b"photos/cat.jpg"));
+    }
+
+    // no key input gives `Value` and the track's `value_hash`, inline or coded
+    #[test]
+    fn unnamed_key_hash() {
+        let inline = BlobData::Inline(b"payload".to_vec());
+        let coded = BlobData::Coded(sample_blob_encoding());
+
+        for data in [inline, coded] {
+            let value_hash = data.get_hash();
+
+            let (key_kind, key_hash) = get_key_hash(KeyInputSlice::Value(None), value_hash);
+
+            assert_eq!(key_kind, KeyKind::Value);
+            assert_eq!(key_hash, value_hash);
+        }
+    }
+
+    // a hash from the writer is kept as it is, for a file track and a chunk track
+    #[test]
+    fn given_key_hash() {
+        let given = Hash::from([0x55; 32]);
+        let value_hash = Hash::from([0x44; 32]);
+
+        let file = get_key_hash(KeyInputSlice::Value(Some(given)), value_hash);
+        let chunk = get_key_hash(KeyInputSlice::Chunk(given), value_hash);
+
+        assert_eq!(file, (KeyKind::Value, given));
+        assert_eq!(chunk, (KeyKind::Chunk, given));
+    }
+
+    #[cfg(feature = "wincode")]
     #[test]
     fn blob_data_wincode() {
         let data = BlobData::Coded(sample_blob_encoding());
@@ -224,19 +316,26 @@ mod tests {
         assert_eq!(recovered, data);
     }
 
+    // every key input round-trips inside the write envelope
+    #[cfg(feature = "wincode")]
     #[test]
     fn envelope_wincode() {
-        let blob = BlobInfo {
-            object: Some(TrackObjectInfo {
-                name: b"photos/cat.jpg".to_vec(),
-                content_type: ContentType::ImageJpeg,
-                logical_size: StorageUnits::from_bytes(1024),
-            }),
-            data: BlobData::Coded(sample_blob_encoding()),
-        };
+        let key_inputs = [
+            KeyInput::Name(sample_object()),
+            KeyInput::Value(None),
+            KeyInput::Value(Some(Hash::from([0x55; 32]))),
+            KeyInput::Chunk(Hash::from([0x66; 32])),
+        ];
 
-        let bytes = wincode::serialize(&blob).expect("serialize");
-        let recovered: BlobInfo = wincode::deserialize(&bytes).expect("deserialize");
-        assert_eq!(recovered, blob);
+        for key_input in key_inputs {
+            let blob = BlobInfo {
+                key_input,
+                data: BlobData::Coded(sample_blob_encoding()),
+            };
+
+            let bytes = wincode::serialize(&blob).expect("serialize");
+            let recovered: BlobInfo = wincode::deserialize(&bytes).expect("deserialize");
+            assert_eq!(recovered, blob);
+        }
     }
 }

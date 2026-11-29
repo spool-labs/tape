@@ -1,5 +1,5 @@
 use tape_api::program::prelude::*;
-use tape_core::track::data::track_key;
+use tape_core::track::data::get_key_hash;
 use tape_core::track::types::TrackFlags;
 
 use crate::error::TapeError;
@@ -41,7 +41,7 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         .meta(system.code()?)
         .ok_or(TapeError::InvalidCommitment)?;
 
-    let key = track_key(blob.name(), &blob.data);
+    let (key_kind, key_hash) = get_key_hash(blob.key_input, meta.value_hash);
 
     let tape = tape_info
         .is_writable()?
@@ -59,7 +59,8 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         tape,
         slot_hashes_info,
         tape_address,
-        key,
+        key_kind,
+        key_hash,
         meta,
         flags,
     )?;
@@ -70,14 +71,15 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::{offset_of, size_of};
     use solana_account::Account;
     use tape_core::encoding::RSParams;
     use tape_core::erasure::{MAX_GROUP_SIZE, SLICE_TREE_HEIGHT};
     use tape_core::tape::TapeFlags;
     use tape_core::track::archive::TrackArchive;
     use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::data::{BlobData, BlobInfo};
-    use tape_core::track::types::{CompressedTrack, TrackKind, TrackState};
+    use tape_core::track::data::{BlobData, BlobInfo, KeyInput, TrackObjectInfo};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
     use tape_core::track::TRACK_TREE_HEIGHT;
     use tape_core::types::ContentType;
     use tape_crypto::hash::hash;
@@ -99,6 +101,8 @@ mod tests {
     }
 
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const PAYLOAD: &[u8] = b"chunk-data";
+    const GIVEN: Hash = Hash([0x55; 32]);
 
     // A blob whose first `set` leaves are filled, committed over the profile's n leaves.
     fn blob_of(set: usize, profile: ErasureCode) -> BlobEncoding {
@@ -194,6 +198,83 @@ mod tests {
         write_case(trusted_system(NARROW), blob_of(4, TAPENET_PROFILE), TrackFlags::NONE, refused);
     }
 
+    // a named write lands `Name` with the hash of its name
+    #[test]
+    fn name_key() {
+        let name = b"notes/todo.txt".to_vec();
+        let key_hash = hash(&name);
+        let key_input = KeyInput::Name(TrackObjectInfo {
+            name,
+            content_type: ContentType::TextPlain,
+            logical_size: StorageUnits::from_bytes(PAYLOAD.len() as u64),
+        });
+
+        key_case(key_input, BlobData::Inline(PAYLOAD.to_vec()), KeyKind::Name, key_hash);
+    }
+
+    // an inline write with no name lands `Value`, and its `key_hash` is its `value_hash`
+    #[test]
+    fn inline_value_key() {
+        let data = BlobData::Inline(PAYLOAD.to_vec());
+
+        key_case(KeyInput::Value(None), data, KeyKind::Value, hash(PAYLOAD));
+    }
+
+    // a coded write with no name lands `Value`, and its `key_hash` is its `value_hash`
+    #[test]
+    fn coded_value_key() {
+        let blob = blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE);
+
+        key_case(KeyInput::Value(None), BlobData::Coded(blob), KeyKind::Value, blob.get_hash());
+    }
+
+    // a large file's file track lands `Value` with the hash its writer gives
+    #[test]
+    fn given_key() {
+        let blob = blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE);
+
+        key_case(KeyInput::Value(Some(GIVEN)), BlobData::Coded(blob), KeyKind::Value, GIVEN);
+    }
+
+    // a chunk track lands `Chunk` with the key hash of its file
+    #[test]
+    fn chunk_key() {
+        let blob = blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE);
+
+        key_case(KeyInput::Chunk(GIVEN), BlobData::Coded(blob), KeyKind::Chunk, GIVEN);
+    }
+
+    // a `key_kind` of 0, `System` or an unknown byte is refused, with a trailer or with none
+    #[test]
+    fn refused_key_kinds() {
+        let unknown = KeyKind::System as u8 + 1;
+
+        for key_kind in [0, KeyKind::System as u8, unknown, u8::MAX] {
+            refused_case(key_kind, &[]);
+            refused_case(key_kind, &GIVEN.to_bytes());
+        }
+    }
+
+    // a trailer whose length does not fit its `key_kind` is refused
+    #[test]
+    fn misfit_trailers() {
+        let bytes = [0x55; size_of::<Hash>() + 1];
+        let short = size_of::<Hash>() - 1;
+        let cases = [
+            (KeyKind::Name, &bytes[..0]),
+            (KeyKind::Name, &bytes[..]),
+            (KeyKind::Value, &bytes[..short]),
+            (KeyKind::Value, &bytes[..]),
+            (KeyKind::Chunk, &bytes[..0]),
+            (KeyKind::Chunk, &bytes[..short]),
+            (KeyKind::Chunk, &bytes[..]),
+        ];
+
+        for (key_kind, trailer) in cases {
+            refused_case(key_kind as u8, trailer);
+        }
+    }
+
     fn write_case(base: System, blob: BlobEncoding, flags: u64, error: Option<ProgramError>) {
         tape_write_case(fifty_groups(base), blob, TapeFlags::NONE, flags, error);
     }
@@ -205,13 +286,50 @@ mod tests {
         flags: u64,
         error: Option<ProgramError>,
     ) {
+        let name = b"photos/cat.jpg".to_vec();
+        let key_hash = hash(&name);
+        let key_input = KeyInput::Name(TrackObjectInfo {
+            name,
+            content_type: ContentType::ImageJpeg,
+            logical_size: blob.size,
+        });
+        let blob = BlobInfo { key_input, data: BlobData::Coded(blob) };
+
+        blob_write_case(base, blob, KeyKind::Name, key_hash, tape_flags, flags, error);
+    }
+
+    fn key_case(key_input: KeyInput, data: BlobData, key_kind: KeyKind, key_hash: Hash) {
+        blob_write_case(
+            fifty_groups(permissionless_system()),
+            BlobInfo { key_input, data },
+            key_kind,
+            key_hash,
+            TapeFlags::NONE,
+            TrackFlags::NONE,
+            None,
+        );
+    }
+
+    // One write to an empty tape, signed by the tape's delegate. Its leaf must
+    // land with `key_kind` and `key_hash`.
+    fn blob_write_case(
+        base: System,
+        blob: BlobInfo,
+        key_kind: KeyKind,
+        key_hash: Hash,
+        tape_flags: u64,
+        flags: u64,
+        error: Option<ProgramError>,
+    ) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
         let delegate = Pubkey::new_unique();
-        let storage_units = blob.size;
-
-        let name = b"photos/cat.jpg".to_vec();
-        let key = hash(&name);
+        let storage_units = blob.data.as_slice().size();
+        let value_hash = blob.data.get_hash();
+        let (value_kind, state) = match blob.data {
+            BlobData::Inline(_) => (ValueKind::Inline, TrackState::Certified),
+            BlobData::Coded(_) => (ValueKind::Coded, TrackState::Registered),
+        };
 
         let (system_address, _) = system_pda();
         let (tape_address, _) = tape_pda(authority.into());
@@ -220,14 +338,7 @@ mod tests {
             fee_payer.into(),
             delegate.into(),
             tape_address,
-            BlobInfo {
-                object: Some(tape_core::track::data::TrackObjectInfo {
-                    name,
-                    content_type: ContentType::ImageJpeg,
-                    logical_size: storage_units,
-                }),
-                data: BlobData::Coded(blob),
-            },
+            blob,
             flags,
         )
         .expect("valid blob write instruction");
@@ -236,21 +347,7 @@ mod tests {
             current_epoch: EpochNumber(0),
             ..base
         };
-        let tape = Tape {
-            id: TapeNumber(1),
-            flags: tape_flags,
-            authority: authority.into(),
-            delegate: delegate.into(),
-            capacity: StorageUnits::mb(1000),
-            active_epoch: EpochNumber(0),
-            expiry_epoch: EpochNumber(100),
-            tracks: TrackArchive {
-                tree: MerkleTree::<TRACK_TREE_HEIGHT>::new(),
-                next_number: TrackNumber(0),
-                num_tracks: 0,
-            },
-            ..Tape::zeroed()
-        };
+        let tape = empty_tape(authority, delegate, tape_flags);
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
@@ -272,14 +369,16 @@ mod tests {
         let track = CompressedTrack {
             tape: tape_address,
             tape_number: tape.id,
-            key,
             track_number,
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Registered as u64,
-            flags: flags | TapeFlags::track_flags(tape_flags),
             size: storage_units,
             group,
-            value_hash: blob.get_hash(),
+            key_hash,
+            value_hash,
+            key_kind: key_kind as u8,
+            value_kind: value_kind as u8,
+            state: state as u8,
+            flags: (flags | TapeFlags::track_flags(tape_flags)) as u8,
+            reserved: [0; 4],
         };
         let track_hash = track.get_hash();
         expected_tree.add_leaf_hash(track_hash).unwrap();
@@ -311,5 +410,74 @@ mod tests {
                 .build(),
             ],
         );
+    }
+
+    // An inline write whose header carries this `key_kind` byte, followed by
+    // this trailer. It is refused and the tape stays as it was.
+    fn refused_case(key_kind: u8, trailer: &[u8]) {
+        let fee_payer = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let delegate = Pubkey::new_unique();
+
+        let (system_address, _) = system_pda();
+        let (tape_address, _) = tape_pda(authority.into());
+
+        let mut instruction = build_track_write_ix(
+            fee_payer.into(),
+            delegate.into(),
+            tape_address,
+            BlobInfo {
+                key_input: KeyInput::Value(None),
+                data: BlobData::Inline(PAYLOAD.to_vec()),
+            },
+            TrackFlags::NONE,
+        )
+        .expect("valid blob write instruction");
+
+        // The header sits behind the discriminator byte.
+        instruction.data[1 + offset_of!(TrackWrite, key_kind)] = key_kind;
+        instruction.data.extend_from_slice(trailer);
+
+        let system = fifty_groups(permissionless_system());
+        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(delegate, 0),
+
+            pda(system_address, system.pack(), tapedrive::ID),
+            pda(tape_address, tape.pack(), tapedrive::ID),
+            slot_hashes_account(),
+        ];
+
+        let env = test_env();
+        env.process_instruction(
+            &instruction,
+            &accounts,
+            &[
+                Check::err(ProgramError::InvalidInstructionData),
+                Check::account(&Pubkey::from(tape_address))
+                    .data(tape.pack().as_ref())
+                    .build(),
+            ],
+        );
+    }
+
+    fn empty_tape(authority: Pubkey, delegate: Pubkey, tape_flags: u64) -> Tape {
+        Tape {
+            id: TapeNumber(1),
+            flags: tape_flags,
+            authority: authority.into(),
+            delegate: delegate.into(),
+            capacity: StorageUnits::mb(1000),
+            active_epoch: EpochNumber(0),
+            expiry_epoch: EpochNumber(100),
+            tracks: TrackArchive {
+                tree: MerkleTree::<TRACK_TREE_HEIGHT>::new(),
+                next_number: TrackNumber(0),
+                num_tracks: 0,
+            },
+            ..Tape::zeroed()
+        }
     }
 }

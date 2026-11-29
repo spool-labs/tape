@@ -12,11 +12,9 @@ use tokio::join;
 
 use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_core::share::to_marker_name;
-use tape_core::track::types::CompressedTrack;
+use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
-use tape_crypto::hash::hash;
 use tape_protocol::Api;
 
 use crate::error::TapedriveError;
@@ -71,10 +69,10 @@ pub(crate) async fn read_manifest<Blockchain: Rpc, Cluster: Api>(
 /// List the chunk tracks that belong to a file, in stream order
 ///
 /// A large file's own track is its manifest. Its chunks are the tracks the
-/// manifest lists that sit on the file's tape under the marker name of the
-/// file track's key, so bytes that only look like a manifest reach no other
-/// file's tracks. A chunk that is gone is left out. A file of one track has
-/// no chunks.
+/// manifest lists that sit on the file's tape with `key_kind` `Chunk` and
+/// the file track's `key_hash`, so bytes that only look like a manifest
+/// reach no other file's tracks. A chunk that is gone is left out. A file of
+/// one track has no chunks.
 pub(crate) async fn list_file_chunks<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     file: &CompressedTrack,
@@ -83,7 +81,6 @@ pub(crate) async fn list_file_chunks<Blockchain: Rpc, Cluster: Api>(
         return Ok(Vec::new());
     };
 
-    let mark = hash(&to_marker_name(file.key));
     let listed: Vec<Address> = manifest.chunks.iter().map(|entry| entry.track).collect();
     let lookups = listed
         .into_iter()
@@ -96,7 +93,10 @@ pub(crate) async fn list_file_chunks<Blockchain: Rpc, Cluster: Api>(
             Err(TapedriveError::NotFound) => continue,
             Err(error) => return Err(error),
         };
-        if chunk.tape == file.tape && chunk.key == mark {
+        let is_chunk_of_file = chunk.tape == file.tape
+            && chunk.key_kind_enum() == Some(KeyKind::Chunk)
+            && chunk.key_hash == file.key_hash;
+        if is_chunk_of_file {
             chunks.push(chunk);
         }
     }
@@ -286,6 +286,7 @@ mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::TrackFlags;
     use tape_core::types::TrackNumber;
+    use tape_crypto::hash::hash;
     use tape_crypto::Hash;
 
     use crate::metrics::Noop;
@@ -299,7 +300,7 @@ mod tests {
     const BYTES: &[u8] = b"stored bytes";
 
     /// The bytes of a manifest that lists these tracks as full chunks
-    fn manifest_bytes(key: Hash, listed: &[CompressedTrack]) -> Vec<u8> {
+    fn manifest_bytes(file_key_hash: Hash, listed: &[CompressedTrack]) -> Vec<u8> {
         let full = max_track_size(TAPENET_PROFILE) as u64;
         let mut chunks = Vec::new();
         for (position, track) in listed.iter().enumerate() {
@@ -314,44 +315,58 @@ mod tests {
             total_size: StorageUnits::from_bytes(listed.len() as u64 * full),
             chunk_count: TrackNumber(listed.len() as u64),
             chunk_size: StorageUnits::from_bytes(full),
-            key,
+            file_key_hash,
             chunks,
         };
 
         manifest.to_bytes().expect("manifest bytes")
     }
 
-    // a file's chunks are the listed tracks on its tape under its mark, and one that is gone is left out
+    /// A public inline track of `BYTES` on a tape
+    fn build_track(tape: Address, key_kind: KeyKind, key_hash: Hash, number: u64) -> CompressedTrack {
+        inline_track(tape, key_kind, key_hash, number, TrackFlags::NONE, BYTES)
+    }
+
+    // a file's chunks are the listed `Chunk` tracks on its tape with its `key_hash`, and one that is gone is left out
     #[tokio::test]
     async fn file_chunks() {
-        let cluster = Cluster::new();
-        let tape = Address::new_unique();
-        let file_key = hash(NAME);
-        let mark = hash(&to_marker_name(file_key));
-        let first = inline_track(tape, mark, 0, TrackFlags::NONE, BYTES);
-        let unmarked = inline_track(tape, hash(b"another file"), 1, TrackFlags::NONE, BYTES);
-        let elsewhere = inline_track(Address::new_unique(), mark, 2, TrackFlags::NONE, BYTES);
-        let gone = inline_track(tape, mark, 3, TrackFlags::NONE, BYTES);
-        let last = inline_track(tape, mark, 4, TrackFlags::NONE, BYTES);
-        let manifest = manifest_bytes(file_key, &[first, unmarked, elsewhere, gone, last]);
-        let file = inline_track(tape, file_key, 5, TrackFlags::NONE, &manifest);
-        cluster.hold(file, &manifest);
-        for track in [first, unmarked, elsewhere, last] {
-            cluster.hold(track, BYTES);
+        let named = (KeyKind::Name, hash(NAME));
+        let unnamed = (KeyKind::Value, hash(b"a large file"));
+
+        for (file_kind, file_key_hash) in [named, unnamed] {
+            let cluster = Cluster::new();
+            let tape = Address::new_unique();
+            let first = build_track(tape, KeyKind::Chunk, file_key_hash, 0);
+            let other_file = build_track(tape, KeyKind::Chunk, hash(b"another file"), 1);
+            let elsewhere = build_track(Address::new_unique(), KeyKind::Chunk, file_key_hash, 2);
+            let gone = build_track(tape, KeyKind::Chunk, file_key_hash, 3);
+            let same_name = build_track(tape, KeyKind::Name, file_key_hash, 4);
+            let same_value = build_track(tape, KeyKind::Value, file_key_hash, 5);
+            let mut unset = build_track(tape, KeyKind::Chunk, file_key_hash, 6);
+            unset.key_kind = 0;
+            let last = build_track(tape, KeyKind::Chunk, file_key_hash, 7);
+            let listed = [first, other_file, elsewhere, gone, same_name, same_value, unset, last];
+            let manifest = manifest_bytes(file_key_hash, &listed);
+            let flags = TrackFlags::NONE;
+            let file = inline_track(tape, file_kind, file_key_hash, 8, flags, &manifest);
+            cluster.hold(file, &manifest);
+            for held in [first, other_file, elsewhere, same_name, same_value, unset, last] {
+                cluster.hold(held, BYTES);
+            }
+
+            let chunks = list_file_chunks(&cluster.client, &file)
+                .await
+                .expect("list the chunks");
+
+            assert_eq!(chunks, [first, last]);
         }
-
-        let chunks = list_file_chunks(&cluster.client, &file)
-            .await
-            .expect("list the chunks");
-
-        assert_eq!(chunks, [first, last]);
     }
 
     // a file whose size no manifest has is not read
     #[tokio::test]
     async fn plain_file() {
         let cluster = Cluster::new();
-        let file = inline_track(Address::new_unique(), hash(NAME), 0, TrackFlags::NONE, BYTES);
+        let file = build_track(Address::new_unique(), KeyKind::Name, hash(NAME), 0);
         cluster.hold(file, BYTES);
 
         let chunks = list_file_chunks(&cluster.client, &file)
@@ -366,9 +381,10 @@ mod tests {
     #[tokio::test]
     async fn manifest_sized() {
         let cluster = Cluster::new();
-        let chunk = inline_track(Address::new_unique(), hash(b"chunk"), 0, TrackFlags::NONE, BYTES);
+        let chunk = build_track(Address::new_unique(), KeyKind::Chunk, hash(NAME), 0);
         let bytes = vec![0x5A; manifest_bytes(hash(NAME), &[chunk]).len()];
-        let file = inline_track(Address::new_unique(), hash(NAME), 1, TrackFlags::NONE, &bytes);
+        let flags = TrackFlags::NONE;
+        let file = inline_track(Address::new_unique(), KeyKind::Name, hash(NAME), 1, flags, &bytes);
         cluster.hold(file, &bytes);
 
         let chunks = list_file_chunks(&cluster.client, &file)

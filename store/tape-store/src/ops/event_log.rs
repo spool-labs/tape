@@ -154,7 +154,7 @@ mod tests {
     use tape_store_memory::MemoryStore;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack, ReplayableEvent};
     use tape_core::spooler::{GroupIndex, VirtualGroup};
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::address::Address;
     use tape_crypto::hash::Hash;
@@ -199,11 +199,13 @@ mod tests {
             state: CompressedTrack {
                 tape: Address::new([2u8; 32]),
                 tape_number: TapeNumber(2),
-                key: Hash::default(),
+                key_hash: Hash::default(),
                 track_number: TrackNumber(1),
-                kind: TrackKind::Inline as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits(100),
                 group: VirtualGroup::from(7),
                 value_hash: Hash::default(),

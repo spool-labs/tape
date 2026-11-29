@@ -9,7 +9,9 @@ mod types;
 mod write;
 
 pub use batch::{
-    MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBatchItem, ObjectBatchReceipt,
-    ObjectBatchVerification, StoredObjectBatch,
+    MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBatchItem, ObjectBatchVerification,
+    StoredObjectBatch,
 };
-pub use types::{ListObjectsQuery, ListedObject, ObjectListPage, ObjectMeta, PlainListPage};
+pub use types::{
+    ListObjectsQuery, ListedObject, ObjectListPage, ObjectMeta, ObjectReceipt, PlainListPage,
+};

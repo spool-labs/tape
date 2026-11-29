@@ -103,7 +103,7 @@ impl TrackArchive {
         self.tree.update_leaf_hash(
             position,
             &proof.proof,
-            proof.state.get_hash(),
+            proof.get_leaf_hash()?,
             updated_track.get_hash(),
         )
     }
@@ -118,7 +118,7 @@ impl TrackArchive {
         self.tree.remove_leaf_hash(
             position,
             &proof.proof,
-            proof.state.get_hash(),
+            proof.get_leaf_hash()?,
         )?;
 
         self.num_tracks = self
@@ -153,7 +153,7 @@ mod tests {
     fn track(number: u64) -> CompressedTrack {
         CompressedTrack {
             track_number: TrackNumber(number),
-            key: Hash([number as u8; 32]),
+            key_hash: Hash([number as u8; 32]),
             ..proof().state
         }
     }
@@ -183,13 +183,15 @@ mod tests {
                 tape: Address::new([1u8; 32]),
                 tape_number: TapeNumber(5),
                 track_number: TrackNumber(0),
-                key: Hash([2u8; 32]),
-                kind: 1,
-                state: 0,
-                flags: 0,
                 size: StorageUnits(1024),
                 group: VirtualGroup(3),
+                key_hash: Hash([2u8; 32]),
                 value_hash: Hash([4u8; 32]),
+                key_kind: 1,
+                value_kind: 1,
+                state: 0,
+                flags: 0,
+                reserved: [0; 4],
             },
             proof: [Hash::default(); TRACK_TREE_HEIGHT],
         }
@@ -205,8 +207,9 @@ mod tests {
             CompressedTrack { tape: Address::new([7u8; 32]), ..track },
             CompressedTrack { tape_number: TapeNumber(6), ..track },
             CompressedTrack { track_number: TrackNumber(1), ..track },
-            CompressedTrack { key: Hash([7u8; 32]), ..track },
-            CompressedTrack { kind: 0, ..track },
+            CompressedTrack { key_hash: Hash([7u8; 32]), ..track },
+            CompressedTrack { key_kind: 2, ..track },
+            CompressedTrack { value_kind: 0, ..track },
             CompressedTrack { flags: 1, ..track },
             CompressedTrack { size: StorageUnits(1025), ..track },
             CompressedTrack { group: VirtualGroup(4), ..track },
@@ -357,6 +360,28 @@ mod tests {
 
         assert_eq!(archive.verify(&unwritten), Err(MerkleError::InvalidProof));
         assert_eq!(archive.remove(&unwritten), Err(MerkleError::InvalidProof));
+    }
+
+    // verify, update and remove refuse a leaf with a byte set in `reserved`,
+    // though its hash matches, and leave the archive as it was
+    #[test]
+    fn junk_reserved() {
+        let tracks = [track(START), track(START + 1)];
+        let mut archive = cleared(&tracks);
+        let leaves: Vec<Hash> = tracks.iter().map(|track| track.get_hash()).collect();
+        let before = archive;
+
+        let junk = CompressedTrack { reserved: [0, 0, 0, 1], ..tracks[1] };
+        let proof = proof_at(&leaves, 1, junk);
+        let certified = CompressedTrack { state: 1, ..junk };
+
+        assert_eq!(junk.get_hash(), tracks[1].get_hash());
+        assert_eq!(archive.verify(&proof), Err(MerkleError::InvalidProof));
+        assert_eq!(archive.update(&proof, &certified), Err(MerkleError::InvalidProof));
+        assert_eq!(archive.remove(&proof), Err(MerkleError::InvalidProof));
+        assert_eq!(archive, before);
+
+        archive.remove(&proof_at(&leaves, 1, tracks[1])).expect("remove");
     }
 
     // a proof built for a track's number in place of its position fails

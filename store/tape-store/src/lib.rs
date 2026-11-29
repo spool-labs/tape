@@ -50,7 +50,7 @@ use tape_store_rocks::{RocksStore, SplitStore};
 ///
 /// A store with no version key is at version 0. tape-migrate brings an older
 /// store up to this version, and the node refuses to start on any other.
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 3;
 
 /// Wrapper around TypedStore providing tape-specific storage operations
 pub struct TapeStore<S: Store> {
@@ -234,7 +234,7 @@ mod tests {
     use tape_store_memory::MemoryStore;
     use tape_recover::state::SpoolState;
     use tape_core::types::{EpochNumber, SlotNumber, VirtualGroup, SpoolIndex, TapeNumber, TrackNumber};
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::StorageUnits;
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
@@ -247,11 +247,13 @@ mod tests {
         let info = CompressedTrack {
             tape: Address::new_unique(),
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024 * 1024),
             group: VirtualGroup(3),
             value_hash: Hash::new_unique(),
@@ -389,11 +391,13 @@ mod tests {
             let info = CompressedTrack {
                 tape: Address::new_unique(),
                 tape_number: TapeNumber(1),
-                key: Hash::new_unique(),
+                key_hash: Hash::new_unique(),
                 track_number: TrackNumber(0),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits::from_bytes(1024),
                 group: VirtualGroup(3),
                 value_hash: Hash::new_unique(),
@@ -430,11 +434,13 @@ mod tests {
             let info = CompressedTrack {
                 tape: Address::new_unique(),
                 tape_number: TapeNumber(1),
-                key: Hash::new_unique(),
+                key_hash: Hash::new_unique(),
                 track_number: TrackNumber(0),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits::from_bytes(512),
                 group: VirtualGroup(0),
                 value_hash: Hash::new_unique(),
@@ -463,11 +469,13 @@ mod tests {
         CompressedTrack {
             tape,
             tape_number: TapeNumber(1),
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(number),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
             group: VirtualGroup(3),
             value_hash: Hash::new_unique(),

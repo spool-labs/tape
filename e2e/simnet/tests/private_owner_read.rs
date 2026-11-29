@@ -7,8 +7,8 @@ use tokio::io::{duplex, AsyncWriteExt};
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{to_marker_name, ALL_TRACKS};
-use tape_core::track::types::{CompressedTrack, TrackFlags};
+use tape_core::share::ALL_TRACKS;
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -172,10 +172,10 @@ async fn private_owner_read_inner() {
     let read_page = read_track(&reader, &read_key, &page_track, PAGE_NAME).await;
     assert_eq!(read_page, page, "the private track should decrypt by its address");
 
-    // a stream's chunks carry the marker name of the file, and the all-tracks token covers them
+    // a stream's chunk tracks carry the `key_hash` of its file track, and the all-tracks token covers them
     let stored_book_name = read_key.encrypt_name(BOOK_NAME.as_bytes()).expect("encrypt the name");
     let book_chunks = chunk_tracks(&owner, &tape, &stored_book_name).await;
-    assert_eq!(book_chunks.len(), 1, "the stream should have one chunk under its marker name");
+    assert_eq!(book_chunks.len(), 1, "the stream should have one chunk track with its file track's key_hash");
     assert!(book_chunks[0].is_private(), "the chunk should be private");
     let (book_meta, read_book) = read_private(&reader, &read_key, BOOK_NAME)
         .await
@@ -326,7 +326,7 @@ async fn assert_repeatable_stream(
     let second_stored = reader.read_bytes(&second.manifest).await.expect("second stored stream");
     assert_eq!(first_stored, second_stored, "the same payload should encrypt to the same stored bytes");
     let chunks = chunk_tracks(owner, &tape, &stored_name).await;
-    assert_eq!(chunks.len(), 2, "each write should land one chunk under the marker name");
+    assert_eq!(chunks.len(), 2, "each write should land one chunk track with its file track's key_hash");
     assert_eq!(
         chunks[0].content_address(),
         chunks[1].content_address(),
@@ -518,12 +518,13 @@ async fn list_tracks(client: &Client, tape: &Address) -> Vec<CompressedTrack> {
     tracks
 }
 
-/// The chunk tracks of the file with this stored name, which carry its marker name
+/// The chunk tracks of the file with this stored name, which carry the `key_hash` of its file track
 async fn chunk_tracks(client: &Client, tape: &Address, stored_name: &str) -> Vec<CompressedTrack> {
-    let marker_key = hash(&to_marker_name(hash(stored_name.as_bytes())));
+    let file_key_hash = hash(stored_name.as_bytes());
     let mut chunks = Vec::new();
     for track in list_tracks(client, tape).await {
-        if track.key == marker_key {
+        let is_chunk = track.key_kind_enum() == Some(KeyKind::Chunk);
+        if is_chunk && track.key_hash == file_key_hash {
             chunks.push(track);
         }
     }

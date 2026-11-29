@@ -158,6 +158,7 @@ fn decode_key(bytes: &[u8]) -> Result<RemovalKey> {
 mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::TapeFlags;
+    use tape_core::track::types::KeyKind;
     use tape_core::types::StorageUnits;
     use tape_crypto::Hash;
     use tape_store_memory::MemoryStore;
@@ -176,10 +177,12 @@ mod tests {
             tape,
             tape_number,
             track_number: TrackNumber(track_number),
-            key: Hash::new_unique(),
-            kind: 0,
+            key_hash: Hash::new_unique(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: 0,
             state: 1,
             flags: 0,
+            reserved: [0; 4],
             size: StorageUnits(1024),
             group: VirtualGroup(0),
             value_hash: Hash::new_unique(),

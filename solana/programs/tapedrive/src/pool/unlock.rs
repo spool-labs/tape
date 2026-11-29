@@ -116,8 +116,9 @@ mod tests {
     use tape_core::track::types::{
         CompressedTrack,
         CompressedTrackProof,
+        KeyKind,
         TrackFlags,
-        TrackKind,
+        ValueKind,
     };
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, MerkleTree};
     use tape_crypto::Hash;
@@ -131,14 +132,16 @@ mod tests {
         let track = CompressedTrack {
             tape: history_address,
             tape_number: history_tape_number(node_id),
-            key: span.key(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(core::mem::size_of::<RateSpan>() as u64),
             group: VirtualGroup(0),
+            key_hash: span.key(),
             value_hash: span.value_hash(),
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let leaf_hash = track.get_hash();
 
@@ -160,8 +163,22 @@ mod tests {
         (tape, pool_rate)
     }
 
+    const JUNK: [u8; 4] = [0, 0, 0, 1];
+
     #[test]
     fn request_stake_unlock() {
+        unlock_case([0; 4], None);
+    }
+
+    // a rate proof whose leaf has a byte set in `reserved` is refused, though its hash matches
+    #[test]
+    fn junk_reserved() {
+        unlock_case(JUNK, Some(TapeError::BadProof.into()));
+    }
+
+    // Unlock an active stake against a closed span. The rate proof's leaf
+    // carries these `reserved` bytes.
+    fn unlock_case(reserved: [u8; 4], error: Option<ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
         let pool_address = Pubkey::new_unique();
@@ -184,8 +201,9 @@ mod tests {
             end_epoch: e0 + EpochNumber(1),
             rate: activation_rate,
         };
-        let (history_tape, pool_rate) =
+        let (history_tape, mut pool_rate) =
             make_closed_span(NodeId(5), history_address, span);
+        pool_rate.track.state.reserved = reserved;
 
         let instruction = build_request_stake_unlock_ix(
             fee_payer.into(),
@@ -223,6 +241,11 @@ mod tests {
         ];
 
         let env = test_env();
+        if let Some(error) = error {
+            env.process_instruction(&instruction, &accounts, &[Check::err(error)]);
+            return;
+        }
+
         env.process_instruction(
             &instruction,
             &accounts,

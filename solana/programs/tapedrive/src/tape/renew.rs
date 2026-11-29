@@ -128,7 +128,9 @@ mod tests {
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::TapeFlags;
     use tape_core::track::archive::TrackArchive;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{
+        CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
+    };
     use tape_crypto::hash::hashv;
     use tape_crypto::merkle::MerkleTree;
     use tape_test::*;
@@ -191,13 +193,15 @@ mod tests {
                 tape: tape_address,
                 tape_number: tape.id,
                 track_number: tape.tracks.next_number(),
-                key: Hash::new_unique(),
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
                 size: StorageUnits::mb(1),
                 group: VirtualGroup(0),
+                key_hash: Hash::new_unique(),
                 value_hash: Hash([0x22; 32]),
+                key_kind: KeyKind::Name as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
             };
             tape.write_track(&track).expect("write track");
         }

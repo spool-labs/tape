@@ -2,12 +2,11 @@
 
 use std::future::Future;
 
-use tape_core::track::data::{track_key, BlobDataSlice};
+use tape_core::track::data::{get_key_hash, KeyInputSlice, TrackMeta};
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::TrackNumber;
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
-use tape_sdk::track::write::UNNAMED_TRACK;
 
 use crate::chain::error::ChainError;
 use crate::records::rows::ListTape;
@@ -43,7 +42,9 @@ pub trait TrackWriter {
     ) -> impl Future<Output = Result<Option<CompressedTrack>, ChainError>> + Send;
 }
 
-/// The key the chain gives an unnamed inline track holding these bytes
+/// The key hash the chain gives an unnamed inline track holding these bytes
 pub fn inline_key(bytes: &[u8]) -> Hash {
-    track_key(UNNAMED_TRACK, &BlobDataSlice::Inline(bytes))
+    let meta = TrackMeta::inline(bytes);
+    let (_, key_hash) = get_key_hash(KeyInputSlice::Value(None), meta.value_hash);
+    key_hash
 }

@@ -356,7 +356,7 @@ mod tests {
     use tape_api::program::tapedrive::{blacklist_pda, TrackAddress};
     use tape_core::snapshot::replay::ReplayableEvent;
     use tape_core::track::data::BlobData;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{SlotNumber, TapeNumber, TrackNumber};
     use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
     use tape_store::types::{ObjectInfo, TapeInfo};
@@ -430,11 +430,13 @@ mod tests {
         let state = CompressedTrack {
             tape: blacklist,
             tape_number: TapeNumber(1),
-            key: entry_hash,
+            key_hash: entry_hash,
             track_number,
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(size_of::<BlacklistEntry>() as u64),
             group: VirtualGroup(0),
             value_hash: entry_hash,
@@ -608,11 +610,13 @@ mod tests {
         let state = CompressedTrack {
             tape,
             tape_number: USER_TAPE_NUMBER,
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(group),
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(bytes),
             group: VirtualGroup(group),
             value_hash: Hash::new_unique(),
@@ -1047,11 +1051,13 @@ mod tests {
         let state = CompressedTrack {
             tape: blacklist,
             tape_number: TapeNumber(1),
-            key: entry.key(),
+            key_hash: entry.key(),
             track_number,
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::from_bytes(size_of::<BlacklistEntry>() as u64),
             group: VirtualGroup(0),
             value_hash: entry.key(),

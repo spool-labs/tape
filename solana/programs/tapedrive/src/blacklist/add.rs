@@ -1,7 +1,7 @@
 use bytemuck::bytes_of;
 use tape_api::program::prelude::*;
 use tape_core::track::data::TrackMeta;
-use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_crypto::hash::hash;
 
 use crate::track::helpers::append_track;
@@ -53,7 +53,7 @@ pub fn process_add_to_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
 
     let entry_bytes = bytes_of(&args.entry);
     let meta = TrackMeta {
-        kind: TrackKind::Inline,
+        value_kind: ValueKind::Inline,
         state: TrackState::Certified,
         size: StorageUnits::from_bytes(entry_bytes.len() as u64),
         value_hash: hash(entry_bytes),
@@ -64,6 +64,7 @@ pub fn process_add_to_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         tape,
         slot_hashes_info,
         blacklist_address,
+        KeyKind::System,
         args.entry.key(),
         meta,
         TrackFlags::NONE,
@@ -102,6 +103,8 @@ mod tests {
         )
     }
 
+    // an entry lands as a certified inline leaf of the blacklist tape, with
+    // `KeyKind::System` and the entry's own key
     #[test]
     fn add_to_blacklist() {
         let fee_payer = Pubkey::new_unique();
@@ -146,14 +149,16 @@ mod tests {
         let track = CompressedTrack {
             tape: blacklist_address,
             tape_number: tape.id,
-            key: entry.key(),
             track_number,
-            kind: TrackKind::Inline as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
             size: StorageUnits::from_bytes(entry_size),
             group,
+            key_hash: entry.key(),
             value_hash: hash(bytes_of(&entry)),
+            key_kind: KeyKind::System as u8,
+            value_kind: ValueKind::Inline as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
         };
         let mut expected_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
         expected_tree.add_leaf_hash(track.get_hash()).unwrap();

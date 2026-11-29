@@ -14,11 +14,15 @@ use crate::keys::operator::TapeOperator;
 use crate::tapedrive::Tapedrive;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
-    /// Sign a share token letting one reader fetch one track key, or every track with `ALL_TRACKS`
+    /// Sign a share token that lets one reader fetch the tracks under one `key_hash`, or every track with `ALL_TRACKS`
+    ///
+    /// A token for one `key_hash` opens the `Name` track that holds it and
+    /// that file's `Chunk` tracks. A track written with no name opens only
+    /// with `ALL_TRACKS`.
     pub async fn share(
         &self,
         operator: &impl TapeOperator,
-        track_key: Hash,
+        key_hash: Hash,
         reader: NetworkTlsPubkey,
         ttl: Duration,
     ) -> Result<ShareToken, TapedriveError> {
@@ -28,7 +32,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         Ok(ShareToken::issue(
             operator.keypair(),
             operator.address(),
-            track_key,
+            key_hash,
             reader,
             tape.nonce,
             expiry,
@@ -56,7 +60,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let key_path = get_key_path(path)?;
         // a folder path ends with an empty part, which stays empty when
         // encrypted, so its stored form keeps the separator that ends it
-        let track_key = match path.is_empty() {
+        let key_hash = match path.is_empty() {
             true => ALL_TRACKS,
             false => hash(read_key.encrypt_name(path)?.as_bytes()),
         };
@@ -66,7 +70,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             ));
         };
 
-        let token = self.share(operator, track_key, reader, ttl).await?;
+        let token = self.share(operator, key_hash, reader, ttl).await?;
 
         Ok(read_key.encrypt_share(&token.pack(), key_path, &lock)?)
     }
@@ -113,7 +117,8 @@ mod tests {
     use rpc_litesvm::LiteSvmRpc;
     use tape_api::program::tapedrive;
     use tape_api::state::Tape;
-    use tape_core::share::{to_marker_name, ShareContext};
+    use tape_core::share::ShareContext;
+    use tape_core::track::types::KeyKind;
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair;
     use tape_peer_http::HttpApi;
@@ -178,14 +183,21 @@ mod tests {
         open_share_file(&bytes, reader).expect("open the share file")
     }
 
-    /// Check a token as a node does for a track under `track_key`, with the stored name the reader presents
-    fn is_allowed(cassette: &TapeKey, token: &ShareToken, track_key: Hash, name: &[u8]) -> bool {
+    /// Check a token as a node does for a leaf with this `key_kind` and `key_hash`, with the name the reader presents
+    fn is_allowed(
+        cassette: &TapeKey,
+        token: &ShareToken,
+        key_kind: KeyKind,
+        key_hash: Hash,
+        name: &[u8],
+    ) -> bool {
         let context = ShareContext {
             tape: cassette.address(),
             tape_authority: cassette.pubkey().into(),
             tape_delegate: Address::default(),
             nonce: NONCE,
-            track_key,
+            key_hash,
+            key_kind: Some(key_kind),
             reader: token.reader,
             now: unix_now(),
         };
@@ -200,19 +212,19 @@ mod tests {
         let reader = reader();
         let inside = stored_name(&cassette, FILE);
         let sibling = stored_name(&cassette, SIBLING);
-        let chunk = hash(&to_marker_name(hash(&inside)));
 
         let shared = share(&cassette, FOLDER, &reader).await;
 
         let mut stored_folder = stored_name(&cassette, b"photos");
         stored_folder.push(FOLDER_END);
-        assert_eq!(shared.token.track_key, hash(&stored_folder));
+        assert_eq!(shared.token.key_hash, hash(&stored_folder));
         assert_eq!(shared.token.tape, cassette.address());
         assert_eq!(shared.token.reader, to_tls(&reader));
         assert_eq!(shared.token.nonce, NONCE);
-        assert!(is_allowed(&cassette, &shared.token, hash(&inside), &inside));
-        assert!(is_allowed(&cassette, &shared.token, chunk, &inside));
-        assert!(!is_allowed(&cassette, &shared.token, hash(&sibling), &sibling));
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&inside), &inside));
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Chunk, hash(&inside), &inside));
+        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&inside), &inside));
+        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&sibling), &sibling));
         assert_eq!(shared.read_key.path(), b"photos");
         assert_eq!(shared.read_key.encrypt_name(FILE).expect("encrypt").into_bytes(), inside);
         assert!(matches!(
@@ -228,18 +240,18 @@ mod tests {
         let reader = reader();
         let stored = stored_name(&cassette, FILE);
         let other = stored_name(&cassette, b"photos/2024/b.jpg");
-        let chunk = hash(&to_marker_name(hash(&stored)));
 
         let shared = share(&cassette, FILE, &reader).await;
 
         let shared_content = shared.read_key.content_key(FILE).expect("shared content key");
         let owner_content = owner_key(&cassette).content_key(FILE).expect("owner content key");
-        assert_eq!(shared.token.track_key, hash(&stored));
-        assert!(is_allowed(&cassette, &shared.token, hash(&stored), &stored));
-        assert!(is_allowed(&cassette, &shared.token, chunk, &stored));
-        assert!(!is_allowed(&cassette, &shared.token, hash(&other), &other));
+        assert_eq!(shared.token.key_hash, hash(&stored));
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&stored), &stored));
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Chunk, hash(&stored), &stored));
+        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&stored), &stored));
+        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&other), &other));
         assert_eq!(shared.read_key.path(), FILE);
-        assert_eq!(shared_content.key_hash(), owner_content.key_hash());
+        assert_eq!(shared_content.get_hash(), owner_content.get_hash());
     }
 
     // an empty path shares the whole tape: a token for every track and the tape's top key
@@ -251,8 +263,9 @@ mod tests {
 
         let shared = share(&cassette, b"", &reader).await;
 
-        assert_eq!(shared.token.track_key, ALL_TRACKS);
-        assert!(is_allowed(&cassette, &shared.token, hash(&outside), &outside));
+        assert_eq!(shared.token.key_hash, ALL_TRACKS);
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&outside), &outside));
+        assert!(is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&outside), &outside));
         assert!(shared.read_key.path().is_empty());
         assert_eq!(shared.read_key.encrypt_name(OUTSIDE).expect("encrypt").into_bytes(), outside);
     }

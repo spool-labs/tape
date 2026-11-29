@@ -14,7 +14,7 @@ use tape_core::erasure::{
     sample_window, sample_window_range, slice_sidecar, SAMPLE_WINDOW_BYTES, SAMPLE_WINDOW_LEAVES,
     SUB_LEAF_BYTES,
 };
-use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::{VirtualGroup, SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -31,11 +31,13 @@ fn track(tape: Address) -> CompressedTrack {
     CompressedTrack {
         tape,
         tape_number: TapeNumber(1),
-        key: Hash::new_unique(),
+        key_hash: Hash::new_unique(),
         track_number: TrackNumber(0),
-        kind: TrackKind::Coded as u64,
-        state: TrackState::Certified as u64,
-        flags: TrackFlags::NONE,
+        key_kind: KeyKind::Name as u8,
+        value_kind: ValueKind::Coded as u8,
+        state: TrackState::Certified as u8,
+        flags: TrackFlags::NONE as u8,
+        reserved: [0; 4],
         size: StorageUnits::from_bytes(SLICE_SIZE as u64),
         group: VirtualGroup(3),
         value_hash: Hash::new_unique(),

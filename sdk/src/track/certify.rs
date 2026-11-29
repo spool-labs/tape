@@ -9,6 +9,7 @@ use tracing::warn;
 
 use tape_api::compute::CERTIFY_TRACK_CU;
 use tape_api::errors::TapeError;
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, TrackState};
 use tape_core::track::types::CompressedTrackProof;
 use tape_crypto::prelude::Address;
@@ -23,21 +24,20 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::tapedrive::Tapedrive;
 use crate::track::upload::{ensure_on_tape, write_retry_config, POLL_INTERVAL_MS};
-use crate::track::write::WrittenTrack;
 use crate::track::{bootstrap_network_state, query};
 use crate::transfer::certify::{CertificationCollector, CollectedSignatures};
 
 pub(crate) async fn certify_with_retry<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     operation: Operation,
     banked: &[CertifyRes],
 ) -> Result<CompressedTrack, TapedriveError> {
     certify_submit_with_retry(client, tape_key, written, operation, None, banked).await?;
 
     let visible = client.timer(operation, Phase::CertifyVisible).chunks(1);
-    let result = wait_for_certified_track(client, &written.address).await;
+    let result = wait_for_certified_track(client, &written.address()).await;
     visible.finish_result(&result);
     result
 }
@@ -50,7 +50,7 @@ pub(crate) async fn certify_with_retry<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn certify_submit_with_retry<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     operation: Operation,
     mut collected: Option<CollectedSignatures>,
     banked: &[CertifyRes],
@@ -61,14 +61,14 @@ pub(crate) async fn certify_submit_with_retry<Blockchain: Rpc, Cluster: Api>(
         match certify_once(client, tape_key, written, operation, &mut collected, banked).await {
             Ok(()) => return Ok(()),
             Err(err) if should_retry_certification(&err) => {
-                ensure_on_tape(client, &written.track).await?;
+                ensure_on_tape(client, written).await?;
                 if needs_fresh_signatures(&err) {
                     // An epoch roll invalidates the cached committee along
                     // with the signatures; force the next collect to verify.
                     collected = None;
                     client.state().invalidate();
                 }
-                warn!(error = %err, track = %written.address, "certify attempt failed; retrying");
+                warn!(error = %err, track = %written.address(), "certify attempt failed; retrying");
                 match backoff.next_delay() {
                     Some(delay) => sleep(delay).await,
                     None => return Err(err),
@@ -85,7 +85,7 @@ pub(crate) async fn certify_submit_with_retry<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn certify_once<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     operation: Operation,
     collected: &mut Option<CollectedSignatures>,
     banked: &[CertifyRes],
@@ -104,7 +104,7 @@ pub(crate) async fn certify_once<Blockchain: Rpc, Cluster: Api>(
 /// dependency on other tracks' certifies.
 pub(crate) async fn collect_certification<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     operation: Operation,
     banked: &[CertifyRes],
 ) -> Result<CollectedSignatures, TapedriveError> {
@@ -115,8 +115,8 @@ pub(crate) async fn collect_certification<Blockchain: Rpc, Cluster: Api>(
         collector
             .collect_signatures(
                 client.api.as_ref(),
-                &written.address,
-                written.track.group,
+                &written.address(),
+                written.group,
                 &state,
                 banked,
             )
@@ -134,12 +134,12 @@ pub(crate) async fn collect_certification<Blockchain: Rpc, Cluster: Api>(
 pub(crate) async fn submit_certification<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     collected: &CollectedSignatures,
     operation: Operation,
 ) -> Result<(), TapedriveError> {
     let proof_timer = client.timer(operation, Phase::CertifyProof);
-    let proof = query::query_track_proof(client, &written.address).await;
+    let proof = query::query_track_proof(client, &written.address()).await;
     proof_timer.finish_result(&proof);
     let proof = proof?;
 

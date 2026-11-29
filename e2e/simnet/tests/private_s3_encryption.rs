@@ -11,9 +11,9 @@ use tempfile::tempdir;
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{to_marker_name, ALL_TRACKS};
+use tape_core::share::ALL_TRACKS;
 use tape_core::tape::TapeFlags;
-use tape_core::track::types::TrackFlags;
+use tape_core::track::types::{KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -626,7 +626,7 @@ async fn assert_encrypted_at_rest(owner: &Client, reader: &Client, read_key: &Re
     assert!(is_encrypted_object(&stored), "the stored note should be an encrypted object");
     assert!(find(&stored, &NOTE[..32]).is_none(), "the stored note should hold no plaintext");
 
-    // An object past one track is a manifest and two chunks, and each chunk carries the marker name of its object.
+    // An object past one track is a manifest and two chunks, and each chunk track carries the `key_hash` of its object's file track.
     let (tracks, next) = owner
         .list_tracks_by_tape(&tape, None, TRACK_LIMIT)
         .await
@@ -642,10 +642,11 @@ async fn assert_encrypted_at_rest(owner: &Client, reader: &Client, read_key: &Re
     ];
     for (key, chunks) in chunk_counts {
         let stored_name = read_key.encrypt_name(key.as_bytes()).expect("encrypt the name");
-        let marker = hash(&to_marker_name(hash(stored_name.as_bytes())));
+        let file_key_hash = hash(stored_name.as_bytes());
         let mut found = 0;
         for track in &tracks {
-            if track.key == marker {
+            let is_chunk = track.key_kind_enum() == Some(KeyKind::Chunk);
+            if is_chunk && track.key_hash == file_key_hash {
                 found += 1;
             }
         }

@@ -5,11 +5,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use tape_rpc::Rpc;
 use tape_api::state::Tape;
-use tape_core::prelude::ErasureCode;
+use tape_core::prelude::{CompressedTrack, ErasureCode};
 use tape_core::track::types::TrackFlags;
 use tape_core::types::ContentType;
 use tape_core::types::{StorageUnits, TrackNumber};
-use tape_crypto::hash::hash;
+use tape_crypto::hash::{hash, Hash};
 use tape_digest::content_digest::ContentDigest;
 use tape_privacy::errors::PrivacyError;
 use tape_protocol::Api;
@@ -23,12 +23,9 @@ use crate::tapedrive::Tapedrive;
 use crate::track::helpers::{encrypt_if_private, encrypt_reader_if_private, is_encrypted_write};
 use crate::track::network_params;
 use crate::track::resume::TapeContents;
-use crate::track::write::WrittenTrack;
 
 use super::error::{stream_error, StreamError};
-use super::layout::{
-    chunk_count_for_size, chunk_size, full_chunk_size, to_chunk_name, validate_stream_size,
-};
+use super::layout::{chunk_count_for_size, chunk_size, full_chunk_size, validate_stream_size};
 use super::manifest::{
     build_manifest, complete_stream, finish_manifest, ChunkEntry, StoredManifest,
     MAX_TRACKS_PER_TAPE,
@@ -52,7 +49,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         size: StorageUnits,
         reader: Reader,
-    ) -> Result<(WrittenTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
         self.store_named_stream_as(tape_key, name, content_type, size, reader)
             .await
     }
@@ -69,7 +66,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         size: StorageUnits,
         reader: Reader,
-    ) -> Result<(WrittenTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
         let timer = self
             .timer(Operation::WriteStream, Phase::Total)
             .bytes(size.to_bytes());
@@ -93,11 +90,22 @@ pub async fn write_bytes<Blockchain: Rpc, Cluster: Api>(
 ) -> Result<StreamReceipt, TapedriveError> {
     let flags = client.write_options.flags;
     let stored = encrypt_if_private(tape_key, flags, name, content_type, data).await?;
-    // a payload with no name is stored under a hidden name
-    let name = stored.to_stream_name();
     let payload = stored.payload.as_slice();
-    let manifest = store_bytes(client, tape_key, &name, stored.content_type, payload).await?;
-    stored.encrypted_by.check_landed(&manifest.written.track)?;
+    // bytes with no name that are stored as given are hashed whole: they are public, or ciphertext their caller made
+    let file_key_hash = match stored.file_key_hash {
+        Some(file_key_hash) => file_key_hash,
+        None => hash(payload),
+    };
+    let manifest = store_bytes(
+        client,
+        tape_key,
+        &stored.name,
+        stored.content_type,
+        file_key_hash,
+        payload,
+    )
+    .await?;
+    stored.encrypted_by.check_landed(&manifest.written)?;
 
     complete_stream(client, tape_key, &manifest).await
 }
@@ -169,7 +177,8 @@ where
 /// Store a stream from a reader as it goes on the tape, and check what landed
 ///
 /// A private write with no read key is refused before any transaction unless
-/// its bytes are already an encrypted object of this size.
+/// its bytes are already an encrypted object of this size. A stream with no
+/// name is refused too when no hash pass came, public or private.
 pub(crate) async fn store_reader<Blockchain, Cluster, Reader>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
@@ -188,17 +197,24 @@ where
     let stored =
         encrypt_reader_if_private(tape_key, flags, name, content_type, size, digest, reader)
             .await?;
+    // a reader that is read once gives its chunk tracks no `file_key_hash` ahead of its bytes
+    let Some(file_key_hash) = stored.file_key_hash else {
+        return Err(TapedriveError::InvalidArgument(
+            "a stream with no name is written from memory or from a file on disk".into(),
+        ));
+    };
     let manifest = store_stream(
         client,
         tape_key,
         &stored.name,
         stored.content_type,
+        file_key_hash,
         stored.size,
         stored.payload,
     )
     .await
     .map_err(restore_object_error)?;
-    stored.encrypted_by.check_landed(&manifest.written.track)?;
+    stored.encrypted_by.check_landed(&manifest.written)?;
 
     Ok(manifest)
 }
@@ -221,24 +237,28 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
     tape_key: &impl TapeOperator,
     name: &[u8],
     content_type: ContentType,
+    file_key_hash: Hash,
     data: &[u8],
 ) -> Result<StoredManifest, TapedriveError> {
     let size = StorageUnits::from_bytes(data.len() as u64);
     validate_stream_size(size).map_err(stream_error)?;
-    let chunk_name = to_chunk_name(name)?;
     let profile = stream_profile(client).await?;
 
-    let (tape, chunk_count, contents) = start_write(client, tape_key, name, size, profile).await?;
+    let (tape, chunk_count, contents) =
+        start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources = stream::iter(
         data.chunks(full_chunk_size(profile).as_usize())
             .map(|chunk| Ok::<_, TapedriveError>(chunk.to_vec())),
     );
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), &chunk_name, chunk_sources,
+        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), file_key_hash, chunk_sources,
     )
     .await?;
 
-    finish_manifest(client, tape_key, contents.as_ref(), name, content_type, size, profile, entries).await
+    finish_manifest(
+        client, tape_key, contents.as_ref(), name, content_type, file_key_hash, size, profile, entries,
+    )
+    .await
 }
 
 async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
@@ -246,14 +266,15 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     tape_key: &impl TapeOperator,
     name: &[u8],
     content_type: ContentType,
+    file_key_hash: Hash,
     size: StorageUnits,
     mut reader: Reader,
 ) -> Result<StoredManifest, TapedriveError> {
     validate_stream_size(size).map_err(stream_error)?;
-    let chunk_name = to_chunk_name(name)?;
     let profile = stream_profile(client).await?;
 
-    let (tape, chunk_count, contents) = start_write(client, tape_key, name, size, profile).await?;
+    let (tape, chunk_count, contents) =
+        start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources =
         stream::unfold((&mut reader, 0usize), move |(reader, chunk_index)| async move {
             if chunk_index >= chunk_count.as_usize() {
@@ -263,12 +284,15 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
             Some((result, (reader, chunk_index + 1)))
         });
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), &chunk_name, chunk_sources,
+        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), file_key_hash, chunk_sources,
     )
     .await?;
 
     verify_stream_drained(&mut reader).await?;
-    finish_manifest(client, tape_key, contents.as_ref(), name, content_type, size, profile, entries).await
+    finish_manifest(
+        client, tape_key, contents.as_ref(), name, content_type, file_key_hash, size, profile, entries,
+    )
+    .await
 }
 
 /// The network's profile, which sets how big each chunk track is.
@@ -282,12 +306,13 @@ async fn stream_profile<Blockchain: Rpc, Cluster: Api>(
 async fn start_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
+    file_key_hash: Hash,
     size: StorageUnits,
     profile: ErasureCode,
 ) -> Result<(Tape, TrackNumber, Option<TapeContents>), TapedriveError> {
     if !client.write_options.resume {
-        let (tape, chunk_count) = prepare_write(client, tape_key, name, size, profile).await?;
+        let (tape, chunk_count) =
+            prepare_write(client, tape_key, file_key_hash, size, profile).await?;
         return Ok((tape, chunk_count, None));
     }
     let chunk_count = chunk_count_for_size(size, profile).map_err(stream_error)?;
@@ -302,7 +327,7 @@ async fn start_write<Blockchain: Rpc, Cluster: Api>(
 async fn prepare_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    name: &[u8],
+    file_key_hash: Hash,
     size: StorageUnits,
     profile: ErasureCode,
 ) -> Result<(Tape, TrackNumber), TapedriveError> {
@@ -320,7 +345,7 @@ async fn prepare_write<Blockchain: Rpc, Cluster: Api>(
         // Entries are a fixed size, so empty ones give the manifest's length.
         let entries = vec![ChunkEntry::default(); chunk_count.as_usize()];
         let manifest =
-            build_manifest(hash(name), size, entries, profile).map_err(stream_error)?;
+            build_manifest(file_key_hash, size, entries, profile).map_err(stream_error)?;
         let manifest_bytes = manifest.to_bytes().map_err(stream_error)?;
         let total_size = size
             .checked_add(StorageUnits::from_bytes(manifest_bytes.len() as u64))
@@ -420,9 +445,32 @@ mod tests {
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
 
-    use crate::testing::entries;
+    use crate::config::WriteOptions;
+    use crate::testing::{entries, Cluster};
+    use crate::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
 
     use super::*;
+
+    // a stream with no name from a reader that is read once is refused before any request, public or private
+    #[tokio::test]
+    async fn unnamed_reader() {
+        let cassette = TapeKey::generate();
+        let payload = vec![0x5Au8; 1024];
+        let size = StorageUnits::from_bytes(payload.len() as u64);
+
+        for flags in [TrackFlags::NONE, TrackFlags::PRIVATE] {
+            let cluster = Cluster::new();
+            let options = WriteOptions { flags, ..WriteOptions::default() };
+            let client = cluster.client.with_write_options(options);
+
+            let refused =
+                write_stream(&client, &cassette, UNNAMED_TRACK, UNTYPED_TRACK, size, payload.as_slice())
+                    .await;
+
+            assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+            assert!(cluster.shelf.lock().expect("shelf").requests.is_empty());
+        }
+    }
 
     fn make_tape(capacity_bytes: u64, used_bytes: u64, next_track_number: u64) -> Tape {
         let mut tape = Tape::zeroed();

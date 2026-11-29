@@ -205,7 +205,7 @@ mod tests {
     use axum::routing::{get, post};
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
-    use tape_core::track::types::CompressedTrack;
+    use tape_core::track::types::{CompressedTrack, KeyKind};
     use tape_crypto::hash::hash;
     use tape_crypto::prelude::Address;
     use tape_protocol::api::{FindTrackVersion, TAPE_TRACK_FIND_PATH, TrackResponse};
@@ -247,7 +247,9 @@ mod tests {
         let base = slow_gateway(requests.clone()).await;
         let gateway = Tapedrive::new_gateway_read_only(LiteSvmRpc::new(), base).expect("client");
 
-        let found = gateway.find_track(&Address::new_unique(), hash(b"key"), FindTrackVersion::Latest).await;
+        let found = gateway
+            .find_track(&Address::new_unique(), hash(b"name"), KeyKind::Name, FindTrackVersion::Latest)
+            .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert!(found.is_ok());

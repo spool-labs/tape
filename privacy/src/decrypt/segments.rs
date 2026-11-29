@@ -32,7 +32,7 @@ impl SegmentDecryptor {
         encrypted_length: EncryptedLength,
     ) -> Result<Self, ObjectError> {
         let fixed = ObjectHeader::unpack(header)?;
-        if fixed.key_hash != key.key_hash() {
+        if fixed.content_key_hash != key.get_hash() {
             return Err(ObjectError::WrongKey);
         }
 
@@ -120,7 +120,7 @@ pub fn decrypt_metadata(
     header: &[u8],
 ) -> Result<Metadata, ObjectError> {
     let fixed = ObjectHeader::unpack(header)?;
-    if fixed.key_hash != key.key_hash() {
+    if fixed.content_key_hash != key.get_hash() {
         return Err(ObjectError::WrongKey);
     }
 

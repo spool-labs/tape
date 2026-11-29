@@ -49,8 +49,9 @@ use solana_signer::Signer;
 
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_api::instruction::MAX_NAME_LEN;
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::tape::TapeFlags;
-use tape_core::track::types::TrackKind;
+use tape_core::track::types::ValueKind;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_sdk::error::TapedriveError;
@@ -415,7 +416,7 @@ async fn read_write_inner() {
             .await;
     eprintln!("s3_gateway: streamed (UNSIGNED-PAYLOAD) PutObject succeeded (200, etag {stream_etag})");
     let listed = wait_sdk_object_listed(&harness, &bucket, stream_key, stream_key, active_timeout).await;
-    assert_eq!(listed.kind, TrackKind::Inline as u64);
+    assert_eq!(listed.value_kind, ValueKind::Inline as u64);
     assert_eq!(stream_etag, format!("\"{}\"", listed.etag));
     wait_pending_drained(&admin_base, OPERATOR_TOKEN, active_timeout).await;
     wait_s3_head_ok(&s3_base, &bucket_label, stream_key, Duration::from_secs(180)).await;
@@ -468,7 +469,7 @@ async fn read_write_inner() {
     ).await;
     let listed = wait_sdk_object_listed(&harness, &bucket, &coded_key, &coded_key, active_timeout).await;
     
-    assert_eq!(listed.kind, TrackKind::Coded as u64);
+    assert_eq!(listed.value_kind, ValueKind::Coded as u64);
     assert_eq!(coded_etag, format!("\"{}\"", listed.etag));
     wait_pending_drained(&admin_base, OPERATOR_TOKEN, active_timeout).await;
     
@@ -1855,8 +1856,8 @@ async fn assert_resumed_manifest(harness: &SimnetHarness, name: &str, is_coded: 
     let (stored, _) = sdk.store_named_stream(
         &tape_key, name, ContentType::TextPlain, size, data.as_slice(),
     ).await.expect("store stream before final certification");
-    assert_eq!(stored.track.is_coded(), is_coded);
-    assert_eq!(stored.track.is_certified(), !is_coded);
+    assert_eq!(stored.is_coded(), is_coded);
+    assert_eq!(stored.is_certified(), !is_coded);
 
     let resuming = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
         resume: true,
@@ -1869,11 +1870,11 @@ async fn assert_resumed_manifest(harness: &SimnetHarness, name: &str, is_coded: 
         harness, &tape_key.address(), name, name, Duration::from_secs(60),
     ).await;
     assert_eq!(receipt.etag, listed.etag);
-    assert_eq!(receipt.manifest, stored.address);
+    assert_eq!(receipt.manifest, stored.address());
     if is_coded {
-        assert_ne!(receipt.etag, stored.track.value_hash);
+        assert_ne!(receipt.etag, stored.value_hash);
     } else {
-        assert_eq!(receipt.etag, stored.track.value_hash);
+        assert_eq!(receipt.etag, stored.value_hash);
     }
 
     // Repeating the reader write exercises resume of an already certified manifest.

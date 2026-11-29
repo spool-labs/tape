@@ -10,7 +10,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::share::{unix_now, ReadRequest, ShareContext, ShareError, ShareToken, ALL_TRACKS};
 use tape_core::tape::TapeFlags;
-use tape_core::track::types::{CompressedTrack, TrackFlags};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Signature;
@@ -48,15 +48,17 @@ pub fn authorize_signed_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     let tape = tape_for_track(state, track)?;
-    verify_signed_read(headers, method, path, track.tape, &tape, track.key, name)?;
+    let key_kind = track.key_kind_enum();
+    verify_signed_read(headers, method, path, track.tape, &tape, track.key_hash, key_kind, name)?;
 
     Ok(node_share_token(state, track, &tape))
 }
 
 /// Admit a read of an object the write queue still holds
 ///
-/// The object lands under the key `hash(name)` with its tape's flags and its own `flags`, so
-/// when either makes it private it takes the same signed read its track will.
+/// The object lands as a `Name` track whose `key_hash` is `hash(name)`, with its tape's flags
+/// and its own `flags`, so when either makes it private it takes the same signed read its
+/// track will.
 pub fn authorize_signed_queued_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     headers: &HeaderMap,
@@ -112,15 +114,15 @@ pub fn tape_for_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
 /// Pick the share token for the gateway's fetches from nodes
 ///
-/// A configured token answers first. Failing that, a tape that delegates to this gateway
-/// lets it sign an all-tracks token for its own mTLS identity, since each chunk of a
-/// streamed object is a track with its own key.
+/// A configured token answers first, and a file's token opens its chunk tracks too, since
+/// they hold the file's `key_hash`. Failing that, a tape that delegates to this gateway lets
+/// it sign an all-tracks token for its own mTLS identity.
 pub fn node_share_token<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     track: &CompressedTrack,
     tape: &TapeInfo,
 ) -> Option<ShareToken> {
-    if let Some(token) = state.share_tokens.token_for(track.tape, track.key) {
+    if let Some(token) = state.share_tokens.token_for(track.tape, track.key_hash) {
         return Some(token);
     }
 
@@ -154,17 +156,20 @@ fn admit_queued_read(
     }
 
     let info = info.ok_or_else(unknown_tape)?;
-    verify_signed_read(headers, method, path, tape, info, hash(name), Some(name))
+    let key_kind = Some(KeyKind::Name);
+    verify_signed_read(headers, method, path, tape, info, hash(name), key_kind, Some(name))
 }
 
-/// Check the reader's share token for one track key and the reader's signature over this call
+/// Check the reader's share token for one leaf's `key_hash` and `key_kind`, and the reader's
+/// signature over this call
 fn verify_signed_read(
     headers: &HeaderMap,
     method: &Method,
     path: &str,
     tape: Address,
     info: &TapeInfo,
-    track_key: Hash,
+    key_hash: Hash,
+    key_kind: Option<KeyKind>,
     name: Option<&[u8]>,
 ) -> Result<(), RouteError> {
     let (token, expiry, signature) = read_headers(headers)?;
@@ -180,7 +185,8 @@ fn verify_signed_read(
         tape_authority: info.authority,
         tape_delegate: info.delegate,
         nonce: info.nonce,
-        track_key,
+        key_hash,
+        key_kind,
         reader: token.reader,
         now,
     };
@@ -233,7 +239,6 @@ fn forbidden(error: ShareError) -> RouteError {
 mod tests {
     use super::*;
 
-    use tape_core::share::to_marker_name;
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_core::types::{EpochNumber, TapeNumber, TrackNumber};
     use tape_crypto::ed25519::{Keypair, SecretKey};
@@ -254,12 +259,12 @@ mod tests {
         }
     }
 
-    fn queued_headers(tape: Address, track_key: Hash) -> HeaderMap {
+    fn queued_headers(tape: Address, key_hash: Hash) -> HeaderMap {
         let reader = Keypair::from_secret(SecretKey::from_bytes([0x0b; 32]));
         let token = ShareToken::issue(
             &authority(),
             tape,
-            track_key,
+            key_hash,
             NetworkTlsPubkey::new(reader.pubkey().to_bytes()),
             Hash::default(),
             1_900_000_000,
@@ -290,12 +295,22 @@ mod tests {
     fn verify_read(
         headers: &HeaderMap,
         tape: Address,
-        track_key: Hash,
+        key_hash: Hash,
+        key_kind: KeyKind,
         name: Option<&[u8]>,
     ) -> Result<(), RouteError> {
         let info = tape_row(TapeFlags::PRIVATE);
 
-        verify_signed_read(headers, &Method::GET, QUEUED_PATH, tape, &info, track_key, name)
+        verify_signed_read(
+            headers,
+            &Method::GET,
+            QUEUED_PATH,
+            tape,
+            &info,
+            key_hash,
+            Some(key_kind),
+            name,
+        )
     }
 
     fn reader_headers() -> HeaderMap {
@@ -464,14 +479,15 @@ mod tests {
         let headers = queued_headers(tape, hash(FOLDER));
         let sibling = b"photos2/a.jpg";
 
-        let opened = verify_read(&headers, tape, hash(FOLDER_FILE), Some(FOLDER_FILE));
-        let refused = verify_read(&headers, tape, hash(sibling), Some(sibling));
+        let opened =
+            verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Name, Some(FOLDER_FILE));
+        let refused = verify_read(&headers, tape, hash(sibling), KeyKind::Name, Some(sibling));
 
         assert!(opened.is_ok());
         assert!(matches!(refused, Err(RouteError::Forbidden(_))));
     }
 
-    // a by-address route takes the file name from its header, for the file's track and its fragment
+    // a by-address route takes the file name from its header, for the file track and its chunk tracks
     #[test]
     fn folder_by_header() {
         let tape = Address::new_unique();
@@ -480,14 +496,13 @@ mod tests {
             FILE_NAME_HEADER,
             encode_file_name(FOLDER_FILE).parse().expect("header value"),
         );
-        let fragment = hash(&to_marker_name(hash(FOLDER_FILE)));
 
-        let opened = verify_read(&headers, tape, hash(FOLDER_FILE), None);
-        let opened_fragment = verify_read(&headers, tape, fragment, None);
-        let refused = verify_read(&headers, tape, hash(b"notes/b.txt"), None);
+        let opened = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Name, None);
+        let opened_chunk = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Chunk, None);
+        let refused = verify_read(&headers, tape, hash(b"notes/b.txt"), KeyKind::Name, None);
 
         assert!(opened.is_ok());
-        assert!(opened_fragment.is_ok());
+        assert!(opened_chunk.is_ok());
         assert!(matches!(refused, Err(RouteError::Forbidden(_))));
     }
 
@@ -497,11 +512,41 @@ mod tests {
         let tape = Address::new_unique();
         let mut headers = queued_headers(tape, hash(FOLDER));
 
-        let missing = verify_read(&headers, tape, hash(FOLDER_FILE), None);
+        let missing = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Name, None);
         headers.insert(FILE_NAME_HEADER, "not base64!".parse().expect("header value"));
-        let junk = verify_read(&headers, tape, hash(FOLDER_FILE), None);
+        let junk = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Name, None);
 
         assert!(matches!(missing, Err(RouteError::Forbidden(_))));
         assert!(matches!(junk, Err(RouteError::Forbidden(_))));
+    }
+
+    // a file's token reads the file track and its chunk tracks by `key_hash`, with no file name header
+    #[test]
+    fn file_token_chunk() {
+        let tape = Address::new_unique();
+        let headers = queued_headers(tape, hash(FOLDER_FILE));
+
+        let file = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Name, None);
+        let chunk = verify_read(&headers, tape, hash(FOLDER_FILE), KeyKind::Chunk, None);
+        let other = verify_read(&headers, tape, hash(b"photos/b.jpg"), KeyKind::Chunk, None);
+
+        assert!(file.is_ok());
+        assert!(chunk.is_ok());
+        assert!(matches!(other, Err(RouteError::Forbidden(_))));
+    }
+
+    // a token for the `key_hash` of a `Value` track is refused, and a whole-tape token reads the track
+    #[test]
+    fn file_token_value() {
+        let tape = Address::new_unique();
+        let key_hash = hash(FOLDER_FILE);
+        let file_token = queued_headers(tape, key_hash);
+        let tape_token = queued_headers(tape, ALL_TRACKS);
+
+        let refused = verify_read(&file_token, tape, key_hash, KeyKind::Value, None);
+        let opened = verify_read(&tape_token, tape, key_hash, KeyKind::Value, None);
+
+        assert!(matches!(refused, Err(RouteError::Forbidden(_))));
+        assert!(opened.is_ok());
     }
 }

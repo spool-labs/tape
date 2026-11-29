@@ -256,7 +256,7 @@ mod tests {
         let itself = folder.encrypt_name(FOLDER).expect("the folder itself");
         assert_eq!(stored, by_tape);
         assert_eq!(plain, FILE);
-        assert_eq!(folder_content.key_hash(), tape_content.key_hash());
+        assert_eq!(folder_content.get_hash(), tape_content.get_hash());
         assert_eq!(itself, folder.stored);
     }
 

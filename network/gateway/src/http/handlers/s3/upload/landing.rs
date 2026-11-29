@@ -402,7 +402,7 @@ mod tests {
             tape_number: TAPE_NUMBER,
             track_number: TrackNumber(1),
             track: Address::new_unique(),
-            kind: 0,
+            value_kind: 0,
             content_type: ContentType::Unknown,
         };
         stores

@@ -607,11 +607,13 @@ fn describe_tape_info(info: Option<&TapeInfo>) -> String {
 
 fn describe_track(track: &CompressedTrack) -> String {
     format!(
-        "tape={} track_number={} kind={:?}/{} state={:?}/{} size={} group={} value_hash={}",
+        "tape={} track_number={} key_kind={:?}/{} value_kind={:?}/{} state={:?}/{} size={} group={} value_hash={}",
         track.tape,
         track.track_number,
-        track.kind_enum(),
-        track.kind,
+        track.key_kind_enum(),
+        track.key_kind,
+        track.value_kind_enum(),
+        track.value_kind,
         track.state_enum(),
         track.state,
         track.size,
@@ -651,7 +653,7 @@ mod tests {
     use super::*;
 
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::Hash;
 
@@ -673,11 +675,13 @@ mod tests {
             metadata: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: Hash::new_unique(),
+                key_hash: Hash::new_unique(),
                 track_number: TrackNumber(0),
-                kind: TrackKind::Inline as u64,
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                key_kind: KeyKind::Value as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: StorageUnits::from_bytes(64),
                 group: VirtualGroup::from(0),
                 value_hash: Hash::new_unique(),

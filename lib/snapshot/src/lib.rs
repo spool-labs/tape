@@ -51,6 +51,9 @@ pub enum SnapshotError {
     #[error("snapshot track set does not match the committed merkle root")]
     RootMismatch,
 
+    #[error("snapshot track has a byte set in its reserved field")]
+    ReservedSet,
+
     #[error("snapshot log serialize failed: {0}")]
     Serialize(String),
 

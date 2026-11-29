@@ -37,8 +37,10 @@ mod tests {
     };
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::blob::BlobEncoding;
-    use tape_core::track::data::{track_key, BlobData, BlobDataSlice, TrackMeta};
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::data::{
+        get_key_hash, BlobData, KeyInputSlice, TrackMeta, TrackObjectInfoSlice,
+    };
+    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         ChunkNumber, ContentType, EpochNumber, SlotNumber, StorageUnits, StripeCount,
@@ -92,15 +94,18 @@ mod tests {
         epoch: EpochNumber,
     ) -> ReplayableEvent {
         let blob = blob();
+        let (key_kind, key_hash) = get_key_hash(KeyInputSlice::Value(None), blob.get_hash());
         ReplayableEvent::Track(ReplayTrack {
             state: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: track_key(b"", &BlobDataSlice::Coded(blob)),
+                key_hash,
                 track_number,
-                kind: TrackKind::Coded as u64,
-                state: TrackState::Registered as u64,
-                flags: TrackFlags::NONE,
+                key_kind: key_kind as u8,
+                value_kind: ValueKind::Coded as u8,
+                state: TrackState::Registered as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: blob.size,
                 group: VirtualGroup::from(4),
                 value_hash: blob.get_hash(),
@@ -119,16 +124,24 @@ mod tests {
         name: Vec<u8>,
         content_type: ContentType,
     ) -> ReplayableEvent {
+        let key_input = KeyInputSlice::Name(TrackObjectInfoSlice {
+            name: &name,
+            content_type,
+            logical_size: blob.size,
+        });
+        let (key_kind, key_hash) = get_key_hash(key_input, blob.get_hash());
         ReplayableEvent::Track(ReplayTrack {
             state: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: track_key(&name, &BlobDataSlice::Coded(blob)),
+                key_hash,
                 track_number,
-                kind: TrackKind::Coded as u64,
+                key_kind: key_kind as u8,
+                value_kind: ValueKind::Coded as u8,
                 // Certified: the listing scan hides objects a GET would 404 on.
-                state: TrackState::Certified as u64,
-                flags: TrackFlags::NONE,
+                state: TrackState::Certified as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: blob.size,
                 group: VirtualGroup::from(4),
                 value_hash: blob.get_hash(),
@@ -151,17 +164,24 @@ mod tests {
         content_type: ContentType,
         bytes: &[u8],
     ) -> ReplayableEvent {
-        let data = BlobDataSlice::Inline(bytes);
         let meta = TrackMeta::inline(bytes);
+        let key_input = KeyInputSlice::Name(TrackObjectInfoSlice {
+            name: &name,
+            content_type,
+            logical_size: meta.size,
+        });
+        let (key_kind, key_hash) = get_key_hash(key_input, meta.value_hash);
         ReplayableEvent::Track(ReplayTrack {
             state: CompressedTrack {
                 tape,
                 tape_number: TapeNumber(1),
-                key: track_key(&name, &data),
+                key_hash,
                 track_number,
-                kind: meta.kind as u64,
-                state: meta.state as u64,
-                flags: TrackFlags::NONE,
+                key_kind: key_kind as u8,
+                value_kind: meta.value_kind as u8,
+                state: meta.state as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
                 size: meta.size,
                 group: VirtualGroup::from(4),
                 value_hash: meta.value_hash,
@@ -344,7 +364,7 @@ mod tests {
 
         // CertifyTrack was applied at slot 101 — track_a state flipped.
         let info_a = store.get_track(track_a).unwrap().unwrap();
-        assert_eq!(info_a.state, TrackState::Certified as u64);
+        assert_eq!(info_a.state, TrackState::Certified as u8);
     }
 
     #[test]
@@ -536,7 +556,7 @@ mod tests {
         apply_snapshot_log(&store, &decoded).unwrap();
 
         let inline_info = store.get_track(inline_track).unwrap().unwrap();
-        assert_eq!(inline_info.kind, TrackKind::Inline as u64);
+        assert_eq!(inline_info.value_kind, ValueKind::Inline as u8);
         assert!(store.get_object_entry(tape, &inline_name).unwrap().is_some());
 
         // content is deliberately absent, only the record rides the snapshot

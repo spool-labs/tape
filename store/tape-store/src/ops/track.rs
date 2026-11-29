@@ -360,7 +360,7 @@ fn lookup_key_bytes(key: &TrackLookupKey) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_core::track::types::TrackFlags;
+    use tape_core::track::types::{KeyKind, TrackFlags};
     use tape_core::types::{StorageUnits, TapeNumber};
     use tape_core::spooler::{VirtualGroup, VIRTUAL_GROUP_COUNT};
     use tape_crypto::Hash;
@@ -377,11 +377,13 @@ mod tests {
         CompressedTrack {
             tape: Address::new_unique(),
             tape_number: TAPE_NUMBER,
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: 0,
+            key_kind: KeyKind::Name as u8,
+            value_kind: 0,
             state: 1,
-            flags: TrackFlags::NONE,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits(1024 * 1024),
             group: VirtualGroup(3),
             value_hash: Hash::new_unique(),

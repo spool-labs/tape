@@ -50,7 +50,7 @@ pub fn change(record: &ReplayRecord) -> Option<Change> {
 mod tests {
     use tape_core::snapshot::replay::ReplayTrack;
     use tape_core::spooler::VirtualGroup;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{StorageUnits, TapeNumber};
     use tape_crypto::Hash;
     use tape_crypto::tx::Txid;
@@ -71,13 +71,15 @@ mod tests {
                 tape,
                 tape_number: TapeNumber(1),
                 track_number: TrackNumber(number),
-                key: Hash::new_unique(),
-                kind: TrackKind::Inline as u64,
-                state: TrackState::Registered as u64,
-                flags: TrackFlags::NONE,
                 size: StorageUnits::from_bytes(1),
                 group: VirtualGroup::from(0),
+                key_hash: Hash::new_unique(),
                 value_hash: Hash::new_unique(),
+                key_kind: KeyKind::Value as u8,
+                value_kind: ValueKind::Inline as u8,
+                state: TrackState::Registered as u8,
+                flags: TrackFlags::NONE as u8,
+                reserved: [0; 4],
             },
             epoch: EpochNumber(1),
             blob: None,

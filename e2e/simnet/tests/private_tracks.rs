@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
+use tape_api::program::tapedrive::TrackAddress;
 use tape_blocks::wire::Block;
 use tape_blocks::{parse, RawInstruction};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::share::{ShareToken, ALL_TRACKS};
 use tape_core::tape::TapeFlags;
 use tape_core::track::data::BlobData;
-use tape_core::track::types::TrackFlags;
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
@@ -127,24 +128,28 @@ async fn private_tracks_inner() {
         .await
         .expect("private coded write");
     let tiny = b"a short note".to_vec();
-    writer
+    let tiny_track = writer
         .put_object(&bucket, TINY_NAME, &tiny, Some("text/plain"))
         .await
         .expect("private inline write");
+    let stored_tiny_name = read_key
+        .encrypt_name(TINY_NAME.as_bytes())
+        .expect("encrypt the tiny name");
+    // the write has just landed, and the lookup by name finds it with no wait for ingest or a listing
+    let found = wait_named_track(&owner, &tape, stored_tiny_name.as_bytes()).await;
+    assert_eq!(found.address(), tiny_track, "the lookup by name should find the inline write");
+    assert_eq!(found.key_kind_enum(), Some(KeyKind::Name));
+    assert!(found.is_inline(), "the short note should be an inline track");
     // a plain name or a run of plaintext, on chain or in a store, would show the file
     let plain_runs: [&[u8]; 4] = [NAME.as_bytes(), TINY_NAME.as_bytes(), &data[..RUN_BYTES], &tiny];
 
     let stored_name = read_key.encrypt_name(NAME.as_bytes()).expect("encrypt the name");
-    let stored_tiny_name = read_key
-        .encrypt_name(TINY_NAME.as_bytes())
-        .expect("encrypt the tiny name");
-    let key = hash(stored_name.as_bytes());
-    wait_track_visible(&owner, &tape, key).await;
-    wait_track_visible(&owner, &tape, hash(stored_tiny_name.as_bytes())).await;
+    let key_hash = hash(stored_name.as_bytes());
+    wait_track_visible(&owner, &tape, key_hash).await;
 
     // the chain holds the encrypted names and no content type, so the plain name finds no track
     let by_plain_name = owner
-        .find_track(&tape, hash(NAME.as_bytes()), FindTrackVersion::Latest)
+        .find_track(&tape, hash(NAME.as_bytes()), KeyKind::Name, FindTrackVersion::Latest)
         .await;
     assert!(by_plain_name.is_err(), "the plain name should find no track");
     assert_listed_encrypted(&owner, &read_key, &[NAME, TINY_NAME]).await;
@@ -159,7 +164,7 @@ async fn private_tracks_inner() {
     let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader_tls = NetworkTlsPubkey::new(reader_identity.pubkey().to_bytes());
     let token = owner
-        .share(&bucket, key, reader_tls, SHARE_TTL)
+        .share(&bucket, key_hash, reader_tls, SHARE_TTL)
         .await
         .expect("share one object");
     let reader = reader_client(&scenario, reader_identity.clone(), token);
@@ -228,14 +233,14 @@ async fn private_tracks_inner() {
     assert!(read_private(&borrowed, &read_key, NAME).await.is_err());
 
     let expired = owner
-        .share(&bucket, key, reader_tls, Duration::from_secs(0))
+        .share(&bucket, key_hash, reader_tls, Duration::from_secs(0))
         .await
         .expect("share with no lifetime");
     let stale = reader_client(&scenario, reader_identity.clone(), expired);
     assert!(stale.get_object(&tape, &stored_name).await.is_err());
 
     // a put-over keeps the name, so the token for that key opens the new version
-    let previous = track_number(&owner, &tape, key).await;
+    let previous = track_number(&owner, &tape, key_hash).await;
     let second = vec![0xA5u8; 32 * 1024];
     let second_track = writer
         .put_object(&bucket, NAME, &second, Some("text/plain"))
@@ -246,7 +251,7 @@ async fn private_tracks_inner() {
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
         .expect("nodes ingested the put-over");
-    wait_track_advanced(&owner, &tape, key, previous).await;
+    wait_track_advanced(&owner, &tape, key_hash, previous).await;
     let (_, read_over) = read_private(&reader, &read_key, NAME)
         .await
         .expect("read the put-over");
@@ -478,28 +483,40 @@ fn reader_client(
 }
 
 /// A write can confirm before every node replays its block, so reads by name wait for the track
-async fn wait_track_visible(client: &Client, tape: &Address, key: Hash) {
+async fn wait_track_visible(client: &Client, tape: &Address, key_hash: Hash) {
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
-    while client.find_track(tape, key, FindTrackVersion::Latest).await.is_err() {
+    while client.find_track(tape, key_hash, KeyKind::Name, FindTrackVersion::Latest).await.is_err() {
         assert!(Instant::now() < deadline, "track was not visible on nodes within {VISIBILITY_TIMEOUT:?}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
+/// Look a stored name up until a node that has seen its write answers, and return the leaf
+async fn wait_named_track(client: &Client, tape: &Address, stored_name: &[u8]) -> CompressedTrack {
+    let deadline = Instant::now() + VISIBILITY_TIMEOUT;
+    loop {
+        if let Ok(track) = client.find_track_by_name(tape, stored_name).await {
+            return track;
+        }
+        assert!(Instant::now() < deadline, "the name was not found on nodes within {VISIBILITY_TIMEOUT:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Ask the nodes for a name's latest version
-async fn track_number(client: &Client, tape: &Address, key: Hash) -> TrackNumber {
+async fn track_number(client: &Client, tape: &Address, key_hash: Hash) -> TrackNumber {
     client
-        .find_track(tape, key, FindTrackVersion::Latest)
+        .find_track(tape, key_hash, KeyKind::Name, FindTrackVersion::Latest)
         .await
         .expect("track visible before the put-over")
         .track_number
 }
 
 /// Wait until the answering node's latest version for a name moves past `previous`
-async fn wait_track_advanced(client: &Client, tape: &Address, key: Hash, previous: TrackNumber) {
+async fn wait_track_advanced(client: &Client, tape: &Address, key_hash: Hash, previous: TrackNumber) {
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     loop {
-        if let Ok(track) = client.find_track(tape, key, FindTrackVersion::Latest).await {
+        if let Ok(track) = client.find_track(tape, key_hash, KeyKind::Name, FindTrackVersion::Latest).await {
             if track.track_number > previous {
                 return;
             }

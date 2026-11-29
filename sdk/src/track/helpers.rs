@@ -1,16 +1,14 @@
 //! Decides what a write puts on chain: encrypted bytes, the bytes as given, or a refusal
 
-use core::mem::size_of;
 use std::io::Cursor;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::spawn_blocking;
 
 use tape_api::instruction::MAX_NAME_LEN;
-use tape_core::share::{FRAGMENT_MARKER, MARKER_NAME_BYTES};
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::{ContentType, StorageUnits};
-use tape_crypto::hash::{hash, Hash, HASH_BYTES};
+use tape_crypto::hash::{hash, Hash};
 use tape_digest::content_digest::ContentDigest;
 use tape_privacy::encrypt::object::encrypt_whole;
 use tape_privacy::encrypt::segments::SegmentEncryptor;
@@ -28,15 +26,12 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::stream::privacy::{EncryptingReader, StoredReader};
 
-/// A hidden name is two marker bytes and then a hash
-const HIDDEN_NAME_BYTES: usize = MARKER_NAME_BYTES + size_of::<u8>();
-
 /// The privacy crate and the program share one limit on a stored name
 const _: () = assert!(MAX_NAME_BYTES == MAX_NAME_LEN);
 
 /// A write as it goes on a tape, whether the SDK encrypted it or stored it as given
 pub(crate) struct StoredWrite<Payload> {
-    /// The track's name: plain, encrypted or hidden
+    /// The track's name, plaintext or ciphertext, and empty for a write with no name
     pub name: Vec<u8>,
     /// The chain gets this content type, which is unknown for a private write
     pub content_type: ContentType,
@@ -46,27 +41,8 @@ pub(crate) struct StoredWrite<Payload> {
     pub payload: Payload,
     /// The landed check goes by this, and so does a hint about the caller's bytes
     pub encrypted_by: EncryptedBy,
-}
-
-impl<Data> StoredWrite<StoredBytes<Data>>
-where
-    Data: AsRef<[u8]> + Into<Vec<u8>>,
-{
-    /// Get the name a stream of these bytes is stored under, hidden when they have none
-    ///
-    /// Bytes stored as given take the hidden name of their hash. An object
-    /// the SDK encrypted takes the hidden name of its fixed header's hash.
-    pub(crate) fn to_stream_name(&self) -> Vec<u8> {
-        if !self.name.is_empty() {
-            return self.name.clone();
-        }
-        let content = match &self.payload {
-            StoredBytes::AsGiven(data) => hash(data.as_ref()),
-            StoredBytes::Encrypted(object) => hash(&object[..FIXED_HEADER_BYTES]),
-        };
-
-        to_hidden_name(content).to_vec()
-    }
+    /// A large file of this write takes this `file_key_hash`, where it is known with no pass over the stored bytes
+    pub file_key_hash: Option<Hash>,
 }
 
 /// Who encrypted the bytes of a write
@@ -166,6 +142,10 @@ pub(crate) fn get_write_size(
 /// name that key can't store is refused. With no read key the bytes are
 /// stored as given, and a private write is refused unless they are an
 /// encrypted object already.
+///
+/// A large file takes the hash of its name as its `file_key_hash`. With no
+/// name, an object the SDK encrypted takes the hash of its fixed header, and
+/// bytes stored as given have none until their caller hashes them.
 pub(crate) async fn encrypt_if_private<Data>(
     operator: &impl TapeOperator,
     flags: u64,
@@ -178,6 +158,10 @@ where
 {
     let Some(read_key) = find_read_key(operator, flags)? else {
         let encrypted_by = to_encrypted_by(flags, is_encrypted_object(data.as_ref()))?;
+        let file_key_hash = match name.is_empty() {
+            true => None,
+            false => Some(hash(name)),
+        };
 
         return Ok(StoredWrite {
             name: name.to_vec(),
@@ -185,28 +169,38 @@ where
             size: StorageUnits::from_bytes(data.as_ref().len() as u64),
             payload: StoredBytes::AsGiven(data),
             encrypted_by,
+            file_key_hash,
         });
     };
     let key = read_key.content_key(name)?;
-    let name = read_key.encrypt_name(name)?;
+    let name = read_key.encrypt_name(name)?.into_bytes();
     let object = encrypt_owned(key, content_type, data.into()).await?;
+    // the plain payload's hash would let anyone confirm a guess at it, so the fixed header stands for the object
+    let file_key_hash = match name.is_empty() {
+        true => hash(&object[..FIXED_HEADER_BYTES]),
+        false => hash(&name),
+    };
 
     Ok(StoredWrite {
-        name: name.into_bytes(),
+        name,
         content_type: ContentType::Unknown,
         size: StorageUnits::from_bytes(object.len() as u64),
         payload: StoredBytes::Encrypted(object),
         encrypted_by: EncryptedBy::Sdk,
+        file_key_hash: Some(file_key_hash),
     })
 }
 
 /// Encrypt a private write that comes from a reader of `size` plain bytes, and return a public one as given
 ///
 /// An encrypted write takes its salt from `digest` when one came and a
-/// random salt otherwise, and is stored at its encrypted size. A write with
-/// no name takes a hidden name when a digest came, and keeps no name
-/// otherwise. A private name the key can't store is refused before the
-/// reader is read.
+/// random salt otherwise, and is stored at its encrypted size. A private
+/// name the key can't store is refused before the reader is read.
+///
+/// A large file takes the hash of its name as its `file_key_hash`. With no
+/// name it takes one only when a digest came: the hash of the payload for
+/// bytes stored as given, and the hash of the encrypted object's fixed
+/// header for a write the SDK encrypts.
 pub(crate) async fn encrypt_reader_if_private<Reader>(
     operator: &impl TapeOperator,
     flags: u64,
@@ -230,18 +224,20 @@ where
         let head = read_head(&mut reader).await?;
         let is_encrypted = is_well_formed(&head, EncryptedLength(size.to_bytes()));
         let encrypted_by = to_encrypted_by(flags, is_encrypted)?;
-        // this branch holds no key, so the content hash is no secret of this write
-        let name = match digest {
-            Some(digest) if name.is_empty() => to_hidden_name(digest.content_hash()).to_vec(),
-            Some(_) | None => name.to_vec(),
+        // this branch holds no key, so the hash of the payload is no secret of this write
+        let file_key_hash = match (name.is_empty(), digest) {
+            (false, Some(_) | None) => Some(hash(name)),
+            (true, Some(digest)) => Some(digest.content_hash()),
+            (true, None) => None,
         };
 
         return Ok(StoredWrite {
-            name,
+            name: name.to_vec(),
             content_type: sent_content_type(flags, content_type),
             size,
             payload: StoredReader::AsGiven(Cursor::new(head).chain(reader)),
             encrypted_by,
+            file_key_hash,
         });
     };
     let key = read_key.content_key(name)?;
@@ -257,10 +253,12 @@ where
         }
     }
     .map_err(PrivacyError::Object)?;
-    // the fixed header comes from the digest, so an object with no name gets the same hidden name every time
-    let name = match is_repeatable && name.is_empty() {
-        true => to_hidden_name(hash(&encryptor.header_bytes()[..FIXED_HEADER_BYTES])).to_vec(),
-        false => name,
+    // the fixed header comes from the digest, so an object with no name gets the same `file_key_hash` every time.
+    // A random salt gives another header on every write, so a reader with no digest gets none
+    let file_key_hash = match (name.is_empty(), is_repeatable) {
+        (false, true | false) => Some(hash(&name)),
+        (true, true) => Some(hash(&encryptor.header_bytes()[..FIXED_HEADER_BYTES])),
+        (true, false) => None,
     };
 
     Ok(StoredWrite {
@@ -269,6 +267,7 @@ where
         size: StorageUnits::from_bytes(encryptor.encrypted_length().0),
         payload: StoredReader::Encrypted(EncryptingReader::new(reader, encryptor)),
         encrypted_by: EncryptedBy::Sdk,
+        file_key_hash,
     })
 }
 
@@ -336,25 +335,12 @@ async fn read_head<Reader: AsyncRead + Unpin>(
     Ok(head)
 }
 
-/// Build the hidden name a stream with no name is stored under
-///
-/// `content` is the hash of the whole payload, or of an encrypted object's
-/// fixed header. The name starts with the marker byte, so listings leave it
-/// out, and it is one byte longer than a fragment's marker name.
-fn to_hidden_name(content: Hash) -> [u8; HIDDEN_NAME_BYTES] {
-    let mut out = [FRAGMENT_MARKER; HIDDEN_NAME_BYTES];
-    out[HIDDEN_NAME_BYTES - HASH_BYTES..].copy_from_slice(content.as_ref());
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use bytemuck::Zeroable;
     use tape_core::encoding::TAPENET_PROFILE;
-    use tape_core::share::is_marker_name;
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::{Keypair, Pubkey};
     use tape_digest::content_digest::hash_content;
@@ -370,7 +356,7 @@ mod tests {
     use crate::stream::manifest::max_track_size;
     use crate::testing::share_folder;
     use crate::track::plan::private_content_etag;
-    use crate::track::register::inline_write_fits;
+    use crate::track::register::{inline_write_fits, to_key_input};
     use crate::track::write::UNNAMED_TRACK;
 
     const FOLDER: &[u8] = b"notes";
@@ -416,7 +402,7 @@ mod tests {
 
     fn private_track() -> CompressedTrack {
         CompressedTrack {
-            flags: TrackFlags::PRIVATE,
+            flags: TrackFlags::PRIVATE as u8,
             ..CompressedTrack::zeroed()
         }
     }
@@ -542,9 +528,10 @@ mod tests {
         let encrypted = encrypt_object(&key, NAME, ContentType::TextPlain, PLAIN)
             .expect("encrypt the object");
 
+        let key_input = to_key_input(&written.name, written.content_type, written.size);
         assert_eq!(encrypted.name.as_bytes(), written.name);
         assert_eq!(encrypted.data, written.payload.as_slice());
-        assert!(inline_write_fits(encrypted.name.as_bytes(), encrypted.data.len()));
+        assert!(inline_write_fits(key_input.as_slice(), encrypted.data.len()));
         assert_eq!(hash(&encrypted.data), etag);
     }
 
@@ -737,14 +724,13 @@ mod tests {
         assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
     }
 
-    // an encrypted object with no name takes its hidden name from its fixed header, and its content hash gives another
+    // an object the SDK encrypts with no name takes its `file_key_hash` from its fixed header, never from its plain payload
     #[tokio::test]
-    async fn hidden_encrypted() {
+    async fn encrypted_key_hash() {
         let owner = TapeKey::generate();
         let flags = TrackFlags::PRIVATE;
         let payload = payload();
         let digest = hash_payload(&payload);
-        let from_content = to_hidden_name(digest.content_hash());
 
         let whole = encrypt_bytes(&owner, flags, UNNAMED_TRACK, &payload)
             .await
@@ -756,42 +742,54 @@ mod tests {
             .await
             .expect("random salt reader");
 
+        let header = hash(&whole.payload.as_slice()[..FIXED_HEADER_BYTES]);
         assert!(whole.name.is_empty());
-        assert_eq!(hashed.name, whole.to_stream_name());
-        assert_ne!(hashed.name, from_content);
-        assert!(is_marker_name(&hashed.name));
-        assert!(unhashed.name.is_empty());
+        assert!(hashed.name.is_empty());
+        assert_eq!(whole.file_key_hash, Some(header));
+        assert_eq!(hashed.file_key_hash, Some(header));
+        assert_ne!(header, hash(&payload));
+        assert_eq!(unhashed.file_key_hash, None);
     }
 
-    // public bytes with no name take the hidden name of their hash, and a reader with no digest keeps no name
+    // bytes with no name that are stored as given take the hash of the payload from a digest, and none without one
     #[tokio::test]
-    async fn hidden_sent() {
+    async fn given_key_hash() {
         let owner = TapeKey::generate();
-        let flags = TrackFlags::NONE;
+        let keyless = delegate();
+        let public = TrackFlags::NONE;
         let payload = payload();
+        let object = encrypted_object().await;
         let digest = Some(hash_payload(&payload));
-        let hidden = to_hidden_name(hash(&payload));
+        let object_digest = Some(hash_payload(&object));
 
-        let whole = encrypt_bytes(&owner, flags, UNNAMED_TRACK, &payload)
+        let whole = encrypt_bytes(&owner, public, UNNAMED_TRACK, &payload)
             .await
             .expect("public bytes");
-        let hashed = encrypt_reader(&owner, flags, UNNAMED_TRACK, digest, &payload)
+        let hashed = encrypt_reader(&owner, public, UNNAMED_TRACK, digest, &payload)
             .await
             .expect("digest reader");
-        let unhashed = encrypt_reader(&owner, flags, UNNAMED_TRACK, None, &payload)
+        let unhashed = encrypt_reader(&owner, public, UNNAMED_TRACK, None, &payload)
             .await
             .expect("reader with no digest");
+        let caller =
+            encrypt_reader(&keyless, TrackFlags::PRIVATE, UNNAMED_TRACK, object_digest, &object)
+                .await
+                .expect("caller's encrypted object");
 
         assert!(whole.name.is_empty());
-        assert_eq!(whole.to_stream_name(), hidden);
-        assert_eq!(hashed.name, hidden);
-        assert!(unhashed.name.is_empty());
+        assert!(hashed.name.is_empty());
+        assert_eq!(whole.file_key_hash, None);
+        assert_eq!(hashed.file_key_hash, Some(hash(&payload)));
+        assert_eq!(unhashed.file_key_hash, None);
+        assert_eq!(caller.encrypted_by, EncryptedBy::Caller);
+        assert_eq!(caller.file_key_hash, Some(hash(&object)));
     }
 
-    // a stream of bytes that have a stored name is stored under it, encrypted or as given
+    // a write with a name takes the hash of its name on chain as its `file_key_hash`, plaintext or ciphertext
     #[tokio::test]
-    async fn named_stream() {
+    async fn named_key_hash() {
         let owner = TapeKey::generate();
+        let payload = payload();
 
         let public = encrypt_bytes(&owner, TrackFlags::NONE, NAME, PLAIN)
             .await
@@ -799,9 +797,19 @@ mod tests {
         let encrypted = encrypt_bytes(&owner, TrackFlags::PRIVATE, NAME, PLAIN)
             .await
             .expect("encrypted bytes");
+        let public_reader = encrypt_reader(&owner, TrackFlags::NONE, NAME, None, &payload)
+            .await
+            .expect("public reader");
+        let encrypted_reader = encrypt_reader(&owner, TrackFlags::PRIVATE, NAME, None, &payload)
+            .await
+            .expect("encrypted reader");
 
-        assert_eq!(public.to_stream_name(), NAME);
-        assert_eq!(encrypted.to_stream_name(), encrypted.name);
+        assert_ne!(encrypted.name, NAME);
+        assert_eq!(encrypted_reader.name, encrypted.name);
+        assert_eq!(public.file_key_hash, Some(hash(NAME)));
+        assert_eq!(public_reader.file_key_hash, Some(hash(NAME)));
+        assert_eq!(encrypted.file_key_hash, Some(hash(&encrypted.name)));
+        assert_eq!(encrypted_reader.file_key_hash, Some(hash(&encrypted.name)));
     }
 
     // a write is placed by the size it stores, so a payload that fits a track only while plain is too big once encrypted
@@ -879,18 +887,5 @@ mod tests {
         assert_eq!(unread.position(), 0);
         assert!(inside.expect("a name under the folder"));
         assert!(!public.expect("a public write"));
-    }
-
-    // a hidden name is two marker bytes and the hash, so no fragment's marker name equals it
-    #[test]
-    fn hidden_name() {
-        let content = hash(b"payload");
-
-        let hidden = to_hidden_name(content);
-
-        assert_eq!(hidden.len(), MARKER_NAME_BYTES + 1);
-        assert_eq!(hidden[..2], [FRAGMENT_MARKER; 2]);
-        assert_eq!(&hidden[2..], content.as_ref());
-        assert!(is_marker_name(&hidden));
     }
 }

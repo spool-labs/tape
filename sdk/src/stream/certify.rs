@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 
 use tape_api::compute::{CERTIFY_TRACK_CU, MAX_COMPUTE_UNIT_LIMIT};
 use tape_api::errors::TapeError;
+use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::track::types::CompressedTrackProof;
@@ -31,7 +32,6 @@ use crate::track::certify::{
     certified_track, certify_submit_with_retry, collect_certification, needs_fresh_signatures,
     should_retry_certification, submit_certification_with_proof,
 };
-use crate::track::write::WrittenTrack;
 use crate::transfer::certify::{CertificationCollector, CollectedSignatures};
 
 use super::error::{stream_error, StreamError};
@@ -56,7 +56,7 @@ const CERTIFY_CONFLICT_DELAY: Duration = Duration::from_millis(400);
 
 /// One stored track ready to certify against the mirror.
 pub(crate) struct ChunkCertification {
-    pub written: WrittenTrack,
+    pub written: CompressedTrack,
     pub collected: CollectedSignatures,
     pub receipts: Vec<CertifyRes>,
 }
@@ -87,13 +87,13 @@ pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    written: &WrittenTrack,
+    written: &CompressedTrack,
     collected: CollectedSignatures,
     banked: &[CertifyRes],
     operation: Operation,
 ) -> Result<Option<SentTransaction>, TapedriveError> {
-    let track_number = written.track.track_number;
-    let certified = certified_track(&written.track);
+    let track_number = written.track_number;
+    let certified = certified_track(written);
     let mut has_valid_signatures = true;
 
     // Tracks a reseeded mirror can no longer prove go straight to the
@@ -189,7 +189,7 @@ async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
         signatures.extend(outcome.signatures);
         let mut refused = pending.split_off(outcome.landed);
         for landed in &pending {
-            client.report(Step::Done { track: landed.written.address });
+            client.report(Step::Done { track: landed.written.address() });
         }
         let Some(item) = refused.first() else {
             break;
@@ -209,7 +209,7 @@ async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
 
         // Only the refused track goes the slow way. The ones behind it are
         // still the mirror's to prove, so they go back into a run.
-        let track = item.written.track.track_number;
+        let track = item.written.track_number;
         let item = refused.remove(0);
         let signature = certify_chunk(
             client,
@@ -222,7 +222,7 @@ async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
         )
         .await?;
         signatures.extend(signature);
-        client.report(Step::Done { track: item.written.address });
+        client.report(Step::Done { track: item.written.address() });
         debug!(track = track.as_u64(), behind = refused.len(), "refused certify settled on its own");
         pending = refused;
     }
@@ -400,7 +400,7 @@ async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
                         apply_certified_to_mirror(client, tape_key, mirror, &build.certified, Some(&build.proof))
                             .await;
                         if let Some(item) = pending.pop_front() {
-                            client.report(Step::Done { track: item.written.address });
+                            client.report(Step::Done { track: item.written.address() });
                         }
                     }
                     continue;
@@ -437,7 +437,7 @@ async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
             )
             .await?;
             signatures.extend(signature);
-            client.report(Step::Done { track: item.written.address });
+            client.report(Step::Done { track: item.written.address() });
         }
     }
 
@@ -482,7 +482,7 @@ fn prove_entry(
     working: &mut ArchiveMirror,
     item: &ChunkCertification,
 ) -> Option<(Instruction, BuiltCertification)> {
-    let certified = certified_track(&item.written.track);
+    let certified = certified_track(&item.written);
     let proof = working.proof_for(certified.track_number).ok()?;
     working
         .apply_certified_with_proof(certified.track_number, &certified, &proof)
@@ -593,7 +593,6 @@ mod tests {
     use tape_core::track::archive::TrackArchive;
     use tape_core::types::bitmap::SpoolBitmap;
     use tape_core::types::TrackNumber;
-    use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair;
 
     use crate::keys::tape_key::TapeKey;
@@ -699,7 +698,7 @@ mod tests {
         let mut track = CompressedTrack::zeroed();
         track.track_number = track_number;
         ChunkCertification {
-            written: WrittenTrack { address: Address::new_unique(), track },
+            written: track,
             collected: CollectedSignatures {
                 aggregated_signature: BlsSignature::zeroed(),
                 bitmap: SpoolBitmap::zeroed(),

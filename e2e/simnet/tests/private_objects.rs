@@ -2,13 +2,14 @@ use std::fs::write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::encoding::ErasureCode;
-use tape_core::share::{to_marker_name, ALL_TRACKS};
-use tape_core::track::types::TrackFlags;
+use tape_core::share::ALL_TRACKS;
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -18,15 +19,17 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 use tape_privacy::keys::read_key::ReadKey;
-use tape_privacy::object::header::get_encrypted_size;
+use tape_privacy::object::header::{get_encrypted_size, FIXED_HEADER_BYTES};
 use tape_privacy::object::types::PlainObjectMeta;
+use tape_protocol::api::{ApiError, FindTrackVersion};
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::{
-    ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectBatchReceipt, PlainListPage,
+    ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectReceipt, PlainListPage,
 };
 use tape_sdk::config::ReadOptions;
+use tape_sdk::stream::manifest::{max_track_size, ChunkManifest};
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::track::plan::private_content_etag;
 use tape_sdk::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
@@ -61,6 +64,12 @@ const LOGO_BYTES: usize = 64 * 1024;
 /// Encrypted as two segments, and still one track
 const REEL_BYTES: usize = 300 * 1024;
 
+/// The large files' tape stays reserved through every epoch the test runs into
+const VAULT_EPOCHS: u64 = 32;
+const VAULT_FILM_NAME: &str = "vault/film.bin";
+/// A large file is one full track and this much of a second
+const LARGE_TAIL_BYTES: usize = 1024 * 1024;
+
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
 
 /// The tracks of the private writes that go by address
@@ -78,7 +87,7 @@ struct LocalFile {
     data: Vec<u8>,
 }
 
-// an owner lists, heads, reads, writes and deletes private objects by their plain names beside a public one
+// an owner lists, heads, reads, writes and deletes private objects by their plain names beside a public one, and files past one track by their addresses
 #[test]
 fn private_objects() {
     run_simnet_test(private_objects_inner);
@@ -182,6 +191,7 @@ async fn private_objects_inner() {
     let deleter = reader_client(&scenario, identity, &bucket).await.with_payer(payer);
     assert_deletes(&scenario, &deleter, &bucket).await;
     assert_sync(&scenario, &owner, &writer).await;
+    assert_large_files(&scenario, &owner, &writer).await;
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -244,7 +254,7 @@ async fn write_tracks(
 }
 
 /// The listing shows private objects under plain names and sizes, and the public one as stored
-async fn assert_listing(owner: &Client, key: &ReadKey, receipts: &[ObjectBatchReceipt]) {
+async fn assert_listing(owner: &Client, key: &ReadKey, receipts: &[ObjectReceipt]) {
     let root = list(owner, key, ListObjectsQuery::default()).await;
     assert_eq!(names(&root.private_objects), [PLAN_NAME, PHOTO_NAME, FILM_NAME, BOOK_NAME]);
     assert_eq!(names(&root.objects), [README_NAME]);
@@ -318,7 +328,7 @@ async fn assert_pages(owner: &Client, key: &ReadKey) {
 }
 
 /// The etag worked out for a file is the one its write stored, and changed bytes give another
-async fn assert_etags(owner: &Client, key: &ReadKey, receipts: &[ObjectBatchReceipt]) {
+async fn assert_etags(owner: &Client, key: &ReadKey, receipts: &[ObjectReceipt]) {
     let profile = owner.params().await.expect("network params").profile;
     let root = list(owner, key, ListObjectsQuery::default()).await;
 
@@ -336,7 +346,7 @@ async fn assert_etags(owner: &Client, key: &ReadKey, receipts: &[ObjectBatchRece
 }
 
 /// A head by plain name gives the plain size, and the plain name itself heads nothing
-async fn assert_head(owner: &Client, key: &ReadKey, receipt: &ObjectBatchReceipt) {
+async fn assert_head(owner: &Client, key: &ReadKey, receipt: &ObjectReceipt) {
     let tape = key.tape();
 
     let meta = owner
@@ -363,7 +373,7 @@ async fn assert_head(owner: &Client, key: &ReadKey, receipt: &ObjectBatchReceipt
 async fn assert_reads(
     reader: &Client,
     key: &ReadKey,
-    receipts: &[ObjectBatchReceipt],
+    receipts: &[ObjectReceipt],
     tracks: &Tracks,
 ) {
     let (meta, plan) = read_track(reader, key, &receipts[0].address).await;
@@ -395,9 +405,10 @@ async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_book = key.encrypt_name(BOOK_NAME.as_bytes()).expect("encrypt the name");
-    let marker_name = to_marker_name(hash(stored_book.as_bytes()));
-    let book_keys = [hash(stored_book.as_bytes()), hash(&marker_name)];
-    assert_eq!(count_tracks(owner, &tape, &book_keys).await, 2, "a manifest and a chunk");
+    let book_key_hash = hash(stored_book.as_bytes());
+    let book_tracks = list_file_tracks(owner, &tape, book_key_hash).await;
+    assert_eq!(count_kind(&book_tracks, KeyKind::Name), 1, "the book should have a file track");
+    assert_eq!(count_kind(&book_tracks, KeyKind::Chunk), 1, "the book should have a chunk track");
 
     let public = owner
         .delete_private_object(bucket, README_NAME.as_bytes())
@@ -423,7 +434,8 @@ async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &
     let left = list(owner, &key, ListObjectsQuery::default()).await;
     assert_eq!(names(&left.private_objects), [PHOTO_NAME, FILM_NAME]);
     assert_eq!(names(&left.objects), [README_NAME], "the public object should stay");
-    assert_eq!(count_tracks(owner, &tape, &book_keys).await, 0, "the chunk goes with the stream");
+    let book_tracks = list_file_tracks(owner, &tape, book_key_hash).await;
+    assert!(book_tracks.is_empty(), "the chunk goes with the stream");
     let readme = owner
         .get_object(&tape, README_NAME)
         .await
@@ -532,6 +544,186 @@ async fn is_listed(
     remote.size.to_bytes() == file.data.len() as u64 && remote.etag == local
 }
 
+/// Two private files past one track, on a tape of their own: one with no name and one under a plain name
+///
+/// The file with no name is what `tape write` stores for a large file. It
+/// reads back and deletes by the address the write gives. The named file is
+/// found by name, and a token for its one `key_hash` opens it and leaves the
+/// file with no name closed.
+async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, writer: &Client) {
+    let vault = TapeKey::generate();
+    let tape = vault.address();
+    let profile = owner.params().await.expect("network params").profile;
+    let largest = max_track_size(profile);
+    let stored = StorageUnits::from_bytes(2 * (largest + LARGE_TAIL_BYTES) as u64);
+    owner
+        .reserve(&vault, stored + StorageUnits::mb(4), VAULT_EPOCHS)
+        .await
+        .expect("reserve the vault tape");
+
+    let reel = large_file(largest, 0x69);
+    let film = large_file(largest, 0x3C);
+    let folder = tempdir().expect("scratch folder");
+    let reel_path = folder.path().join("reel.bin");
+    let film_path = folder.path().join("film.bin");
+    write(&reel_path, &reel).expect("write the reel to disk");
+    write(&film_path, &film).expect("write the film to disk");
+    let reel_track = writer
+        .put_file(&vault, UNNAMED_TRACK, UNTYPED_TRACK, &reel_path)
+        .await
+        .expect("write a large file with no name");
+    let film_track = writer
+        .put_file(&vault, VAULT_FILM_NAME.as_bytes(), ContentType::VideoMp4, &film_path)
+        .await
+        .expect("write a large file under a name");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the large files");
+
+    // the client reads as the owner and pays, as the CLI's read and delete by address do
+    let payer = CryptoKeypair::from_solana_keypair(scenario.harness.admin()).expect("convert the payer");
+    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let reader = reader_client(scenario, identity, &vault).await.with_payer(payer);
+
+    assert_unnamed_file(&reader, &vault, reel_track, &reel).await;
+    assert_named_file(scenario, &reader, &vault, film_track, &film, reel_track).await;
+
+    // the delete of the file with no name takes its two chunk tracks, and the named file keeps its three tracks
+    let reel_leaf = reader.get_track(&reel_track).await.expect("the reel's file track");
+    let reel_key_hash = reel_leaf.key_hash;
+    reader
+        .delete_object_as(&vault, reel_track)
+        .await
+        .expect("delete the file with no name by its address");
+    let account = owner.get_tape(&tape).await.expect("read the tape account");
+    assert_eq!(account.tracks.num_tracks(), 3, "the delete should leave the named file's three tracks");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the delete");
+    let left = list_file_tracks(&reader, &tape, reel_key_hash).await;
+    assert!(left.is_empty(), "the chunk tracks should go with the file with no name");
+}
+
+/// The file with no name has a `Value` file track and two chunk tracks, and reads by its address alone
+///
+/// The file track's `key_hash` is the hash of the encrypted object's header,
+/// and both chunk tracks carry it. A chunk track is refused as a file.
+async fn assert_unnamed_file(reader: &Client, vault: &TapeKey, track: Address, plain: &[u8]) {
+    let tape = vault.address();
+    let read_key = vault
+        .derive_read_key()
+        .expect("derive the read key")
+        .expect("a cassette gives a read key");
+    let profile = reader.params().await.expect("network params").profile;
+
+    let leaf = reader.get_track(&track).await.expect("the file track");
+    assert_eq!(leaf.key_kind_enum(), Some(KeyKind::Value), "a file with no name should have a `Value` file track");
+    assert!(leaf.is_private(), "the file track should be private");
+    // the hash of the plain bytes would confirm a guess at them, so it is checked first and never printed
+    assert!(leaf.key_hash != hash(plain), "the file track's key_hash should give nothing away about the plain bytes");
+
+    // the file track holds the manifest in the open, and the encrypted object starts in the first chunk track
+    let manifest = reader.read(&track).await.expect("read the manifest");
+    let manifest = ChunkManifest::from_bytes(&manifest, profile).expect("the file track should hold a manifest");
+    assert_eq!(manifest.file_key_hash, leaf.key_hash, "the manifest should hold the file track's key_hash");
+    assert_eq!(manifest.chunks.len(), 2, "the file should be cut into two chunks");
+    let first_chunk = manifest.chunks[0].track;
+    let stored = reader.read(&first_chunk).await.expect("read the first chunk track");
+    assert_eq!(
+        leaf.key_hash,
+        hash(&stored[..FIXED_HEADER_BYTES]),
+        "the file track's key_hash should be the hash of the encrypted object's header"
+    );
+
+    let tracks = list_file_tracks(reader, &tape, leaf.key_hash).await;
+    assert_eq!(tracks.len(), 3, "the file should be a file track and two chunk tracks");
+    assert_eq!(count_kind(&tracks, KeyKind::Chunk), 2, "both chunk tracks should carry the file track's key_hash");
+
+    let (meta, read) = read_track(reader, &read_key, &track).await;
+    assert!(read == plain, "the file with no name should decrypt by its address alone");
+    assert_eq!(meta.size, StorageUnits::from_bytes(plain.len() as u64));
+
+    // a chunk track is one piece of the file, so a private read and a file delete refuse it
+    let read_chunk = reader
+        .read_private_track_into(&read_key, &first_chunk, &mut Vec::new())
+        .await;
+    assert!(
+        matches!(read_chunk, Err(TapedriveError::InvalidArgument(_))),
+        "a private read of a chunk track should be refused"
+    );
+    let delete_chunk = reader.delete_object_as(vault, first_chunk).await;
+    assert!(
+        matches!(delete_chunk, Err(TapedriveError::InvalidArgument(_))),
+        "a file delete of a chunk track should be refused"
+    );
+}
+
+/// The named file is found by name as its file track, and a token for its one `key_hash` opens it by its address
+///
+/// The read by address takes the file's name from a node. The same token
+/// opens no track with no name.
+async fn assert_named_file(
+    scenario: &SimnetScenario<'_>,
+    reader: &Client,
+    vault: &TapeKey,
+    track: Address,
+    plain: &[u8],
+    unnamed_track: Address,
+) {
+    let tape = vault.address();
+    let read_key = vault
+        .derive_read_key()
+        .expect("derive the read key")
+        .expect("a cassette gives a read key");
+    let stored_name = read_key.encrypt_name(VAULT_FILM_NAME.as_bytes()).expect("encrypt the name");
+    let key_hash = hash(stored_name.as_bytes());
+
+    // the file track and its chunk tracks hold one `key_hash`, and a lookup by name gives the file track alone
+    let tracks = list_file_tracks(reader, &tape, key_hash).await;
+    assert_eq!(count_kind(&tracks, KeyKind::Name), 1, "the named file should have one file track");
+    assert_eq!(count_kind(&tracks, KeyKind::Chunk), 2, "the named file should have two chunk tracks");
+    let by_name = reader
+        .find_track_by_name(&tape, stored_name.as_bytes())
+        .await
+        .expect("look the file up by its stored name");
+    assert_eq!(by_name.address(), track, "the lookup by name should give the file track");
+    assert_eq!(by_name.key_kind_enum(), Some(KeyKind::Name));
+    let chunk = reader
+        .find_track(&tape, key_hash, KeyKind::Chunk, FindTrackVersion::Latest)
+        .await
+        .expect("look a chunk track up by its key_hash");
+    assert_ne!(chunk.address(), track, "the lookup for a chunk track should give no file track");
+
+    // a token for the file's `key_hash` covers its file track and both chunk tracks
+    let file_reader = file_reader_client(scenario, vault, key_hash).await;
+    let (meta, read) = read_track(&file_reader, &read_key, &track).await;
+    assert!(read == plain, "the file token should open the named file by its address");
+    assert_eq!(meta.content_type, ContentType::VideoMp4);
+
+    // a track with no name is shared by the whole-tape token alone
+    let fetched = file_reader.read(&unnamed_track).await;
+    assert!(is_refused(&fetched), "the file token should fetch no track with no name");
+    let mut leaked = Vec::new();
+    let refused = file_reader
+        .read_private_track_into(&read_key, &unnamed_track, &mut leaked)
+        .await;
+    assert!(is_refused(&refused), "the file token should open no file with no name");
+    assert!(leaked.is_empty(), "a refused read should write no plaintext");
+}
+
+/// Whether a read failed because the nodes refused the reader's token
+fn is_refused<Value>(read: &Result<Value, TapedriveError>) -> bool {
+    let Err(TapedriveError::Peer(ApiError::ServerError { status, .. })) = read else {
+        return false;
+    };
+
+    *status == StatusCode::FORBIDDEN.as_u16()
+}
+
 fn local_file(name: &'static str, content_type: ContentType, data: Vec<u8>) -> LocalFile {
     LocalFile {
         name,
@@ -554,6 +746,14 @@ fn book() -> Vec<u8> {
 
 fn loose() -> Vec<u8> {
     vec![0xC3u8; 48 * 1024]
+}
+
+/// A file of one full track and a tail, whose two chunks hold different bytes so a read that swaps them shows
+fn large_file(largest: usize, fill: u8) -> Vec<u8> {
+    let mut file = vec![fill; largest + LARGE_TAIL_BYTES];
+    file[largest..].fill(!fill);
+
+    file
 }
 
 fn batch_item(name: &str, data: Vec<u8>, content_type: ContentType) -> ObjectBatchItem {
@@ -660,17 +860,29 @@ async fn read_track(
     (meta, plain)
 }
 
-/// Count the tracks a tape lists under any of these keys
-async fn count_tracks(client: &Client, tape: &Address, keys: &[Hash]) -> usize {
+/// The tracks a tape lists with this `key_hash`: a file track and the chunk tracks that carry its `key_hash`
+async fn list_file_tracks(client: &Client, tape: &Address, key_hash: Hash) -> Vec<CompressedTrack> {
     let (tracks, next) = client
         .list_tracks_by_tape(tape, None, TRACK_LIMIT)
         .await
         .expect("list the tape's tracks");
     assert!(next.is_none(), "the tape should list in one page");
 
+    let mut found = Vec::new();
+    for track in tracks {
+        if track.key_hash == key_hash {
+            found.push(track);
+        }
+    }
+
+    found
+}
+
+/// Count the tracks with this `key_kind`
+fn count_kind(tracks: &[CompressedTrack], key_kind: KeyKind) -> usize {
     let mut count = 0;
     for track in tracks {
-        if keys.contains(&track.key) {
+        if track.key_kind_enum() == Some(key_kind) {
             count += 1;
         }
     }
@@ -690,6 +902,27 @@ async fn reader_client(
         .share(cassette, ALL_TRACKS, reader_pubkey, SHARE_TTL)
         .await
         .expect("sign a token for the reader key");
+    let options = ReadOptions {
+        share_token: Some(token),
+        ..client.read_options
+    };
+
+    client.with_read_options(options)
+}
+
+/// Build a read client under a new reader key, with a token for one `key_hash` alone
+async fn file_reader_client(
+    scenario: &SimnetScenario<'_>,
+    cassette: &TapeKey,
+    key_hash: Hash,
+) -> Client {
+    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
+    let client = scenario.reader_sdk(identity).expect("reader sdk");
+    let token = client
+        .share(cassette, key_hash, reader_pubkey, SHARE_TTL)
+        .await
+        .expect("sign a token for the file");
     let options = ReadOptions {
         share_token: Some(token),
         ..client.read_options

@@ -314,6 +314,7 @@ fn get_repair_bytes(profile: ErasureCode, slice: StorageUnits) -> StorageUnits {
 mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::spooler::VirtualGroup;
+    use tape_core::track::types::{KeyKind, TrackState, ValueKind};
 
     use super::*;
 
@@ -321,14 +322,16 @@ mod tests {
         CompressedTrack {
             tape: Address::default(),
             tape_number: Default::default(),
-            key: Default::default(),
             track_number: Default::default(),
-            kind: 1,
-            state: 1,
-            flags: 0,
             size: StorageUnits::mb(1),
             group: VirtualGroup(0),
+            key_hash: Default::default(),
             value_hash: Default::default(),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: 0,
+            reserved: [0; 4],
         }
     }
 

@@ -405,7 +405,8 @@ impl Api for HttpApi {
         let tape_id = req.tape.to_string();
         let url = format!("{base}{}", find_track_url(&tape_id));
         let wire_req = FindTrackRequest {
-            key: req.key,
+            key_hash: req.key_hash,
+            key_kind: req.key_kind.into(),
             version: req.version.clone(),
         };
         let body =
@@ -430,6 +431,43 @@ impl Api for HttpApi {
             wincode::deserialize(&bytes)
             .map_err(|e| ApiError::Serialization(e.to_string()))?;
         Ok(FindTrackRes {
+            track: CompressedTrack::unpack(wire.track),
+        })
+    }
+
+    async fn find_track_by_name(
+        &self,
+        node: Address,
+        req: &FindTrackByNameReq,
+    ) -> Result<FindTrackByNameRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let tape_id = req.tape.to_string();
+        let url = format!("{base}{}", find_track_by_name_url(&tape_id));
+        let wire_req = FindTrackByNameRequest {
+            name: req.name.clone(),
+        };
+        let body =
+            wincode::serialize(&wire_req)
+            .map_err(|e| ApiError::Serialization(e.to_string()))?;
+
+        let bytes_sent = body.len() as u64;
+        let start = Instant::now();
+        let resp = client
+            .post(&url)
+            .header("content-type", BINARY_CONTENT)
+            .body(body)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        self.record(node, "find_track_by_name", &resp, start, bytes_sent);
+        let resp = check_status(resp).await?;
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        self.record_rx(node, "find_track_by_name", bytes.len() as u64);
+        let wire: TrackResponse =
+            wincode::deserialize(&bytes)
+            .map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(FindTrackByNameRes {
             track: CompressedTrack::unpack(wire.track),
         })
     }
@@ -572,6 +610,36 @@ impl Api for HttpApi {
 
         Ok(GetTrackProofRes {
             proof: CompressedTrackProof::unpack(wire.proof),
+        })
+    }
+
+    async fn get_track_name(
+        &self,
+        node: Address,
+        req: &GetTrackNameReq,
+    ) -> Result<GetTrackNameRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let track_id = req.track.to_string();
+        let url = format!("{base}{}", track_name_url(&track_id));
+
+        let start = Instant::now();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        self.record(node, "get_track_name", &resp, start, 0);
+        let resp = check_status(resp).await?;
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        self.record_rx(node, "get_track_name", bytes.len() as u64);
+        let wire: TrackNameResponse =
+            wincode::deserialize(&bytes)
+            .map_err(|e| ApiError::Serialization(e.to_string()))?;
+
+        Ok(GetTrackNameRes {
+            name: wire.name,
+            content_type: wire.content_type,
         })
     }
 
@@ -936,7 +1004,7 @@ mod tests {
 
     use axum::body::Bytes;
     use axum::extract::ConnectInfo;
-    use axum::http::StatusCode;
+    use axum::http::{StatusCode, Uri};
     use axum::routing::post;
     use axum::Router;
     use axum_server::tls_rustls::RustlsConfig;
@@ -944,11 +1012,15 @@ mod tests {
     use tape_peer_tls::{build_server_config, install_default_provider};
     use rand::thread_rng;
     use tape_core::bls::{BlsPrivateKey, BlsPubkey};
-    use tape_core::spooler::GroupIndex;
+    use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::system::VoteKind;
     use tape_core::system::NodePreferences;
+    use tape_core::track::types::{KeyKind, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{BasisPoints, EpochDuration, EpochNumber, SpoolIndex, StorageUnits};
+    use tape_core::types::{
+        BasisPoints, ContentType, EpochDuration, EpochNumber, SpoolIndex, StorageUnits, TapeNumber,
+        TrackNumber,
+    };
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair as EdKeypair;
     use tape_crypto::Hash;
@@ -1398,6 +1470,145 @@ mod tests {
         let synced = api.sync_slices(address(7), &sync_request()).await;
 
         assert!(matches!(synced, Err(ApiError::Timeout)));
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Bytes)>>>;
+
+    /// Answer every request with `answer` and keep each request's path and body
+    async fn serve_answer(tls_keypair: EdKeypair, answer: Vec<u8>) -> (SocketAddr, Seen) {
+        let seen = Seen::default();
+        let router = Router::new().fallback({
+            let seen = seen.clone();
+            move |uri: Uri, body: Bytes| {
+                let seen = seen.clone();
+                let answer = answer.clone();
+                async move {
+                    seen.lock().expect("seen lock").push((uri.path().to_string(), body));
+                    answer
+                }
+            }
+        });
+        let (addr, _handle) = serve_tls(tls_keypair, router).await;
+        (addr, seen)
+    }
+
+    fn leaf(tape: Address) -> CompressedTrack {
+        CompressedTrack {
+            tape,
+            tape_number: TapeNumber(1),
+            track_number: TrackNumber(5),
+            size: StorageUnits::from_bytes(64),
+            group: VirtualGroup(3),
+            key_hash: Hash::from([0x11; 32]),
+            value_hash: Hash::from([0x22; 32]),
+            key_kind: KeyKind::Name.into(),
+            value_kind: ValueKind::Inline.into(),
+            state: TrackState::Certified.into(),
+            flags: 0,
+            reserved: [0; 4],
+        }
+    }
+
+    // a lookup by key hash sends the `key_kind` asked for and returns the node's leaf
+    #[tokio::test]
+    async fn find_request() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let track = leaf(address(4));
+        let answer = wincode::serialize(&TrackResponse { track: track.pack() }).expect("encode");
+        let (addr, seen) = serve_answer(tls, answer).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+        let request = FindTrackReq {
+            tape: track.tape,
+            key_hash: track.key_hash,
+            key_kind: KeyKind::Chunk,
+            version: FindTrackVersion::Number(TrackNumber(5)),
+        };
+
+        let found = api.find_track(target, &request).await.expect("find");
+
+        let (path, body) = seen.lock().expect("seen lock").pop().expect("one request");
+        let sent: FindTrackRequest = wincode::deserialize(&body).expect("decode");
+        assert_eq!(found.track, track);
+        assert_eq!(path, find_track_url(&track.tape.to_string()));
+        assert_eq!(sent.key_hash, track.key_hash);
+        assert_eq!(sent.key_kind_enum(), Some(KeyKind::Chunk));
+        assert_eq!(sent.version, FindTrackVersion::Number(TrackNumber(5)));
+    }
+
+    // a lookup by name sends the name bytes as given and returns the node's leaf
+    #[tokio::test]
+    async fn find_by_name() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let track = leaf(address(4));
+        let answer = wincode::serialize(&TrackResponse { track: track.pack() }).expect("encode");
+        let (addr, seen) = serve_answer(tls, answer).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+        let request = FindTrackByNameReq {
+            tape: track.tape,
+            name: vec![0x00, 0xFF, 0x80, b'/', 0xC3],
+        };
+
+        let found = api.find_track_by_name(target, &request).await.expect("find");
+
+        let (path, body) = seen.lock().expect("seen lock").pop().expect("one request");
+        let sent: FindTrackByNameRequest = wincode::deserialize(&body).expect("decode");
+        assert_eq!(found.track, track);
+        assert_eq!(path, find_track_by_name_url(&track.tape.to_string()));
+        assert_eq!(sent.name, request.name);
+    }
+
+    // a track's name and content type come back from the track's own path
+    #[tokio::test]
+    async fn track_name() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let track = address(9);
+        let wire = TrackNameResponse {
+            name: b"photos/june.png".to_vec(),
+            content_type: ContentType::ImagePng,
+        };
+        let answer = wincode::serialize(&wire).expect("encode");
+        let (addr, seen) = serve_answer(tls, answer).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+
+        let named = api.get_track_name(target, &GetTrackNameReq { track }).await.expect("name");
+
+        let (path, body) = seen.lock().expect("seen lock").pop().expect("one request");
+        assert_eq!(named.name, wire.name);
+        assert_eq!(named.content_type, wire.content_type);
+        assert_eq!(path, track_name_url(&track.to_string()));
+        assert!(body.is_empty());
+    }
+
+    // a node that holds no name for the track answers not found
+    #[tokio::test]
+    async fn missing_name() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let (addr, _handle) = serve_tls(tls, Router::new()).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+
+        let named = api.get_track_name(target, &GetTrackNameReq { track: address(9) }).await;
+
+        assert!(matches!(named, Err(ApiError::NotFound)));
     }
 
     // Plain-TcpListener warning suppression — tokio's import can otherwise go

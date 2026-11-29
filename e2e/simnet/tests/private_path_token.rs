@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{is_marker_name, to_marker_name, ShareToken, FOLDER_END};
-use tape_core::track::types::{CompressedTrack, TrackFlags};
+use tape_core::share::{ShareToken, FOLDER_END};
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -16,7 +17,7 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 use tape_privacy::keys::read_key::ReadKey;
-use tape_protocol::api::{with_file_name, FindTrackVersion};
+use tape_protocol::api::{with_file_name, ApiError, FindTrackVersion};
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -36,12 +37,12 @@ const FILE: &str = "photos/a.txt";
 const NESTED_FILE: &str = "photos/2024/b.txt";
 const OUTSIDE_FILE: &str = "notes/c.txt";
 
-/// The tape's listing once its names are decrypted and sorted, with no entry for the marker-named chunk
+/// The tape's listing once its names are decrypted and sorted, with no entry for a chunk track or a track with no name
 const LISTED: [&str; 3] = [OUTSIDE_FILE, NESTED_FILE, FILE];
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
 
-// a folder token and a file token open the private files they cover and those files' marker-named chunks, and no listing shows a marker name
+// a folder token and a file token open the private files they cover with their chunk tracks and leave a track with no name closed, and the listing holds `Name` tracks only
 #[test]
 fn private_path_token() {
     run_simnet_test(private_path_token_inner);
@@ -114,8 +115,9 @@ async fn private_path_token_inner() {
     let file = vec![0x5Au8; 64 * 1024];
     let nested = b"a short note".to_vec();
     let outside = vec![0x3Cu8; 32 * 1024];
+    let loose = vec![0xC3u8; 48 * 1024];
 
-    // The file is a stream, so it has a manifest under its stored name and a chunk under the marker name.
+    // The file is a stream: a file track under its stored name, and a chunk track that carries the file track's `key_hash`.
     let receipt = writer
         .write_named_bytes(&bucket, FILE, ContentType::TextPlain, &file)
         .await
@@ -128,9 +130,14 @@ async fn private_path_token_inner() {
         .put_object(&bucket, OUTSIDE_FILE, &outside, Some("text/plain"))
         .await
         .expect("write the outside file");
+    let loose_track = writer
+        .write_track(&bucket, &loose)
+        .await
+        .expect("write a track with no name")
+        .address();
 
     let stored_file = stored_name(&read_key, FILE);
-    let marker_name = to_marker_name(hash(stored_file.as_bytes()));
+    let file_key_hash = hash(stored_file.as_bytes());
 
     // reads go to whichever node answers first, so every node must hold the writes
     harness
@@ -138,15 +145,24 @@ async fn private_path_token_inner() {
         .await
         .expect("nodes ingested the writes");
     for name in [FILE, NESTED_FILE, OUTSIDE_FILE] {
-        wait_track_visible(&owner, &tape, hash(stored_name(&read_key, name).as_bytes())).await;
+        let key_hash = hash(stored_name(&read_key, name).as_bytes());
+        wait_track_visible(&owner, &tape, key_hash, KeyKind::Name).await;
     }
-    wait_track_visible(&owner, &tape, hash(&marker_name)).await;
+    wait_track_visible(&owner, &tape, file_key_hash, KeyKind::Chunk).await;
 
-    // the stream's one chunk is the track written under the marker name
-    let chunks = marker_tracks(&owner, &tape, &marker_name).await;
-    assert_eq!(chunks.len(), 1, "the stream should have one chunk under its marker name");
+    // the stream's one chunk track holds the file track's `key_hash`, and `key_kind` tells the two apart
+    let chunks = chunk_tracks(&owner, &tape, file_key_hash).await;
+    assert_eq!(chunks.len(), 1, "the stream should have one chunk track with its file track's key_hash");
     let chunk_track = chunks[0].address();
     assert_ne!(chunk_track, receipt.manifest, "the chunk should be another track than the manifest");
+
+    // a lookup by name gives the file track and never the chunk track that shares its `key_hash`
+    let by_name = owner
+        .find_track_by_name(&tape, stored_file.as_bytes())
+        .await
+        .expect("look the file up by its stored name");
+    assert_eq!(by_name.address(), receipt.manifest, "the lookup by name should give the file track");
+    assert_eq!(by_name.key_kind_enum(), Some(KeyKind::Name));
 
     let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader_tls = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
@@ -179,7 +195,7 @@ async fn private_path_token_inner() {
     assert_eq!(
         read_track(&folder_reader, &chunk_track, &stored_file).await.expect("chunk read"),
         stored,
-        "the folder token should fetch the file's marker-named chunk"
+        "the folder token should fetch the file's chunk track"
     );
 
     // with no name presented the folder token opens nothing
@@ -190,13 +206,17 @@ async fn private_path_token_inner() {
     assert!(read_private(&folder_reader, &read_key, OUTSIDE_FILE).await.is_err());
     assert!(read_track(&folder_reader, &outside_track, &stored_file).await.is_err());
 
+    // a track with no name sits under no path, so the folder token leaves it closed under any name presented
+    assert!(is_refused(&folder_reader.read(&loose_track).await));
+    assert!(is_refused(&read_track(&folder_reader, &loose_track, &stored_file).await));
+
     let file_token = owner
-        .share(&bucket, hash(stored_file.as_bytes()), reader_tls, SHARE_TTL)
+        .share(&bucket, file_key_hash, reader_tls, SHARE_TTL)
         .await
         .expect("share the file");
     let file_reader = reader_client(&scenario, identity.clone(), file_token);
 
-    // a file token opens its file and the file's marker-named chunk, and no other file in the folder
+    // a file token opens its file and the file's chunk track, and no other file in the folder
     assert_eq!(
         read_private(&file_reader, &read_key, FILE).await.expect("file read"),
         file,
@@ -205,9 +225,13 @@ async fn private_path_token_inner() {
     assert_eq!(
         read_track(&file_reader, &chunk_track, &stored_file).await.expect("chunk read"),
         stored,
-        "the file token should fetch the file's marker-named chunk"
+        "the file token should fetch the file's chunk track"
     );
     assert!(read_private(&file_reader, &read_key, NESTED_FILE).await.is_err());
+
+    // a token for one `key_hash` covers `Name` and `Chunk` leaves, so a track with no name stays closed to it
+    assert!(is_refused(&file_reader.read(&loose_track).await));
+    assert!(is_refused(&read_track(&file_reader, &loose_track, &stored_file).await));
 
     let listed = wait_listed(&owner, &read_key).await;
     assert_eq!(listed, LISTED, "the listing should hold the three files");
@@ -270,16 +294,25 @@ async fn read_track(
     with_file_name(presented, client.read(track)).await
 }
 
-/// The tracks the nodes list under a marker name
-async fn marker_tracks(client: &Client, tape: &Address, marker_name: &[u8]) -> Vec<CompressedTrack> {
-    let marker_key = hash(marker_name);
+/// Whether a read failed because the nodes refused the reader's token
+fn is_refused<Value>(read: &Result<Value, TapedriveError>) -> bool {
+    let Err(TapedriveError::Peer(ApiError::ServerError { status, .. })) = read else {
+        return false;
+    };
+
+    *status == StatusCode::FORBIDDEN.as_u16()
+}
+
+/// The chunk tracks the nodes list for the file track with this `key_hash`
+async fn chunk_tracks(client: &Client, tape: &Address, file_key_hash: Hash) -> Vec<CompressedTrack> {
     let (tracks, _) = client
         .list_tracks_by_tape(tape, None, TRACK_LIMIT)
         .await
         .expect("list the tape's tracks");
     let mut found = Vec::new();
     for track in tracks {
-        if track.key == marker_key {
+        let is_chunk = track.key_kind_enum() == Some(KeyKind::Chunk);
+        if is_chunk && track.key_hash == file_key_hash {
             found.push(track);
         }
     }
@@ -287,10 +320,10 @@ async fn marker_tracks(client: &Client, tape: &Address, marker_name: &[u8]) -> V
     found
 }
 
-/// A write can confirm before every node replays its block, so reads by name wait for the track
-async fn wait_track_visible(client: &Client, tape: &Address, key: Hash) {
+/// A write can confirm before every node replays its block, so reads wait for the track
+async fn wait_track_visible(client: &Client, tape: &Address, key_hash: Hash, key_kind: KeyKind) {
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
-    while client.find_track(tape, key, FindTrackVersion::Latest).await.is_err() {
+    while client.find_track(tape, key_hash, key_kind, FindTrackVersion::Latest).await.is_err() {
         assert!(Instant::now() < deadline, "track was not visible on nodes within {VISIBILITY_TIMEOUT:?}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -298,7 +331,7 @@ async fn wait_track_visible(client: &Client, tape: &Address, key: Hash) {
 
 /// Poll the tape's object listing until it holds the expected files, then report its names decrypted and sorted
 ///
-/// A marker name in the listing fails here, since it starts with a byte no encrypted name holds.
+/// A chunk track or a track with no name in the listing fails here, since the nodes list `Name` tracks only.
 async fn wait_listed(client: &Client, read_key: &ReadKey) -> Vec<String> {
     let tape = read_key.tape();
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
@@ -309,7 +342,8 @@ async fn wait_listed(client: &Client, read_key: &ReadKey) -> Vec<String> {
             .expect("list objects");
         let mut names = Vec::with_capacity(page.objects.len());
         for object in page.objects {
-            assert!(!is_marker_name(&object.name), "the listing should hold no marker name");
+            let listed = client.get_track(&object.track).await.expect("read a listed track");
+            assert_eq!(listed.key_kind_enum(), Some(KeyKind::Name), "the listing should hold `Name` tracks only");
             let plain = read_key.decrypt_name(&object.name).expect("decrypt a listed name");
             names.push(String::from_utf8(plain).expect("object name should be utf-8"));
         }

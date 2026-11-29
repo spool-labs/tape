@@ -256,7 +256,7 @@ mod tests {
                             tape_number: TapeNumber(1),
                             track_number: Default::default(),
                             track: Address::default(),
-                            kind: 0,
+                            value_kind: 0,
                             content_type: ContentType::Unknown,
                         },
                     )

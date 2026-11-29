@@ -52,10 +52,11 @@ use tape_node::features::bootstrap::{discovery, fetch};
 use tape_peer_http::{HttpApi, HttpApiBuilder, TRANSFER_CEILING};
 use tape_peer_manager::PeerManager;
 use tape_protocol::api::{
-    CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackReq, FindTrackRes,
-    GetHealthReq, GetHealthRes, GetSliceReq, GetSliceRes, GetSliceWindowReq,
-    GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes, GetTrackDataReq,
-    GetTrackDataRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
+    CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackByNameReq,
+    FindTrackByNameRes, FindTrackReq, FindTrackRes, GetHealthReq, GetHealthRes,
+    GetSliceReq, GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq,
+    GetTrackByNumberRes, GetTrackDataReq, GetTrackDataRes, GetTrackNameReq,
+    GetTrackNameRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
     InvalidateReq, InvalidateRes, ListObjectsReq, ListObjectsRes, ListTracksByTapeReq,
     ListTracksByTapeRes, PutSliceReq, PutSliceRes, RepairReq, RepairRes, SyncSlicesReq,
     SyncSlicesRes, SyncTrackDataReq, SyncTrackDataRes, VoteReq, VoteRes,
@@ -639,6 +640,15 @@ impl Api for TimedApi {
         self.time("find_track", node, self.inner.find_track(node, req)).await
     }
 
+    async fn find_track_by_name(
+        &self,
+        node: Address,
+        req: &FindTrackByNameReq,
+    ) -> Result<FindTrackByNameRes, ApiError> {
+        let pending = self.inner.find_track_by_name(node, req);
+        self.time("find_track_by_name", node, pending).await
+    }
+
     async fn list_tracks_by_tape(
         &self,
         node: Address,
@@ -673,6 +683,15 @@ impl Api for TimedApi {
     ) -> Result<GetTrackProofRes, ApiError> {
         let pending = self.inner.get_track_proof(node, req);
         self.time("get_track_proof", node, pending).await
+    }
+
+    async fn get_track_name(
+        &self,
+        node: Address,
+        req: &GetTrackNameReq,
+    ) -> Result<GetTrackNameRes, ApiError> {
+        let pending = self.inner.get_track_name(node, req);
+        self.time("get_track_name", node, pending).await
     }
 
     async fn sync_slices(

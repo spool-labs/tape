@@ -276,7 +276,7 @@ mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::spooler::VirtualGroup;
     use tape_core::system::NodePreferences;
-    use tape_core::track::types::{CompressedTrack, TrackFlags, TrackKind, TrackState};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
         EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
@@ -507,11 +507,13 @@ mod tests {
         let info = CompressedTrack {
             tape,
             tape_number,
-            key: Hash::new_unique(),
+            key_hash: Hash::new_unique(),
             track_number: TrackNumber(0),
-            kind: TrackKind::Coded as u64,
-            state: TrackState::Certified as u64,
-            flags: TrackFlags::NONE,
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
             size: StorageUnits::mb(1),
             group: VirtualGroup(1),
             value_hash: Hash::new_unique(),

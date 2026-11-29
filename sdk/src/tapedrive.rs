@@ -293,8 +293,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ///
     /// Always writes a manifest track as the last track. For streams that fit
     /// in a single chunk, one data track and one manifest track are written.
-    /// The manifest is stored under the hidden name of the bytes' hash, and
-    /// it and the chunks are excluded from object listings.
+    /// The manifest track is written with no name and takes the hash of the
+    /// bytes as its `key_hash`, or the hash of the encrypted object's fixed
+    /// header when the SDK encrypts them. The chunk tracks carry the same
+    /// `key_hash`, and none of them shows in object listings.
     pub async fn write_bytes(
         &self,
         tape_key: &TapeKey,
@@ -312,7 +314,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Write named in-memory bytes to an existing tape as a logical stream.
     ///
     /// The manifest track carries the object's name and content type, and
-    /// the chunk tracks carry the marker name of the manifest track's key.
+    /// the chunk tracks carry the manifest track's `key_hash`.
     pub async fn write_named_bytes(
         &self,
         tape_key: &TapeKey,
@@ -343,7 +345,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Write a named byte stream from an async reader into an existing tape.
     ///
     /// The manifest track carries the object's name and content type, and
-    /// the chunk tracks carry the marker name of the manifest track's key.
+    /// the chunk tracks carry the manifest track's `key_hash`.
     /// A stream needs a name: a reader can't be hashed ahead of its chunks,
     /// so a large payload with no name goes through `write_bytes` or
     /// `put_file`.
@@ -460,14 +462,10 @@ async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
             reserve.finish_result(&reserved);
             reserved?;
 
-            write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await
-                .map(|written| written.track)
+            write_stored_track(client, tape_key, name, content_type, data, None, flags).await
         }
         Ok(_) if !client.write_options.resume => {
-            write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await
-                .map(|written| written.track)
+            write_stored_track(client, tape_key, name, content_type, data, None, flags).await
         }
         Ok(_) => resume_track(client, tape_key, name, content_type, data, flags).await,
         Err(other) => Err(other),

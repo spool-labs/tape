@@ -93,8 +93,8 @@ pub struct TrackDeleted {
     /// Parent tape address
     pub tape: Address,
 
-    /// Track key for reference
-    pub key: Hash,
+    /// The deleted leaf's `key_hash`, for reference
+    pub key_hash: Hash,
 
     /// Storage being freed
     pub size: StorageUnits,

@@ -163,7 +163,7 @@ impl SegmentEncryptor {
         let header = ObjectHeader::new(
             segment_bytes,
             plaintext_length,
-            key.key_hash(),
+            key.get_hash(),
             salt,
         );
         let encrypted_length = header.encrypted_length()?;
@@ -428,7 +428,10 @@ mod tests {
 
         assert_eq!(encryptor.header().plaintext_length, plaintext_length());
         assert_eq!(encryptor.header().segment_bytes, SEGMENT_BYTES);
-        assert_eq!(encryptor.header().key_hash, test_key().key_hash());
+        assert_eq!(
+            encryptor.header().content_key_hash,
+            test_key().get_hash()
+        );
         assert_eq!(Ok(encryptor.encrypted_length()), encrypted_length);
         assert_eq!(encryptor.next_plaintext_length(), full);
 
