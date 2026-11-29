@@ -203,7 +203,7 @@ async fn write_tracks(harness: &SimnetHarness) -> (Vec<Written>, Written) {
 
     let raw = payload(MAX_INLINE_WRITE, CODED_SIZES.len());
     let track = sdk
-        .write_raw(&tape_key, &raw)
+        .write_inline(&tape_key, &raw)
         .await
         .expect("write inline track");
     assert!(track.is_inline(), "the raw write should be inline");

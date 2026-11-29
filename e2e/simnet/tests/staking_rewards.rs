@@ -317,7 +317,7 @@ async fn write_data(harness: &SimnetHarness) -> Address {
         .expect("reserve data tape");
 
     let track = sdk
-        .write_raw(&tape_key, &data)
+        .write_inline(&tape_key, &data)
         .await
         .expect("write raw track");
 

@@ -82,13 +82,13 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
         if mode == ObjectWriteMode::Inline {
             let track = self
-                .write_stored_raw(bucket, name, content_type, &data)
+                .write_stored_inline(bucket, name, content_type, &data)
                 .await?;
             return Ok((track, Vec::new()));
         }
 
         let (written, plan) = self
-            .write_owned_blob(bucket, name, content_type, data)
+            .write_owned_coded(bucket, name, content_type, data)
             .await?;
         let receipts = upload_with_retry(self, &written, &plan, Operation::Upload).await?;
         Ok((written, receipts))
@@ -224,7 +224,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectWriteMode {
     Inline,
-    Blob,
+    Coded,
     Stream,
 }
 
@@ -261,7 +261,7 @@ fn object_write_mode(
     if inline_write_fits(key_input, bytes as usize) {
         ObjectWriteMode::Inline
     } else {
-        ObjectWriteMode::Blob
+        ObjectWriteMode::Coded
     }
 }
 
@@ -364,8 +364,8 @@ mod tests {
         assert_eq!(mode(b"tiny.txt", 0), ObjectWriteMode::Inline);
         assert_eq!(mode(b"tiny.txt", 128), ObjectWriteMode::Inline);
         // The name trailer spends part of the inline budget.
-        assert_eq!(mode(b"tiny.txt", MAX_INLINE_WRITE as u64), ObjectWriteMode::Blob);
-        assert_eq!(mode(b"large.bin", largest), ObjectWriteMode::Blob);
+        assert_eq!(mode(b"tiny.txt", MAX_INLINE_WRITE as u64), ObjectWriteMode::Coded);
+        assert_eq!(mode(b"large.bin", largest), ObjectWriteMode::Coded);
         assert_eq!(mode(b"large.bin", largest + 1), ObjectWriteMode::Stream);
     }
 
@@ -378,6 +378,6 @@ mod tests {
         let named = key_input.as_slice();
 
         assert_eq!(object_write_mode(named, size, mirror), ObjectWriteMode::Stream);
-        assert_eq!(object_write_mode(named, size, TAPENET_PROFILE), ObjectWriteMode::Blob);
+        assert_eq!(object_write_mode(named, size, TAPENET_PROFILE), ObjectWriteMode::Coded);
     }
 }

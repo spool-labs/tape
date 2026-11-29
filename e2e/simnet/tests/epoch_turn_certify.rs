@@ -118,7 +118,7 @@ async fn epoch_turn_certify_inner() {
     sdk.state().touch();
     metrics.clear();
 
-    sdk.certify_objects_batch(&bucket, stored.verification)
+    sdk.certify_objects_batch(&bucket, stored.certification)
         .await
         .expect("certify the batch across the epoch turn");
 

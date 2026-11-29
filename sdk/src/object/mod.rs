@@ -9,7 +9,7 @@ mod types;
 mod write;
 
 pub use batch::{
-    MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBatchItem, ObjectBatchVerification,
+    MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBatchCertification, ObjectBatchItem,
     StoredObjectBatch,
 };
 pub use types::{

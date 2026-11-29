@@ -1,6 +1,6 @@
 // Failure-injection matrix for write resume, which a client asks for through
 // its write options. Each case leaves a tape in a distinct interrupted state via
-// the staged SDK API (reserve / write_blob / upload / certify), or via a stream
+// the staged SDK API (reserve / write_coded / upload / certify), or via a stream
 // write whose source ends early, then calls the
 // one-call `write_named` on a resuming client and asserts it converges to a
 // single certified, readable track without re-spending capacity or duplicating
@@ -144,7 +144,7 @@ async fn resume_flow_inner() {
     {
         let key = TapeKey::generate();
         sdk.reserve(&key, capacity, EPOCHS).await.expect("B reserve");
-        sdk.write_named_blob(&key, OBJECT_NAME, ContentType::Unknown, &data)
+        sdk.write_named_coded(&key, OBJECT_NAME, ContentType::Unknown, &data)
             .await
             .expect("B register");
         wait_track_state(&sdk, &key.address(), TrackWant::Registered, active_timeout).await;
@@ -163,7 +163,7 @@ async fn resume_flow_inner() {
         let key = TapeKey::generate();
         sdk.reserve(&key, capacity, EPOCHS).await.expect("C reserve");
         let (written, plan) = sdk
-            .write_named_blob(&key, OBJECT_NAME, ContentType::Unknown, &data)
+            .write_named_coded(&key, OBJECT_NAME, ContentType::Unknown, &data)
             .await
             .expect("C register");
         sdk.upload(&written, &plan).await.expect("C upload");

@@ -19,8 +19,8 @@ pub trait Metrics: Send + Sync {
 pub enum Operation {
     Write,
     WriteTrack,
-    WriteRaw,
-    WriteBlob,
+    WriteInline,
+    WriteCoded,
     Upload,
     Certify,
     WriteBatch,
@@ -35,8 +35,8 @@ impl Operation {
         match self {
             Operation::Write => "write",
             Operation::WriteTrack => "write_track",
-            Operation::WriteRaw => "write_raw",
-            Operation::WriteBlob => "write_blob",
+            Operation::WriteInline => "write_inline",
+            Operation::WriteCoded => "write_coded",
             Operation::Upload => "upload",
             Operation::Certify => "certify",
             Operation::WriteBatch => "write_batch",

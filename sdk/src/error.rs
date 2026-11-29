@@ -17,29 +17,11 @@ use tape_peer_manager::PeerManagerError;
 /// Errors that can occur during client operations.
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error("upload failed: {0}")]
-    Upload(#[from] UploadError),
-
     #[error("download failed: {0}")]
     Download(#[from] DownloadError),
 
-    #[error("encoding error: {0}")]
-    Encoding(String),
-
     #[error("decoding error: {0}")]
     Decoding(String),
-
-    #[error("commitment mismatch")]
-    CommitmentMismatch,
-
-    #[error("track not found")]
-    TrackNotFound,
-
-    #[error("committee not available")]
-    CommitteeNotAvailable,
-
-    #[error("RPC error: {0}")]
-    Rpc(String),
 }
 
 /// Errors that can occur during upload.

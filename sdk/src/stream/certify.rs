@@ -55,35 +55,35 @@ const CERTIFY_CONFLICT_ATTEMPTS: usize = 3;
 const CERTIFY_CONFLICT_DELAY: Duration = Duration::from_millis(400);
 
 /// One stored track ready to certify against the mirror.
-pub(crate) struct ChunkCertification {
+pub(crate) struct TrackCertification {
     pub written: CompressedTrack,
     pub collected: CollectedSignatures,
     pub receipts: Vec<CertifyRes>,
 }
 
-/// Certify a run of stored chunks against the mirror the caller holds.
+/// Certify a run of stored tracks against the mirror the caller holds.
 ///
 /// The certifies go out one transaction at a time, as many to a transaction
 /// as fit. On tapesvm the whole run goes out in one round trip instead.
 ///
 /// Returns the signatures sent at processed, which the caller waits on. Each
 /// track is reported done to the client's progress as its certify lands.
-pub(crate) async fn certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn certify_track_run<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    pending: Vec<ChunkCertification>,
+    pending: Vec<TrackCertification>,
     operation: Operation,
 ) -> Result<Vec<SentTransaction>, TapedriveError> {
     if client.rpc().rpc().is_tapesvm().await {
-        return tapesvm_certify_chunk_run(client, tape_key, mirror, pending, operation).await;
+        return tapesvm_certify_track_run(client, tape_key, mirror, pending, operation).await;
     }
 
-    certify_chunks_packed(client, tape_key, mirror, pending, operation).await
+    certify_tracks_packed(client, tape_key, mirror, pending, operation).await
 }
 
-/// Certify one stored chunk: mirror proof first, stale proof retried, dead signatures re-collected on the peer path
-pub(crate) async fn certify_chunk<Blockchain: Rpc, Cluster: Api>(
+/// Certify one stored track: mirror proof first, stale proof retried, dead signatures re-collected on the peer path
+pub(crate) async fn certify_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
@@ -174,11 +174,11 @@ enum ConflictRetry {
 /// An entry the chain refuses drops that track and the ones behind it back
 /// onto the one-at-a-time path, which rebuilds them against the mirror as it
 /// stands after the last certify that landed.
-async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
+async fn tapesvm_certify_track_run<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    pending: Vec<ChunkCertification>,
+    pending: Vec<TrackCertification>,
     operation: Operation,
 ) -> Result<Vec<SentTransaction>, TapedriveError> {
     let mut pending = pending;
@@ -211,7 +211,7 @@ async fn tapesvm_certify_chunk_run<Blockchain: Rpc, Cluster: Api>(
         // still the mirror's to prove, so they go back into a run.
         let track = item.written.track_number;
         let item = refused.remove(0);
-        let signature = certify_chunk(
+        let signature = certify_track(
             client,
             tape_key,
             mirror,
@@ -240,7 +240,7 @@ async fn tapesvm_certify_run_once<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    pending: &[ChunkCertification],
+    pending: &[TrackCertification],
     operation: Operation,
 ) -> Result<TapesvmRunOutcome, TapedriveError> {
     // An empty run proves nothing, so it pays for neither the mirror copy nor
@@ -363,15 +363,15 @@ fn check_verdict_count(sent: usize, answered: usize) -> Result<(), TapedriveErro
 }
 
 /// Certify segments one transaction at a time, as many to a transaction as fit, on a chain that promises no batch order
-async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
+async fn certify_tracks_packed<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    pending: Vec<ChunkCertification>,
+    pending: Vec<TrackCertification>,
     operation: Operation,
 ) -> Result<Vec<SentTransaction>, TapedriveError> {
     let mut signatures = Vec::with_capacity(pending.len());
-    let mut pending: VecDeque<ChunkCertification> = pending.into();
+    let mut pending: VecDeque<TrackCertification> = pending.into();
     let mut recollects = 0;
     while !pending.is_empty() {
         let (instructions, built) = build_certify_pack(client, tape_key, mirror, &pending).await?;
@@ -426,7 +426,7 @@ async fn certify_chunks_packed<Blockchain: Rpc, Cluster: Api>(
             let Some(item) = pending.pop_front() else {
                 break;
             };
-            let signature = certify_chunk(
+            let signature = certify_track(
                 client,
                 tape_key,
                 mirror,
@@ -449,7 +449,7 @@ async fn build_certify_pack<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     mirror: &Mutex<ArchiveMirror>,
-    pending: &VecDeque<ChunkCertification>,
+    pending: &VecDeque<TrackCertification>,
 ) -> Result<(Vec<Instruction>, Vec<BuiltCertification>), TapedriveError> {
     let payer = client.payer()?;
     let tape_signer = tape_key.keypair();
@@ -480,7 +480,7 @@ fn prove_entry(
     payer: &Keypair,
     tape_key: &impl TapeOperator,
     working: &mut ArchiveMirror,
-    item: &ChunkCertification,
+    item: &TrackCertification,
 ) -> Option<(Instruction, BuiltCertification)> {
     let certified = certified_track(&item.written);
     let proof = working.proof_for(certified.track_number).ok()?;
@@ -508,13 +508,13 @@ fn certify_units(count: usize) -> u32 {
 /// them are offered back to the collector.
 async fn recollect_run<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    pending: Vec<ChunkCertification>,
+    pending: Vec<TrackCertification>,
     operation: Operation,
-) -> Result<Vec<ChunkCertification>, TapedriveError> {
+) -> Result<Vec<TrackCertification>, TapedriveError> {
     stream::iter(pending)
         .map(|item| async move {
             let collected = collect_certification(client, &item.written, operation, &[]).await?;
-            Ok::<_, TapedriveError>(ChunkCertification { collected, ..item })
+            Ok::<_, TapedriveError>(TrackCertification { collected, ..item })
         })
         .buffered(RECOLLECT_CONCURRENCY)
         .try_collect()
@@ -644,9 +644,9 @@ mod tests {
         assert!(!empty.is_epoch_changed);
         assert_eq!(blockhash(&client).await, before);
 
-        // The mirror holds no leaf for this chunk, so the run proves nothing of
+        // The mirror holds no leaf for this track, so the run proves nothing of
         // it and still asks the chain for nothing.
-        let unprovable = vec![chunk_certification(TrackNumber(7))];
+        let unprovable = vec![track_certification(TrackNumber(7))];
         let outcome = tapesvm_certify_run_once(&client, &tape_key, &mirror, &unprovable, Operation::Upload)
             .await
             .expect("an unprovable run needs no chain");
@@ -693,11 +693,11 @@ mod tests {
             .to_string()
     }
 
-    /// One stored chunk waiting to certify, at a track number the caller picks
-    fn chunk_certification(track_number: TrackNumber) -> ChunkCertification {
+    /// One stored track waiting to certify, at a track number the caller picks
+    fn track_certification(track_number: TrackNumber) -> TrackCertification {
         let mut track = CompressedTrack::zeroed();
         track.track_number = track_number;
-        ChunkCertification {
+        TrackCertification {
             written: track,
             collected: CollectedSignatures {
                 aggregated_signature: BlsSignature::zeroed(),

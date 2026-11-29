@@ -190,7 +190,7 @@ async fn object_layer_round_trip_inner() {
         "coded batch object should remain pending at the optimistic boundary"
     );
     metrics.clear();
-    sdk.certify_objects_batch(&bucket, stored.verification)
+    sdk.certify_objects_batch(&bucket, stored.certification)
         .await
         .expect("certify stored object batch");
     let (_, done) = registered_and_done(&progress.take());
@@ -215,7 +215,7 @@ async fn object_layer_round_trip_inner() {
     .await;
     assert!(
         stylesheet_track.is_certified(),
-        "coded batch object should certify through its verification handle"
+        "coded batch object should certify through its certification handle"
     );
     assert_eq!(
         sdk.get_object(&bucket.address(), "app.js")
@@ -263,11 +263,11 @@ async fn object_layer_round_trip_inner() {
         .expect("store later deferred batch");
     let later_track = later.receipts[0].address;
 
-    sdk.certify_objects_batch(&bucket, earlier.verification)
+    sdk.certify_objects_batch(&bucket, earlier.certification)
         .await
         .expect("certify earlier deferred batch");
     metrics.clear();
-    sdk.certify_objects_batch(&bucket, later.verification)
+    sdk.certify_objects_batch(&bucket, later.certification)
         .await
         .expect("certify batch after root-only conflict");
     assert!(
@@ -303,7 +303,7 @@ async fn object_layer_round_trip_inner() {
     }
     let refs = vec![b'r'; 4 * 1024];
     let (refs_written, refs_plan) = sdk
-        .write_named_blob(&bucket, "refs.idx", ContentType::Unknown, &refs)
+        .write_named_coded(&bucket, "refs.idx", ContentType::Unknown, &refs)
         .await
         .expect("write repository index");
     let refs_receipts = sdk
@@ -344,7 +344,7 @@ async fn object_layer_round_trip_inner() {
     }
 
     metrics.clear();
-    sdk.certify_objects_batch(&bucket, site.verification)
+    sdk.certify_objects_batch(&bucket, site.certification)
         .await
         .expect("certify site batch behind repository tracks");
     assert!(
@@ -444,8 +444,8 @@ async fn object_layer_round_trip_inner() {
     let right = right.expect("store right concurrent batch");
 
     let (left_certified, right_certified) = tokio::join!(
-        sdk.certify_objects_batch(&bucket, left.verification),
-        sdk.certify_objects_batch(&bucket, right.verification),
+        sdk.certify_objects_batch(&bucket, left.certification),
+        sdk.certify_objects_batch(&bucket, right.certification),
     );
     left_certified.expect("certify left concurrent batch");
     right_certified.expect("certify right concurrent batch");

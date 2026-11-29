@@ -60,30 +60,30 @@ impl PreparedRegister {
 
 /// A sent register, whichever shape it registered.
 pub(crate) enum SentRegister {
-    Raw(SentRaw),
-    Blob(Box<SentBlob>),
+    Inline(SentInline),
+    Coded(Box<SentCoded>),
 }
 
 impl SentRegister {
     /// The transaction this register went out in
     pub(crate) fn signature(&self) -> SentTransaction {
         match self {
-            SentRegister::Raw(raw) => raw.signature,
-            SentRegister::Blob(blob) => blob.signature,
+            SentRegister::Inline(raw) => raw.signature,
+            SentRegister::Coded(blob) => blob.signature,
         }
     }
 }
 
 /// A register whose event came back, whichever shape it registered.
 pub(crate) enum ResolvedRegister {
-    Raw(CompressedTrack),
-    Blob(CompressedTrack, Box<UploadPlan>),
+    Inline(CompressedTrack),
+    Coded(CompressedTrack, Box<UploadPlan>),
 }
 
 /// A submitted inline-track registration whose confirmed event has not yet
 /// been resolved. Batch writers submit these at processed commitment so later
 /// registrations can overlap the confirmation wait without losing track order.
-pub(crate) struct SentRaw {
+pub(crate) struct SentInline {
     signature: SentTransaction,
     event: usize,
     key_kind: KeyKind,
@@ -93,7 +93,7 @@ pub(crate) struct SentRaw {
 
 /// A registered blob whose transaction has been sent but whose TrackWritten
 /// event has not been resolved yet.
-pub(crate) struct SentBlob {
+pub(crate) struct SentCoded {
     signature: SentTransaction,
     event: usize,
     blob: BlobEncoding,
@@ -126,7 +126,7 @@ pub(crate) fn to_key_input(
 }
 
 /// Register an inline track and wait for its event
-pub(crate) async fn register_raw<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn register_inline<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
@@ -134,20 +134,20 @@ pub(crate) async fn register_raw<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
-    let register = prepare_raw_register(client, tape_key, key_input, raw, flags)?;
+    let register = prepare_inline_register(client, tape_key, key_input, raw, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
     let resolved = resolve_registers(client, sent).await?;
 
     match resolved.into_iter().next() {
-        Some(ResolvedRegister::Raw(written)) => Ok(written),
-        Some(ResolvedRegister::Blob(..)) | None => Err(TapedriveError::InvalidArgument(
+        Some(ResolvedRegister::Inline(written)) => Ok(written),
+        Some(ResolvedRegister::Coded(..)) | None => Err(TapedriveError::InvalidArgument(
             "inline register came back as another shape".into(),
         )),
     }
 }
 
 /// Register an encoded blob and wait for its event
-pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn register_coded<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
@@ -156,33 +156,33 @@ pub(crate) async fn register_blob<Blockchain: Rpc, Cluster: Api>(
     flags: u64,
 ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let sent =
-        register_blob_processed(client, tape_key, key_input, plan, operation, flags).await?;
+        register_coded_processed(client, tape_key, key_input, plan, operation, flags).await?;
 
-    resolve_sent_blob(client, sent).await
+    resolve_sent_coded(client, sent).await
 }
 
 /// Send an encoded blob's register and return once it is processed
-pub(crate) async fn register_blob_processed<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn register_coded_processed<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
     plan: UploadPlan,
     operation: Operation,
     flags: u64,
-) -> Result<SentBlob, TapedriveError> {
-    let register = prepare_blob_register(client, tape_key, key_input, plan, flags)?;
+) -> Result<SentCoded, TapedriveError> {
+    let register = prepare_coded_register(client, tape_key, key_input, plan, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
 
     match sent.into_iter().next() {
-        Some(SentRegister::Blob(sent)) => Ok(*sent),
-        Some(SentRegister::Raw(_)) | None => Err(TapedriveError::InvalidArgument(
+        Some(SentRegister::Coded(sent)) => Ok(*sent),
+        Some(SentRegister::Inline(_)) | None => Err(TapedriveError::InvalidArgument(
             "coded register came back as another shape".into(),
         )),
     }
 }
 
 /// Build the register transaction for an inline track.
-pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
+pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
@@ -206,7 +206,7 @@ pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
 
     Ok(PreparedRegister {
         instruction,
-        payload: RegisterPayload::Raw {
+        payload: RegisterPayload::Inline {
             key_kind,
             key_hash,
             meta,
@@ -217,7 +217,7 @@ pub(crate) fn prepare_raw_register<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Build the register transaction for an encoded blob.
-pub(crate) fn prepare_blob_register<Blockchain: Rpc, Cluster: Api>(
+pub(crate) fn prepare_coded_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
@@ -228,11 +228,11 @@ pub(crate) fn prepare_blob_register<Blockchain: Rpc, Cluster: Api>(
     let bytes = plan.storage_units.to_bytes();
     let blob = plan_blob(&plan);
     let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), blob.get_hash());
-    let instruction = build_blob_write(payer.pubkey().into(), tape_key, key_input, blob, flags)?;
+    let instruction = build_coded_write(payer.pubkey().into(), tape_key, key_input, blob, flags)?;
 
     Ok(PreparedRegister {
         instruction,
-        payload: RegisterPayload::Blob {
+        payload: RegisterPayload::Coded {
             blob: Box::new(blob),
             key_kind,
             key_hash,
@@ -333,10 +333,10 @@ pub(crate) async fn resolve_registers<Blockchain: Rpc, Cluster: Api>(
     let mut resolved = Vec::with_capacity(sent.len());
     for register in sent {
         resolved.push(match register {
-            SentRegister::Raw(raw) => ResolvedRegister::Raw(raw_written(raw, &events)?),
-            SentRegister::Blob(blob) => {
-                let (written, plan) = blob_written(*blob, &events)?;
-                ResolvedRegister::Blob(written, Box::new(plan))
+            SentRegister::Inline(raw) => ResolvedRegister::Inline(inline_written(raw, &events)?),
+            SentRegister::Coded(blob) => {
+                let (written, plan) = coded_written(*blob, &events)?;
+                ResolvedRegister::Coded(written, Box::new(plan))
             }
         });
     }
@@ -346,23 +346,23 @@ pub(crate) async fn resolve_registers<Blockchain: Rpc, Cluster: Api>(
 /// Resolve a sent register transaction into its written track. Waits until
 /// the transaction is queryable, so this carries the confirmed-level wait for
 /// registers sent at processed level.
-pub(crate) async fn resolve_sent_blob<Blockchain: Rpc, Cluster: Api>(
+pub(crate) async fn resolve_sent_coded<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    sent: SentBlob,
+    sent: SentCoded,
 ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let events = fetch_track_written_events(client, &sent.signature).await?;
-    blob_written(sent, &events)
+    coded_written(sent, &events)
 }
 
 /// What a register's track row is made of once its event comes back. The
 /// event carries the flags, since the tape adds its own to the write's.
 enum RegisterPayload {
-    Raw {
+    Inline {
         key_kind: KeyKind,
         key_hash: Hash,
         meta: TrackMeta,
     },
-    Blob {
+    Coded {
         blob: Box<BlobEncoding>,
         key_kind: KeyKind,
         key_hash: Hash,
@@ -373,8 +373,8 @@ enum RegisterPayload {
 impl RegisterPayload {
     fn into_sent(self, signature: SentTransaction, event: usize) -> SentRegister {
         match self {
-            RegisterPayload::Raw { key_kind, key_hash, meta } => {
-                SentRegister::Raw(SentRaw {
+            RegisterPayload::Inline { key_kind, key_hash, meta } => {
+                SentRegister::Inline(SentInline {
                     signature,
                     event,
                     key_kind,
@@ -382,8 +382,8 @@ impl RegisterPayload {
                     meta,
                 })
             }
-            RegisterPayload::Blob { blob, key_kind, key_hash, plan } => {
-                SentRegister::Blob(Box::new(SentBlob {
+            RegisterPayload::Coded { blob, key_kind, key_hash, plan } => {
+                SentRegister::Coded(Box::new(SentCoded {
                     signature,
                     event,
                     blob: *blob,
@@ -401,7 +401,7 @@ fn inline_write_data_limit() -> usize {
         .expect("unnamed inline track write size should fit usize")
 }
 
-fn build_blob_write(
+fn build_coded_write(
     payer: Address,
     tape_key: &impl TapeOperator,
     key_input: KeyInput,
@@ -485,14 +485,14 @@ fn register_units(count: usize) -> u32 {
 }
 
 /// Build an inline register's track from its transaction's events
-fn raw_written(sent: SentRaw, events: &[TrackWritten]) -> Result<CompressedTrack, TapedriveError> {
+fn inline_written(sent: SentInline, events: &[TrackWritten]) -> Result<CompressedTrack, TapedriveError> {
     let written = events.get(sent.event).ok_or(TapedriveError::NotFound)?;
     build_leaf(written, sent.key_kind, sent.key_hash, sent.meta)
 }
 
 /// Build a coded register's track from its transaction's events
-fn blob_written(
-    sent: SentBlob,
+fn coded_written(
+    sent: SentCoded,
     events: &[TrackWritten],
 ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let written = events.get(sent.event).ok_or(TapedriveError::NotFound)?;
@@ -634,11 +634,11 @@ mod tests {
     use crate::track::plan::prepare_plan;
 
     use super::{
-        blob_written, build_track_write_ix, inline_write_fits, pack_registers, plan_blob,
-        prepare_blob_register, prepare_raw_register, raw_written, read_after_confirmation,
+        coded_written, build_track_write_ix, inline_write_fits, pack_registers, plan_blob,
+        prepare_coded_register, prepare_inline_register, inline_written, read_after_confirmation,
         register_units, sign_transaction, to_key_input, Address, BlobData, BlobInfo, Blockhash,
         CompressedTrack, ContentType, Duration, Hash, KeyInput, KeyInputSlice, KeyKind,
-        PreparedRegister, RegisterPayload, RpcError, SentBlob, SentRaw, SentRegister,
+        PreparedRegister, RegisterPayload, RpcError, SentCoded, SentInline, SentRegister,
         SentTransaction, StorageUnits, TapedriveError, Tapedrive, TrackMeta, TrackWritten,
         MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
     };
@@ -794,7 +794,7 @@ mod tests {
                     ContentType::Unknown,
                     StorageUnits::from_bytes(4 * 1024),
                 );
-                prepare_blob_register(&client, &tape_key, key_input, plan, TrackFlags::NONE)
+                prepare_coded_register(&client, &tape_key, key_input, plan, TrackFlags::NONE)
                     .expect("register")
                     .for_unit(index)
             })
@@ -824,7 +824,7 @@ mod tests {
                     ContentType::TextPlain,
                     StorageUnits::from_bytes(size as u64),
                 );
-                prepare_raw_register(&client, &tape_key, key_input, &blob(size), TrackFlags::NONE)
+                prepare_inline_register(&client, &tape_key, key_input, &blob(size), TrackFlags::NONE)
                     .expect("register")
                     .for_unit(index)
             })
@@ -840,47 +840,47 @@ mod tests {
     const NOTE: &[u8] = b"a short note";
 
     /// One inline register of the note, as it stands once its transaction is sent
-    fn sent_note(client: &Tapedrive<LiteSvmRpc, HttpApi>, tape_key: &TapeKey) -> SentRaw {
+    fn sent_note(client: &Tapedrive<LiteSvmRpc, HttpApi>, tape_key: &TapeKey) -> SentInline {
         let size = StorageUnits::from_bytes(NOTE.len() as u64);
         let key_input = to_key_input(NOTE_NAME, ContentType::TextPlain, size);
 
-        sent_raw(client, tape_key, key_input, NOTE)
+        sent_inline(client, tape_key, key_input, NOTE)
     }
 
     /// One inline register with a key input, as it stands once its transaction is sent
-    fn sent_raw(
+    fn sent_inline(
         client: &Tapedrive<LiteSvmRpc, HttpApi>,
         tape_key: &TapeKey,
         key_input: KeyInput,
         raw: &[u8],
-    ) -> SentRaw {
+    ) -> SentInline {
         let flags = TrackFlags::NONE;
-        let register = prepare_raw_register(client, tape_key, key_input.clone(), raw, flags)
+        let register = prepare_inline_register(client, tape_key, key_input.clone(), raw, flags)
             .expect("register");
         check_sent(&register, &key_input);
 
         match register.payload.into_sent(sent_signature(), 0) {
-            SentRegister::Raw(raw) => raw,
-            SentRegister::Blob(_) => panic!("an inline register is sent as raw"),
+            SentRegister::Inline(raw) => raw,
+            SentRegister::Coded(_) => panic!("an inline register is sent as inline"),
         }
     }
 
     /// One coded register with a key input, as it stands once its transaction is sent
-    fn sent_blob(
+    fn sent_coded(
         client: &Tapedrive<LiteSvmRpc, HttpApi>,
         tape_key: &TapeKey,
         key_input: KeyInput,
         data: &[u8],
-    ) -> SentBlob {
+    ) -> SentCoded {
         let plan = prepare_plan(TAPENET_PROFILE, data).expect("plan");
         let flags = TrackFlags::NONE;
-        let register = prepare_blob_register(client, tape_key, key_input.clone(), plan, flags)
+        let register = prepare_coded_register(client, tape_key, key_input.clone(), plan, flags)
             .expect("register");
         check_sent(&register, &key_input);
 
         match register.payload.into_sent(sent_signature(), 0) {
-            SentRegister::Blob(blob) => *blob,
-            SentRegister::Raw(_) => panic!("a coded register is sent as a blob"),
+            SentRegister::Coded(blob) => *blob,
+            SentRegister::Inline(_) => panic!("a coded register is sent as coded"),
         }
     }
 
@@ -895,8 +895,8 @@ mod tests {
     fn check_sent(register: &PreparedRegister, key_input: &KeyInput) {
         let (header, parsed) = parse_track_write(&register.instruction.data[1..]).expect("parse");
         let key_kind = match &register.payload {
-            RegisterPayload::Raw { key_kind, .. } => *key_kind,
-            RegisterPayload::Blob { key_kind, .. } => *key_kind,
+            RegisterPayload::Inline { key_kind, .. } => *key_kind,
+            RegisterPayload::Coded { key_kind, .. } => *key_kind,
         };
 
         assert_eq!(header.key_kind, key_kind as u8);
@@ -923,12 +923,12 @@ mod tests {
         let mut leaf = expected_leaf(&event, KeyKind::Name, hash(NOTE_NAME), meta);
 
         event.track_hash = leaf.get_hash();
-        let written = raw_written(sent_note(&client, &tape_key), &[event]).expect("matching event");
+        let written = inline_written(sent_note(&client, &tape_key), &[event]).expect("matching event");
         assert_eq!(written, leaf);
 
         leaf.value_hash = Default::default();
         event.track_hash = leaf.get_hash();
-        let refused = raw_written(sent_note(&client, &tape_key), &[event]);
+        let refused = inline_written(sent_note(&client, &tape_key), &[event]);
         assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
     }
 
@@ -940,7 +940,7 @@ mod tests {
         let mut event = written_event(&tape_key);
         event.flags = 1 << u8::BITS;
 
-        let refused = raw_written(sent_note(&client, &tape_key), &[event]);
+        let refused = inline_written(sent_note(&client, &tape_key), &[event]);
 
         assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
     }
@@ -961,11 +961,11 @@ mod tests {
         ];
 
         for (key_input, key_kind, key_hash) in rows {
-            let sent = sent_raw(&client, &tape_key, key_input, NOTE);
+            let sent = sent_inline(&client, &tape_key, key_input, NOTE);
             let mut event = written_event(&tape_key);
             event.track_hash = expected_leaf(&event, key_kind, key_hash, meta).get_hash();
 
-            let written = raw_written(sent, &[event]).expect("matching event");
+            let written = inline_written(sent, &[event]).expect("matching event");
 
             assert_eq!(written.key_kind_enum(), Some(key_kind));
             assert_eq!(written.key_hash, key_hash);
@@ -998,11 +998,11 @@ mod tests {
         ];
 
         for (key_input, key_kind, key_hash) in rows {
-            let sent = sent_blob(&client, &tape_key, key_input, &data);
+            let sent = sent_coded(&client, &tape_key, key_input, &data);
             let mut event = written_event(&tape_key);
             event.track_hash = expected_leaf(&event, key_kind, key_hash, meta).get_hash();
 
-            let (written, _) = blob_written(sent, &[event]).expect("matching event");
+            let (written, _) = coded_written(sent, &[event]).expect("matching event");
 
             assert_eq!(written.key_kind_enum(), Some(key_kind));
             assert_eq!(written.key_hash, key_hash);

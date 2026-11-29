@@ -112,7 +112,7 @@ impl TapeChain for SdkChain {
 impl TrackWriter for SdkChain {
     async fn write_inline(&self, tape: &ListTape, bytes: &[u8]) -> Result<WrittenTrack, ChainError> {
         let key = load_key(&tape.key_path, tape.address).await?;
-        let track = self.client.write_raw(&key, bytes).await.map_err(sdk_error)?;
+        let track = self.client.write_inline(&key, bytes).await.map_err(sdk_error)?;
         Ok(WrittenTrack {
             track: track.address(),
             track_number: track.track_number,

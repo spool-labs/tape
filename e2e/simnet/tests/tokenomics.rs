@@ -587,7 +587,7 @@ async fn reserve_and_write(harness: &SimnetHarness) -> WrittenTrack {
         .expect("reserve tokenomics tape");
 
     let track = sdk
-        .write_raw(&tape_key, &data)
+        .write_inline(&tape_key, &data)
         .await
         .expect("write tokenomics track");
 

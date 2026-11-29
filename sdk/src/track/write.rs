@@ -14,7 +14,7 @@ use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Phase};
 use crate::progress::{Step, UnitKind, LONE_UNIT};
-use crate::stream::certify::certify_chunk;
+use crate::stream::certify::certify_track;
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::{
     certified_track, certify_once, certify_submit_with_retry, certify_with_retry,
@@ -22,7 +22,7 @@ use crate::track::certify::{
 };
 use crate::track::helpers::encrypt_if_private;
 use crate::track::plan::{check_plan_matches, encode_blob, UploadPlan};
-use crate::track::register::{inline_write_fits, register_blob, register_raw, to_key_input};
+use crate::track::register::{inline_write_fits, register_coded, register_inline, to_key_input};
 use crate::track::upload::{upload, upload_with_retry};
 use crate::transfer::uploader::UploadProgress;
 
@@ -89,15 +89,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         .await
     }
 
-    /// Write unnamed raw bytes to an existing tape.
+    /// Write unnamed bytes to an existing tape as an inline track.
     ///
-    /// Unnamed raw tracks are content-addressed and excluded from object listings.
-    pub async fn write_raw(
+    /// Unnamed inline tracks are content-addressed and excluded from object listings.
+    pub async fn write_inline(
         &self,
         tape_key: &TapeKey,
         raw: &[u8],
     ) -> Result<CompressedTrack, TapedriveError> {
-        self.write_named_raw(
+        self.write_named_inline(
             tape_key,
             UNNAMED_TRACK,
             UNTYPED_TRACK,
@@ -106,8 +106,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         .await
     }
 
-    /// Write named raw bytes to an existing tape.
-    pub async fn write_named_raw(
+    /// Write named bytes to an existing tape as an inline track.
+    pub async fn write_named_inline(
         &self,
         tape_key: &TapeKey,
         name: impl AsRef<[u8]>,
@@ -122,7 +122,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         let payload = stored.payload.as_slice();
         let track = self
-            .write_stored_raw(tape_key, &stored.name, stored.content_type, payload)
+            .write_stored_inline(tape_key, &stored.name, stored.content_type, payload)
             .await?;
 
         stored.encrypted_by
@@ -131,8 +131,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         Ok(track)
     }
 
-    /// Write named raw bytes as they are, after the encryption step
-    pub(crate) async fn write_stored_raw(
+    /// Write a named inline track as it is, after the encryption step
+    pub(crate) async fn write_stored_inline(
         &self,
         tape_key: &TapeKey,
         name: &[u8],
@@ -142,19 +142,19 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let size = StorageUnits::from_bytes(raw.len() as u64);
         let key_input = to_key_input(name, content_type, size);
         if !inline_write_fits(key_input.as_slice(), raw.len()) {
-            return Err(TapedriveError::InvalidArgument("raw inline write exceeds SDK transaction limit; use write_track() or write_blob()".to_string()));
+            return Err(TapedriveError::InvalidArgument("inline write exceeds SDK transaction limit; use write_track() or write_coded()".to_string()));
         }
 
         let timer = self
-            .timer(Operation::WriteRaw, Phase::Total)
+            .timer(Operation::WriteInline, Phase::Total)
             .bytes(raw.len() as u64);
 
-        let result = register_raw(
+        let result = register_inline(
             self,
             tape_key,
             key_input,
             raw,
-            Operation::WriteRaw,
+            Operation::WriteInline,
             self.write_options.flags,
         ).await;
 
@@ -162,15 +162,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         result
     }
 
-    /// Register an unnamed blob track and return the upload plan needed to land its slices.
+    /// Register an unnamed coded track and return the upload plan needed to land its slices.
     ///
-    /// Unnamed blob tracks are content-addressed and excluded from object listings.
-    pub async fn write_blob(
+    /// Unnamed coded tracks are content-addressed and excluded from object listings.
+    pub async fn write_coded(
         &self,
         tape_key: &TapeKey,
         data: &[u8],
     ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
-        self.write_named_blob(
+        self.write_named_coded(
             tape_key,
             UNNAMED_TRACK,
             UNTYPED_TRACK,
@@ -179,8 +179,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         .await
     }
 
-    /// Register a named blob track and return the upload plan needed to land its slices.
-    pub async fn write_named_blob(
+    /// Register a named coded track and return the upload plan needed to land its slices.
+    pub async fn write_named_coded(
         &self,
         tape_key: &TapeKey,
         name: impl AsRef<[u8]>,
@@ -195,7 +195,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         let payload = stored.payload.into_vec();
         let (written, plan) = self
-            .write_owned_blob(tape_key, &stored.name, stored.content_type, payload)
+            .write_owned_coded(tape_key, &stored.name, stored.content_type, payload)
             .await?;
 
         stored.encrypted_by
@@ -204,8 +204,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         Ok((written, plan))
     }
 
-    /// Register a named blob track as it is, moving its bytes into the encode
-    pub(crate) async fn write_owned_blob(
+    /// Register a named coded track as it is, moving its bytes into the encode
+    pub(crate) async fn write_owned_coded(
         &self,
         tape_key: &TapeKey,
         name: &[u8],
@@ -213,15 +213,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         data: Vec<u8>,
     ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
         let timer = self
-            .timer(Operation::WriteBlob, Phase::Total)
+            .timer(Operation::WriteCoded, Phase::Total)
             .bytes(data.len() as u64);
         let size = StorageUnits::from_bytes(data.len() as u64);
         let flags = self.write_options.flags;
 
         let result = async {
-            let plan = encode_blob(self, data, Operation::WriteBlob).await?;
+            let plan = encode_blob(self, data, Operation::WriteCoded).await?;
             let key_input = to_key_input(name, content_type, size);
-            register_blob(self, tape_key, key_input, plan, Operation::WriteBlob, flags).await
+            register_coded(self, tape_key, key_input, plan, Operation::WriteCoded, flags).await
         }
         .await;
 
@@ -229,7 +229,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         result
     }
 
-    /// Upload blob slices for a previously written blob track.
+    /// Upload the slices of a previously registered coded track.
     pub async fn upload(
         &self,
         written: &CompressedTrack,
@@ -382,7 +382,7 @@ pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
         let size = StorageUnits::from_bytes(data.len() as u64);
         let key_input = to_key_input(name, content_type, size);
         if inline_write_fits(key_input.as_slice(), data.len()) {
-            return register_raw(client, tape_key, key_input, data, Operation::WriteTrack, flags)
+            return register_inline(client, tape_key, key_input, data, Operation::WriteTrack, flags)
                 .await;
         }
 
@@ -403,7 +403,7 @@ pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
         };
         client.report(Step::Registering { unit: LONE_UNIT });
         let (written, plan) =
-            register_blob(client, tape_key, key_input, plan, Operation::WriteTrack, flags)
+            register_coded(client, tape_key, key_input, plan, Operation::WriteTrack, flags)
                 .await?;
         let address = written.address();
         client.report(Step::Storing { unit: LONE_UNIT, track: address });
@@ -471,7 +471,7 @@ async fn certify_with_mirror<Blockchain: Rpc, Cluster: Api>(
 
     let mirror = Mutex::new(mirror);
     let signature =
-        certify_chunk(client, tape_key, &mirror, written, collected, banked, operation).await?;
+        certify_track(client, tape_key, &mirror, written, collected, banked, operation).await?;
 
     match confirm_certifies(client, signature.as_slice(), operation).await {
         Ok(()) => Ok(()),

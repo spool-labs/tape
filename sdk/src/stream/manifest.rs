@@ -30,7 +30,7 @@ use crate::metrics::Operation;
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::certify_with_retry;
 use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
-use crate::track::register::{inline_write_fits, register_blob, register_raw};
+use crate::track::register::{inline_write_fits, register_coded, register_inline};
 use crate::track::resume::TapeContents;
 use crate::track::upload::upload_with_retry;
 
@@ -377,7 +377,7 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     plan: Option<UploadPlan>,
 ) -> Result<StoredManifest, TapedriveError> {
     if manifest_write_mode(key_input.as_slice(), manifest_bytes) == ManifestWriteMode::Inline {
-        let written = register_raw(
+        let written = register_inline(
             client,
             tape_key,
             key_input,
@@ -397,7 +397,7 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         Some(plan) => plan,
         None => encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?,
     };
-    let (written, plan) = register_blob(
+    let (written, plan) = register_coded(
         client,
         tape_key,
         key_input,

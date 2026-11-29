@@ -256,7 +256,7 @@ async fn immutable_tracks_inner() {
     // a resumed write finishes it.
     let late = vec![0x3Cu8; 48 * 1024];
     let (registered, _plan) = vault_writer
-        .write_named_blob(&vault, "vault/late.bin", ContentType::Unknown, &late)
+        .write_named_coded(&vault, "vault/late.bin", ContentType::Unknown, &late)
         .await
         .expect("register only");
     assert!(registered.is_immutable() && registered.is_registered());

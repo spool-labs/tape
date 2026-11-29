@@ -106,7 +106,7 @@ async fn upload_flow_inner() {
         .expect("reserve tape");
 
     let raw_track = sdk
-        .write_raw(&tape_key, &raw_data)
+        .write_inline(&tape_key, &raw_data)
         .await
         .expect("write raw track");
     assert!(raw_track.is_inline(), "raw write should create a raw track");

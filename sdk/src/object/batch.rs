@@ -18,7 +18,7 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::object::types::ObjectReceipt;
 use crate::progress::{Step, UnitKind};
-use crate::stream::certify::{ChunkCertification, certify_chunk_run};
+use crate::stream::certify::{TrackCertification, certify_track_run};
 use crate::stream::manifest::max_track_size;
 use crate::stream::mirror::append_to_mirror;
 use crate::tapedrive::Tapedrive;
@@ -27,7 +27,7 @@ use crate::track::certify::{collect_certification, confirm_certifies};
 use crate::track::plan::{UploadPlan, check_plan_matches, encode_blob};
 use crate::track::register::{
     PreparedRegister, ResolvedRegister, SentRegister, inline_write_fits, pack_registers,
-    prepare_blob_register, prepare_raw_register, resolve_registers, send_registers,
+    prepare_coded_register, prepare_inline_register, resolve_registers, send_registers,
     to_key_input,
 };
 use crate::track::upload::upload_with_retry;
@@ -110,7 +110,7 @@ struct StoredCertification {
 /// the batch's optimistic result. Inline objects are certified atomically at
 /// registration and therefore do not appear in this handle.
 #[must_use = "coded batch objects remain uncertified until this handle is consumed"]
-pub struct ObjectBatchVerification {
+pub struct ObjectBatchCertification {
     pending: Vec<StoredCertification>,
     mirror: Mutex<ArchiveMirror>,
 }
@@ -119,11 +119,11 @@ pub struct ObjectBatchVerification {
 /// landed on storage peers.
 ///
 /// `receipts` are safe to expose at the optimistic publication boundary.
-/// Final coded-track certification remains in `verification`.
+/// Final coded-track certification remains in `certification`.
 #[must_use = "coded batch objects may still require certification"]
 pub struct StoredObjectBatch {
     pub receipts: Vec<ObjectReceipt>,
-    pub verification: ObjectBatchVerification,
+    pub certification: ObjectBatchCertification,
 }
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
@@ -155,7 +155,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = async {
             let stored = self.store_objects_batch_inner(bucket, batch, true).await?;
             // Store and certify share this call; a rare outside write still lands on the conflict fallback.
-            self.certify_objects_batch_inner(bucket, stored.verification, false)
+            self.certify_objects_batch_inner(bucket, stored.certification, false)
                 .await?;
             Ok(stored.receipts)
         }
@@ -166,7 +166,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     /// Store a bounded group of named single-track objects without waiting for their certification
     ///
-    /// The receipts can be published at once. Pass the verification handle to certify_objects_batch to finish.
+    /// The receipts can be published at once. Pass the certification handle to certify_objects_batch to finish.
     pub async fn store_objects_batch(
         &self,
         bucket: &impl TapeOperator,
@@ -240,9 +240,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     pub async fn certify_objects_batch(
         &self,
         bucket: &impl TapeOperator,
-        verification: ObjectBatchVerification,
+        certification: ObjectBatchCertification,
     ) -> Result<(), TapedriveError> {
-        self.certify_objects_batch_inner(bucket, verification, true)
+        self.certify_objects_batch_inner(bucket, certification, true)
             .await
     }
 
@@ -326,7 +326,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         Ok(StoredObjectBatch {
             receipts,
-            verification: ObjectBatchVerification { pending, mirror },
+            certification: ObjectBatchCertification { pending, mirror },
         })
     }
 
@@ -376,13 +376,13 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             PreparedItem::Inline { index, name, content_type, data } => {
                 let size = StorageUnits::from_bytes(data.len() as u64);
                 let key_input = to_key_input(name.as_bytes(), content_type, size);
-                prepare_raw_register(self, bucket, key_input, &data, self.write_options.flags)?
+                prepare_inline_register(self, bucket, key_input, &data, self.write_options.flags)?
                     .for_unit(index)
             }
             PreparedItem::Coded { index, name, content_type, bytes_written, plan } => {
                 let size = StorageUnits::from_bytes(bytes_written);
                 let key_input = to_key_input(name.as_bytes(), content_type, size);
-                prepare_blob_register(self, bucket, key_input, *plan, self.write_options.flags)?
+                prepare_coded_register(self, bucket, key_input, *plan, self.write_options.flags)?
                     .for_unit(index)
             }
         };
@@ -481,8 +481,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let mut items = Vec::with_capacity(indexes.len());
         for (index, register) in indexes.into_iter().zip(result?) {
             items.push(match register {
-                ResolvedRegister::Raw(written) => ResolvedItem { index, written, plan: None },
-                ResolvedRegister::Blob(written, plan) => {
+                ResolvedRegister::Inline(written) => ResolvedItem { index, written, plan: None },
+                ResolvedRegister::Coded(written, plan) => {
                     ResolvedItem { index, written, plan: Some(plan) }
                 }
             });
@@ -538,15 +538,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     async fn certify_objects_batch_inner(
         &self,
         bucket: &impl TapeOperator,
-        verification: ObjectBatchVerification,
+        certification: ObjectBatchCertification,
         should_recheck_root: bool,
     ) -> Result<(), TapedriveError> {
-        let ObjectBatchVerification { pending, mirror } = verification;
+        let ObjectBatchCertification { pending, mirror } = certification;
         if pending.is_empty() {
             return Ok(());
         }
 
-        let pending: Vec<ChunkCertification> = stream::iter(pending)
+        let pending: Vec<TrackCertification> = stream::iter(pending)
             .map(|stored| async move {
                 let collected = match stored.collected {
                     Some(collected) => collected,
@@ -560,7 +560,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                         .await?
                     }
                 };
-                Ok::<_, TapedriveError>(ChunkCertification {
+                Ok::<_, TapedriveError>(TrackCertification {
                     written: stored.written,
                     collected,
                     receipts: stored.receipts,
@@ -581,7 +581,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         // The certifies go out in one run against the mirror, once every register sent ahead of them has its leaf.
         let processed =
-            certify_chunk_run(self, bucket, &mirror, pending, Operation::WriteBatch).await?;
+            certify_track_run(self, bucket, &mirror, pending, Operation::WriteBatch).await?;
 
         // Readers poll peers, so the batch ends at confirmation without waiting on peer lag.
         confirm_certifies(self, &processed, Operation::WriteBatch).await

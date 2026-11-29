@@ -24,11 +24,11 @@ use crate::progress::{Step, UnitKind};
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::{collect_certification, confirm_certifies};
 use crate::track::plan::{encode_blob, UploadPlan};
-use crate::track::register::{register_blob_processed, resolve_sent_blob};
+use crate::track::register::{register_coded_processed, resolve_sent_coded};
 use crate::track::resume::{finish_coded_track, TapeContents};
 use crate::track::upload::upload_with_retry;
 
-use super::certify::{certify_chunk_run, ChunkCertification};
+use super::certify::{certify_track_run, TrackCertification};
 use super::error::stream_error;
 use super::layout::chunk_entry;
 use super::manifest::ChunkEntry;
@@ -145,7 +145,7 @@ where
 
             let lease = register_tree.clone().read_owned().await;
             client.report(Step::Registering { unit: chunk_index });
-            let sent = register_blob_processed(
+            let sent = register_coded_processed(
                 client,
                 tape_key,
                 KeyInput::Chunk(file_key_hash),
@@ -176,7 +176,7 @@ where
                 {
                     match sent {
                         Some((chunk_index, sent, lease)) => in_flight.push_back(async move {
-                            resolve_sent_blob(client, sent)
+                            resolve_sent_coded(client, sent)
                                 .await
                                 .map(|resolved| (chunk_index, resolved, lease))
                         }),
@@ -276,7 +276,7 @@ where
             match collected_receiver.recv().await {
                 Some((pending, collected)) => {
                     let pending: PendingChunk = pending;
-                    segment.push(ChunkCertification {
+                    segment.push(TrackCertification {
                         written: pending.written,
                         collected,
                         receipts: pending.receipts.clone(),
@@ -294,7 +294,7 @@ where
             let _whole_tree = tree.write().await;
             let run = std::mem::take(&mut segment);
             let signatures =
-                certify_chunk_run(client, tape_key, mirror, run, Operation::WriteStream).await?;
+                certify_track_run(client, tape_key, mirror, run, Operation::WriteStream).await?;
             processed.extend(signatures);
         }
 
