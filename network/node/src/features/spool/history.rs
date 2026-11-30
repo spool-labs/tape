@@ -31,8 +31,8 @@ pub fn record_epoch_owners<Db: Store>(
     profile: ErasureCode,
 ) -> Result<(), SpoolError> {
     let width = usize::from(profile.n()).min(MAX_GROUP_SIZE);
-    let mut owners = Vec::with_capacity(bundle.groups.len() * width);
-    for group in &bundle.groups {
+    let mut owners = Vec::with_capacity(bundle.groups().len() * width);
+    for group in bundle.groups() {
         for position in 0..width {
             let owner = group.spools[position].node;
             owners.push((group.id.spool_at(position), owner));

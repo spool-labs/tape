@@ -9,9 +9,9 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 
-// The committee holds exactly the group floor. A lower stake spare stands by so
-// the committee can refill after an eviction, and so the evicted node can later
-// reclaim its seat by out-staking the spare.
+// The cap is the group floor. A lower stake spare joins every epoch from past
+// the cap, so the active set refills after an eviction, and the evicted node
+// later takes its place back by out-staking the spare.
 const COMMITTEE_NODES: usize = TAPENET_GROUP_SIZE;
 const NODE_COUNT: usize = COMMITTEE_NODES + 1;
 const SPARE_NODE: usize = COMMITTEE_NODES;
@@ -112,43 +112,57 @@ async fn eviction_inner() {
     // stays up and answers everything asked of it.
     let target_epoch = wait_eviction_landed(&harness, evict_timeout).await;
 
-    // The target is absent from the committee the vote targeted.
-    let next_members = harness
+    // The landing vote cleared the target's seat for the epoch it targeted.
+    let cleared = harness
         .scenario()
-        .read_committee(target_epoch)
+        .read_seat(EVICT_NODE, target_epoch)
         .await
-        .expect("read target committee");
+        .expect("read target seat");
     assert!(
-        next_members.iter().all(|member| member.node != target),
-        "evicted node still seated in committee {}",
+        cleared.is_none(),
+        "evicted node still holds a seat for epoch {}",
         target_epoch.0
     );
 
-    // Advance into the target epoch and confirm the node dropped out of the
-    // active committee. The spare backfills the freed seat.
+    // Advance into the target epoch and confirm the node holds no spool in
+    // it. The spare joined every epoch from past the cap, and now takes the
+    // freed place in the active set.
     advance_to_epoch(&harness, target_epoch, epoch_timeout).await;
     assert_eq!(
         harness.scenario().node_status(EVICT_NODE),
         Some(NodeStatus::Standby),
         "evicted node should be standby in the target epoch"
     );
-    let active_members = harness
+    let group = harness
         .scenario()
-        .read_committee(target_epoch)
+        .read_group(target_epoch, VOTE_GROUP)
         .await
-        .expect("read active committee");
+        .expect("read target group");
     assert!(
-        active_members.iter().all(|member| member.node != target),
-        "evicted node still seated in the active committee"
+        group.spools.iter().all(|spool| spool.node != target),
+        "evicted node still holds a spool in the target epoch"
+    );
+    let epoch = harness
+        .scenario()
+        .read_epoch_at(target_epoch)
+        .await
+        .expect("read target epoch");
+    assert_eq!(
+        epoch.joined_count, COMMITTEE_NODES as u64,
+        "every node but the target should count in the target epoch"
     );
     assert_eq!(
-        active_members.len(),
-        COMMITTEE_NODES,
-        "committee should stay full after the spare backfills"
+        epoch.holder_count, COMMITTEE_NODES as u64,
+        "every place should stay filled after the spare backfills"
+    );
+    assert_eq!(
+        read_spools(&harness, SPARE_NODE, target_epoch).await,
+        1,
+        "the spare should hold the freed spool"
     );
 
-    // After the one-epoch cooldown suspended_until passes and the node reclaims
-    // a seat by out-staking the spare.
+    // After the one-epoch cooldown suspended_until passes, and the node takes
+    // its place back by out-staking the spare, which the cap cuts again.
     let rejoin_epoch = target_epoch.next();
     advance_to_epoch(&harness, rejoin_epoch, epoch_timeout).await;
     harness
@@ -156,18 +170,32 @@ async fn eviction_inner() {
         .wait_nodes_active(&[EVICT_NODE], active_timeout)
         .await
         .expect("evicted node rejoins after cooldown");
-    let rejoin_members = harness
-        .scenario()
-        .read_committee(rejoin_epoch)
-        .await
-        .expect("read rejoin committee");
-    assert!(
-        rejoin_members.iter().any(|member| member.node == target),
-        "node did not rejoin committee {} after cooldown",
+    assert_eq!(
+        read_spools(&harness, EVICT_NODE, rejoin_epoch).await,
+        1,
+        "node did not take a spool back in epoch {} after cooldown",
+        rejoin_epoch.0
+    );
+    assert_eq!(
+        read_spools(&harness, SPARE_NODE, rejoin_epoch).await,
+        0,
+        "the spare should join epoch {} and hold no spool past the cap",
         rejoin_epoch.0
     );
 
     harness.stop_all().await.expect("stop runtimes");
+}
+
+// Read the spools a node's seat for the epoch holds. Panics when the node did
+// not join it.
+async fn read_spools(harness: &SimnetHarness, node: usize, epoch: EpochNumber) -> u64 {
+    harness
+        .scenario()
+        .read_seat(node, epoch)
+        .await
+        .expect("read seat")
+        .expect("node joined the epoch")
+        .spools
 }
 
 // Advance epochs until the current epoch reaches the target.

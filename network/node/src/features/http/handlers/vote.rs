@@ -112,7 +112,7 @@ fn validate_group_signer(
     protocol: &tape_protocol::ProtocolState,
     request: &VoteRequest,
 ) -> Result<BlsPubkey, RouteError> {
-    if protocol.find_member(request.signer).is_none() {
+    if protocol.find_holder(request.signer).is_none() {
         return Err(RouteError::NotInCommittee);
     }
 

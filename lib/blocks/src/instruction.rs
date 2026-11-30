@@ -1,8 +1,8 @@
 use crate::wire::CompiledInstruction;
 use tape_api::event::{
-    AssignmentFinalized, CommissionClaimed, CommitteeCreated, CommitteeResized,
+    AssignmentFinalized, CommissionClaimed,
     EpochAdvanced, EpochCommitted, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
-    PeerSetResized, PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
+    PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
     StakeUnlockRequested, StakeWithdrawn, TapeClosed, TapeExtended, TapeNonceAdvanced,
     TapeRenewed, TapeReserved, TapeRewound,
     TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
@@ -36,11 +36,6 @@ pub enum RawInstruction {
     CreateEpoch {
         epoch: EpochNumber,
     },
-    CreateCommittee {
-        epoch: EpochNumber,
-    },
-    ResizeCommittee,
-    ResizePeerSet,
     CommitEpoch,
     AdvanceEpoch,
     StartNetwork,
@@ -68,6 +63,8 @@ pub enum RawInstruction {
         hash: Hash,
         group: GroupIndex,
         submitter: Address,
+        root: Hash,
+        settings: NodePreferences,
     },
     FinalizeGroup {
         epoch: EpochNumber,
@@ -193,16 +190,6 @@ pub enum ParsedInstruction {
         epoch: EpochNumber,
         event: EpochCreated,
     },
-    CreateCommittee {
-        epoch: EpochNumber,
-        event: CommitteeCreated,
-    },
-    ResizeCommittee {
-        event: CommitteeResized,
-    },
-    ResizePeerSet {
-        event: PeerSetResized,
-    },
     CommitEpoch {
         event: EpochCommitted,
     },
@@ -239,6 +226,8 @@ pub enum ParsedInstruction {
         hash: Hash,
         group: GroupIndex,
         submitter: Address,
+        root: Hash,
+        settings: NodePreferences,
         event: VoteRecorded,
     },
     FinalizeGroup {
@@ -437,24 +426,6 @@ pub fn parse_raw_instruction(
             Ok(Some(RawInstruction::CreateEpoch { epoch: args.epoch }))
         }
 
-        TapeInstruction::CreateCommittee => {
-            let args = ix::CreateCommittee::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(format!("create_committee: {e:?}")))?;
-            Ok(Some(RawInstruction::CreateCommittee { epoch: args.epoch }))
-        }
-
-        TapeInstruction::ResizeCommittee => {
-            let _args = ix::ResizeCommittee::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(format!("resize_committee: {e:?}")))?;
-            Ok(Some(RawInstruction::ResizeCommittee))
-        }
-
-        TapeInstruction::ResizePeerSet => {
-            let _args = ix::ResizePeerSet::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(format!("resize_peer_set: {e:?}")))?;
-            Ok(Some(RawInstruction::ResizePeerSet))
-        }
-
         TapeInstruction::CommitEpoch => Ok(Some(RawInstruction::CommitEpoch)),
 
         TapeInstruction::AdvanceEpoch => Ok(Some(RawInstruction::AdvanceEpoch)),
@@ -525,6 +496,8 @@ pub fn parse_raw_instruction(
                 hash: args.hash,
                 group: args.group,
                 submitter,
+                root: args.root,
+                settings: args.settings,
             }))
         }
 
@@ -684,12 +657,12 @@ pub fn parse_raw_instruction(
         }
 
         TapeInstruction::JoinCommittee => {
-            let node = get_account(7)?;
+            let node = get_account(5)?;
             Ok(Some(RawInstruction::JoinCommittee { node }))
         }
 
         TapeInstruction::StageGenesisNode => {
-            let node = get_account(6)?;
+            let node = get_account(4)?;
             Ok(Some(RawInstruction::JoinCommittee { node }))
         }
 
@@ -720,8 +693,8 @@ pub fn parse_raw_instruction(
                 ));
             }
             // Account layout from build_advance_pool_ix:
-            // [fee_payer, system, archive, prev_epoch, prev_committee, pool, history, slot_hashes]
-            let node = get_account(5)?;
+            // [fee_payer, system, archive, prev_epoch, pool, history, slot_hashes]
+            let node = get_account(4)?;
             Ok(Some(RawInstruction::AdvancePool { node }))
         }
 
@@ -756,7 +729,6 @@ pub fn parse_raw_instruction(
         TapeInstruction::Unknown
         | TapeInstruction::CreateSystem
         | TapeInstruction::CreateArchive
-        | TapeInstruction::CreatePeerSet
         | TapeInstruction::SetAuthority
         | TapeInstruction::SetCommissionRate
         | TapeInstruction::SetStoragePrice
@@ -796,8 +768,9 @@ mod tests {
     use crate::merge::merge;
     use solana_instruction::Instruction;
     use tape_api::instruction::{
-        build_finalize_group_ix, build_register_node_ix, build_set_bls_pubkey_ix,
-        build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
+        build_advance_pool_ix, build_finalize_group_ix, build_join_committee_ix,
+        build_register_node_ix, build_set_bls_pubkey_ix, build_set_name_ix,
+        build_set_network_address_ix, build_set_network_tls_ix, build_stage_genesis_node_ix,
         build_track_write_ix, build_vote_assignment_ix, build_vote_snapshot_ix,
     };
     use tape_core::bls::BlsPubkey;
@@ -1018,8 +991,48 @@ mod tests {
         }
     }
 
+    // a join, a genesis stage and a pool advance each parse their Node account
+    #[test]
+    fn parses_node_accounts() {
+        let node = Address::new_unique();
+
+        let (ix, keys) = compiled_instruction(&build_join_committee_ix(
+            Address::new_unique(),
+            Address::new_unique(),
+            node,
+            EpochNumber(7),
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::JoinCommittee { node: parsed }) => assert_eq!(parsed, node),
+            other => panic!("expected RawInstruction::JoinCommittee, got {other:?}"),
+        }
+
+        let (ix, keys) = compiled_instruction(&build_stage_genesis_node_ix(
+            Address::new_unique(),
+            Address::new_unique(),
+            node,
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::JoinCommittee { node: parsed }) => assert_eq!(parsed, node),
+            other => panic!("expected RawInstruction::JoinCommittee, got {other:?}"),
+        }
+
+        let (ix, keys) = compiled_instruction(&build_advance_pool_ix(
+            Address::new_unique(),
+            node,
+            EpochNumber(7),
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::AdvancePool { node: parsed }) => assert_eq!(parsed, node),
+            other => panic!("expected RawInstruction::AdvancePool, got {other:?}"),
+        }
+    }
+
+    // the vote hash, the root and the settings parse from the vote's data
     #[test]
     fn parses_vote_assignment() {
+        let root = Hash::from([0x77; 32]);
+        let settings = NodePreferences { spool_groups: 4, ..NodePreferences::zeroed() };
         let (ix, keys) = compiled_instruction(&build_vote_assignment_ix(
             Address::new_unique(),
             EpochNumber(7),
@@ -1027,11 +1040,21 @@ mod tests {
             GroupIndex(3),
             SpoolBitmap::zeroed(),
             BlsSignature::zeroed(),
+            root,
+            settings,
         ));
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
-            Some(RawInstruction::VoteAssignment { hash, group, .. }) => {
+            Some(RawInstruction::VoteAssignment {
+                hash,
+                group,
+                root: parsed_root,
+                settings: parsed_settings,
+                ..
+            }) => {
                 assert_eq!(hash, Hash::from([0x66; 32]));
                 assert_eq!(group, GroupIndex(3));
+                assert_eq!(parsed_root, root);
+                assert_eq!(parsed_settings, settings);
             }
             other => panic!("expected RawInstruction::VoteAssignment, got {other:?}"),
         }
@@ -1042,7 +1065,7 @@ mod tests {
         let group = GroupIndex(3);
         let payload = AssignmentGroupPayload::new(
             group,
-            core::array::from_fn(|i| i as u64),
+            [Address::new_unique(); MAX_GROUP_SIZE],
             StorageUnits::mb(100),
             [StorageUnits::zero(); MAX_GROUP_SIZE],
         );
@@ -1052,6 +1075,7 @@ mod tests {
             EpochNumber(8),
             payload,
             proof,
+            TAPENET_PROFILE,
         ));
 
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {

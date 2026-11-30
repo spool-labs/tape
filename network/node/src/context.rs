@@ -180,17 +180,20 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         })
     }
 
+    /// Fill the peer directory from the Group entries, then from the Node accounts
+    ///
+    /// A Node account that loads replaces its holder's Group entry. When the
+    /// load fails the holders stay reachable at their Group entries.
     pub async fn refresh_peers(&self) -> Result<(), PeerManagerError> {
-        let state = self.state();
-        self.peer_manager.resolve_peers(state.as_ref())?;
+        self.peer_manager.resolve_peers(&self.state());
         self.peer_manager.refresh_registered_nodes(&self.rpc).await
     }
 
     pub fn node_status(&self) -> NodeStatus {
         let state = self.state();
-        let in_committee = state.find_member(self.node_address).is_some();
-        let bootstrap_in_next =
-            state.current.committee.is_empty() && state.find_member_next(self.node_address).is_some();
+        let in_committee = state.find_holder(self.node_address).is_some();
+        let bootstrap_in_next = state.current.holder_count() == 0
+            && state.next_joined.get(self.node_address).is_some();
 
         if in_committee || bootstrap_in_next {
             NodeStatus::Active
@@ -201,7 +204,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
 
     pub fn my_spools(&self) -> HashSet<SpoolIndex> {
         let state = self.state();
-        match state.find_member(self.node_address) {
+        match state.find_holder(self.node_address) {
             Some(_) => state.member_spools(self.node_address).into_iter().collect(),
             None => HashSet::new(),
         }
@@ -383,14 +386,19 @@ mod tests {
     use peer_memory::MemoryApi;
     use tape_rpc_client::RpcClient;
     use tape_store_memory::MemoryStore;
+    use tape_api::program::tapedrive;
+    use tape_api::state::AccountType;
     use tape_chain_harness::ChainHarness;
+    use tape_core::types::network::NetworkAddress;
     use tape_core::types::{EpochNumber, SlotNumber};
+    use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair;
     use tape_store::ops::MetaOps;
     use tape_store::TapeStore;
 
     use super::{volume_below_threshold, NodeConfig, NodeContextBuilder};
     use crate::core::atlas::AtlasBuffer;
+    use crate::harness::NodeHarness;
     use tape_store_api::{DiskVolume, StoreVolume};
 
     fn volume(role: StoreVolume, free: Option<u64>) -> DiskVolume {
@@ -443,6 +451,62 @@ mod tests {
             ctx.store.get_node_address().expect("get node address"),
             Some(node.node_address.into())
         );
+    }
+
+    // a failed Node account load leaves the holders in the directory
+    #[tokio::test]
+    async fn holders_without_nodes() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EpochNumber(3))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(7);
+        let state = ctx.state();
+        assert!(state.current.holder_count() > 0);
+        assert_eq!(ctx.peer_manager.count(), 0);
+
+        // one account the Node list can't decode fails the whole load
+        harness
+            .rpc()
+            .set_account_data(Address::new_unique(), tapedrive::ID, &[AccountType::Node as u8])
+            .expect("write a short node account");
+
+        assert!(ctx.refresh_peers().await.is_err());
+
+        for holder in state.current.holders() {
+            assert!(ctx.peer_manager.contains(holder.node), "holder {}", holder.node);
+        }
+    }
+
+    // a Node account that loads replaces what the Group entry said
+    #[tokio::test]
+    async fn node_account_wins() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EpochNumber(3))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(7);
+        let holder: Address = harness.node(0).node_address.into();
+        let authority = harness.node(0).authority.into();
+        let moved = NetworkAddress::new_ipv4([127, 0, 0, 1], 9001);
+        let mut account = ctx.rpc.get_node(&authority).await.expect("fetch node");
+        account.metadata.network_address = moved;
+        harness
+            .rpc()
+            .set_account_data(holder, tapedrive::ID, &account.pack())
+            .expect("write node account");
+        let entry = ctx.state().find_holder(holder).copied().expect("holder");
+        assert_ne!(entry.network_address, moved);
+
+        ctx.refresh_peers().await.expect("refresh peers");
+
+        let peer = ctx.peer_manager.get(holder).expect("peer");
+        assert_eq!(peer.network_address, moved);
+        assert_eq!(peer.stake, account.pool.stake);
     }
 
     fn clone_keypair(keypair: &solana_keypair::Keypair) -> Keypair {

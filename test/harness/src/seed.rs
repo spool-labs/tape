@@ -1,7 +1,6 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::Zeroable;
 use solana_keypair::Keypair;
 use solana_program_option::COption;
@@ -9,29 +8,25 @@ use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use spl_token::state::{Account as TokenAccount, AccountState, Mint};
-use tape_api::dynamic::DynamicState;
-use tape_api::program::{
-    MAX_SUPPLY, MIN_STORAGE_CAPACITY, MIN_STORAGE_PRICE, TOKEN_DECIMALS,
-};
+use tape_api::program::{MAX_SUPPLY, TOKEN_DECIMALS};
 use tape_api::program::tapedrive::{
-    archive_pda, blacklist_pda, committee_pda, epoch_pda, group_pda, history_pda, node_pda,
-    peer_set_pda, snapshot_tape_pda, system_pda, ARCHIVE_ADDRESS, ARCHIVE_ATA,
+    archive_pda, blacklist_pda, epoch_pda, group_pda, history_pda, node_pda,
+    snapshot_tape_pda, system_pda, ARCHIVE_ADDRESS, ARCHIVE_ATA,
     SUBSIDY_ADDRESS, SUBSIDY_ATA,
 };
 use tape_api::program::token::{MINT_ADDRESS, TREASURY_ADDRESS};
-use tape_api::state::{Archive, Committee, Epoch, Group, Node, PeerSet, System, Tape};
+use tape_api::state::{Archive, Epoch, Group, Node, System, Tape};
 use tape_core::bls::BlsPrivateKey;
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::staking::StakingPool;
 use tape_core::system::{
-    aggregate_node_preferences, EpochPhase, EpochSchedule, EpochState, Member, NodeMetadata,
-    NodePreferences, Peer, Spool,
+    EpochPhase, EpochSchedule, EpochState, NodeMetadata, NodePreferences, Seat, Spool,
 };
 use tape_core::types::coin::TAPE;
-use tape_core::types::{BasisPoints, EpochNumber, NodeId, ShareAmount, StorageUnits, Tail};
+use tape_core::types::{EpochNumber, NodeId, ShareAmount, StorageUnits};
 use tape_crypto::{Address, Hash};
-use tape_protocol::{EpochBundle, ProtocolState};
+use tape_protocol::{EpochBundle, Joined, ProtocolState};
 
 use crate::node::HarnessNode;
 use crate::spec::{previous_epoch, HarnessNodeSpec, HarnessSpec};
@@ -48,8 +43,6 @@ pub struct SeededWorld {
     pub protocol_state: ProtocolState,
     pub system: SeedAccount,
     pub epochs: Vec<SeedAccount>,
-    pub committees: Vec<SeedAccount>,
-    pub peer_set: SeedAccount,
     pub groups: Vec<SeedAccount>,
     pub archive: SeedAccount,
     pub mint: SeedAccount,
@@ -65,7 +58,7 @@ pub struct SeededWorld {
 pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
     let identities = build_identities(spec.nodes.len());
 
-    let committee_capacity = committee_capacity(spec);
+    let committee_size = committee_size(spec);
     let prev_epoch = previous_epoch(spec.epoch);
     let next_epoch = spec.epoch.next();
     let candidate_epoch = spec.epoch.saturating_add(EpochNumber(2));
@@ -84,41 +77,23 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         spec,
         &identities,
     );
-    let next = if spec.next_assignment_ready {
-        build_epoch_bundle(
-            next_epoch,
-            &spec.next_committee_nodes,
-            spec.next_group_count,
-            spec,
-            &identities,
-        )
-    } else {
-        EpochBundle {
-            epoch: Epoch {
-                id: next_epoch,
-                state: epoch_state(EpochPhase::Unknown),
-                ..Epoch::zeroed()
-            },
-            committee: committee_members(&spec.next_committee_nodes, spec, &identities),
-            groups: Vec::new(),
-        }
+    // Until the assignment is finalized the next epoch has its joins and no group.
+    let next_group_count = match spec.next_assignment_ready {
+        true => spec.next_group_count,
+        false => 0,
     };
-
-    let peers = peer_set(spec, &identities);
-    let committed_preferences = committed_preferences(spec, &current.committee, &peers)
-        .context("build committed preferences")?;
-    let peer_capacity = if spec.candidate_ready {
-        committee_capacity
-            .max(committed_preferences.committee_size)
-            .saturating_mul(3)
-    } else {
-        committee_capacity.saturating_mul(3)
-    };
+    let next = build_epoch_bundle(
+        next_epoch,
+        &spec.next_committee_nodes,
+        next_group_count,
+        spec,
+        &identities,
+    );
 
     let system = System {
         current_epoch: spec.epoch,
         total_nodes: spec.nodes.len() as u64,
-        committee_size: committee_capacity,
+        committee_size,
         target_group_count: spec.next_group_count,
         live_group_count: spec.current_group_count,
         previous_group_count: spec.prev_group_count,
@@ -134,9 +109,9 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         state: spec.epoch_state(),
         nonce: Hash::default(),
         total_groups: spec.current_group_count,
-        total_assigned: total_assigned(&current.groups, spec.profile),
+        total_assigned: total_assigned(current.groups(), spec.profile),
         preferences: current_preferences(spec),
-        ..Epoch::zeroed()
+        ..current.epoch
     };
 
     let prev_epoch_account = Epoch {
@@ -144,29 +119,20 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         state: epoch_state(EpochPhase::Completed),
         nonce: Hash::default(),
         total_groups: spec.prev_group_count,
-        total_assigned: total_assigned(&prev.groups, spec.profile),
-        ..Epoch::zeroed()
+        total_assigned: total_assigned(prev.groups(), spec.profile),
+        ..prev.epoch
     };
 
-    let next_epoch_account = if spec.next_assignment_ready {
-        Epoch {
-            id: next_epoch,
-            state: epoch_state(EpochPhase::Unknown),
+    // The assignment vote writes the root and the settings together, so an
+    // epoch with no assignment yet has no settings either.
+    let next_epoch_account = match spec.next_assignment_ready {
+        true => Epoch {
             assignment_hash: Hash::from([0x88; 32]),
-            preferences: committed_preferences,
-            total_groups: next.epoch.total_groups,
-            total_assigned: next.epoch.total_assigned,
-            ..Epoch::zeroed()
-        }
-    } else {
-        Epoch {
-            preferences: if spec.phase == EpochPhase::Closing || spec.candidate_ready {
-                committed_preferences
-            } else {
-                NodePreferences::zeroed()
-            },
+            preferences: seeded_settings(spec, &system, &current, &identities)
+                .context("seed the next epoch's settings")?,
             ..next.epoch
-        }
+        },
+        false => next.epoch,
     };
 
     let candidate_epoch_account = spec.candidate_ready.then(|| Epoch {
@@ -174,9 +140,6 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         state: epoch_state(EpochPhase::Unknown),
         ..Epoch::zeroed()
     });
-    let candidate_committee_capacity = spec
-        .candidate_ready
-        .then_some(committed_preferences.committee_size);
 
     let archive = Archive {
         schedule: EpochSchedule::new_at(spec.epoch),
@@ -199,19 +162,15 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
     let mut history_accounts = Vec::with_capacity(spec.nodes.len());
     let mut blacklist_accounts = Vec::with_capacity(spec.nodes.len());
 
-    let current_index = member_index_by_node(&spec.current_committee_nodes);
-    let prev_index = member_index_by_node(&spec.prev_committee_nodes);
-    let next_index = member_index_by_node(&spec.next_committee_nodes);
-
     for (index, identity) in identities.iter().enumerate() {
         let node_spec = &spec.nodes[index];
         let node_id = NodeId(index as u64);
         let bls_pubkey = identity.bls_keypair.public_key().expect("bls public key");
-        let preferences = node_preferences(node_spec, committee_capacity, spec.next_group_count);
+        let preferences = node_preferences(node_spec, committee_size, spec.next_group_count);
 
         let rate_span_start = node_spec.latest_advance_epoch.next().min(spec.epoch);
 
-        let node = Node {
+        let mut node = Node {
             id: node_id,
             authority: identity.authority.into(),
             metadata: NodeMetadata {
@@ -232,6 +191,15 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
             ..Node::zeroed()
         };
 
+        let seats = [
+            seat_of(&prev, &spec.prev_committee_nodes, index, node_spec, identity),
+            seat_of(&current, &spec.current_committee_nodes, index, node_spec, identity),
+            seat_of(&next, &spec.next_committee_nodes, index, node_spec, identity),
+        ];
+        for seat in seats.into_iter().flatten() {
+            node.set_seat(seat);
+        }
+
         let (history_address, _) = history_pda(identity.node_address.into());
         let history_tape = Tape::history(node_id, node_spec.registered_epoch);
 
@@ -243,9 +211,6 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
             node_id,
             identity.authority,
             identity.node_address,
-            current_index.get(&index).copied(),
-            prev_index.get(&index).copied(),
-            next_index.get(&index).copied(),
             identity.keypair.clone(),
             identity.bls_keypair.clone(),
         ));
@@ -275,19 +240,20 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         Some(protocol_prev)
     };
 
-    let protocol_state = ProtocolState {
-        system,
-        peers: peers.clone(),
-        peer_capacity,
-        current: protocol_current,
-        previous: protocol_previous,
-        next_epoch: Some(next_epoch_account),
-        next_committee: Some(next.committee.clone()),
-        next_committee_capacity: Some(committee_capacity),
-        candidate_epoch: candidate_epoch_account,
-        candidate_committee_capacity,
-        ..ProtocolState::default()
-    };
+    // A node that replayed the epoch's join events holds the same set.
+    let mut protocol_state = ProtocolState::new(system, protocol_current);
+    protocol_state.previous = protocol_previous;
+    protocol_state.next_epoch = Some(next_epoch_account);
+    protocol_state.candidate_epoch = candidate_epoch_account;
+    for &index in &spec.next_committee_nodes {
+        let node_spec = &spec.nodes[index];
+        let joined = Joined {
+            node: identities[index].node_address.into(),
+            stake: node_spec.stake,
+            preferences: node_preferences(node_spec, committee_size, spec.next_group_count),
+        };
+        protocol_state.apply_join(next_epoch, joined);
+    }
 
     let mut epochs = vec![
         seed(epoch_pda(prev_epoch).0, prev_epoch_account.pack()),
@@ -298,25 +264,14 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         epochs.push(seed(epoch_pda(candidate_epoch).0, epoch.pack()));
     }
 
-    let mut committees = vec![
-        seed_committee(prev_epoch, committee_capacity, &prev.committee),
-        seed_committee(spec.epoch, committee_capacity, &current.committee),
-        seed_committee(next_epoch, committee_capacity, &next.committee),
-    ];
-    if let Some(capacity) = candidate_committee_capacity {
-        committees.push(seed_committee(candidate_epoch, capacity, &[]));
-    }
-
     Ok(SeededWorld {
         protocol_state,
         system: seed(system_pda().0, system.pack()),
         epochs,
-        committees,
-        peer_set: seed_peer_set(peer_capacity, &peers),
-        groups: seed_groups(&prev.groups)
+        groups: seed_groups(prev.groups())
             .into_iter()
-            .chain(seed_groups(&current.groups))
-            .chain(seed_groups(&next.groups))
+            .chain(seed_groups(current.groups()))
+            .chain(seed_groups(next.groups()))
             .collect(),
         archive: seed(archive_pda().0, archive.pack()),
         mint: seed_mint(),
@@ -362,53 +317,54 @@ fn build_epoch_bundle(
     spec: &HarnessSpec,
     identities: &[NodeIdentity],
 ) -> EpochBundle {
-    let mut members = committee_members(indices, spec, identities);
-    let groups = groups_for_members(
-        epoch,
-        indices,
-        identities,
-        &mut members,
-        group_count,
-        spec.profile,
-    );
+    let groups = groups_for_members(epoch, indices, identities, group_count, spec.profile);
 
-    EpochBundle {
-        epoch: Epoch {
+    let mut joined_stake = TAPE(0);
+    for &index in indices {
+        joined_stake = joined_stake.saturating_add(spec.nodes[index].stake);
+    }
+
+    let mut bundle = EpochBundle::new(
+        Epoch {
             id: epoch,
             total_groups: group_count,
             total_assigned: total_assigned(&groups, spec.profile),
+            joined_count: indices.len() as u64,
+            joined_stake,
             ..Epoch::zeroed()
         },
-        committee: members,
         groups,
-    }
+    );
+    bundle.epoch.holder_count = bundle.holder_count() as u64;
+    bundle
 }
 
-fn committee_members(
+/// The seat a node holds for a seeded epoch, when it is one of the epoch's
+/// committee nodes
+///
+/// The seat counts the node's spools and leaves `assigned` at zero.
+fn seat_of(
+    bundle: &EpochBundle,
     indices: &[usize],
-    spec: &HarnessSpec,
-    identities: &[NodeIdentity],
-) -> Vec<Member> {
-    indices
-        .iter()
-        .map(|&index| {
-            let node_spec = &spec.nodes[index];
-            Member {
-                node: identities[index].node_address.into(),
-                stake: node_spec.stake,
-                assigned: StorageUnits::zero(),
-                blacklisted: StorageUnits::zero(),
-                spools: 0,
-            }
-        })
-        .collect()
+    index: usize,
+    node_spec: &HarnessNodeSpec,
+    identity: &NodeIdentity,
+) -> Option<Seat> {
+    if !indices.contains(&index) {
+        return None;
+    }
+
+    let mut seat = Seat::new(bundle.epoch.id, node_spec.stake);
+    if let Some(holder) = bundle.find_holder(identity.node_address.into()) {
+        seat.spools = holder.spools;
+    }
+    Some(seat)
 }
 
 fn groups_for_members(
     epoch: EpochNumber,
     indices: &[usize],
     identities: &[NodeIdentity],
-    members: &mut [Member],
     group_count: u64,
     profile: ErasureCode,
 ) -> Vec<Group> {
@@ -433,11 +389,13 @@ fn groups_for_members(
                 let member_idx = ((group_number as usize * width) + position) % indices.len();
                 let node_index = indices[member_idx];
                 let identity = &identities[node_index];
-                group.spools[position] = Spool::new(
-                    identity.node_address.into(),
-                    identity.bls_keypair.public_key().expect("bls public key"),
-                );
-                members[member_idx].spools = members[member_idx].spools.saturating_add(1);
+                // The seeded Node accounts carry no network address or TLS
+                // key, and a group entry copies its Node account.
+                group.spools[position] = Spool {
+                    node: identity.node_address.into(),
+                    bls_pubkey: identity.bls_keypair.public_key().expect("bls public key"),
+                    ..Spool::zeroed()
+                };
             }
 
             group
@@ -445,49 +403,39 @@ fn groups_for_members(
         .collect()
 }
 
-fn peer_set(spec: &HarnessSpec, identities: &[NodeIdentity]) -> Vec<Peer> {
-    let mut selected = BTreeSet::new();
-    selected.extend(spec.prev_committee_nodes.iter().copied());
-    selected.extend(spec.current_committee_nodes.iter().copied());
-    selected.extend(spec.next_committee_nodes.iter().copied());
-    let committee_size = committee_capacity(spec);
-
-    selected
-        .into_iter()
-        .map(|index| {
-            let node_spec = &spec.nodes[index];
-            let identity = &identities[index];
-            Peer {
-                node: identity.node_address.into(),
-                bls_pubkey: identity.bls_keypair.public_key().expect("bls public key"),
-                preferences: node_preferences(node_spec, committee_size, spec.next_group_count),
-                ..Peer::zeroed()
-            }
-        })
-        .collect()
-}
-
-fn committed_preferences(
+/// The settings a landed assignment vote wrote to the next epoch
+///
+/// The harness runs no tally. It seeds the preferences every voter asks for,
+/// which is the tally's result when they all agree. A voter is a current
+/// holder that joined the next epoch.
+fn seeded_settings(
     spec: &HarnessSpec,
-    members: &[Member],
-    peers: &[Peer],
+    system: &System,
+    current: &EpochBundle,
+    identities: &[NodeIdentity],
 ) -> Result<NodePreferences> {
-    let bounds = NodePreferences {
-        network_capacity: StorageUnits(MIN_STORAGE_CAPACITY as u64),
-        storage_price: TAPE(MIN_STORAGE_PRICE as u64),
-        committee_size: u64::from(spec.profile.n()),
-        spool_groups: 1,
-        burn_fee_bps: BasisPoints(0),
-        subsidy_decay_bps: BasisPoints(0),
-        access_threshold: TAPE(0),
-        epoch_duration: TEST_MIN_EPOCH_DURATION,
-        spool_size: StorageUnits::zero(),
-        max_reservation_epochs: 1,
-        challenge_cadence: 1,
-    };
+    let mut settings = None;
+    for &index in &spec.next_committee_nodes {
+        if current.find_holder(identities[index].node_address.into()).is_none() {
+            continue;
+        }
+        let preferences =
+            node_preferences(&spec.nodes[index], system.committee_size, spec.next_group_count);
+        if let Some(agreed) = settings {
+            ensure!(
+                agreed == preferences,
+                "the voters ask for different settings, and the harness runs no tally"
+            );
+        }
+        settings = Some(preferences);
+    }
 
-    aggregate_node_preferences(members, peers, current_preferences(spec), bounds)
-        .map_err(|error| anyhow!("aggregate node preferences: {error:?}"))
+    let settings = settings.context("no current holder joined the next epoch")?;
+    let bounds = system
+        .get_preference_bounds()
+        .map_err(|error| anyhow!("preference bounds: {error:?}"))?;
+    ensure!(settings.is_within(&bounds), "the seeded settings are outside the bounds");
+    Ok(settings)
 }
 
 // The current epoch's preferences carry the group count voted for the next one.
@@ -518,20 +466,13 @@ fn node_preferences(
     }
 }
 
-fn member_index_by_node(indices: &[usize]) -> std::collections::BTreeMap<usize, usize> {
-    indices
-        .iter()
-        .enumerate()
-        .map(|(member_index, node_index)| (*node_index, member_index))
-        .collect()
-}
-
 fn total_assigned(groups: &[Group], profile: ErasureCode) -> StorageUnits {
     let total_spools = groups.len().saturating_mul(usize::from(profile.n())) as u64;
     StorageUnits(DEFAULT_GROUP_SIZE.0.saturating_mul(total_spools))
 }
 
-fn committee_capacity(spec: &HarnessSpec) -> u64 {
+// The cap leaves room for every seeded committee, so each one is an active set.
+fn committee_size(spec: &HarnessSpec) -> u64 {
     let max_committee = spec
         .current_committee_nodes
         .len()
@@ -582,27 +523,6 @@ fn seed_token_account(address: Address, owner: Address, amount: u64) -> SeedAcco
     let mut data = vec![0u8; TokenAccount::LEN];
     TokenAccount::pack(state, &mut data).expect("pack token account");
     seed(address, data)
-}
-
-fn seed_committee(epoch: EpochNumber, capacity: u64, members: &[Member]) -> SeedAccount {
-    seed(
-        committee_pda(epoch).0,
-        Committee {
-            epoch,
-            members: Tail::new(capacity, members.len() as u64),
-        }
-        .pack_with(members),
-    )
-}
-
-fn seed_peer_set(capacity: u64, peers: &[Peer]) -> SeedAccount {
-    seed(
-        peer_set_pda().0,
-        PeerSet {
-            peers: Tail::new(capacity, peers.len() as u64),
-        }
-        .pack_with(peers),
-    )
 }
 
 fn seed_groups(groups: &[Group]) -> Vec<SeedAccount> {

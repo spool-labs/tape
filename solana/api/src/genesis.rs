@@ -129,7 +129,10 @@ impl From<&GenesisConfig> for NodePreferences {
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
+
     use super::*;
+    use crate::state::System;
     use tape_core::encoding::{RSParams, RepParams};
     use tape_core::thresholds::Thresholds;
 
@@ -173,6 +176,23 @@ mod tests {
             .expect("tapenet");
 
             assert_eq!((thresholds.certify, thresholds.snapshot, thresholds.synced), (14, 7, 7));
+        }
+    }
+
+    // a node that registers with a preset's own values is inside its bounds
+    #[test]
+    fn presets_within_bounds() {
+        for preset in PRESETS {
+            let system = System {
+                profile: preset.profile.into(),
+                trust_model: preset.trust_model.into(),
+                min_epoch_duration: preset.min_epoch_duration,
+                max_epoch_duration: preset.max_epoch_duration,
+                ..System::zeroed()
+            };
+            let bounds = system.get_preference_bounds().expect("bounds");
+
+            assert!(NodePreferences::from(&preset).is_within(&bounds));
         }
     }
 

@@ -41,9 +41,6 @@ pub enum EventType {
     EpochCommitted = 0x40,
     EpochAdvanced = 0x41,
     EpochCreated = 0x42,
-    CommitteeCreated = 0x43,
-    CommitteeResized = 0x44,
-    PeerSetResized = 0x45,
 
     // Staking
     StakeDeposited = 0x50,
@@ -409,9 +406,6 @@ pub struct EpochCommitted {
 
     /// Slot hash captured as the next epoch's nonce
     pub next_nonce: Hash,
-
-    /// Network-level preferences committed for the candidate epoch.
-    pub preferences: NodePreferences,
 }
 
 tape_solana::event!(EventType, EpochCommitted);
@@ -426,46 +420,6 @@ pub struct EpochCreated {
 
 tape_solana::event!(EventType, EpochCreated);
 
-/// Emitted when an epoch-scoped committee account is created.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct CommitteeCreated {
-    /// Committee epoch.
-    pub epoch: EpochNumber,
-
-    /// Allocated member capacity.
-    pub capacity: u64,
-}
-
-tape_solana::event!(EventType, CommitteeCreated);
-
-/// Emitted when an epoch-scoped committee account is resized.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct CommitteeResized {
-    /// Committee epoch.
-    pub epoch: EpochNumber,
-
-    /// Allocated member capacity after this resize. Intermediate resize
-    /// transactions may report the previous capacity until the target size is
-    /// reached.
-    pub capacity: u64,
-}
-
-tape_solana::event!(EventType, CommitteeResized);
-
-/// Emitted when the singleton peer-set account is resized.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct PeerSetResized {
-    /// Allocated peer capacity after this resize. Intermediate resize
-    /// transactions may report the previous capacity until the target size is
-    /// reached.
-    pub capacity: u64,
-}
-
-tape_solana::event!(EventType, PeerSetResized);
-
 /// Emitted on `advance_epoch` (Closing -> next Sync).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -479,15 +433,18 @@ pub struct EpochAdvanced {
     /// Unix timestamp
     pub timestamp: i64,
 
-    /// Total staked TAPE across the new epoch's active committee
+    /// Stake of every node that joined the new epoch, counted at its join:
+    /// the new epoch's `joined_stake`. It includes the stake of joined nodes
+    /// left outside the active set.
     pub total_stake: Coin<TAPE>,
 
-    /// Active committee size — count of members in `Committee(new_epoch)`.
-    /// Distinct from `preferences.committee_size`, which is the cap voted in
-    /// by node preferences and applied to future committees.
+    /// Size of the new epoch's active set: the smaller of its `joined_count`
+    /// and the committee size in force while its assignment was built. A
+    /// member with no spools is counted. `preferences.committee_size` is the
+    /// cap for a later epoch.
     pub committee_count: u64,
 
-    /// Network-level preferences aggregated from this epoch's committee.
+    /// The settings the assignment vote landed for the new epoch.
     pub preferences: NodePreferences,
 
     /// Randomness seed for the new epoch (captured at the previous commit)
@@ -597,7 +554,7 @@ pub struct VoteProposed {
     /// Epoch the candidate value applies to.
     pub target_epoch: EpochNumber,
 
-    /// Snapshot or assignment hash.
+    /// Snapshot hash, or the vote hash of an assignment proposal.
     pub hash: Hash,
 
     /// Number of groups required to land this candidate.
@@ -622,7 +579,7 @@ pub struct VoteRecorded {
     /// Epoch the candidate value applies to.
     pub target_epoch: EpochNumber,
 
-    /// Snapshot or assignment hash.
+    /// Snapshot hash, or the vote hash of an assignment proposal.
     pub hash: Hash,
 
     /// The spool group whose owners signed.

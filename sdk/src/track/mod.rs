@@ -10,7 +10,7 @@ use tape_protocol::{Api, ProtocolState};
 
 use crate::bootstrap::{NetworkKey, Prediction, now_secs};
 use crate::error::TapedriveError;
-use crate::metrics::{Operation, Phase};
+use crate::metrics::{Operation, Outcome, Phase};
 use crate::tapedrive::Tapedrive;
 
 pub(crate) mod certify;
@@ -28,23 +28,25 @@ pub(crate) use query::{query_track_name, query_track_proof, queryable_peers};
 pub(crate) use read::ReadRole;
 
 /// How long cached network state is trusted without checking the chain. Must
-/// stay below the shortest epoch so a client never acts on a stale committee.
+/// stay below the shortest epoch so a client never acts on stale groups.
 const STATE_TRUST_WINDOW: Duration = Duration::from_secs(15);
 
+/// Fetch System, the current Epoch and its Group accounts, and fill the peer
+/// directory from the Group entries.
 pub async fn bootstrap_network_state<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     operation: Option<Operation>,
 ) -> Result<arc_swap::Guard<Arc<ProtocolState>>, TapedriveError> {
     let state = client.state();
     let cached_epoch =
-        (!state.current.committee.is_empty()).then_some(state.system.current_epoch);
+        (!state.current.groups().is_empty()).then_some(state.system.current_epoch);
     if cached_epoch.is_some() && state.age() < STATE_TRUST_WINDOW {
         return Ok(state);
     }
     drop(state);
 
-    // Trust expired: one system read decides. Same epoch means every
-    // cached bundle (committees, groups, peers) is still current.
+    // Trust expired: one system read decides. Same epoch means the cached
+    // groups and the peers taken from them are still current.
     if let Some(cached_epoch) = cached_epoch {
         let system = client.rpc.get_system().await.map_err(TapedriveError::Rpc)?;
         if system.current_epoch == cached_epoch {
@@ -67,13 +69,10 @@ pub async fn bootstrap_network_state<Blockchain: Rpc, Cluster: Api>(
     match operation {
         Some(operation) => {
             let timer = client.timer(operation, Phase::ResolvePeers);
-            let result = client.peer_manager.resolve_peers(&state);
-            timer.finish_result(&result);
-            result?;
+            client.peer_manager.resolve_peers(&state);
+            timer.finish(Outcome::Ok);
         }
-        None => {
-            client.peer_manager.resolve_peers(&state)?;
-        }
+        None => client.peer_manager.resolve_peers(&state),
     }
 
     remember_for_next_run(client, &state).await;
@@ -158,7 +157,7 @@ async fn remember_for_next_run<Blockchain: Rpc, Cluster: Api>(
     });
 
     // Peers that left the network should not linger in the file forever.
-    let known: Vec<_> = state.peers.iter().map(|peer| peer.node).collect();
+    let known: Vec<_> = state.current.holders().map(|holder| holder.node).collect();
     client.reputation.prune(&known);
     client.reputation.flush();
 }

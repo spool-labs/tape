@@ -47,9 +47,6 @@ pub fn build_commit_epoch_ix(
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (next_epoch_address, _) = epoch_pda(next_epoch);
-    let (curr_committee_address, _) = committee_pda(current_epoch);
-    let (next_committee_address, _) = committee_pda(next_epoch);
-    let (peer_set_address, _) = peer_set_pda();
     let (snapshot_tape_address, _) = snapshot_tape_pda(prev_epoch);
 
     Instruction {
@@ -59,9 +56,6 @@ pub fn build_commit_epoch_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new(curr_epoch_address.into(), false),
             AccountMeta::new(next_epoch_address.into(), false),
-            AccountMeta::new_readonly(curr_committee_address.into(), false),
-            AccountMeta::new_readonly(next_committee_address.into(), false),
-            AccountMeta::new_readonly(peer_set_address.into(), false),
             AccountMeta::new_readonly(snapshot_tape_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
         ],
@@ -81,10 +75,7 @@ pub fn build_advance_epoch_ix(
     let (archive_ata, _) = archive_ata();
     let (current_epoch_address, _) = epoch_pda(current_epoch);
     let (next_epoch_address, _) = epoch_pda(next_epoch);
-    let (next_committee_address, _) = committee_pda(next_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
-    let (target_committee_address, _) = committee_pda(target_epoch);
-    let (peer_set_address, _) = peer_set_pda();
     let (subsidy_address, _) = subsidy_pda();
     let (subsidy_ata, _) = subsidy_ata();
     let (mint_address, _) = mint_pda();
@@ -98,10 +89,7 @@ pub fn build_advance_epoch_ix(
             AccountMeta::new(archive_ata.into(), false),
             AccountMeta::new(current_epoch_address.into(), false),
             AccountMeta::new(next_epoch_address.into(), false),
-            AccountMeta::new(next_committee_address.into(), false),
             AccountMeta::new_readonly(target_epoch_address.into(), false),
-            AccountMeta::new_readonly(target_committee_address.into(), false),
-            AccountMeta::new_readonly(peer_set_address.into(), false),
             AccountMeta::new_readonly(subsidy_address.into(), false),
             AccountMeta::new(subsidy_ata.into(), false),
             AccountMeta::new_readonly(mint_address.into(), false),

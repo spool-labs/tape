@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use tape_rpc::Rpc;
-use tape_rpc_client::RpcClient;
 use solana_keypair::Keypair;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
@@ -14,7 +13,7 @@ use tape_api::program::tapedrive::{
 };
 use tape_api::program::token::{MINT_ADDRESS, TOKEN_DECIMALS};
 use tape_api::utils::ata;
-use tape_core::system::{Member, NodePreferences};
+use tape_core::system::{NodePreferences, Seat};
 use tape_core::tape::{remaining_tape_epochs, tape_reservation_cost};
 use tape_core::types::coin::TAPE;
 use tape_core::types::{BasisPoints, EpochNumber, StorageUnits};
@@ -122,6 +121,8 @@ async fn run() {
         assert_eq!(epoch, DATA_EPOCH.0, "unexpected data epoch");
     }
 
+    // Epoch 2's settings are the result of epoch 1's tally, written when its
+    // assignment vote landed.
     assert_start_policy(&harness, DATA_EPOCH).await;
 
     let archive = harness
@@ -272,15 +273,15 @@ async fn run() {
             "claim pool should not include the burned reservation value"
         );
 
-        let members = scenario
-            .read_committee(ASSIGNED_EPOCH)
+        let seats = scenario
+            .read_seats(ASSIGNED_EPOCH)
             .await
-            .expect("read assigned committee");
+            .expect("read assigned seats");
         let epoch = scenario
             .read_epoch_at(ASSIGNED_EPOCH)
             .await
             .expect("read assigned epoch");
-        let expected_paid = expected_paid(&members, epoch.total_assigned, archive.rewards_pool);
+        let expected_paid = expected_paid(&seats, epoch.total_assigned, archive.rewards_pool);
         assert!(expected_paid > TAPE::zero(), "expected non-zero payout");
 
         scenario.pool_many(&all).await.expect("advance all pools");
@@ -536,7 +537,6 @@ async fn assert_start_policy(harness: &SimnetHarness, expected_epoch: EpochNumbe
     let system = scenario.read_system().await.expect("read system");
     let archive = scenario.read_archive().await.expect("read archive");
     let epoch = scenario.read_epoch().await.expect("read current epoch");
-    let peers = read_peer_set(harness).await;
 
     assert_eq!(
         system.current_epoch, expected_epoch,
@@ -569,11 +569,18 @@ async fn assert_start_policy(harness: &SimnetHarness, expected_epoch: EpochNumbe
         epoch.preferences, expected,
         "current epoch preferences should match start_network policy"
     );
-    assert_eq!(peers.len(), NODE_COUNT, "unexpected peer count");
-    assert!(
-        peers.iter().all(|peer| peer.preferences == expected),
-        "genesis peer preferences should match start_network policy"
+    assert_eq!(
+        epoch.joined_count, NODE_COUNT as u64,
+        "unexpected joined count"
     );
+    // A join carries the node's own preferences as its vote in the next tally.
+    for node in 0..NODE_COUNT {
+        let account = scenario.read_node(node).await.expect("read node");
+        assert_eq!(
+            account.preferences, expected,
+            "node {node} should vote the start_network policy"
+        );
+    }
 }
 
 async fn reserve_and_write(harness: &SimnetHarness) -> WrittenTrack {
@@ -651,14 +658,14 @@ async fn assert_assigned_weights(scenario: &SimnetScenario<'_>, written: Written
         "assigned epoch should include the active user track"
     );
 
-    let members = scenario
-        .read_committee(ASSIGNED_EPOCH)
+    let seats = scenario
+        .read_seats(ASSIGNED_EPOCH)
         .await
-        .expect("read assigned committee");
-    assert_eq!(members.len(), NODE_COUNT, "unexpected committee size");
+        .expect("read assigned seats");
+    assert_eq!(seats.len(), NODE_COUNT, "unexpected seat count");
     assert!(
-        members.iter().any(|member| member.assigned >= written.size),
-        "at least one committee member should be assigned the active user track"
+        seats.iter().any(|seat| seat.assigned >= written.size),
+        "at least one seat should be assigned the active user track"
     );
 }
 
@@ -694,7 +701,7 @@ fn bps_amount(amount: TAPE, bps: BasisPoints) -> TAPE {
 }
 
 fn expected_paid(
-    members: &[Member],
+    seats: &[Seat],
     total_assigned: StorageUnits,
     rewards_pool: TAPE,
 ) -> TAPE {
@@ -702,11 +709,11 @@ fn expected_paid(
         return TAPE::zero();
     }
 
-    let paid = members.iter().fold(0u128, |paid, member| {
-        let weight = member
+    let paid = seats.iter().fold(0u128, |paid, seat| {
+        let weight = seat
             .assigned
-            .checked_sub(member.blacklisted)
-            .expect("member blacklisted weight exceeds assigned weight");
+            .checked_sub(seat.blacklisted)
+            .expect("seat blacklisted weight exceeds assigned weight");
         paid + rewards_pool.as_u128() * weight.as_u128() / total_assigned.as_u128()
     });
 
@@ -741,13 +748,6 @@ async fn top_up_subsidy(harness: &SimnetHarness, amount: TAPE) {
         )
         .await
         .expect("top up subsidy vault");
-}
-
-async fn read_peer_set(harness: &SimnetHarness) -> Vec<tape_core::system::Peer> {
-    RpcClient::from_rpc(harness.chain().rpc().clone())
-        .get_peer_set()
-        .await
-        .expect("read peer set")
 }
 
 async fn owner_token_balance(harness: &SimnetHarness, owner: Address) -> TAPE {

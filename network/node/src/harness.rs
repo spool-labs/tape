@@ -79,7 +79,7 @@ impl NodeHarness {
             .build()
             .await?;
 
-            ctx.set_state(chain.protocol_state().clone())?;
+            ctx.set_state(chain.protocol_state())?;
             contexts.push(ctx);
         }
 

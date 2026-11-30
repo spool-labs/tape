@@ -4,19 +4,17 @@ use tape_core::types::EpochNumber;
 
 use crate::program::{
     metaplex, tapedrive, ARCHIVE_ADDRESS, ARCHIVE_ATA, METADATA_ADDRESS, MINT_ADDRESS,
-    PEER_SET_ADDRESS, SUBSIDY_ADDRESS, SUBSIDY_ATA, SYSTEM_ADDRESS, TREASURY_ADDRESS,
+    SUBSIDY_ADDRESS, SUBSIDY_ATA, SYSTEM_ADDRESS, TREASURY_ADDRESS,
 };
 use crate::errors::TapeError;
-use crate::program::tapedrive::{committee_pda, epoch_pda, group_pda, snapshot_tape_pda};
-use crate::state::{Archive, Committee, Epoch, Group, PeerSet, System, Tape, Treasury};
+use crate::program::tapedrive::{epoch_pda, group_pda, snapshot_tape_pda};
+use crate::state::{Archive, Epoch, Group, System, Tape, Treasury};
 
 pub trait AccountInfoLoader {
     fn is_system(&self) -> Result<&Self, ProgramError>;
     fn is_epoch(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
-    fn is_committee(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
     fn is_group(&self, epoch: EpochNumber, group: GroupIndex) -> Result<&Self, ProgramError>;
     fn is_snapshot_tape(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
-    fn is_peer_set(&self) -> Result<&Self, ProgramError>;
     fn is_archive(&self) -> Result<&Self, ProgramError>;
     fn is_archive_ata(&self) -> Result<&Self, ProgramError>;
     fn is_subsidy(&self) -> Result<&Self, ProgramError>;
@@ -42,14 +40,6 @@ impl AccountInfoLoader for AccountInfo<'_> {
             .is_type::<Epoch>(&tapedrive::ID)
     }
 
-    fn is_committee(&self, epoch: EpochNumber) -> Result<&Self, ProgramError> {
-        let (committee_address, _) = committee_pda(epoch);
-        let committee_address: Pubkey = committee_address.into();
-
-        self.has_address(&committee_address)?
-            .is_type::<Committee>(&tapedrive::ID)
-    }
-
     fn is_group(&self, epoch: EpochNumber, group: GroupIndex) -> Result<&Self, ProgramError> {
         let (group_address, _) = group_pda(epoch, group);
         let group_address: Pubkey = group_address.into();
@@ -72,13 +62,6 @@ impl AccountInfoLoader for AccountInfo<'_> {
         }
 
         Ok(self)
-    }
-
-    fn is_peer_set(&self) -> Result<&Self, ProgramError> {
-        let peer_set_address: Pubkey = PEER_SET_ADDRESS.into();
-
-        self.has_address(&peer_set_address)?
-            .is_type::<PeerSet>(&tapedrive::ID)
     }
 
     fn is_archive(&self) -> Result<&Self, ProgramError> {

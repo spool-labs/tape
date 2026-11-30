@@ -7,7 +7,8 @@ use tape_core::types::{RoundNumber, SlotNumber};
 pub struct Schedule {
     /// Slot of the block that carried the epoch's `AdvanceEpoch`
     pub start_slot: SlotNumber,
-    /// Slots between rounds. Zero means the epoch has no rounds.
+    /// Slots between rounds, at least one in every epoch the network runs.
+    /// Epoch 0 has no settings before the network starts, and so no rounds.
     pub cadence: u64,
 }
 
@@ -94,9 +95,9 @@ mod tests {
         assert_eq!(schedule.round_at(SlotNumber(1_002)), Some(RoundNumber(2)));
     }
 
-    // a cadence of zero gives no rounds
+    // epoch 0 has no settings before the network starts, and it has no rounds
     #[test]
-    fn no_cadence() {
+    fn unset_cadence() {
         let schedule = Schedule::new(START, 0);
 
         for slot in 995..1_050 {

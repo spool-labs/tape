@@ -164,7 +164,8 @@ impl SimnetScenario<'_> {
         Ok(())
     }
 
-    /// Re-join the next committee on the node's behalf, as its operator would.
+    /// Join the next epoch on the node's behalf, as its operator would. The
+    /// program refuses a second join for the same epoch.
     pub async fn join_committee(&self, node_index: usize) -> Result<()> {
         trace!(node_index, "submitting join_committee instruction");
         let payer = self.harness.admin();

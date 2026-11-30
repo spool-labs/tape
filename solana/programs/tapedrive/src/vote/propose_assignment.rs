@@ -46,7 +46,9 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         .is_epoch(target_epoch_id)?
         .as_account::<Epoch>(&tapedrive::ID)?;
 
-    if target_epoch.has_assignment_hash() && target_epoch.assignment_hash != args.hash {
+    // The epoch stores the assignment root and a proposal is keyed by its
+    // vote hash, so the two never match. A root in place means the vote landed.
+    if target_epoch.has_assignment_hash() {
         return Err(TapeError::UnexpectedState.into());
     }
 
@@ -109,6 +111,57 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
 mod tests {
     use super::*;
     use tape_test::*;
+
+    // no proposal opens once an assignment vote has landed
+    #[test]
+    fn after_landing() {
+        let fee_payer = Pubkey::new_unique();
+        let voting_epoch_id = EpochNumber(12);
+        let target_epoch_id = EpochNumber(13);
+        let hash = Hash::new_unique();
+
+        let (vote_address, _) =
+            assignment_vote_pda(voting_epoch_id, target_epoch_id, hash);
+
+        let system = System {
+            current_epoch: voting_epoch_id,
+            ..System::zeroed()
+        };
+
+        let voting_epoch = Epoch {
+            id: voting_epoch_id,
+            state: EpochState {
+                phase: EpochPhase::Closing as u64,
+                ..EpochState::zeroed()
+            },
+            total_groups: 9,
+            ..Epoch::zeroed()
+        };
+
+        let target_epoch = Epoch {
+            id: target_epoch_id,
+            assignment_hash: Hash::new_unique(),
+            ..Epoch::zeroed()
+        };
+
+        let instruction =
+            build_propose_assignment_ix(fee_payer.into(), voting_epoch_id, hash);
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(epoch_pda(voting_epoch_id).0, voting_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(target_epoch_id).0, target_epoch.pack(), tapedrive::ID),
+            empty(vote_address),
+            system_program(),
+        ];
+
+        test_env().process_instruction(
+            &instruction,
+            &accounts,
+            &[Check::err(TapeError::UnexpectedState.into())],
+        );
+    }
 
     #[test]
     fn propose_assignment() {

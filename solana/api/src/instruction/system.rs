@@ -8,8 +8,7 @@ use tape_crypto::address::Address;
 use crate::genesis::GenesisConfig;
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    archive_ata, archive_pda, committee_pda, epoch_pda, group_pda, peer_set_pda,
-    subsidy_ata, subsidy_pda, system_pda,
+    archive_ata, archive_pda, epoch_pda, group_pda, subsidy_ata, subsidy_pda, system_pda,
 };
 use crate::program::token::mint_pda;
 use crate::utils::ata;
@@ -95,7 +94,6 @@ pub fn build_create_archive_ix(
     let (archive_ata, _) = archive_ata();
     let (subsidy_address, _) = subsidy_pda();
     let (subsidy_ata, _) = subsidy_ata();
-    let (peer_set_address, _) = peer_set_pda();
     let (mint_address, _) = mint_pda();
 
     Instruction {
@@ -109,7 +107,6 @@ pub fn build_create_archive_ix(
             AccountMeta::new(archive_ata.into(), false),
             AccountMeta::new_readonly(subsidy_address.into(), false),
             AccountMeta::new(subsidy_ata.into(), false),
-            AccountMeta::new(peer_set_address.into(), false),
 
             AccountMeta::new_readonly(mint_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
@@ -135,8 +132,6 @@ pub fn build_stage_genesis_node_ix(
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (epoch_address, _) = epoch_pda(EpochNumber(1));
-    let (committee_address, _) = committee_pda(EpochNumber(1));
-    let (peer_set_address, _) = peer_set_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -144,34 +139,33 @@ pub fn build_stage_genesis_node_ix(
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(epoch_address.into(), false),
-            AccountMeta::new(committee_address.into(), false),
-            AccountMeta::new(peer_set_address.into(), false),
-            AccountMeta::new_readonly(node_address.into(), false),
-            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(epoch_address.into(), false),
+            AccountMeta::new(node_address.into(), false),
         ],
         data: StageGenesisNode {}.to_bytes(),
     }
 }
 
+/// Start epoch 1 with the staged nodes as group 0.
+///
+/// `nodes` holds the Node account of every staged node in group 0's order:
+/// stake descending, then address ascending.
 pub fn build_start_network_ix(
     fee_payer: Address,
     subsidy_authority: Address,
     config: &GenesisConfig,
+    nodes: &[Address],
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (archive_address, _) = archive_pda();
     let (epoch_address, _) = epoch_pda(EpochNumber(1));
-    let (committee_address, _) = committee_pda(EpochNumber(1));
     let (candidate_epoch_address, _) = epoch_pda(EpochNumber(2));
-    let (candidate_committee_address, _) = committee_pda(EpochNumber(2));
-    let (peer_set_address, _) = peer_set_pda();
     let (group_address, _) = group_pda(EpochNumber(1), GroupIndex(0));
     let (subsidy_address, _) = subsidy_pda();
     let (subsidy_ata, _) = subsidy_ata();
     let subsidy_authority_ata = ata(&subsidy_authority);
 
-    let accounts = vec![
+    let mut accounts = vec![
         AccountMeta::new(fee_payer.into(), true),
         AccountMeta::new_readonly(subsidy_authority.into(), true),
         AccountMeta::new(subsidy_authority_ata.into(), false),
@@ -179,10 +173,7 @@ pub fn build_start_network_ix(
         AccountMeta::new(system_address.into(), false),
         AccountMeta::new(archive_address.into(), false),
         AccountMeta::new(epoch_address.into(), false),
-        AccountMeta::new(committee_address.into(), false),
         AccountMeta::new(candidate_epoch_address.into(), false),
-        AccountMeta::new(candidate_committee_address.into(), false),
-        AccountMeta::new(peer_set_address.into(), false),
         AccountMeta::new(group_address.into(), false),
         AccountMeta::new_readonly(subsidy_address.into(), false),
         AccountMeta::new(subsidy_ata.into(), false),
@@ -190,6 +181,10 @@ pub fn build_start_network_ix(
         AccountMeta::new_readonly(system_program::ID, false),
         AccountMeta::new_readonly(sysvar::rent::ID, false),
     ];
+
+    for node in nodes {
+        accounts.push(AccountMeta::new((*node).into(), false));
+    }
 
     Instruction {
         program_id: tapedrive::ID,

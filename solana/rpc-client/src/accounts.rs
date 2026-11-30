@@ -1,26 +1,26 @@
 use crate::client::RpcClient;
-use core::mem::size_of;
 use solana_client::rpc_config::RpcProgramAccountsConfig;
 use solana_client::rpc_filter::{Memcmp, RpcFilterType};
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use tape_rpc::{Rpc, RpcError};
 
-use tape_api::dynamic::DynamicState;
 use tape_api::state::{
-    AccountType, Archive, Committee, Epoch, Group, Node, PeerSet, Stake, System, Tape,
+    AccountType, Archive, Epoch, Group, Node, Stake, System, Tape,
 };
 use tape_api::program::tapedrive::{
-    self, SYSTEM_ADDRESS, ARCHIVE_ADDRESS, PEER_SET_ADDRESS,
-    committee_pda, epoch_pda, group_pda, history_pda, node_pda, stake_pda, tape_pda,
+    self, SYSTEM_ADDRESS, ARCHIVE_ADDRESS,
+    epoch_pda, group_pda, history_pda, node_pda, stake_pda, tape_pda,
 };
 
 use tape_core::spooler::GroupIndex;
-use tape_core::system::{Member, Peer};
 use tape_core::types::{EpochNumber, NodeId, SlotNumber, TapeNumber};
 use tape_crypto::address::Address;
 
 /// Fixed accounts read before the per-group ones in an epoch batch.
-const FIXED_ACCOUNT_COUNT: usize = 4;
+const FIXED_ACCOUNT_COUNT: usize = 2;
+
+/// The most addresses one `getMultipleAccounts` request takes.
+const MAX_ACCOUNTS_PER_CALL: usize = 100;
 
 impl<R: Rpc> RpcClient<R> {
     // ========================================================================
@@ -112,111 +112,6 @@ impl<R: Rpc> RpcClient<R> {
         result
     }
 
-    /// Fetch the active members for an epoch-scoped Committee account.
-    pub async fn get_committee(&self, epoch: EpochNumber) -> Result<Vec<Member>, RpcError> {
-        self.get_committee_with_commitment(epoch, self.rpc().commitment(), None)
-            .await
-    }
-
-    /// Fetch active committee members and the backing account capacity.
-    pub async fn get_committee_account_with_commitment(
-        &self,
-        epoch: EpochNumber,
-        commitment: CommitmentLevel,
-        min_slot: Option<SlotNumber>,
-    ) -> Result<(u64, Vec<Member>), RpcError> {
-        #[cfg(feature = "metrics")]
-        let timer = self.metrics.as_ref().map(|m| m.start_operation());
-
-        let (address, _) = committee_pda(epoch);
-        let result = async {
-            let account = self
-                .rpc()
-                .get_account_with_commitment(&address, commitment, min_slot.map(|slot| slot.0))
-                .await?;
-            let (committee, members) =
-                unpack_dynamic_entries::<Committee>(&account.data, "Committee")?;
-
-            if committee.epoch != epoch {
-                return Err(RpcError::Deserialization(format!(
-                    "Committee account epoch mismatch: got {}, expected {}",
-                    committee.epoch, epoch
-                )));
-            }
-
-            Ok((committee.members.capacity, members))
-        }
-        .await;
-
-        #[cfg(feature = "metrics")]
-        if let Some(metrics) = &self.metrics {
-            if let Some(timer) = &timer {
-                let status = if result.is_ok() { "success" } else { "error" };
-                metrics.record_account_fetch("committee", status, timer);
-            }
-        }
-
-        result
-    }
-
-    /// Fetch the active members for an epoch-scoped Committee account at an explicit commitment.
-    pub async fn get_committee_with_commitment(
-        &self,
-        epoch: EpochNumber,
-        commitment: CommitmentLevel,
-        min_slot: Option<SlotNumber>,
-    ) -> Result<Vec<Member>, RpcError> {
-        self.get_committee_account_with_commitment(epoch, commitment, min_slot)
-            .await
-            .map(|(_, members)| members)
-    }
-
-    /// Fetch active peer entries from the PeerSet singleton account.
-    pub async fn get_peer_set(&self) -> Result<Vec<Peer>, RpcError> {
-        self.get_peer_set_with_commitment(self.rpc().commitment())
-            .await
-    }
-
-    /// Fetch active peer entries and the backing account capacity.
-    pub async fn get_peer_set_account_with_commitment(
-        &self,
-        commitment: CommitmentLevel,
-        min_slot: Option<SlotNumber>,
-    ) -> Result<(u64, Vec<Peer>), RpcError> {
-        #[cfg(feature = "metrics")]
-        let timer = self.metrics.as_ref().map(|m| m.start_operation());
-
-        let result = async {
-            let account = self
-                .rpc()
-                .get_account_with_commitment(&PEER_SET_ADDRESS, commitment, min_slot.map(|slot| slot.0))
-                .await?;
-            let (peer_set, peers) = unpack_dynamic_entries::<PeerSet>(&account.data, "PeerSet")?;
-            Ok((peer_set.peers.capacity, peers))
-        }
-        .await;
-
-        #[cfg(feature = "metrics")]
-        if let Some(metrics) = &self.metrics {
-            if let Some(timer) = &timer {
-                let status = if result.is_ok() { "success" } else { "error" };
-                metrics.record_account_fetch("peer_set", status, timer);
-            }
-        }
-
-        result
-    }
-
-    /// Fetch active peer entries from the PeerSet singleton account at an explicit commitment.
-    pub async fn get_peer_set_with_commitment(
-        &self,
-        commitment: CommitmentLevel,
-    ) -> Result<Vec<Peer>, RpcError> {
-        self.get_peer_set_account_with_commitment(commitment, None)
-            .await
-            .map(|(_, peers)| peers)
-    }
-
     /// Fetch the Archive singleton account
     pub async fn get_archive(&self) -> Result<Archive, RpcError> {
         #[cfg(feature = "metrics")]
@@ -286,6 +181,8 @@ impl<R: Rpc> RpcClient<R> {
     }
 
     /// Fetch all epoch-scoped Group accounts in one deterministic batch.
+    ///
+    /// This call is costly. Read the warning on `get_groups_with_commitment`.
     pub async fn get_groups(
         &self,
         epoch: EpochNumber,
@@ -296,6 +193,14 @@ impl<R: Rpc> RpcClient<R> {
     }
 
     /// Fetch all epoch-scoped Group accounts in one deterministic batch at an explicit commitment.
+    ///
+    /// This call is costly: it sends one `getMultipleAccounts` request with
+    /// one address per group, and the payload grows with the group count. The
+    /// RPC refuses a request with more than 100 addresses, so the read fails
+    /// past 100 groups. RPC is slow and expensive. A storage node keeps its
+    /// view from the block stream and fetches accounts around an epoch
+    /// transition only. Call this only where the block stream cannot give the
+    /// answer, and say why at the call site.
     pub async fn get_groups_with_commitment(
         &self,
         epoch: EpochNumber,
@@ -387,6 +292,46 @@ impl<R: Rpc> RpcClient<R> {
         let account = self.rpc().get_account(address).await?;
         Node::unpack_with_discriminator(&account.data).copied()
             .map_err(|e| RpcError::Deserialization(e.to_string()))
+    }
+
+    /// Fetch Node accounts by their PDA addresses, in the order given and
+    /// one request per 100 addresses. An address with no account gives None.
+    ///
+    /// This call is costly: it sends one `getMultipleAccounts` request per
+    /// 100 addresses, and the payload grows with the addresses asked for. RPC
+    /// is slow and expensive. A storage node keeps its view from the block
+    /// stream and fetches accounts around an epoch transition only. Call this
+    /// only where the block stream cannot give the answer, and say why at the
+    /// call site.
+    pub async fn get_nodes_by_address(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<Node>>, RpcError> {
+        let mut nodes = Vec::with_capacity(addresses.len());
+        for chunk in addresses.chunks(MAX_ACCOUNTS_PER_CALL) {
+            let accounts = self.rpc().get_multiple_accounts(chunk).await?;
+
+            if accounts.len() != chunk.len() {
+                return Err(RpcError::Deserialization(format!(
+                    "node batch returned {} accounts, expected {}",
+                    accounts.len(),
+                    chunk.len()
+                )));
+            }
+
+            for account in accounts {
+                nodes.push(match account {
+                    None => None,
+                    Some(account) => Some(
+                        Node::unpack_with_discriminator(&account.data)
+                            .copied()
+                            .map_err(|e| RpcError::Deserialization(e.to_string()))?,
+                    ),
+                });
+            }
+        }
+
+        Ok(nodes)
     }
 
     /// Fetch a Stake account
@@ -481,6 +426,13 @@ impl<R: Rpc> RpcClient<R> {
     ///
     /// WARNING: This is an expensive operation that fetches all node accounts.
     /// Use sparingly, especially on mainnet.
+    ///
+    /// It sends one `getProgramAccounts` request. The RPC scans every account
+    /// the program owns, and the payload grows with the registered nodes. RPC
+    /// is slow and expensive. A storage node keeps its view from the block
+    /// stream and fetches accounts around an epoch transition only. Call this
+    /// only where the block stream cannot give the answer, and say why at the
+    /// call site.
     pub async fn get_all_nodes(&self) -> Result<Vec<(Address, Node)>, RpcError> {
         let config = RpcProgramAccountsConfig {
             filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
@@ -516,6 +468,13 @@ impl<R: Rpc> RpcClient<R> {
     ///
     /// WARNING: This is an expensive operation that fetches all tape accounts.
     /// Use sparingly, especially on mainnet.
+    ///
+    /// It sends one `getProgramAccounts` request. The RPC scans every account
+    /// the program owns, and the payload grows with the tapes on chain. RPC
+    /// is slow and expensive. A storage node keeps its view from the block
+    /// stream and fetches accounts around an epoch transition only. Call this
+    /// only where the block stream cannot give the answer, and say why at the
+    /// call site.
     pub async fn get_all_tapes(&self) -> Result<Vec<(Address, Tape)>, RpcError> {
         let config = RpcProgramAccountsConfig {
             filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
@@ -562,6 +521,14 @@ impl<R: Rpc> RpcClient<R> {
     ///
     /// # Returns
     /// The Node account address and data, or an error if not found.
+    ///
+    /// This call is costly: it sends one `getProgramAccounts` request. The
+    /// RPC scans every account the program owns to find the one that matches,
+    /// so the work grows with the registered nodes and the tapes, and the
+    /// payload is one account. RPC is slow and expensive. A storage node
+    /// keeps its view from the block stream and fetches accounts around an
+    /// epoch transition only. Call this only where the block stream cannot
+    /// give the answer, and say why at the call site.
     pub async fn get_node_by_id(&self, node_id: NodeId) -> Result<(Address, Node), RpcError> {
         // Account layout: [discriminator (8 bytes)][id (8 bytes)]...
         // Filter on both discriminator and id field
@@ -615,6 +582,14 @@ impl<R: Rpc> RpcClient<R> {
     ///
     /// # Returns
     /// The Tape account address and data, or an error if not found.
+    ///
+    /// This call is costly: it sends one `getProgramAccounts` request. The
+    /// RPC scans every account the program owns to find the one that matches,
+    /// so the work grows with the registered nodes and the tapes, and the
+    /// payload is one account. RPC is slow and expensive. A storage node
+    /// keeps its view from the block stream and fetches accounts around an
+    /// epoch transition only. Call this only where the block stream cannot
+    /// give the answer, and say why at the call site.
     pub async fn get_tape_by_number(&self, tape_number: TapeNumber) -> Result<(Address, Tape), RpcError> {
         // Account layout: [discriminator (8 bytes)][id (8 bytes)]...
         let id_bytes = tape_number.as_u64().to_le_bytes();
@@ -676,6 +651,14 @@ impl<R: Rpc> RpcClient<R> {
     /// The epoch is a guess. The caller compares the returned system row
     /// against it and discards the rest if it missed. Absent accounts come
     /// back as None.
+    ///
+    /// This call is costly: it sends one `getMultipleAccounts` request with
+    /// the System address, the Epoch address and one address per group, and
+    /// the payload grows with the group count. The RPC refuses a request with
+    /// more than 100 addresses, so the read fails past 98 groups. RPC is slow
+    /// and expensive. A storage node keeps its view from the block stream and
+    /// fetches accounts around an epoch transition only. Call this only where
+    /// the block stream cannot give the answer, and say why at the call site.
     pub async fn get_epoch_batch_with_commitment(
         &self,
         epoch: EpochNumber,
@@ -689,8 +672,6 @@ impl<R: Rpc> RpcClient<R> {
         let mut addresses = Vec::with_capacity(FIXED_ACCOUNT_COUNT + group_count);
         addresses.push(SYSTEM_ADDRESS);
         addresses.push(epoch_pda(epoch).0);
-        addresses.push(committee_pda(epoch).0);
-        addresses.push(PEER_SET_ADDRESS);
         addresses.extend((0..total_groups).map(|idx| group_pda(epoch, GroupIndex(idx)).0));
 
         let accounts = self
@@ -721,8 +702,6 @@ impl<R: Rpc> RpcClient<R> {
             return Ok(EpochBatch {
                 system,
                 epoch: None,
-                committee: None,
-                peer_set: None,
                 groups: Vec::new(),
             });
         }
@@ -734,29 +713,6 @@ impl<R: Rpc> RpcClient<R> {
                     .copied()
                     .map_err(|e| RpcError::Deserialization(e.to_string()))?,
             ),
-        };
-
-        let committee = match &accounts[2] {
-            None => None,
-            Some(account) => {
-                let (committee, members) =
-                    unpack_dynamic_entries::<Committee>(&account.data, "Committee")?;
-                match committee.epoch == epoch {
-                    true => Some(members),
-                    // Someone else's epoch in the slot we guessed. Treat it as
-                    // absent rather than as data.
-                    false => None,
-                }
-            }
-        };
-
-        let peer_set = match &accounts[3] {
-            None => None,
-            Some(account) => {
-                let (peer_set, peers) =
-                    unpack_dynamic_entries::<PeerSet>(&account.data, "PeerSet")?;
-                Some((peer_set.peers.capacity, peers))
-            }
         };
 
         let mut groups = Vec::with_capacity(group_count);
@@ -772,8 +728,6 @@ impl<R: Rpc> RpcClient<R> {
         Ok(EpochBatch {
             system,
             epoch: epoch_row,
-            committee,
-            peer_set,
             groups,
         })
     }
@@ -787,8 +741,6 @@ impl<R: Rpc> RpcClient<R> {
 pub struct EpochBatch {
     pub system: System,
     pub epoch: Option<Epoch>,
-    pub committee: Option<Vec<Member>>,
-    pub peer_set: Option<(u64, Vec<Peer>)>,
     pub groups: Vec<Option<Group>>,
 }
 
@@ -814,86 +766,14 @@ fn unpack_group(data: &[u8], epoch: EpochNumber, group: GroupIndex) -> Result<Gr
     Ok(decoded)
 }
 
-fn unpack_dynamic_entries<'a, T>(
-    data: &'a [u8],
-    label: &str,
-) -> Result<(&'a T, Vec<T::Entry>), RpcError>
-where
-    T: DynamicState,
-    T::Entry: Copy,
-{
-    let header_start: usize = 8;
-    let header_len = size_of::<T>();
-    let header_end = header_start
-        .checked_add(header_len)
-        .ok_or_else(|| RpcError::Deserialization(format!("{label} header size overflow")))?;
-
-    if data.len() < header_end {
-        return Err(RpcError::Deserialization(format!(
-            "{label} account too small: {} bytes (expected at least {})",
-            data.len(),
-            header_end
-        )));
-    }
-
-    if data[0] != T::discriminator() {
-        return Err(RpcError::Deserialization(format!(
-            "{label} discriminator mismatch: got {}, expected {}",
-            data[0],
-            T::discriminator()
-        )));
-    }
-
-    let header = bytemuck::try_from_bytes::<T>(&data[header_start..header_end])
-        .map_err(|error| RpcError::Deserialization(error.to_string()))?;
-
-    let capacity = usize::try_from(header.tail().capacity).map_err(|_| {
-        RpcError::Deserialization(format!(
-            "{label} capacity too large: {}",
-            header.tail().capacity
-        ))
-    })?;
-    let count = usize::try_from(header.tail().count).map_err(|_| {
-        RpcError::Deserialization(format!("{label} count too large: {}", header.tail().count))
-    })?;
-
-    if count > capacity {
-        return Err(RpcError::Deserialization(format!(
-            "{label} count {} exceeds capacity {}",
-            count, capacity
-        )));
-    }
-
-    let body_len = capacity
-        .checked_mul(size_of::<T::Entry>())
-        .ok_or_else(|| RpcError::Deserialization(format!("{label} body size overflow")))?;
-    let body_end = header_end
-        .checked_add(body_len)
-        .ok_or_else(|| RpcError::Deserialization(format!("{label} body offset overflow")))?;
-
-    if data.len() < body_end {
-        return Err(RpcError::Deserialization(format!(
-            "{label} account too small for tail: {} bytes (expected at least {})",
-            data.len(),
-            body_end
-        )));
-    }
-
-    let entries = bytemuck::try_cast_slice::<u8, T::Entry>(&data[header_end..body_end])
-        .map_err(|error| RpcError::Deserialization(error.to_string()))?;
-
-    Ok((header, entries[..count].to_vec()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
-    use tape_api::program::tapedrive::{self, peer_set_pda};
+    use tape_api::program::tapedrive;
     use tape_core::bls::BlsPrivateKey;
-    use tape_core::types::{StorageUnits, Tail};
-    use tape_core::types::coin::TAPE;
+    use tape_core::types::StorageUnits;
 
     fn client() -> RpcClient<LiteSvmRpc> {
         RpcClient::from_rpc(LiteSvmRpc::new())
@@ -903,83 +783,6 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[0] = byte;
         Address::new(bytes)
-    }
-
-    #[tokio::test]
-    async fn committee_returns_active_members_only() {
-        let client = client();
-        let epoch = EpochNumber(7);
-        let (committee_address, _) = committee_pda(epoch);
-        let members = vec![
-            Member {
-                node: address(1),
-                stake: TAPE(100),
-                assigned: StorageUnits::zero(),
-                blacklisted: StorageUnits::zero(),
-                spools: 3,
-            },
-            Member {
-                node: address(2),
-                stake: TAPE(90),
-                assigned: StorageUnits::zero(),
-                blacklisted: StorageUnits::zero(),
-                spools: 2,
-            },
-        ];
-        let mut body = members.clone();
-        body.push(Member {
-            node: address(3),
-            stake: TAPE(1),
-            assigned: StorageUnits::zero(),
-            blacklisted: StorageUnits::zero(),
-            spools: 0,
-        });
-
-        let committee = Committee {
-            epoch,
-            members: Tail::new(body.len() as u64, members.len() as u64),
-        };
-
-        client
-            .rpc()
-            .set_account_data(committee_address, tapedrive::ID, &committee.pack_with(&body))
-            .expect("store committee");
-
-        let decoded = client.get_committee(epoch).await.expect("read committee");
-        assert_eq!(decoded, members);
-    }
-
-    #[tokio::test]
-    async fn peer_set_returns_active_peers_only() {
-        let client = client();
-        let (peer_set_address, _) = peer_set_pda();
-        let peers = vec![
-            Peer {
-                node: address(1),
-                ..Peer::zeroed()
-            },
-            Peer {
-                node: address(2),
-                ..Peer::zeroed()
-            },
-        ];
-        let mut body = peers.clone();
-        body.push(Peer {
-            node: address(3),
-            ..Peer::zeroed()
-        });
-
-        let peer_set = PeerSet {
-            peers: Tail::new(body.len() as u64, peers.len() as u64),
-        };
-
-        client
-            .rpc()
-            .set_account_data(peer_set_address, tapedrive::ID, &peer_set.pack_with(&body))
-            .expect("store peer set");
-
-        let decoded = client.get_peer_set().await.expect("read peer set");
-        assert_eq!(decoded, peers);
     }
 
     #[tokio::test]
@@ -1014,5 +817,66 @@ mod tests {
             .await
             .expect("read groups");
         assert_eq!(decoded, expected);
+    }
+
+    // nodes come back in the order asked across two requests, with None for an address that has no account
+    #[tokio::test]
+    async fn nodes_batch() {
+        let client = client();
+        let mut addresses = Vec::new();
+        for id in 0..=MAX_ACCOUNTS_PER_CALL as u64 {
+            let node_address = Address::new_unique();
+            let node = Node { id: NodeId(id), ..Node::zeroed() };
+            client
+                .rpc()
+                .set_account_data(node_address, tapedrive::ID, &node.pack())
+                .expect("store node");
+            addresses.push(node_address);
+        }
+        addresses.insert(1, Address::new_unique());
+
+        let nodes = client
+            .get_nodes_by_address(&addresses)
+            .await
+            .expect("read nodes");
+
+        let mut ids = Vec::new();
+        for node in nodes.iter().flatten() {
+            ids.push(node.id.0);
+        }
+        let expected: Vec<u64> = (0..=MAX_ACCOUNTS_PER_CALL as u64).collect();
+        assert_eq!(nodes.len(), addresses.len());
+        assert_eq!(nodes[1], None);
+        assert_eq!(ids, expected);
+    }
+
+    // the batch holds the system row, the epoch row and one slot per group
+    #[tokio::test]
+    async fn epoch_batch_reads_groups() {
+        let client = client();
+        let rpc = client.rpc();
+        let epoch = EpochNumber(9);
+        let (epoch_address, _) = epoch_pda(epoch);
+        let (group_address, _) = group_pda(epoch, GroupIndex(1));
+
+        let system = System { current_epoch: epoch, ..System::zeroed() };
+        let epoch_row = Epoch { id: epoch, ..Epoch::zeroed() };
+        let group = Group { epoch, id: GroupIndex(1), ..Group::zeroed() };
+
+        rpc.set_account_data(SYSTEM_ADDRESS, tapedrive::ID, &system.pack())
+            .expect("store system");
+        rpc.set_account_data(epoch_address, tapedrive::ID, &epoch_row.pack())
+            .expect("store epoch");
+        rpc.set_account_data(group_address, tapedrive::ID, &group.pack())
+            .expect("store group");
+
+        let batch = client
+            .get_epoch_batch_with_commitment(epoch, 2, rpc.commitment())
+            .await
+            .expect("read batch");
+
+        assert_eq!(batch.system, system);
+        assert_eq!(batch.epoch, Some(epoch_row));
+        assert_eq!(batch.groups, vec![None, Some(group)]);
     }
 }

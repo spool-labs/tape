@@ -3,7 +3,7 @@
 //! This module provides common utilities used across CLI and other clients:
 //! - Keypair loading (Solana, BLS, TLS)
 //! - Hash parsing
-//! - Committee operations
+//! - Group operations
 //! - RPC client creation
 
 use std::fs::OpenOptions;
@@ -20,7 +20,6 @@ use tape_api::state::Group;
 use tape_rpc_client::RpcClient;
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_core::bls::BlsPrivateKey;
-use tape_core::system::Member;
 use tape_core::types::SpoolIndex;
 use tape_crypto::Address;
 use tape_crypto::ed25519::errors::KeypairFileError;
@@ -52,9 +51,9 @@ pub enum HelperError {
     #[error("{name} must be {expected} bytes (got {actual})")]
     InvalidLength { name: String, expected: usize, actual: usize },
 
-    /// Node not found in committee.
-    #[error("Node {0} not found in committee")]
-    NodeNotInCommittee(Address),
+    /// The node holds no spool in the given groups.
+    #[error("Node {0} holds no spool")]
+    NodeHoldsNoSpool(Address),
 
     /// RPC client creation failed.
     #[error("Failed to create RPC client: {0}")]
@@ -268,23 +267,8 @@ pub fn parse_hex_bytes(hex_str: &str, name: &str, expected_len: usize) -> Result
 }
 
 // ============================================================================
-// Committee Operations
+// Group Operations
 // ============================================================================
-
-/// Find a node's index in the committee by node account address.
-///
-/// Returns `None` if the node is not in the committee.
-///
-/// # Example
-/// ```rust,ignore
-/// let system = client.get_system().await?;
-/// if let Some(idx) = find_member_index(&committee, node) {
-///     println!("Node is at index {}", idx);
-/// }
-/// ```
-pub fn find_member_index(committee: &[Member], node: Address) -> Option<usize> {
-    committee.iter().position(|m| m.node == node)
-}
 
 /// Get the spool indices assigned to a node in the current epoch.
 ///
@@ -314,7 +298,7 @@ pub fn get_node_assigned_spools(
         .collect::<Vec<_>>();
 
     if spools.is_empty() {
-        return Err(HelperError::NodeNotInCommittee(node));
+        return Err(HelperError::NodeHoldsNoSpool(node));
     }
 
     Ok(spools)

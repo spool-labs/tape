@@ -1,10 +1,15 @@
 use tape_solana::*;
 use tape_core::encoding::{EncodingProfile, ErasureCode};
-use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
+use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, MAX_LIVE_GROUPS};
+use tape_core::system::{NodePreferences, PreferenceBounds};
 use tape_core::thresholds::{NetworkParams, Thresholds, TrustModel};
-use tape_core::types::{BitmapRead, EpochDuration, EpochNumber, SpoolBitmap};
+use tape_core::types::coin::TAPE;
+use tape_core::types::{
+    BasisPoints, BitmapRead, EpochDuration, EpochNumber, SpoolBitmap, StorageUnits,
+};
 use super::AccountType;
 use crate::errors::TapeError;
+use crate::program::{MAX_SUBSIDY_DECAY_BPS, MIN_STORAGE_CAPACITY, MIN_STORAGE_PRICE};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -15,7 +20,7 @@ pub struct System {
     /// Total registered storage nodes.
     pub total_nodes: u64,
 
-    /// Member capacity of newly created committees.
+    /// The upper bound on the active set of storage nodes.
     pub committee_size: u64,
 
     /// Target number of spool groups for future epoch creation.
@@ -113,6 +118,43 @@ impl System {
 
         Ok(positions)
     }
+
+    /// The floor and the ceiling of every setting on this network.
+    ///
+    /// The settings tally raises its result to the floor, and the program
+    /// refuses a settings result outside the two.
+    pub fn get_preference_bounds(&self) -> Result<PreferenceBounds, ProgramError> {
+        let floor = NodePreferences {
+            // A node holds at most one spool per group, so a group needs n members.
+            committee_size: u64::from(self.code()?.n()),
+            spool_groups: 1,
+            burn_fee_bps: BasisPoints(0),
+            subsidy_decay_bps: BasisPoints(0),
+            network_capacity: StorageUnits(MIN_STORAGE_CAPACITY as u64),
+            storage_price: TAPE(MIN_STORAGE_PRICE as u64),
+            access_threshold: TAPE(0),
+            epoch_duration: self.min_epoch_duration,
+            spool_size: StorageUnits::zero(),
+            max_reservation_epochs: 1,
+            challenge_cadence: 1,
+        };
+
+        let ceiling = NodePreferences {
+            committee_size: u64::MAX,
+            spool_groups: MAX_LIVE_GROUPS,
+            burn_fee_bps: BasisPoints(BasisPoints::MAX),
+            subsidy_decay_bps: MAX_SUBSIDY_DECAY_BPS,
+            network_capacity: StorageUnits(u64::MAX),
+            storage_price: TAPE(u64::MAX),
+            access_threshold: TAPE(u64::MAX),
+            epoch_duration: self.max_epoch_duration,
+            spool_size: StorageUnits(u64::MAX),
+            max_reservation_epochs: u64::MAX,
+            challenge_cadence: u64::MAX,
+        };
+
+        Ok(PreferenceBounds { floor, ceiling })
+    }
 }
 
 tape_solana::state!(AccountType, System);
@@ -121,6 +163,16 @@ tape_solana::state!(AccountType, System);
 mod tests {
     use super::*;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
+
+    fn tapenet_system() -> System {
+        System {
+            profile: TAPENET_PROFILE.into(),
+            trust_model: TrustModel::Permissionless.into(),
+            min_epoch_duration: EpochDuration(60),
+            max_epoch_duration: EpochDuration(1_209_600),
+            ..System::zeroed()
+        }
+    }
 
     // a zeroed System has no code, trust model or thresholds
     #[test]
@@ -235,5 +287,62 @@ mod tests {
         assert!(system.signers(&SpoolBitmap::from_indices(&[0, 4])).is_err());
         assert!(system.signers(&SpoolBitmap::from_indices(&[19])).is_err());
         assert!(System::zeroed().signers(&SpoolBitmap::from_indices(&[0])).is_err());
+    }
+
+    // the floors are the ones the tally was given on chain
+    #[test]
+    fn preference_floor() {
+        let bounds = tapenet_system().get_preference_bounds().expect("tapenet");
+
+        let floor = NodePreferences {
+            committee_size: 20,
+            spool_groups: 1,
+            network_capacity: StorageUnits(1 << 30),
+            storage_price: TAPE(1),
+            epoch_duration: EpochDuration(60),
+            max_reservation_epochs: 1,
+            challenge_cadence: 1,
+            ..NodePreferences::zeroed()
+        };
+
+        assert_eq!(bounds.floor, floor);
+        assert!(floor.is_within(&bounds));
+    }
+
+    // the ceilings are the ones the advance checked
+    #[test]
+    fn preference_ceiling() {
+        let bounds = tapenet_system().get_preference_bounds().expect("tapenet");
+        let ceiling = bounds.ceiling;
+
+        assert_eq!(ceiling.spool_groups, 1_024);
+        assert_eq!(ceiling.burn_fee_bps, BasisPoints(10_000));
+        assert_eq!(ceiling.subsidy_decay_bps, BasisPoints(500));
+        assert_eq!(ceiling.epoch_duration, EpochDuration(1_209_600));
+        assert!(ceiling.is_within(&bounds));
+
+        let over = [
+            NodePreferences { spool_groups: 1_025, ..ceiling },
+            NodePreferences { burn_fee_bps: BasisPoints(10_001), ..ceiling },
+            NodePreferences { subsidy_decay_bps: BasisPoints(501), ..ceiling },
+            NodePreferences { epoch_duration: EpochDuration(1_209_601), ..ceiling },
+        ];
+        for settings in over {
+            assert!(!settings.is_within(&bounds));
+        }
+    }
+
+    // a narrow group lowers the committee floor to its own n
+    #[test]
+    fn preference_floor_narrow() {
+        let system = System {
+            profile: EncodingProfile::reed_solomon(RSParams::new(3, 1)),
+            ..tapenet_system()
+        };
+
+        let bounds = system.get_preference_bounds().expect("3 of 4");
+
+        assert_eq!(bounds.floor.committee_size, 4);
+        assert!(System::zeroed().get_preference_bounds().is_err());
     }
 }

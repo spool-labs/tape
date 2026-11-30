@@ -84,6 +84,11 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(ProgramError::InvalidArgument);
     }
 
+    let preferences = args.preferences;
+    if !preferences.is_within(&system.get_preference_bounds()?) {
+        return Err(ProgramError::InvalidArgument);
+    }
+
     let node = node_info.as_account_mut::<Node>(&tapedrive::ID)?;
 
     node.id                   = node_number.into();
@@ -103,7 +108,7 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         bls_pubkey: args.bls_pubkey,
     };
 
-    node.preferences = args.preferences;
+    node.preferences = preferences;
 
     create_program_account::<Tape>(
         history_info,
@@ -144,6 +149,57 @@ mod tests {
     use super::*;
     use tape_test::*;
 
+    // a tapenet System with the test epoch durations as its bounds
+    fn bounded_system() -> System {
+        System {
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        }
+    }
+
+    fn register_with(preferences: NodePreferences, checks: &[Check]) {
+        let fee_payer = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+
+        let secret = BlsPrivateKey::from_random();
+        let bls_pubkey = secret.public_key().expect("pubkey");
+        let bls_pop = secret.proof_of_possession().expect("pop");
+
+        let instruction = build_register_node_ix(
+            fee_payer.into(),
+            authority.into(),
+            NodeKind::Storage,
+            to_name("node"),
+            BasisPoints(100),
+            NetworkAddress::default(),
+            NetworkTlsPubkey::new_unique(),
+            bls_pubkey,
+            bls_pop,
+            preferences,
+        );
+
+        let (system_address, _) = system_pda();
+        let (node_address, _) = node_pda(authority.into());
+        let (history_address, _) = history_pda(node_address);
+        let (blacklist_address, _) = blacklist_pda(node_address);
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(authority, 0),
+
+            pda(system_address, bounded_system().pack(), tapedrive::ID),
+            empty(node_address),
+            empty(history_address),
+            empty(blacklist_address),
+
+            system_program(),
+            rent_sysvar(),
+        ];
+
+        test_env().process_instruction(&instruction, &accounts, checks);
+    }
+
     #[test]
     fn register() {
         let fee_payer = Pubkey::new_unique();
@@ -180,7 +236,7 @@ mod tests {
 
         let system = System {
             current_epoch: EpochNumber(42),
-            ..System::zeroed()
+            ..bounded_system()
         };
 
         let accounts = vec![
@@ -240,6 +296,55 @@ mod tests {
                 ).build(),
             ]
         );
+    }
+
+    // preferences at every floor and at every ceiling register
+    #[test]
+    fn at_bounds() {
+        let bounds = bounded_system().get_preference_bounds().expect("bounds");
+
+        register_with(bounds.floor, &[Check::success()]);
+        register_with(bounds.ceiling, &[Check::success()]);
+    }
+
+    // one setting under its floor refuses the registration
+    #[test]
+    fn under_floor() {
+        let valid = NodePreferences::from(&GenesisConfig::simnet());
+        let short_epoch = EpochDuration(TEST_MIN_EPOCH_DURATION.0 - 1);
+        let small_archive = StorageUnits(MIN_STORAGE_CAPACITY as u64 - 1);
+        let outside = [
+            NodePreferences { committee_size: MAX_GROUP_SIZE as u64 - 1, ..valid },
+            NodePreferences { spool_groups: 0, ..valid },
+            NodePreferences { network_capacity: small_archive, ..valid },
+            NodePreferences { storage_price: TAPE(0), ..valid },
+            NodePreferences { epoch_duration: short_epoch, ..valid },
+            NodePreferences { max_reservation_epochs: 0, ..valid },
+            NodePreferences { challenge_cadence: 0, ..valid },
+        ];
+
+        for preferences in outside {
+            register_with(preferences, &[Check::err(ProgramError::InvalidArgument)]);
+        }
+    }
+
+    // one setting past its ceiling refuses the registration
+    #[test]
+    fn over_ceiling() {
+        let valid = NodePreferences::from(&GenesisConfig::simnet());
+        let long_epoch = EpochDuration(TEST_MAX_EPOCH_DURATION.0 + 1);
+        let fast_decay = BasisPoints(MAX_SUBSIDY_DECAY_BPS.0 + 1);
+        let high_burn = BasisPoints(BasisPoints::MAX + 1);
+        let outside = [
+            NodePreferences { spool_groups: MAX_LIVE_GROUPS + 1, ..valid },
+            NodePreferences { burn_fee_bps: high_burn, ..valid },
+            NodePreferences { subsidy_decay_bps: fast_decay, ..valid },
+            NodePreferences { epoch_duration: long_epoch, ..valid },
+        ];
+
+        for preferences in outside {
+            register_with(preferences, &[Check::err(ProgramError::InvalidArgument)]);
+        }
     }
 
     #[test]

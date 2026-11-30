@@ -2,11 +2,9 @@ use tape_solana::*;
 
 mod system;
 mod blacklist;
-mod committee;
 mod epoch;
 mod exchange;
 mod node;
-mod peer;
 mod pool;
 mod stake;
 mod tape;
@@ -16,11 +14,9 @@ mod vote;
 
 pub use system::*;
 pub use blacklist::*;
-pub use committee::*;
 pub use epoch::*;
 pub use exchange::*;
 pub use node::*;
-pub use peer::*;
 pub use pool::*;
 pub use stake::*;
 pub use tape::*;
@@ -70,11 +66,7 @@ pub enum TapeInstruction {
     // System
     CreateSystem,
     CreateArchive,
-    CreateCommittee,
     CreateEpoch,
-    CreatePeerSet,
-    ResizeCommittee,
-    ResizePeerSet,
     StageGenesisNode,
     StartNetwork,
 
@@ -164,11 +156,7 @@ tape_solana::instruction!(StakingInstruction, MergeStake);
 
 tape_solana::instruction!(TapeInstruction, CreateSystem);
 tape_solana::instruction!(TapeInstruction, CreateArchive);
-tape_solana::instruction!(TapeInstruction, CreateCommittee);
 tape_solana::instruction!(TapeInstruction, CreateEpoch);
-tape_solana::instruction!(TapeInstruction, CreatePeerSet);
-tape_solana::instruction!(TapeInstruction, ResizeCommittee);
-tape_solana::instruction!(TapeInstruction, ResizePeerSet);
 tape_solana::instruction!(TapeInstruction, StageGenesisNode);
 tape_solana::instruction!(TapeInstruction, StartNetwork);
 

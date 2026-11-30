@@ -3,31 +3,40 @@ use std::time::Duration;
 
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::system::NodeStatus;
-use tape_core::types::BasisPoints;
+use tape_core::types::{BasisPoints, EpochNumber};
 use tape_crypto::Address;
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 
 const TARGET_GROUPS: u64 = 10;
+const NODE_COUNT: usize = 25;
+const GENESIS_STAKE: u64 = 1_000;
+// Below the genesis nodes' stake, so the cap cuts the late nodes first.
+const LATE_STAKE: u64 = 500;
+// The vote for the wider cap is counted in epoch 1, reaches System at the
+// advance into epoch 2, and cuts the active set built during epoch 2.
+const CAPPED_EPOCH: EpochNumber = EpochNumber(2);
+const WIDE_EPOCH: EpochNumber = EpochNumber(3);
 
+// more nodes join than the cap allows: the highest-stake nodes hold every
+// spool, and the rest take spools in the first epoch built under a wider cap
 #[test]
 fn committee_increase() {
     run_simnet_test(committee_increase_inner);
 }
 
 async fn committee_increase_inner() {
-    let node_count = 25;
     let mut harness = SimnetBuilder::new()
-        .node_count(node_count)
+        .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .file_log(true)
         .build()
         .expect("build harness");
 
-    let all: Vec<usize> = (0..node_count).collect();
-    let genesis_committee: Vec<usize> = (0..20).collect();
-    let late_nodes: Vec<usize> = (20..25).collect();
+    let all: Vec<usize> = (0..NODE_COUNT).collect();
+    let genesis_committee: Vec<usize> = (0..TAPENET_GROUP_SIZE).collect();
+    let late_nodes: Vec<usize> = (TAPENET_GROUP_SIZE..NODE_COUNT).collect();
     let health_timeout = Duration::from_secs(30);
 
     {
@@ -37,13 +46,20 @@ async fn committee_increase_inner() {
             .register_nodes(BasisPoints(100))
             .await
             .expect("register nodes");
-        scenario.stake_all(1_000).await.expect("stake nodes");
+        scenario
+            .stake_many(&genesis_committee, GENESIS_STAKE)
+            .await
+            .expect("stake genesis nodes");
+        scenario
+            .stake_many(&late_nodes, LATE_STAKE)
+            .await
+            .expect("stake late nodes");
         scenario
             .set_spool_groups_many(&all, TARGET_GROUPS)
             .await
             .expect("set spool group preferences");
         scenario
-            .set_committee_size_many(&all, node_count as u64)
+            .set_committee_size_many(&all, NODE_COUNT as u64)
             .await
             .expect("set committee size preferences");
         scenario.start_network().await.expect("start network");
@@ -56,10 +72,6 @@ async fn committee_increase_inner() {
 
     let active_timeout = Duration::from_secs(60);
     let epoch_timeout = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
-    // Seating is not promised in any one epoch and does not converge steadily:
-    // measured counts wander before settling, so this is a generous budget, not
-    // a tight bound on how many epochs it should take.
-    let expansion_timeout = epoch_timeout * 2;
     let scenario = harness.scenario();
 
     scenario
@@ -89,25 +101,48 @@ async fn committee_increase_inner() {
         "late nodes should not own genesis spools"
     );
 
+    // Every node joined epoch 2, and its assignment was built under the
+    // genesis cap.
     let epoch2 = scenario
         .self_advance_epoch(epoch_timeout)
         .await
         .expect("advance to epoch 2");
-    assert_eq!(epoch2, 2, "expected epoch 2");
+    assert_eq!(epoch2, CAPPED_EPOCH.0, "expected epoch 2");
     scenario
         .wait_nodes_active(&genesis_committee, active_timeout)
         .await
         .expect("genesis committee active at epoch 2");
+    let capped = scenario.read_epoch().await.expect("read epoch 2");
+    assert_eq!(
+        capped.joined_count, NODE_COUNT as u64,
+        "every node should hold a seat for epoch 2"
+    );
+    assert_eq!(
+        capped.holder_count, TAPENET_GROUP_SIZE as u64,
+        "the nodes with spools should stay within the cap"
+    );
+    for &node in &genesis_committee {
+        let seat = scenario.read_seat(node, CAPPED_EPOCH).await.expect("read seat");
+        assert!(
+            seat.is_some_and(|seat| seat.spools == 1),
+            "genesis node {node} should hold one spool under the cap"
+        );
+    }
     for &node in &late_nodes {
         assert_eq!(
             scenario.node_status(node),
             Some(NodeStatus::Standby),
             "late node {node} should not be active before the committee expands"
         );
+        let seat = scenario.read_seat(node, CAPPED_EPOCH).await.expect("read seat");
+        assert!(
+            seat.is_some_and(|seat| seat.spools == 0),
+            "late node {node} should hold a seat with no spools past the cap"
+        );
     }
     let system = scenario.read_system().await.expect("read system");
     assert_eq!(
-        system.committee_size, node_count as u64,
+        system.committee_size, NODE_COUNT as u64,
         "epoch 2 should carry the new committee-size preference"
     );
     assert_eq!(
@@ -115,15 +150,37 @@ async fn committee_increase_inner() {
         genesis_committee.len(),
         "unexpected epoch 2 committee size"
     );
-    assert_group_owners(&scenario, TARGET_GROUPS, 1).await;
+    let capped_owners = assert_group_owners(&scenario, TARGET_GROUPS, 1).await;
+    assert!(
+        late_node_addresses
+            .iter()
+            .all(|node| !capped_owners.contains(node)),
+        "late nodes should not own spools under the cap"
+    );
 
-    // The seating is not promised in any one epoch: an epoch commits once
-    // TAPENET_GROUP_SIZE members are in, so a joiner that misses the window is seated in
-    // a later one. Wait for the size to converge rather than name the epoch.
-    scenario
-        .wait_committee_size(node_count, expansion_timeout)
+    // Epoch 3's assignment was built during epoch 2, under the voted cap.
+    let epoch3 = scenario
+        .self_advance_epoch(epoch_timeout)
         .await
-        .expect("committee reached the expanded size");
+        .expect("advance to epoch 3");
+    assert_eq!(epoch3, WIDE_EPOCH.0, "expected epoch 3");
+    assert_eq!(
+        scenario.committee_size().await.expect("committee size"),
+        NODE_COUNT,
+        "the wider active set should appear in epoch 3"
+    );
+    let wide = scenario.read_epoch().await.expect("read epoch 3");
+    assert_eq!(
+        wide.holder_count, NODE_COUNT as u64,
+        "every node should hold a spool under the wider cap"
+    );
+    for &node in &late_nodes {
+        let seat = scenario.read_seat(node, WIDE_EPOCH).await.expect("read seat");
+        assert!(
+            seat.is_some_and(|seat| seat.spools > 0),
+            "late node {node} should hold spools under the wider cap"
+        );
+    }
     scenario
         .wait_nodes_active(&all, active_timeout)
         .await

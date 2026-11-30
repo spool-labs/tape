@@ -8,6 +8,7 @@ use tape_rpc_client::RpcClient;
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use solana_pubkey::Pubkey;
 use tape_api::program::tapedrive::node_pda;
+use tape_api::state::Epoch;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::system::EpochPhase;
 use tape_core::types::{EpochNumber, SlotNumber};
@@ -36,9 +37,9 @@ struct ObservedChainState {
     live_group_count: u64,
     /// Spools a group holds on this chain's profile
     group_size: usize,
-    committee_prev_size: usize,
-    committee_size: usize,
-    committee_next_size: usize,
+    committee_prev_size: u64,
+    committee_size: u64,
+    committee_next_size: u64,
     total_nodes_registered: u64,
     /// One entry per spool index, so a group spans `MAX_GROUP_SIZE` entries
     spool_owners: Vec<Option<Address>>,
@@ -91,18 +92,17 @@ impl Observer {
         let profile = system
             .code()
             .map_err(|_| anyhow::anyhow!("System holds no valid encoding profile"))?;
-        let committee_prev_size = self
-            .committee_size(system.current_epoch.prev())
-            .await
-            .context("get previous committee")?;
-        let committee_size = self
-            .committee_size(system.current_epoch)
-            .await
-            .context("get current committee")?;
-        let committee_next_size = self
-            .committee_size(system.current_epoch.next())
-            .await
-            .context("get next committee")?;
+        // The previous and the current size count holders. The next size
+        // counts the nodes that joined, up to the cap.
+        let committee_prev_size = match self.find_epoch(system.current_epoch.prev()).await? {
+            Some(previous) => previous.holder_count,
+            None => 0,
+        };
+        let committee_size = epoch.holder_count;
+        let committee_next_size = match self.find_epoch(system.current_epoch.next()).await? {
+            Some(next) => next.joined_count.min(system.committee_size),
+            None => 0,
+        };
 
         let total_spools = usize::try_from(live_group_count)
             .ok()
@@ -142,11 +142,11 @@ impl Observer {
         })
     }
 
-    async fn committee_size(&self, epoch: EpochNumber) -> Result<usize> {
-        match self.rpc.get_committee(epoch).await {
-            Ok(members) => Ok(members.len()),
-            Err(RpcError::AccountNotFound(_)) => Ok(0),
-            Err(error) => Err(error).with_context(|| format!("get_committee({})", epoch.0)),
+    async fn find_epoch(&self, epoch: EpochNumber) -> Result<Option<Epoch>> {
+        match self.rpc.get_epoch(epoch).await {
+            Ok(epoch) => Ok(Some(epoch)),
+            Err(RpcError::AccountNotFound(_)) => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("get_epoch({})", epoch.0)),
         }
     }
 

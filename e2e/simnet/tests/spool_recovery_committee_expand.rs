@@ -8,8 +8,9 @@
 //! exercising anything. The ownership assertion below guards against that.
 //!
 //! The blob has to exist before the perturbation, or the new owner has nothing
-//! to fetch. Seating is redrawn every epoch rather than promised in any one of
-//! them, so this waits for the committee size rather than naming an epoch.
+//! to fetch. Every node joins epoch 2, where the late nodes out-stake five
+//! genesis nodes under the genesis cap. The voted size and group count apply
+//! from epoch 3, and this waits for that committee size.
 //!
 //! How much this exercises: 4 to 5 of the group's 20 spools change hands, so
 //! that many slices are actually fetched. The spooler retains incumbents
@@ -150,8 +151,8 @@ async fn inner() {
         .await
         .expect("genesis owners store all blob slices");
 
-    // The perturbation. Seating is redrawn every epoch and is not promised in
-    // any one of them, so this waits for the size rather than naming an epoch.
+    // The perturbation. The late nodes take spools from epoch 2 on, and the
+    // active set reaches the voted size in epoch 3.
     scenario
         .wait_committee_size(NODE_COUNT, expansion_timeout)
         .await

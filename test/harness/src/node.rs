@@ -11,9 +11,6 @@ pub struct HarnessNode {
     pub node_id: NodeId,
     pub authority: Pubkey,
     pub node_address: Pubkey,
-    pub member_index: Option<usize>,
-    pub prev_member_index: Option<usize>,
-    pub next_member_index: Option<usize>,
     keypair: Arc<Keypair>,
     bls_keypair: Arc<BlsPrivateKey>,
 }
@@ -24,9 +21,6 @@ impl HarnessNode {
         node_id: NodeId,
         authority: Pubkey,
         node_address: Pubkey,
-        member_index: Option<usize>,
-        prev_member_index: Option<usize>,
-        next_member_index: Option<usize>,
         keypair: Arc<Keypair>,
         bls_keypair: Arc<BlsPrivateKey>,
     ) -> Self {
@@ -35,9 +29,6 @@ impl HarnessNode {
             node_id,
             authority,
             node_address,
-            member_index,
-            prev_member_index,
-            next_member_index,
             keypair,
             bls_keypair,
         }

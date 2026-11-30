@@ -16,7 +16,7 @@ use super::{BootstrapState, NetworkKey};
 const MAGIC: [u8; 4] = *b"TPBS";
 
 /// Bumping this makes older files unreadable instead of misread.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// Set to any value to bypass both load and store.
 pub const BYPASS_ENV: &str = "TAPE_NO_BOOTSTRAP_CACHE";
@@ -191,7 +191,7 @@ mod tests {
 
         let flaky = loaded
             .peers
-            .iter()
+            .values()
             .find(|record| record.consecutive_failures == 4)
             .expect("flaky peer");
         assert!(matches!(flaky.health, PeerHealth::Quarantined { .. }));

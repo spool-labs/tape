@@ -33,9 +33,9 @@ pub enum CertificationError {
     #[error("insufficient signatures: got {got}, need {need}")]
     InsufficientSignatures { got: usize, need: usize },
 
-    /// No committee members available.
-    #[error("no committee members available")]
-    NoCommitteeMembers,
+    /// The current epoch has no spool groups.
+    #[error("the current epoch has no spool groups")]
+    NoCurrentGroups,
 
     /// Failed to aggregate signatures.
     #[error("failed to aggregate signatures: {0}")]
@@ -203,8 +203,8 @@ impl CertificationCollector {
             .live_group(group)
             .ok_or_else(|| CertificationError::SystemState("no spool group is live".into()))?;
 
-        if state.current.committee.is_empty() {
-            return Err(CertificationError::NoCommitteeMembers);
+        if state.current.groups().is_empty() {
+            return Err(CertificationError::NoCurrentGroups);
         }
 
         let mut signature_requests = collect_signature_requests(group, state)?;
@@ -726,8 +726,8 @@ mod tests {
         assert!(msg.contains("5"));
         assert!(msg.contains("10"));
 
-        let err = CertificationError::NoCommitteeMembers;
-        assert!(format!("{}", err).contains("committee"));
+        let err = CertificationError::NoCurrentGroups;
+        assert!(format!("{}", err).contains("spool groups"));
 
         let err = CertificationError::AggregationFailed("test".to_string());
         assert!(format!("{}", err).contains("test"));

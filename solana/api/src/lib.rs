@@ -22,7 +22,6 @@ pub mod prelude {
     pub use crate::program::{
         archive_ata,
         archive_pda,
-        committee_pda,
         epoch_pda,
         exchange_ata,
         exchange_pda,
@@ -31,7 +30,6 @@ pub mod prelude {
         metadata_pda,
         mint_pda,
         node_pda,
-        peer_set_pda,
         snapshot_tape_pda,
         stake_pda,
         subsidy_ata,
@@ -46,12 +44,10 @@ pub mod prelude {
     pub use crate::state::{
         AccountType,
         Archive,
-        Committee,
         Epoch,
         Exchange,
         Group,
         Node,
-        PeerSet,
         Stake,
         System,
         Tape,

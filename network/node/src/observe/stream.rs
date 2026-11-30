@@ -402,8 +402,8 @@ where
                         let state = self.context.state();
                         let shape = (
                             state.epoch().0,
-                            state.current.committee.len(),
-                            state.current.groups.len(),
+                            state.current.holder_count(),
+                            state.current.groups().len(),
                         );
                         drop(state);
                         since_topology += Duration::from_millis(BOARD_PERIOD_MS);

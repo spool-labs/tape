@@ -70,7 +70,7 @@ pub fn get_owned_live_spools(
     state: &ProtocolState,
     me: Address,
 ) -> Vec<SpoolIndex> {
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Vec::new();
     }
     let mut spools = state.member_live_spools(me);
@@ -83,7 +83,7 @@ fn get_owned_spools(
     state: &ProtocolState,
     me: Address,
 ) -> HashSet<SpoolIndex> {
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return HashSet::new();
     }
     state.member_spools(me).into_iter().collect()
@@ -116,7 +116,8 @@ fn purge_spool<Db: Store>(
     Ok(store.delete_spool_state(spool)?)
 }
 
-/// The peers whose peer_score stays: the committees and the owner_history
+/// The peers whose peer_score stays: the holders, the next epoch's active
+/// set and the owner_history
 fn get_kept_peers<Db: Store>(
     store: &TapeStore<Db>,
     state: &ProtocolState,
@@ -138,19 +139,20 @@ fn get_history_limit(keep_epochs: u64) -> usize {
     epochs.saturating_mul(spools)
 }
 
-/// Every node of the previous, current and next committees
+/// Every holder of the previous and the current epoch, and the next epoch's
+/// active set
 fn get_committee_nodes(state: &ProtocolState) -> Vec<Address> {
     let mut nodes = Vec::new();
-    for member in &state.current.committee {
-        nodes.push(member.node);
+    for holder in state.current.holders() {
+        nodes.push(holder.node);
     }
     if let Some(previous) = &state.previous {
-        for member in &previous.committee {
-            nodes.push(member.node);
+        for holder in previous.holders() {
+            nodes.push(holder.node);
         }
     }
-    for member in state.next_committee.iter().flatten() {
-        nodes.push(member.node);
+    for joined in state.next_joined.get_active() {
+        nodes.push(joined.node);
     }
     nodes
 }

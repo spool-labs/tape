@@ -96,7 +96,7 @@ fn verify_inconsistency_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     let params = state.context.params();
     let protocol = state.context.state();
-    if protocol.epoch() != epoch || protocol.current.committee.is_empty() {
+    if protocol.epoch() != epoch || protocol.current.holder_count() == 0 {
         return Err(RouteError::BadRequest("committee missing".into()));
     }
 

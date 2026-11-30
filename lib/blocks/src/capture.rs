@@ -454,9 +454,6 @@ fn capture_instruction(
         ParsedInstruction::ClaimCommission { .. }
         | ParsedInstruction::CommitEpoch { .. }
         | ParsedInstruction::CreateEpoch { .. }
-        | ParsedInstruction::CreateCommittee { .. }
-        | ParsedInstruction::ResizeCommittee { .. }
-        | ParsedInstruction::ResizePeerSet { .. }
         | ParsedInstruction::SetName { .. }
         | ParsedInstruction::SetNetworkAddress { .. }
         | ParsedInstruction::SetNetworkTls { .. }
@@ -647,9 +644,6 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         | ParsedInstruction::VoteAssignment { submitter, .. } => Some(*submitter),
 
         ParsedInstruction::CreateEpoch { .. }
-        | ParsedInstruction::CreateCommittee { .. }
-        | ParsedInstruction::ResizeCommittee { .. }
-        | ParsedInstruction::ResizePeerSet { .. }
         | ParsedInstruction::CommitEpoch { .. }
         | ParsedInstruction::AdvanceEpoch { .. }
         | ParsedInstruction::NodeEvicted { .. }

@@ -80,8 +80,8 @@ async fn start_cluster(profile: ErasureCode, node_count: usize, groups: u64) -> 
     start(cluster(profile, node_count), groups).await
 }
 
-/// Build the cluster and start it with every node registered, staked, active
-/// and seated in the committee
+/// Build the cluster and start it with every node registered, staked and in
+/// the active set, and every spool's owner active
 async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
     let mut harness = builder.build().expect("build harness");
     let node_count = harness.nodes().len();
@@ -100,7 +100,8 @@ async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
             .set_spool_groups_many(&all, groups)
             .await
             .expect("set spool group preferences");
-        // Genesis seats one node per spool, and the rest join over the next epochs.
+        // Genesis seats one node per spool. The spares join from epoch 2 on
+        // and are in the active set once the voted size is the cap.
         if node_count > group_size {
             scenario
                 .set_committee_size_many(&all, node_count as u64)
@@ -123,12 +124,14 @@ async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
         .scenario()
         .wait_committee_size(node_count, EPOCH_TIMEOUT * 2)
         .await
-        .expect("every node seated");
+        .expect("every node in the active set");
+    // One group has no spool for the spares, which stand by.
+    let holders = owners(&harness, VirtualGroup(0)).await;
     harness
         .scenario()
-        .wait_nodes_active(&all, ACTIVE_TIMEOUT)
+        .wait_nodes_active(&holders, ACTIVE_TIMEOUT)
         .await
-        .expect("all nodes active");
+        .expect("every owner active");
 
     harness
 }

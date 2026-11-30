@@ -4,9 +4,8 @@ use bytemuck::Zeroable;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::event::{
-    AssignmentFinalized, CommitteeCreated, CommitteeResized, EpochCreated, NodeEvicted,
-    NodeJoinedCommittee, NodeRegistered, PeerSetResized, PoolAdvanced, SnapshotFinalized,
-    SpoolSynced, VoteRecorded,
+    AssignmentFinalized, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
+    PoolAdvanced, SnapshotFinalized, SpoolSynced, VoteRecorded,
 };
 use tape_api::state::Epoch;
 use tape_peer_manager::PeerNode;
@@ -15,11 +14,12 @@ use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::coin::TAPE;
-use tape_core::types::{BitmapRead, BitmapWrite, EpochNumber, SlotNumber};
+use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
-use tape_protocol::{fetch::fetch_state_no_older_than, Api};
+use tape_protocol::{fetch::fetch_state_no_older_than, Api, Joined};
 use tape_retry::{retry_if, RetryConfig};
+use tape_store::ops::EventLogOps;
 #[cfg(feature = "metrics")]
 use tape_store::ops::MetaOps;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,6 @@ use tracing::{debug, info, warn};
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::state::events::{apply_eviction_event, apply_join_committee_event};
 use crate::features::vote::all_vote_groups_signed;
 
 pub struct ProtocolStateHandlers<Db: Store, Cluster: Api, Blockchain: Rpc> {
@@ -56,7 +55,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         let previous_epoch = self.context.state().epoch();
         let context = self.context.clone();
 
-        let state = retry_if(
+        let mut state = retry_if(
             RetryConfig::infinite(),
             Some(&self.cancel),
             move || {
@@ -81,6 +80,24 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             },
         )
         .await?;
+
+        // A fetched state has no joins. This manager handles blocks in order,
+        // so every join for the new next epoch sits in a block it has yet to
+        // handle. The store journals blocks on a path of its own and may be
+        // ahead: its joins are replayed here and handled again later, and the
+        // set is keyed by node, so each counts once. A fetch that lands on
+        // the epoch already held keeps the set this manager built.
+        let outgoing = self.context.state();
+        if outgoing.epoch() == state.epoch() {
+            state.next_joined = outgoing.next_joined.clone();
+        } else {
+            let entries = self
+                .context
+                .store
+                .get_epoch_events(state.epoch())
+                .map_err(|error| NodeError::Store(format!("get_epoch_events: {error}")))?;
+            state.replay_events(&entries);
+        }
 
         self.context.set_state(state)?;
         if epoch > previous_epoch {
@@ -123,7 +140,6 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         &self,
         epoch: EpochNumber,
         next_nonce: Hash,
-        preferences: NodePreferences,
     ) -> Result<(), NodeError> {
         let mut state = (*self.context.state()).clone();
         if state.epoch() != epoch {
@@ -158,7 +174,6 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         }
 
         next.nonce = next_nonce;
-        next.preferences = preferences;
 
         self.context.set_state(state)?;
 
@@ -206,66 +221,6 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         Ok(())
     }
 
-    pub async fn handle_create_committee(
-        &self,
-        event: CommitteeCreated,
-    ) -> Result<(), NodeError> {
-        self.publish_tracked_committee_capacity(
-            event.epoch,
-            event.capacity,
-        ).await
-    }
-
-    pub async fn handle_resize_committee(
-        &self,
-        event: CommitteeResized,
-    ) -> Result<(), NodeError> {
-        self.publish_tracked_committee_capacity(
-            event.epoch,
-            event.capacity,
-        ).await
-    }
-
-    pub async fn handle_resize_peer_set(
-        &self,
-        event: PeerSetResized,
-    ) -> Result<(), NodeError> {
-        let mut state = (*self.context.state()).clone();
-        state.peer_capacity = event.capacity;
-        self.context.set_state(state)?;
-        Ok(())
-    }
-
-    async fn publish_tracked_committee_capacity(
-        &self,
-        epoch: EpochNumber,
-        capacity: u64,
-    ) -> Result<(), NodeError> {
-        let mut state = (*self.context.state()).clone();
-        let expected_next = state.epoch().next();
-        let expected_candidate = state.epoch().saturating_add(EpochNumber(2));
-
-        if epoch == expected_next {
-            if state.next_committee.is_none() {
-                state.next_committee = Some(Vec::new());
-            }
-            state.next_committee_capacity = Some(capacity);
-        } else if epoch == expected_candidate {
-            state.candidate_committee_capacity = Some(capacity);
-        } else {
-            debug!(
-                event_epoch = epoch.0,
-                current_epoch = state.epoch().0,
-                "ignoring committee setup outside tracked epochs"
-            );
-            return Ok(());
-        }
-
-        self.context.set_state(state)?;
-
-        Ok(())
-    }
-
     pub async fn handle_sync_spool(&self, event: SpoolSynced) -> Result<(), NodeError> {
         debug!(
             node = %event.node,
@@ -284,17 +239,8 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             return Ok(());
         };
 
-        let Some(group) = state
-            .current
-            .groups
-            .iter_mut()
-            .find(|group| group.id == event.group)
-        else {
+        if !state.current.mark_synced(event.group, position) {
             return Ok(());
-        };
-
-        if !group.synced.is_set(position) {
-            group.synced.set(position);
         }
 
         apply_event_phase(&mut state, event.phase);
@@ -382,10 +328,14 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
     pub async fn handle_join_committee(&self, event: NodeJoinedCommittee) -> Result<(), NodeError> {
         debug!(node = %event.node, "received join committee");
 
-        let mut state = (*self.context.state()).clone();
-        let expected_activation_epoch = state.epoch().next();
+        let state = self.context.state();
+        let joined = Joined {
+            node: event.node,
+            stake: event.stake,
+            preferences: event.preferences,
+        };
 
-        if event.activation_epoch != expected_activation_epoch {
+        if !state.apply_join(event.activation_epoch, joined) {
             debug!(
                 node = %event.node,
                 current_epoch = state.epoch().0,
@@ -395,12 +345,9 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             return Ok(());
         }
 
-        if let Err(error) = apply_join_committee_event(&mut state, event) {
-            warn!(error = %error, "join committee event could not be applied locally");
-            return Ok(());
-        }
-
-        self.context.set_state(state)?;
+        // The join changed the set the published state shares. Publishing
+        // again wakes the tasks that wait on it.
+        self.context.set_state((*state).clone())?;
 
         Ok(())
     }
@@ -408,20 +355,18 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
     pub async fn handle_evict(&self, event: NodeEvicted) -> Result<(), NodeError> {
         debug!(node = %event.node, target_epoch = event.target_epoch.0, "received node eviction");
 
-        let current = self.context.state();
-        if event.target_epoch != current.epoch().next() {
+        let state = self.context.state();
+        if !state.apply_eviction(event.target_epoch, event.node) {
             debug!(
                 node = %event.node,
-                current_epoch = current.epoch().0,
+                current_epoch = state.epoch().0,
                 target_epoch = event.target_epoch.0,
-                "ignoring eviction for stale epoch"
+                "ignoring eviction of a node outside the next epoch's joined set"
             );
             return Ok(());
         }
 
-        let mut state = (*current).clone();
-        apply_eviction_event(&mut state, event);
-        self.context.set_state(state)?;
+        self.context.set_state((*state).clone())?;
 
         Ok(())
     }
@@ -475,7 +420,16 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         Ok(())
     }
 
-    pub async fn handle_assignment_vote(&self, event: VoteRecorded) -> Result<(), NodeError> {
+    /// Record the assignment root and the settings once the last group signs
+    ///
+    /// `event.hash` is the vote hash. The root and the settings it covers
+    /// come from the instruction's data, which the program checked against it.
+    pub async fn handle_assignment_vote(
+        &self,
+        event: VoteRecorded,
+        root: Hash,
+        settings: NodePreferences,
+    ) -> Result<(), NodeError> {
         if event.kind != VoteKind::Assignment as u64 || !all_vote_groups_signed(&event) {
             return Ok(());
         }
@@ -491,7 +445,8 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             .as_mut()
             .filter(|next| next.id == target_epoch)
         {
-            next.assignment_hash = event.hash;
+            next.assignment_hash = root;
+            next.preferences = settings;
         }
 
         self.context.set_state(state)?;
@@ -533,9 +488,19 @@ fn apply_event_phase(state: &mut tape_protocol::ProtocolState, phase: u64) {
 
 #[cfg(test)]
 mod tests {
-    use tape_api::event::{NodeEvicted, PoolAdvanced, SpoolSynced};
-    use tape_core::system::EpochPhase;
+    use bytemuck::Zeroable;
+    use tape_api::event::{
+        NodeEvicted, NodeJoinedCommittee, PoolAdvanced, SpoolSynced, VoteRecorded,
+    };
+    use tape_core::cert::hash_assignment_vote;
+    use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
+    use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
+    use tape_core::types::coin::TAPE;
     use tape_core::types::{BitmapRead, EpochNumber, SlotNumber};
+    use tape_crypto::address::Address;
+    use tape_crypto::hash::Hash;
+    use tape_crypto::tx::Txid;
+    use tape_store::ops::EventLogOps;
     use tokio_util::sync::CancellationToken;
 
     use super::ProtocolStateHandlers;
@@ -545,6 +510,249 @@ mod tests {
     const EPOCH: EpochNumber = EpochNumber(3);
     const SLOT: SlotNumber = SlotNumber(1);
     const NODE: usize = 7;
+    const JOINED: usize = 20;
+
+    fn join_event(node: Address, epoch: EpochNumber) -> NodeJoinedCommittee {
+        NodeJoinedCommittee {
+            node,
+            stake: TAPE(1_000),
+            activation_epoch: epoch,
+            ..Zeroable::zeroed()
+        }
+    }
+
+    // a join for the new next epoch that the store journaled ahead of this
+    // manager is in the state after the advance, and handling it again counts
+    // it once, beside a join that only arrives live
+    #[tokio::test]
+    async fn joins_survive_advance() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(JOINED)
+            .advance_ready()
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let entered = EPOCH.next();
+        let (journaled, live) = (Address::new_unique(), Address::new_unique());
+
+        let record = ReplayRecord {
+            tx_id: Txid::default(),
+            actor: None,
+            event: ReplayableEvent::JoinCommittee {
+                node: journaled,
+                stake: TAPE(1_000),
+                key: Zeroable::zeroed(),
+                preferences: NodePreferences::zeroed(),
+                activation_epoch: entered.next(),
+            },
+        };
+        ctx.store
+            .journal_slot(SLOT.next(), None, &[(entered, &record)])
+            .expect("journal the join");
+
+        submit_advance_epoch(&ctx)
+            .await
+            .expect("submit advance epoch");
+        handlers
+            .handle_advance_epoch(entered, SLOT)
+            .await
+            .expect("handle advance epoch");
+
+        // The joins for the epoch just entered went with the old state.
+        let state = ctx.state();
+        assert_eq!(state.epoch(), entered);
+        assert_eq!(state.next_joined.len(), 1);
+        assert!(state.next_joined.get(journaled).is_some());
+
+        handlers
+            .handle_join_committee(join_event(journaled, entered.next()))
+            .await
+            .expect("handle the journaled join");
+        handlers
+            .handle_join_committee(join_event(live, entered.next()))
+            .await
+            .expect("handle the live join");
+
+        let state = ctx.state();
+        assert_eq!(state.next_joined.len(), 2);
+        assert!(state.next_joined.get(live).is_some());
+    }
+
+    // after the advance a tie goes to a node that holds a spool in the epoch
+    // just entered, ahead of one that held a spool in the epoch left
+    #[tokio::test]
+    async fn advance_takes_holders() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Closing)
+            .current_committee_nodes(0..JOINED)
+            .next_committee_nodes(5..25)
+            .advance_ready()
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let entered = EPOCH.next();
+        let left: Address = harness.node(0).node_address.into();
+        let arrived: Address = harness.node(24).node_address.into();
+
+        submit_advance_epoch(&ctx)
+            .await
+            .expect("submit advance epoch");
+        handlers
+            .handle_advance_epoch(entered, SLOT)
+            .await
+            .expect("handle advance epoch");
+        handlers
+            .handle_join_committee(join_event(left, entered.next()))
+            .await
+            .expect("handle the join of the node that left");
+        handlers
+            .handle_join_committee(join_event(arrived, entered.next()))
+            .await
+            .expect("handle the join of the node that arrived");
+
+        let state = ctx.state();
+        let active = state.next_joined.get_active();
+        assert!(state.find_holder(left).is_none());
+        assert!(state.find_holder(arrived).is_some());
+        assert_eq!((active[0].node, active[1].node), (arrived, left));
+    }
+
+    // a fetch that lands on the epoch the node already holds keeps the joins
+    // it handled live
+    #[tokio::test]
+    async fn refetch_keeps_joins() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let live = Address::new_unique();
+
+        handlers
+            .handle_join_committee(join_event(live, EPOCH.next()))
+            .await
+            .expect("handle join");
+        handlers
+            .handle_advance_epoch(EPOCH, SLOT)
+            .await
+            .expect("handle advance epoch");
+
+        let state = ctx.state();
+        assert_eq!(state.epoch(), EPOCH);
+        assert_eq!(state.next_joined.len(), JOINED + 1);
+        assert!(state.next_joined.get(live).is_some());
+    }
+
+    // a join for any epoch but the next one is dropped
+    #[tokio::test]
+    async fn stale_join() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+
+        handlers
+            .handle_join_committee(join_event(Address::new_unique(), EPOCH))
+            .await
+            .expect("handle join");
+
+        assert!(ctx.state().next_joined.is_empty());
+    }
+
+    // the commit closes the epoch and sets the next nonce, and the next
+    // epoch's settings stay as they were
+    #[tokio::test]
+    async fn commit_sets_nonce() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let before = ctx.state().next_epoch.expect("next epoch").preferences;
+        let nonce = Hash::new_unique();
+
+        handlers
+            .handle_commit_epoch(EPOCH, nonce)
+            .await
+            .expect("handle commit epoch");
+
+        let state = ctx.state();
+        let next = state.next_epoch.expect("next epoch");
+        assert_eq!(state.phase(), EpochPhase::Closing);
+        assert_eq!(next.nonce, nonce);
+        assert_eq!(next.preferences, before);
+        assert!(!next.has_assignment_hash());
+    }
+
+    // the vote that lands writes the root and the settings its data carried,
+    // and the vote hash is stored nowhere
+    #[tokio::test]
+    async fn vote_sets_root() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let root = Hash::new_unique();
+        let settings = NodePreferences { spool_groups: 4, ..NodePreferences::zeroed() };
+        let vote_hash = hash_assignment_vote(&root, &settings);
+        let recorded = VoteRecorded {
+            kind: VoteKind::Assignment as u64,
+            voting_epoch: EPOCH,
+            target_epoch: EPOCH.next(),
+            hash: vote_hash,
+            signed_groups: 1,
+            total_groups: 2,
+            ..Zeroable::zeroed()
+        };
+
+        // One group still has to sign.
+        handlers
+            .handle_assignment_vote(recorded, root, settings)
+            .await
+            .expect("handle the first vote");
+        assert!(!ctx.state().next_epoch.expect("next epoch").has_assignment_hash());
+
+        let landed = VoteRecorded { signed_groups: 2, ..recorded };
+        handlers
+            .handle_assignment_vote(landed, root, settings)
+            .await
+            .expect("handle the landing vote");
+
+        let next = ctx.state().next_epoch.expect("next epoch");
+        assert_eq!(next.assignment_hash, root);
+        assert_eq!(next.preferences, settings);
+        assert_ne!(next.assignment_hash, vote_hash);
+    }
 
     #[tokio::test]
     async fn publishes_state() {
@@ -586,7 +794,7 @@ mod tests {
         let ctx = harness.ctx_for(NODE);
         let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
 
-        let group = ctx.state().current.groups[0];
+        let group = ctx.state().current.groups()[0];
         let spool = group.id.spool_at(0);
         handlers
             .handle_sync_spool(SpoolSynced {
@@ -601,7 +809,7 @@ mod tests {
 
         let state = ctx.state();
         assert_eq!(state.phase(), EpochPhase::Snapshot);
-        assert!(state.current.groups[0].synced.is_set(0));
+        assert!(state.current.groups()[0].synced.is_set(0));
     }
 
     #[tokio::test]
@@ -642,14 +850,7 @@ mod tests {
         let ctx = harness.ctx_for(NODE);
         let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
 
-        let target = ctx
-            .state()
-            .next_committee
-            .as_ref()
-            .and_then(|committee| committee.first())
-            .map(|member| member.node)
-            .expect("next committee member");
-        assert!(ctx.state().find_member_next(target).is_some());
+        let target = ctx.state().next_joined.get_active()[0].node;
 
         handlers
             .handle_evict(NodeEvicted {
@@ -659,7 +860,7 @@ mod tests {
             .await
             .expect("handle evict");
 
-        assert!(ctx.state().find_member_next(target).is_none());
+        assert!(ctx.state().next_joined.get(target).is_none());
     }
 
     #[tokio::test]
@@ -676,13 +877,7 @@ mod tests {
         let ctx = harness.ctx_for(NODE);
         let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
 
-        let target = ctx
-            .state()
-            .next_committee
-            .as_ref()
-            .and_then(|committee| committee.first())
-            .map(|member| member.node)
-            .expect("next committee member");
+        let target = ctx.state().next_joined.get_active()[0].node;
 
         handlers
             .handle_evict(NodeEvicted {
@@ -692,7 +887,7 @@ mod tests {
             .await
             .expect("handle evict");
 
-        assert!(ctx.state().find_member_next(target).is_some());
+        assert!(ctx.state().next_joined.get(target).is_some());
     }
 
     #[tokio::test]

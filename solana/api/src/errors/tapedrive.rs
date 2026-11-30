@@ -56,8 +56,14 @@ pub enum TapeError {
     BadSpoolHash = 0x44,
     #[error("insufficient committee")]
     InsufficientCommittee = 0x45,
-    #[error("resize would orphan")]
-    ResizeWouldOrphan = 0x46,
+    #[error("committee full")]
+    CommitteeFull = 0x46,
+    #[error("no seat")]
+    NoSeat = 0x47,
+    #[error("bad settings")]
+    BadSettings = 0x48,
+    #[error("bad vote hash")]
+    BadVoteHash = 0x49,
 
     // Node
     #[error("node stale")]
@@ -76,6 +82,8 @@ pub enum TapeError {
     AssignmentIncomplete = 0x56,
     #[error("not a storage node")]
     NotStorageNode = 0x57,
+    #[error("already joined")]
+    AlreadyJoined = 0x58,
 
     // Staking
     #[error("staking failed")]
@@ -98,8 +106,6 @@ pub enum TapeError {
     // Commitment
     #[error("bad proof")]
     BadProof = 0x70,
-    #[error("list full")]
-    ListFull = 0x71,
     #[error("invalid commitment")]
     InvalidCommitment = 0x72,
     #[error("already invalidated")]
@@ -139,6 +145,7 @@ impl TapeError {
             Self::BadEpochState
                 | Self::AlreadyAdvanced
                 | Self::AlreadySynced
+                | Self::AlreadyJoined
                 | Self::AlreadyInvalidated
                 | Self::AlreadyCertified
                 | Self::UnexpectedState
@@ -187,12 +194,16 @@ impl TapeError {
             Self::NotInCommittee => "Node is not in the committee",
             Self::BadSpoolHash => "Spool hash mismatch",
             Self::InsufficientCommittee => "Not enough committee members",
-            Self::ResizeWouldOrphan => "Cannot shrink: account holds more entries than the target capacity",
+            Self::CommitteeFull => "Committee already holds as many nodes as its size allows",
+            Self::NoSeat => "Node has not joined the target epoch",
+            Self::BadSettings => "Settings result is outside the allowed bounds",
+            Self::BadVoteHash => "Assignment root and settings do not hash to the vote hash",
             Self::NodeStale => "Node is behind - run advance-pool first",
             Self::NodeSuspended => "Node is suspended from the committee for this epoch",
             Self::AlreadySynced => "Node has already synced",
             Self::AssignmentIncomplete => "Next epoch assignment is incomplete",
             Self::NotStorageNode => "Only a storage node can join the committee",
+            Self::AlreadyJoined => "Node has already joined the next epoch",
             Self::AlreadyAdvanced => "Already advanced",
             Self::RewardsOverflow => "Rewards calculation overflow",
             Self::NoCommission => "No commission to claim",
@@ -205,7 +216,6 @@ impl TapeError {
             Self::ZeroShares => "Cannot operate on zero shares",
             Self::PoolAccountingFailed => "Pool accounting failed during advance",
             Self::BadProof => "Invalid proof",
-            Self::ListFull => "Blacklist is full",
             Self::InvalidCommitment => "Leaf hashes do not match commitment root",
             Self::AlreadyInvalidated => "Track already invalidated",
             Self::AlreadyCertified => "Track already certified",

@@ -23,10 +23,13 @@ airdrop = []
 tape-core = { workspace = true, features = ["solana"] }
 tape-api = { workspace = true, features = ["solana"] }
 
-mollusk-svm = "0.15.0"
+base64.workspace = true
+mollusk-svm = { version = "0.15.0", features = ["register-tracing"] }
 mollusk-svm-programs-token = "0.15.0"
 pretty-hex = "0.4.1"
+solana-program-runtime = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm-log-collector = { version = "=4.2.1", features = ["agave-unstable-api"] }
+solana-transaction-context = { version = "=4.2.1", features = ["agave-unstable-api"] }
 
 wincode = "0.5"
 solana-account.workspace = true

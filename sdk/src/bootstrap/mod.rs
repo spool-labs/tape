@@ -11,6 +11,8 @@ mod store;
 pub use reputation::{HEDGE_DELAY, Reputation, counts_against_peer, now_secs};
 pub use store::{BYPASS_ENV, BootstrapStore, StoreError};
 
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use wincode_derive::{SchemaRead, SchemaWrite};
 
@@ -211,7 +213,9 @@ pub struct BootstrapState {
     pub network: NetworkKey,
     pub fetched_at: u64,
     pub prediction: Option<Prediction>,
-    pub peers: Vec<PeerRecord>,
+    /// Each peer's record under its node, so a request finds it with one
+    /// lookup however many peers the file holds.
+    pub peers: BTreeMap<Address, PeerRecord>,
 }
 
 impl BootstrapState {
@@ -220,32 +224,25 @@ impl BootstrapState {
             network,
             fetched_at: 0,
             prediction: None,
-            peers: Vec::new(),
+            peers: BTreeMap::new(),
         }
     }
 
     pub fn peer(&self, node: &Address) -> Option<&PeerRecord> {
-        self.peers.iter().find(|record| &record.node == node)
+        self.peers.get(node)
     }
 
     /// Get a peer's record, creating a healthy one if this is the first sight
     /// of it.
     pub fn peer_mut(&mut self, node: Address) -> &mut PeerRecord {
-        let index = match self.peers.iter().position(|record| record.node == node) {
-            Some(index) => index,
-            None => {
-                self.peers.push(PeerRecord::new(node));
-                self.peers.len() - 1
-            }
-        };
-        &mut self.peers[index]
+        self.peers.entry(node).or_insert(PeerRecord::new(node))
     }
 
     /// Drop records for nodes that are no longer in the network, so the file
     /// does not grow without bound as the fleet churns.
     pub fn retain_known(&mut self, known: &[Address]) {
-        let known: std::collections::HashSet<&Address> = known.iter().collect();
-        self.peers.retain(|record| known.contains(&record.node));
+        let known: HashSet<&Address> = known.iter().collect();
+        self.peers.retain(|node, _| known.contains(node));
     }
 }
 

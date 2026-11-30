@@ -15,7 +15,7 @@ use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::Hash;
 use tape_protocol::{fetch::fetch_state_with_commitment, Api, ProtocolState, ReaderScores};
 use tape_retry::{retry_if, RetryConfig};
-use tape_store::ops::MetaOps;
+use tape_store::ops::{EventLogOps, MetaOps};
 
 use crate::config::node::NodeConfig;
 use crate::context::NodeContext;
@@ -102,6 +102,16 @@ where
     if config.solana.start_slot.is_none() {
         context.store_epoch.reach(checkpoint.state.epoch());
     }
+
+    // The checkpoint state was fetched with no joins. The replay left every
+    // join and eviction of the epoch in the store's log, and live ingest
+    // starts on the block after it, so the two cover the epoch between them.
+    let state = context.state();
+    let entries = context
+        .store
+        .get_epoch_events(state.epoch())
+        .map_err(|error| NodeError::Store(format!("get_epoch_events: {error}")))?;
+    state.replay_events(&entries);
 
     let validate_began = std::time::Instant::now();
     validate::validate_bootstrap_store(context.store.as_ref())?;
@@ -656,9 +666,12 @@ mod tests {
     use crate::harness::{NodeHarness, TestContext};
 
     use super::{advance_cursors, get_resumable_snapshot, run, FIRST_LIVE_EPOCH, LiveStart};
-    use crate::chain::submit_set_network_tls;
+    use crate::chain::{submit_join_committee, submit_set_network_tls};
     use crate::core::error::NodeError;
     use tape_crypto::Hash;
+
+    /// A node outside the seeded committees
+    const LATE_NODE: usize = 24;
 
     async fn test_context_at(epoch: EpochNumber) -> TestContext {
         NodeHarness::builder()
@@ -765,6 +778,38 @@ mod tests {
         assert_eq!(start.slot, produced.next());
         assert_eq!(start.parent, Some(harness.block_hash(produced).await));
         assert_eq!(start.parent, context.store.get_sync_parent().unwrap());
+    }
+
+    // a node that comes up fetches a state with no joins, and gets the next
+    // epoch's joined set back from the joins its replay left in the store
+    #[tokio::test]
+    async fn replayed_joins() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(FIRST_LIVE_EPOCH)
+            .no_prev_snapshot_tape()
+            .build()
+            .await
+            .expect("build harness");
+        let context = harness.ctx_for(LATE_NODE);
+        let config = NodeConfig::default();
+        let cancel = CancellationToken::new();
+
+        let tip = context.rpc.get_slot().await.expect("tip");
+        submit_join_committee(&context).await.expect("join");
+        harness.rpc().warp_to_slot(tip + 1).expect("close the block");
+        let produced = harness.produced_slot(&[tip, tip + 1]).await.expect("a block");
+        harness.rpc().set_finalized_tip(produced.0).expect("finalize");
+        assert!(context.state().next_joined.is_empty(), "no join handled live");
+
+        timeout(Duration::from_secs(1), run(&context, &config, &cancel))
+            .await
+            .expect("bootstrap completed in time")
+            .expect("bootstrap returned ok");
+
+        let state = context.state();
+        assert_eq!(state.next_joined.len(), 1);
+        assert!(state.next_joined.get(context.node_address()).is_some());
     }
 
     // a cursor whose parent is not the chain's block refuses to boot

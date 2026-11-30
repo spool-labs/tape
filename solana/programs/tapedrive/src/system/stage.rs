@@ -1,10 +1,6 @@
 use tape_solana::*;
 use tape_api::event::NodeJoinedCommittee;
 use tape_api::program::prelude::*;
-use tape_api::state::{Committee, PeerSet};
-use tape_core::system::{apply_peer_join_slice, sort_members_for_committee, Peer};
-
-use super::start::ensure_committee_capacity;
 
 pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let _args = StageGenesisNode::try_from_bytes(data)?;
@@ -13,10 +9,7 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         authority_info,
         system_info,
         epoch_info,
-        committee_info,
-        peer_set_info,
         node_info,
-        system_program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -26,9 +19,6 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         .is_writable()?;
     authority_info
         .is_signer()?;
-
-    system_program_info
-        .is_program(&system_program::ID)?;
 
     let system = system_info
         .is_system()?
@@ -42,8 +32,9 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
 
     let target = EpochNumber(1);
     let epoch = epoch_info
+        .is_writable()?
         .is_epoch(target)?
-        .as_account::<Epoch>(&tapedrive::ID)?;
+        .as_account_mut::<Epoch>(&tapedrive::ID)?;
 
     if epoch.id != target {
         return Err(TapeError::BadEpochId.into());
@@ -55,29 +46,14 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         return Err(TapeError::BadEpochState.into());
     }
 
-    committee_info
-        .is_writable()?
-        .is_committee(target)?;
-
-    ensure_committee_capacity(
-        committee_info,
-        system_program_info,
-        fee_payer_info,
-        target,
-        width,
-    )?;
-
-    peer_set_info
-        .is_writable()?
-        .is_peer_set()?;
-
     let authority: Address = (*authority_info.key).into();
     let (expected_node, _) = node_pda(authority);
     node_info
+        .is_writable()?
         .has_address(&expected_node.into())?;
 
     let node = node_info
-        .as_account::<Node>(&tapedrive::ID)?;
+        .as_account_mut::<Node>(&tapedrive::ID)?;
 
     if node.authority != authority {
         return Err(ProgramError::InvalidAccountData);
@@ -90,52 +66,37 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
 
     let node_address: Address = (*node_info.key).into();
 
-    let member = Member {
-        node: node_address,
-        stake,
-        assigned: StorageUnits::zero(),
-        blacklisted: StorageUnits::zero(),
-        spools: 0,
-    };
+    // Staging a node again replaces its seat, so the earlier one comes off
+    // the counters first and the node is counted once.
+    if let Some(staged) = node.clear_seat(target) {
+        epoch.joined_count = epoch
+            .joined_count
+            .checked_sub(1)
+            .ok_or(TapeError::UnexpectedState)?;
 
-    let peer = Peer {
-        node: node_address,
-        bls_pubkey: node.metadata.bls_pubkey,
-        network_address: node.metadata.network_address,
-        network_tls: node.metadata.network_tls,
-        preferences: node.preferences,
-    };
-
-    let (committee_header, members) =
-        Committee::read_full_mut(committee_info, &tapedrive::ID)?;
-
-    if committee_header.epoch != target {
-        return Err(TapeError::BadEpochId.into());
-    }
-    if committee_header.members.capacity != width {
-        return Err(TapeError::InsufficientCommittee.into());
+        epoch.joined_stake = epoch
+            .joined_stake
+            .checked_sub(staged.stake)
+            .ok_or(TapeError::UnexpectedState)?;
     }
 
-    stage_genesis_member(
-        members,
-        &mut committee_header.members.count,
-        committee_header.members.capacity,
-        member,
-    )?;
-
-    let (peer_header, peers) =
-        PeerSet::read_full_mut(peer_set_info, &tapedrive::ID)?;
-    if peer_header.peers.capacity < width {
-        return Err(TapeError::ListFull.into());
+    // Genesis gives every staged node one spool of the first group, so a
+    // group's width is the most it can stage.
+    if epoch.joined_count >= width {
+        return Err(TapeError::CommitteeFull.into());
     }
 
-    apply_peer_join_slice(
-        peers,
-        &mut peer_header.peers.count,
-        peer_header.peers.capacity,
-        peer,
-    )
-    .map_err(|_| TapeError::ListFull)?;
+    node.set_seat(Seat::new(target, stake));
+
+    epoch.joined_count = epoch
+        .joined_count
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+
+    epoch.joined_stake = epoch
+        .joined_stake
+        .checked_add(stake)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
 
     NodeJoinedCommittee {
         node: node_address,
@@ -149,457 +110,225 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
     Ok(())
 }
 
-fn stage_genesis_member(
-    members: &mut [Member],
-    count: &mut u64,
-    capacity: u64,
-    member: Member,
-) -> ProgramResult {
-    let count_usize = *count as usize;
-    let capacity_usize = capacity as usize;
-    if count_usize > members.len() || capacity_usize > members.len() {
-        return Err(TapeError::ListFull.into());
-    }
-
-    if let Some(index) = members[..count_usize]
-        .iter()
-        .position(|m| m.node == member.node)
-    {
-        members[index] = member;
-        sort_members_for_committee(&mut members[..count_usize]);
-        return Ok(());
-    }
-
-    if count_usize >= capacity_usize {
-        return Err(TapeError::ListFull.into());
-    }
-
-    members[count_usize] = member;
-    *count = (*count).saturating_add(1);
-    sort_members_for_committee(&mut members[..(*count as usize)]);
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tape_core::encoding::RSParams;
     use tape_test::*;
 
+    const TARGET: EpochNumber = EpochNumber(1);
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
 
-    fn authority_node(stake: TAPE) -> (Pubkey, Address, Node, Member, Peer) {
-        let authority = Pubkey::new_unique();
-        let node_address = node_pda(authority.into()).0;
+    // a registered node with the given pool stake and no seat
+    fn staked_node(authority: Pubkey, stake: Coin<TAPE>) -> Node {
         let bls_sk = BlsPrivateKey::from_random();
         let bls_pubkey = bls_sk.public_key().expect("bls pk");
-        let preferences = NodePreferences {
-            storage_price: TAPE(10),
-            burn_fee_bps: BasisPoints(1_000),
-            subsidy_decay_bps: DEFAULT_SUBSIDY_DECAY_BPS,
-            ..NodePreferences::zeroed()
-        };
-        let node = Node {
+
+        Node {
             authority: authority.into(),
             metadata: NodeMetadata {
                 bls_pubkey,
                 ..NodeMetadata::zeroed()
             },
-            preferences,
+            preferences: NodePreferences {
+                storage_price: TAPE(10),
+                burn_fee_bps: BasisPoints(1_000),
+                subsidy_decay_bps: DEFAULT_SUBSIDY_DECAY_BPS,
+                ..NodePreferences::zeroed()
+            },
             pool: StakingPool {
                 stake,
                 ..StakingPool::zeroed()
             },
             ..Node::zeroed()
-        };
-        let member = Member {
-            node: node_address,
-            stake,
-            assigned: StorageUnits::zero(),
-            blacklisted: StorageUnits::zero(),
-            spools: 0,
-        };
-        let peer = Peer {
-            node: node_address,
-            bls_pubkey,
-            network_address: node.metadata.network_address,
-            network_tls: node.metadata.network_tls,
-            preferences,
-        };
-
-        (authority, node_address, node, member, peer)
+        }
     }
 
-    fn stage_accounts(
-        fee_payer: Pubkey,
-        authority: Pubkey,
-        node_address: Address,
-        node: Node,
-        committee_data: Vec<u8>,
-        peer_set_data: Vec<u8>,
-    ) -> Vec<(Pubkey, solana_account::Account)> {
-        stage_accounts_on(
-            permissionless_system(),
-            fee_payer,
-            authority,
-            node_address,
-            node,
-            committee_data,
-            peer_set_data,
-        )
+    // epoch 1 before the network starts, with the given staged count and stake
+    fn genesis_epoch(joined_count: u64, joined_stake: Coin<TAPE>) -> Epoch {
+        Epoch {
+            id: TARGET,
+            joined_count,
+            joined_stake,
+            ..Epoch::zeroed()
+        }
     }
 
-    fn stage_accounts_on(
-        system: System,
-        fee_payer: Pubkey,
+    // stages the authority's node into the given epoch 1, runs the checks and
+    // returns the join events it logged
+    fn stage_case(
+        base: System,
         authority: Pubkey,
-        node_address: Address,
         node: Node,
-        committee_data: Vec<u8>,
-        peer_set_data: Vec<u8>,
-    ) -> Vec<(Pubkey, solana_account::Account)> {
-        let target = EpochNumber(1);
-        let (system_address, _) = system_pda();
-        let (epoch_address, _) = epoch_pda(target);
-        let (committee_address, _) = committee_pda(target);
-        let (peer_set_address, _) = peer_set_pda();
+        epoch: Epoch,
+        checks: &[Check],
+    ) -> Vec<Vec<u8>> {
+        let fee_payer = Pubkey::new_unique();
+        let (node_address, _) = node_pda(authority.into());
 
         let system = System {
             current_epoch: EpochNumber(0),
-            ..system
-        };
-        let epoch = Epoch {
-            id: target,
-            state: EpochState::zeroed(),
-            ..Epoch::zeroed()
+            ..base
         };
 
-        vec![
+        let instruction =
+            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
+
+        let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
-            pda(system_address, system.pack(), tapedrive::ID),
-            pda(epoch_address, epoch.pack(), tapedrive::ID),
-            pda(committee_address, committee_data, tapedrive::ID),
-            pda(peer_set_address, peer_set_data, tapedrive::ID),
+            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(epoch_pda(TARGET).0, epoch.pack(), tapedrive::ID),
             pda(node_address, node.pack(), tapedrive::ID),
-            system_program(),
-        ]
-    }
-
-    #[test]
-    fn stage_genesis_node() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (committee_address, _) = committee_pda(target);
-        let (peer_set_address, _) = peer_set_pda();
-        let (authority, node_address, node, expected_member, expected_peer) =
-            authority_node(TAPE(1_000));
-
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-        let committee_data = Committee {
-            epoch: target,
-            members: Tail::empty(0),
-        }
-        .pack_with(&[]);
-        let peer_set_data = PeerSet {
-            peers: Tail::empty(MAX_GROUP_SIZE as u64),
-        }
-        .pack_with(&[]);
-        let accounts = stage_accounts(
-            fee_payer,
-            authority,
-            node_address,
-            node,
-            committee_data,
-            peer_set_data,
-        );
+        ];
 
         let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
+        env.process_instruction(&instruction, &accounts, checks);
+
+        env.events_of(EventType::NodeJoinedCommittee)
+    }
+
+    // expects the stage to leave the node with a seat for epoch 1 at its pool
+    // stake and epoch 1 with the given counters, and to log one join event
+    fn staged_case(base: System, node: Node, epoch: Epoch, expected_epoch: Epoch) {
+        let authority = Pubkey::from(node.authority);
+        let (node_address, _) = node_pda(node.authority);
+
+        let mut expected_node = node;
+        expected_node.set_seat(Seat::new(TARGET, node.pool.stake));
+
+        let events = stage_case(
+            base,
+            authority,
+            node,
+            epoch,
             &[
                 Check::success(),
-                Check::account(&Pubkey::from(committee_address))
-                    .data(
-                        Committee {
-                            epoch: target,
-                            members: Tail::new(MAX_GROUP_SIZE as u64, 1),
-                        }
-                        .pack_with(&[expected_member])
-                        .as_ref(),
-                    )
+                Check::account(&Pubkey::from(node_address))
+                    .data(expected_node.pack().as_ref())
                     .build(),
-                Check::account(&Pubkey::from(peer_set_address))
-                    .data(
-                        PeerSet {
-                            peers: Tail::new(MAX_GROUP_SIZE as u64, 1),
-                        }
-                        .pack_with(&[expected_peer])
-                        .as_ref(),
-                    )
+                Check::account(&Pubkey::from(epoch_pda(TARGET).0))
+                    .data(expected_epoch.pack().as_ref())
                     .build(),
             ],
+        );
+
+        assert_eq!(events.len(), 1);
+        let event = NodeJoinedCommittee::try_from_bytes(&events[0]).expect("event bytes");
+        assert_eq!(event.node, node_address);
+        assert_eq!(event.stake, node.pool.stake);
+        assert_eq!(event.activation_epoch, TARGET);
+    }
+
+    // a stage writes the node's seat for epoch 1 and adds to epoch 1's counters
+    #[test]
+    fn stage_genesis_node() {
+        let node = staked_node(Pubkey::new_unique(), TAPE(1_000));
+
+        staged_case(
+            permissionless_system(),
+            node,
+            genesis_epoch(3, TAPE(4_500)),
+            genesis_epoch(4, TAPE(5_500)),
         );
     }
 
-    // a 3-of-4 cluster sizes its genesis committee to four seats
+    // a 3-of-4 cluster stages its fourth node
     #[test]
     fn narrow_stage() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (committee_address, _) = committee_pda(target);
-        let (authority, node_address, node, expected_member, _) = authority_node(TAPE(1_000));
+        let node = staked_node(Pubkey::new_unique(), TAPE(1_000));
 
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-        let committee_data = Committee { epoch: target, members: Tail::empty(0) }.pack_with(&[]);
-        let peer_set_data = PeerSet { peers: Tail::empty(MAX_GROUP_SIZE as u64) }.pack_with(&[]);
-        let accounts = stage_accounts_on(
+        staged_case(
             trusted_system(NARROW),
-            fee_payer,
-            authority,
-            node_address,
             node,
-            committee_data,
-            peer_set_data,
-        );
-
-        test_env().process_instruction(
-            &instruction,
-            &accounts,
-            &[
-                Check::success(),
-                Check::account(&Pubkey::from(committee_address))
-                    .data(
-                        Committee { epoch: target, members: Tail::new(4, 1) }
-                            .pack_with(&[expected_member])
-                            .as_ref(),
-                    )
-                    .build(),
-            ],
+            genesis_epoch(3, TAPE(4_500)),
+            genesis_epoch(4, TAPE(5_500)),
         );
     }
 
     // a 3-of-4 cluster refuses a fifth distinct genesis node
     #[test]
     fn narrow_full() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (authority, node_address, node, _, _) = authority_node(TAPE(10_000));
+        let authority = Pubkey::new_unique();
 
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-
-        let mut members = Vec::with_capacity(4);
-        for i in 0..4u8 {
-            let mut bytes = [0u8; 32];
-            bytes[0] = i + 1;
-            members.push(Member::new(Address::new(bytes), TAPE(u64::from(i) + 1)));
-        }
-        sort_members_for_committee(&mut members);
-
-        let committee_data = Committee { epoch: target, members: Tail::new(4, 4) }
-            .pack_with(&members);
-        let peer_set_data = PeerSet { peers: Tail::empty(MAX_GROUP_SIZE as u64) }.pack_with(&[]);
-        let accounts = stage_accounts_on(
+        stage_case(
             trusted_system(NARROW),
-            fee_payer,
             authority,
-            node_address,
-            node,
-            committee_data,
-            peer_set_data,
-        );
-
-        test_env().process_instruction(
-            &instruction,
-            &accounts,
-            &[Check::err(TapeError::ListFull.into())],
+            staked_node(authority, TAPE(10_000)),
+            genesis_epoch(4, TAPE(10)),
+            &[Check::err(TapeError::CommitteeFull.into())],
         );
     }
 
+    // tapenet refuses a 21st distinct genesis node
     #[test]
-    fn refreshes_existing_genesis_node() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (committee_address, _) = committee_pda(target);
-        let (peer_set_address, _) = peer_set_pda();
-        let (authority, node_address, node, expected_member, expected_peer) =
-            authority_node(TAPE(2_000));
+    fn full() {
+        let authority = Pubkey::new_unique();
 
-        let old_member = Member {
-            node: node_address,
-            stake: TAPE(1),
-            assigned: StorageUnits::mb(10),
-            blacklisted: StorageUnits::mb(1),
-            spools: 0,
-        };
-        let old_peer = Peer {
-            node: node_address,
-            ..Peer::zeroed()
-        };
-
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-        let committee_data = Committee {
-            epoch: target,
-            members: Tail::new(MAX_GROUP_SIZE as u64, 1),
-        }
-        .pack_with(&[old_member]);
-        let peer_set_data = PeerSet {
-            peers: Tail::new(MAX_GROUP_SIZE as u64, 1),
-        }
-        .pack_with(&[old_peer]);
-        let accounts = stage_accounts(
-            fee_payer,
+        stage_case(
+            permissionless_system(),
             authority,
-            node_address,
-            node,
-            committee_data,
-            peer_set_data,
-        );
-
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
-            &[
-                Check::success(),
-                Check::account(&Pubkey::from(committee_address))
-                    .data(
-                        Committee {
-                            epoch: target,
-                            members: Tail::new(MAX_GROUP_SIZE as u64, 1),
-                        }
-                        .pack_with(&[expected_member])
-                        .as_ref(),
-                    )
-                    .build(),
-                Check::account(&Pubkey::from(peer_set_address))
-                    .data(
-                        PeerSet {
-                            peers: Tail::new(MAX_GROUP_SIZE as u64, 1),
-                        }
-                        .pack_with(&[expected_peer])
-                        .as_ref(),
-                    )
-                    .build(),
-            ],
+            staked_node(authority, TAPE(10_000)),
+            genesis_epoch(MAX_GROUP_SIZE as u64, TAPE(210)),
+            &[Check::err(TapeError::CommitteeFull.into())],
         );
     }
 
+    // staging a node again takes its new stake and counts the node once
     #[test]
-    fn rejects_zero_stake() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (authority, node_address, node, _, _) = authority_node(TAPE::zero());
+    fn restage() {
+        let mut node = staked_node(Pubkey::new_unique(), TAPE(2_000));
+        node.set_seat(Seat::new(TARGET, TAPE(1)));
 
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-        let committee_data = Committee {
-            epoch: target,
-            members: Tail::empty(0),
-        }
-        .pack_with(&[]);
-        let peer_set_data = PeerSet {
-            peers: Tail::empty(MAX_GROUP_SIZE as u64),
-        }
-        .pack_with(&[]);
-        let accounts = stage_accounts(
-            fee_payer,
-            authority,
-            node_address,
+        staged_case(
+            permissionless_system(),
             node,
-            committee_data,
-            peer_set_data,
+            genesis_epoch(3, TAPE(4_500)),
+            genesis_epoch(3, TAPE(6_499)),
         );
+    }
 
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
+    // a staged node can be staged again with every genesis seat taken
+    #[test]
+    fn restage_full() {
+        let width = MAX_GROUP_SIZE as u64;
+        let mut node = staked_node(Pubkey::new_unique(), TAPE(2_000));
+        node.set_seat(Seat::new(TARGET, TAPE(1)));
+
+        staged_case(
+            permissionless_system(),
+            node,
+            genesis_epoch(width, TAPE(4_500)),
+            genesis_epoch(width, TAPE(6_499)),
+        );
+    }
+
+    // a node with no stake can't be staged
+    #[test]
+    fn zero_stake() {
+        let authority = Pubkey::new_unique();
+
+        stage_case(
+            permissionless_system(),
+            authority,
+            staked_node(authority, TAPE::zero()),
+            genesis_epoch(0, TAPE::zero()),
             &[Check::err(TapeError::NotStaked.into())],
         );
     }
 
+    // only the node's own authority can stage it
     #[test]
-    fn rejects_wrong_authority() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (authority, node_address, mut node, _, _) = authority_node(TAPE(1_000));
-        node.authority = Pubkey::new_unique().into();
+    fn wrong_authority() {
+        let authority = Pubkey::new_unique();
+        let node = staked_node(Pubkey::new_unique(), TAPE(1_000));
 
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-        let committee_data = Committee {
-            epoch: target,
-            members: Tail::empty(0),
-        }
-        .pack_with(&[]);
-        let peer_set_data = PeerSet {
-            peers: Tail::empty(MAX_GROUP_SIZE as u64),
-        }
-        .pack_with(&[]);
-        let accounts = stage_accounts(
-            fee_payer,
+        stage_case(
+            permissionless_system(),
             authority,
-            node_address,
             node,
-            committee_data,
-            peer_set_data,
-        );
-
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
+            genesis_epoch(0, TAPE::zero()),
             &[Check::err(ProgramError::InvalidAccountData)],
-        );
-    }
-
-    #[test]
-    fn rejects_21st_distinct_node() {
-        let fee_payer = Pubkey::new_unique();
-        let target = EpochNumber(1);
-        let (authority, node_address, node, _, _) = authority_node(TAPE(10_000));
-
-        let instruction =
-            build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
-
-        let mut members = Vec::with_capacity(MAX_GROUP_SIZE);
-        for i in 0..MAX_GROUP_SIZE {
-            let mut bytes = [0u8; 32];
-            bytes[0] = (i as u8) + 1;
-            members.push(Member::new(Address::new(bytes), TAPE(i as u64 + 1)));
-        }
-        sort_members_for_committee(&mut members);
-
-        let committee_data = Committee {
-            epoch: target,
-            members: Tail::new(MAX_GROUP_SIZE as u64, members.len() as u64),
-        }
-        .pack_with(&members);
-        let peer_set_data = PeerSet {
-            peers: Tail::empty(MAX_GROUP_SIZE as u64),
-        }
-        .pack_with(&[]);
-        let accounts = stage_accounts(
-            fee_payer,
-            authority,
-            node_address,
-            node,
-            committee_data,
-            peer_set_data,
-        );
-
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
-            &[Check::err(TapeError::ListFull.into())],
         );
     }
 }

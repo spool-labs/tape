@@ -14,7 +14,6 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         system_info,
         archive_info,
         prev_epoch_info,
-        prev_committee_info,
         pool_info,
         history_info,
         slot_hashes_info,
@@ -60,19 +59,9 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         .is_epoch(prev)?
         .as_account::<Epoch>(&tapedrive::ID)?;
 
-    prev_committee_info.is_committee(prev)?;
-    let (prev_committee, prev_members) =
-        Committee::read(prev_committee_info, &tapedrive::ID)?;
-    if prev_committee.epoch != prev {
-        return Err(TapeError::BadEpochId.into());
-    }
-
-    let claim = prev_members
-        .iter()
-        .find(|m| m.node == pool_address)
-        .map(|m| compute_member_share(m, prev_epoch.total_assigned, archive.rewards_pool))
-        .transpose()?
-        .unwrap_or_else(TAPE::zero);
+    // A node with no seat for the previous epoch held no spools in it.
+    let seat = node.get_seat(prev).unwrap_or_else(Seat::zeroed);
+    let claim = compute_seat_share(&seat, prev_epoch.total_assigned, archive.rewards_pool)?;
 
     let next_paid = archive
         .rewards_paid
@@ -131,8 +120,8 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
     Ok(())
 }
 
-fn compute_member_share(
-    member: &Member,
+fn compute_seat_share(
+    seat: &Seat,
     total_assigned: StorageUnits,
     rewards_pool: Coin<TAPE>,
 ) -> Result<Coin<TAPE>, TapeError> {
@@ -140,9 +129,9 @@ fn compute_member_share(
         return Ok(TAPE::zero());
     }
 
-    let weight = member
+    let weight = seat
         .assigned
-        .checked_sub(member.blacklisted)
+        .checked_sub(seat.blacklisted)
         .ok_or(TapeError::UnexpectedState)?;
 
     let raw = rewards_pool
@@ -163,7 +152,6 @@ mod tests {
     use super::*;
     use core::mem::size_of;
     use solana_account::Account;
-    use tape_api::state::Committee;
     use tape_core::staking::StakingPool;
     use tape_core::track::TRACK_TREE_HEIGHT;
     use tape_core::track::archive::TrackArchive;
@@ -198,21 +186,14 @@ mod tests {
         )
     }
 
-    fn pack_committee(
-        epoch: EpochNumber,
-        node: Address,
-        assigned: StorageUnits,
-        blacklisted: StorageUnits,
-    ) -> Vec<u8> {
-        let members = [Member {
-            node,
-            stake: TAPE(1_000),
+    // a seat for `epoch` with the storage the node was assigned and blacklisted
+    fn seat(epoch: EpochNumber, assigned: StorageUnits, blacklisted: StorageUnits) -> Seat {
+        Seat {
+            spools: 1,
             assigned,
             blacklisted,
-            spools: 0,
-        }];
-        Committee { epoch, members: Tail::new(COMMITTEE_SIZE, members.len() as u64) }
-            .pack_with(&members)
+            ..Seat::new(epoch, TAPE(1_000))
+        }
     }
 
     // an advance pays the node its share and closes its rate span into a leaf
@@ -228,7 +209,6 @@ mod tests {
         let (system_address, _) = system_pda();
         let (archive_address, _) = archive_pda();
         let (prev_epoch_address, _) = epoch_pda(prev);
-        let (prev_committee_address, _) = committee_pda(prev);
         let (node_address, _) = node_pda(authority.into());
         let (history_address, _) = history_pda(node_address);
 
@@ -251,12 +231,13 @@ mod tests {
             ..Epoch::zeroed()
         };
 
-        let node = Node {
+        let mut node = Node {
             authority: authority.into(),
             latest_advance_epoch: prev.prev(), // at-the-edge
             pool: make_test_pool(1_000),
             ..Node::zeroed()
         };
+        node.set_seat(seat(prev, StorageUnits::mb(300), StorageUnits::zero()));
 
         let history_tape = Tape::history(node.id, system.current_epoch);
         let instruction = build_advance_pool_ix(fee_payer.into(), node_address, curr);
@@ -267,16 +248,6 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             pda(archive_address, archive.pack(), tapedrive::ID),
             pda(prev_epoch_address, prev_epoch_data.pack(), tapedrive::ID),
-            pda(
-                prev_committee_address,
-                pack_committee(
-                    prev,
-                    node_address,
-                    StorageUnits::mb(300),
-                    StorageUnits::zero(),
-                ),
-                tapedrive::ID,
-            ),
             pda(node_address, node.pack(), tapedrive::ID),
             pda(history_address, history_tape.pack(), tapedrive::ID),
             slot_hashes,
@@ -352,7 +323,6 @@ mod tests {
         let (system_address, _) = system_pda();
         let (archive_address, _) = archive_pda();
         let (prev_epoch_address, _) = epoch_pda(prev);
-        let (prev_committee_address, _) = committee_pda(prev);
         let (node_address, _) = node_pda(authority.into());
         let (history_address, _) = history_pda(node_address);
 
@@ -375,7 +345,6 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             empty(archive_address),
             empty(prev_epoch_address),
-            empty(prev_committee_address),
             pda(node_address, node.pack(), tapedrive::ID),
             empty(history_address),
             slot_hashes,
@@ -400,7 +369,6 @@ mod tests {
         let (system_address, _) = system_pda();
         let (archive_address, _) = archive_pda();
         let (prev_epoch_address, _) = epoch_pda(prev);
-        let (prev_committee_address, _) = committee_pda(prev);
         let (node_address, _) = node_pda(authority.into());
         let (history_address, _) = history_pda(node_address);
 
@@ -422,12 +390,13 @@ mod tests {
             total_assigned: StorageUnits::mb(1_000),
             ..Epoch::zeroed()
         };
-        let node = Node {
+        let mut node = Node {
             authority: authority.into(),
             latest_advance_epoch: prev.prev(),
             pool: make_test_pool(1_000),
             ..Node::zeroed()
         };
+        node.set_seat(seat(prev, StorageUnits::mb(300), StorageUnits::mb(100)));
 
         let history_tape = Tape::history(node.id, system.current_epoch);
         let instruction = build_advance_pool_ix(fee_payer.into(), node_address, curr);
@@ -438,16 +407,6 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             pda(archive_address, archive.pack(), tapedrive::ID),
             pda(prev_epoch_address, prev_epoch_data.pack(), tapedrive::ID),
-            pda(
-                prev_committee_address,
-                pack_committee(
-                    prev,
-                    node_address,
-                    StorageUnits::mb(300),
-                    StorageUnits::mb(100),
-                ),
-                tapedrive::ID,
-            ),
             pda(node_address, node.pack(), tapedrive::ID),
             pda(history_address, history_tape.pack(), tapedrive::ID),
             slot_hashes,
@@ -490,7 +449,6 @@ mod tests {
         let (system_address, _) = system_pda();
         let (archive_address, _) = archive_pda();
         let (prev_epoch_address, _) = epoch_pda(prev);
-        let (prev_committee_address, _) = committee_pda(prev);
         let (node_address, _) = node_pda(authority.into());
         let (history_address, _) = history_pda(node_address);
 
@@ -512,12 +470,13 @@ mod tests {
             total_assigned: StorageUnits::mb(1_000),
             ..Epoch::zeroed()
         };
-        let node = Node {
+        let mut node = Node {
             authority: authority.into(),
             latest_advance_epoch: EpochNumber(5),
             pool: make_test_pool(1_000),
             ..Node::zeroed()
         };
+        node.set_seat(seat(prev, StorageUnits::mb(300), StorageUnits::zero()));
 
         let history_tape = Tape::history(node.id, system.current_epoch);
         let instruction = build_advance_pool_ix(fee_payer.into(), node_address, curr);
@@ -528,16 +487,6 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             pda(archive_address, archive.pack(), tapedrive::ID),
             pda(prev_epoch_address, prev_epoch_data.pack(), tapedrive::ID),
-            pda(
-                prev_committee_address,
-                pack_committee(
-                    prev,
-                    node_address,
-                    StorageUnits::mb(300),
-                    StorageUnits::zero(),
-                ),
-                tapedrive::ID,
-            ),
             pda(node_address, node.pack(), tapedrive::ID),
             pda(history_address, history_tape.pack(), tapedrive::ID),
             slot_hashes,
@@ -558,6 +507,102 @@ mod tests {
                 Check::success(),
                 Check::account(&Pubkey::from(node_address))
                     .data(expected_node.pack().as_ref())
+                    .build(),
+            ],
+        );
+    }
+
+    // a node with no seat for the previous epoch is paid nothing
+    #[test]
+    fn no_seat() {
+        paid_case(behind_node(), TAPE::zero());
+    }
+
+    // a seat that an older epoch left at the previous epoch's position pays
+    // nothing
+    #[test]
+    fn old_seat() {
+        let mut node = behind_node();
+        node.set_seat(seat(EpochNumber(6), StorageUnits::mb(300), StorageUnits::zero()));
+
+        paid_case(node, TAPE::zero());
+    }
+
+    // the share comes from the seat for the previous epoch, whatever the
+    // seats for the current and the next epoch hold
+    #[test]
+    fn previous_seat() {
+        let mut node = behind_node();
+        node.set_seat(seat(EpochNumber(9), StorageUnits::mb(300), StorageUnits::zero()));
+        node.set_seat(seat(EpochNumber(10), StorageUnits::mb(500), StorageUnits::zero()));
+        node.set_seat(seat(EpochNumber(11), StorageUnits::mb(700), StorageUnits::zero()));
+
+        paid_case(node, TAPE(300));
+    }
+
+    // a node that has not advanced its pool through epoch 9
+    fn behind_node() -> Node {
+        Node {
+            authority: Address::new_unique(),
+            latest_advance_epoch: EpochNumber(8),
+            pool: make_test_pool(1_000),
+            ..Node::zeroed()
+        }
+    }
+
+    // advances the node's pool in epoch 10, where epoch 9 assigned 1,000 MB
+    // and left 1,000 TAPE of rewards, and expects the archive to pay `paid`
+    fn paid_case(node: Node, paid: Coin<TAPE>) {
+        let fee_payer = Pubkey::new_unique();
+
+        let curr = EpochNumber(10);
+        let prev = EpochNumber(9);
+
+        let (archive_address, _) = archive_pda();
+        let (node_address, _) = node_pda(node.authority);
+        let (history_address, _) = history_pda(node_address);
+
+        let system = System {
+            current_epoch: curr,
+            committee_size: COMMITTEE_SIZE,
+            live_group_count: 1,
+            target_group_count: 1,
+            ..System::zeroed()
+        };
+        let archive = Archive {
+            rewards_pool: TAPE(1_000),
+            rewards_paid: TAPE::zero(),
+            ..Archive::zeroed()
+        };
+        let prev_epoch_data = Epoch {
+            id: prev,
+            total_assigned: StorageUnits::mb(1_000),
+            ..Epoch::zeroed()
+        };
+
+        let history_tape = Tape::history(node.id, system.current_epoch);
+        let instruction = build_advance_pool_ix(fee_payer.into(), node_address, curr);
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(archive_address, archive.pack(), tapedrive::ID),
+            pda(epoch_pda(prev).0, prev_epoch_data.pack(), tapedrive::ID),
+            pda(node_address, node.pack(), tapedrive::ID),
+            pda(history_address, history_tape.pack(), tapedrive::ID),
+            slot_hashes_account(),
+        ];
+
+        test_env().process_instruction(
+            &instruction,
+            &accounts,
+            &[
+                Check::success(),
+                Check::account(&Pubkey::from(archive_address))
+                    .data(Archive {
+                        rewards_paid: paid,
+                        ..archive
+                    }.pack().as_ref())
                     .build(),
             ],
         );

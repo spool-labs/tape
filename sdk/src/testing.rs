@@ -9,16 +9,14 @@ use bytemuck::Zeroable;
 use peer_memory::MemoryApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_api::state::Group;
-use tape_core::bls::BlsPubkey;
+use tape_api::state::{Epoch, Group, System};
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::share::ShareToken;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{Member, Spool};
+use tape_core::system::Spool;
 use tape_core::thresholds::TrustModel;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
-use tape_core::types::coin::TAPE;
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
 };
@@ -33,7 +31,7 @@ use tape_protocol::api::{
     FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes, ListObjectsReq,
     ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem, PeerReq, PeerRes,
 };
-use tape_protocol::ProtocolState;
+use tape_protocol::{EpochBundle, ProtocolState};
 use tape_rpc_client::RpcClient;
 
 use crate::stream::layout::chunk_entry;
@@ -55,6 +53,9 @@ pub const OTHER: &str = "other";
 
 /// The liar's first answer took this long, so a query ranks it ahead of a peer never timed
 const LIAR_LATENCY: Duration = Duration::from_millis(1);
+
+/// Every fixture state is at this epoch
+const EPOCH: EpochNumber = EpochNumber(1);
 
 pub type Client = Tapedrive<LiteSvmRpc, MemoryApi>;
 
@@ -102,30 +103,14 @@ impl Cluster {
         };
         let api = MemoryApi::new(handler);
 
-        let node = Address::new_unique();
-        let mut state = ProtocolState::default();
-        state.system.profile = TAPENET_PROFILE.into();
-        state.system.trust_model = TrustModel::Permissionless.into();
-        state.current.epoch.id = EpochNumber(1);
-        state.current.epoch.total_groups = 1;
-        state.current.committee.push(Member::new(node, TAPE(1)));
+        // every track sits in the first group, so the liar answers queries and holds no track's data
+        let mut groups = vec![held_group(GroupIndex(0), Address::new_unique())];
         if let Some(liar_node) = liar_node {
-            state.current.committee.push(Member::new(liar_node, TAPE(1)));
+            groups.push(held_group(GroupIndex(1), liar_node));
         }
-        let mut group = Group {
-            id: GroupIndex(0),
-            epoch: EpochNumber(1),
-            ..Group::zeroed()
-        };
-        for position in 0..usize::from(TAPENET_PROFILE.n()) {
-            group.spools[position] = Spool::new(node, BlsPubkey::zeroed());
-        }
-        state.current.groups.push(group);
-        // a state built by hand reads as stale until it is marked fresh
-        state.touch();
 
         let client = Tapedrive::from_parts(
-            ArcSwap::from_pointee(state),
+            ArcSwap::from_pointee(fresh_state(groups)),
             Arc::new(PeerManager::new()),
             Arc::new(api),
             Arc::new(RpcClient::from_rpc(LiteSvmRpc::new())),
@@ -246,13 +231,9 @@ pub fn manifest_client(track: CompressedTrack) -> Tapedrive<LiteSvmRpc, MemoryAp
         }
         PeerRes::GetTrack(Err(ApiError::Other("unexpected request".into())))
     });
-    let mut state = ProtocolState::default();
-    state.system.profile = TAPENET_PROFILE.into();
-    state.system.trust_model = TrustModel::Permissionless.into();
-    state.current.committee.push(Member::new(Address::new_unique(), TAPE(1)));
-    state.touch();
+    let groups = vec![held_group(GroupIndex(0), Address::new_unique())];
     Tapedrive::from_parts(
-        ArcSwap::from_pointee(state),
+        ArcSwap::from_pointee(fresh_state(groups)),
         Arc::new(PeerManager::new()),
         Arc::new(api),
         Arc::new(RpcClient::from_rpc(LiteSvmRpc::new())),
@@ -267,6 +248,39 @@ pub fn entries(chunk_count: TrackNumber, total_size: StorageUnits, profile: Eras
                 .expect("chunk entry")
         })
         .collect()
+}
+
+/// A tapenet state at epoch 1 with these groups, marked fresh
+fn fresh_state(groups: Vec<Group>) -> ProtocolState {
+    let system = System {
+        profile: TAPENET_PROFILE.into(),
+        trust_model: TrustModel::Permissionless.into(),
+        ..System::zeroed()
+    };
+    let epoch = Epoch {
+        id: EPOCH,
+        total_groups: groups.len() as u64,
+        ..Epoch::zeroed()
+    };
+    let state = ProtocolState::new(system, EpochBundle::new(epoch, groups));
+    // a state built by hand reads as stale until it is marked fresh
+    state.touch();
+
+    state
+}
+
+/// One node holds every spool of this group
+fn held_group(id: GroupIndex, node: Address) -> Group {
+    let mut group = Group {
+        id,
+        epoch: EPOCH,
+        ..Group::zeroed()
+    };
+    for position in 0..usize::from(TAPENET_PROFILE.n()) {
+        group.spools[position] = Spool { node, ..Spool::zeroed() };
+    }
+
+    group
 }
 
 /// Count the requests of one kind a shelf noted

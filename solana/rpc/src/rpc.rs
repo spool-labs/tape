@@ -167,6 +167,7 @@ pub trait Rpc: Send + Sync {
     /// Fetch multiple accounts in a single request
     ///
     /// Returns `None` for accounts that don't exist.
+    /// A batch read is costly, and the RPC refuses more than 100 addresses in one request.
     async fn get_multiple_accounts(
         &self,
         pubkeys: &[Address],
@@ -176,6 +177,7 @@ pub trait Rpc: Send + Sync {
     ///
     /// With `min_slot` set, a backend that has not reached that slot refuses
     /// the read. Returns `None` for accounts that don't exist.
+    /// A batch read is costly, and the RPC refuses more than 100 addresses in one request.
     async fn get_multiple_accounts_with_commitment(
         &self,
         pubkeys: &[Address],
@@ -187,6 +189,8 @@ pub trait Rpc: Send + Sync {
     }
 
     /// Fetch program accounts with filters
+    ///
+    /// A scan is costly: the RPC walks every account the program owns.
     async fn get_program_accounts(
         &self,
         program_id: &Address,

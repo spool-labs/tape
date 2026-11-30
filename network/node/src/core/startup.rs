@@ -538,7 +538,7 @@ mod tests {
         ensure_registered, ensure_schema_version, resolve_network_address,
     };
     use crate::chain::register_node::submit_register_node;
-    use crate::config::node::NodeConfig;
+    use crate::config::node::{GenesisPreset, NodeConfig};
     use crate::core::error::NodeError;
     use crate::harness::NodeHarness;
 
@@ -548,6 +548,9 @@ mod tests {
 
     fn test_config_with_address(ip: [u8; 4], port: u16) -> NodeConfig {
         let mut config = NodeConfig::default();
+        // The harness chain runs on simnet's epoch bounds, and the program
+        // refuses a registration whose preferences fall outside them.
+        config.genesis_preset = GenesisPreset::Simnet;
         config.node.name = "test-node".into();
         config.node.node_keypair = PathBuf::from("/dev/null");
         config.node.bls_keypair = PathBuf::from("/dev/null");

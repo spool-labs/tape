@@ -1,7 +1,6 @@
 use tape_api::event::{NodeEvicted, VoteRecorded};
 use tape_api::program::prelude::*;
 use tape_core::cert::{NodeEvictMessage, eviction_vote_hash};
-use tape_core::system::apply_member_remove_slice;
 use tape_crypto::bls12254::min_sig::*;
 
 pub fn process_vote_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
@@ -14,7 +13,6 @@ pub fn process_vote_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         curr_group_info,
         vote_info,
         node_info,
-        committee_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -34,15 +32,16 @@ pub fn process_vote_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         .is_epoch(voting_epoch_id)?
         .as_account::<Epoch>(&tapedrive::ID)?;
 
-    // Same window as join: voting closes at Closing so the landing can still
-    // mutate the next committee before assignment computation freezes it.
+    // Voting closes at Closing, as joins do, so the landing can still take
+    // the node off the next epoch before the assignment build fixes its nodes.
     if voting_epoch.state.phase >= EpochPhase::Closing as u64 {
         return Err(TapeError::BadEpochState.into());
     }
 
     let target_epoch = target_epoch_info
+        .is_writable()?
         .is_epoch(target_epoch_id)?
-        .as_account::<Epoch>(&tapedrive::ID)?;
+        .as_account_mut::<Epoch>(&tapedrive::ID)?;
 
     let group_id = args.group;
     if group_id.0 >= voting_epoch.total_groups {
@@ -116,24 +115,29 @@ pub fn process_vote_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         && !is_supermajority(signed_groups - 1, voting_epoch.total_groups);
 
     if landed {
-        // Suspend the node from the target committee for the epoch. This is set
-        // even when the node is not yet seated, so a pre-emptive eviction still
-        // blocks a later join.
+        // Suspend the node from the target epoch. This is set even when the
+        // node has not joined yet, so an early eviction still blocks a later
+        // join.
         let node = node_info
             .is_writable()?
             .has_address(&args.node.into())?
             .as_account_mut::<Node>(&tapedrive::ID)?;
         node.suspended_until = target_epoch_id;
 
-        // Remove the member from the next committee if it is seated. A missing
-        // member is not an error (pre-emptive eviction). The peer set is left
-        // untouched so next-epoch owners can still sync the node's spools.
-        committee_info
-            .is_writable()?
-            .is_committee(target_epoch_id)?;
-        let (committee, members) = Committee::read_full_mut(committee_info, &tapedrive::ID)?;
-        apply_member_remove_slice(members, &mut committee.members.count, args.node)
-            .map_err(|_| TapeError::UnexpectedState)?;
+        // A node that joined the target epoch gives its seat up, and its join
+        // and stake come off the epoch's counters. The current epoch's Group
+        // entries keep its address, so its spools can still be synced.
+        if let Some(seat) = node.clear_seat(target_epoch_id) {
+            target_epoch.joined_count = target_epoch
+                .joined_count
+                .checked_sub(1)
+                .ok_or(TapeError::UnexpectedState)?;
+
+            target_epoch.joined_stake = target_epoch
+                .joined_stake
+                .checked_sub(seat.stake)
+                .ok_or(TapeError::UnexpectedState)?;
+        }
 
         NodeEvicted {
             node: args.node,
@@ -170,9 +174,12 @@ mod tests {
     const TARGET_EPOCH: EpochNumber = EpochNumber(13);
     const SUPERMAJORITY: usize = 14;
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const SEAT_STAKE: Coin<TAPE> = TAPE(700);
+    const JOINED_COUNT: u64 = 25;
+    const JOINED_STAKE: Coin<TAPE> = TAPE(30_000);
 
-    // Single-group eviction vote scenario. The defaults land the vote with the
-    // target seated in the next committee; each knob isolates one rejection.
+    // Single-group eviction vote scenario. The defaults land the vote on a
+    // node that joined the target epoch; each knob isolates one rejection.
     struct Fixture {
         base: System,
         fee_payer: Pubkey,
@@ -186,7 +193,7 @@ mod tests {
         signers: usize,
         sign_nonce: Hash,
         vote_bitmap: Vec<u8>,
-        seated: Address,
+        has_seat: bool,
     }
 
     impl Fixture {
@@ -213,7 +220,7 @@ mod tests {
                 signers: SUPERMAJORITY,
                 sign_nonce: nonce,
                 vote_bitmap: vec![0u8; bytes_for_members(total_groups as usize)],
-                seated: node,
+                has_seat: true,
             }
         }
 
@@ -234,8 +241,8 @@ mod tests {
             eviction_vote_pda(VOTING_EPOCH, TARGET_EPOCH, self.node).0
         }
 
-        fn committee_address(&self) -> Address {
-            committee_pda(TARGET_EPOCH).0
+        fn target_epoch_address(&self) -> Address {
+            epoch_pda(TARGET_EPOCH).0
         }
 
         fn vote(&self) -> Vote {
@@ -249,20 +256,47 @@ mod tests {
             }
         }
 
-        fn members(&self) -> Vec<Member> {
-            vec![Member {
-                node: self.seated,
-                stake: TAPE(0),
-                assigned: StorageUnits::zero(),
-                blacklisted: StorageUnits::zero(),
-                spools: 0,
-            }]
+        // The node before the vote. It holds a seat for the voting epoch, and
+        // one for the target epoch when it joined.
+        fn node_account(&self) -> Node {
+            let mut node = Node {
+                authority: self.node,
+                ..Node::zeroed()
+            };
+            node.set_seat(Seat::new(VOTING_EPOCH, SEAT_STAKE));
+            if self.has_seat {
+                node.set_seat(Seat::new(TARGET_EPOCH, SEAT_STAKE));
+            }
+
+            node
         }
 
-        fn committee(&self) -> Committee {
-            Committee {
-                epoch: TARGET_EPOCH,
-                members: Tail::new(1, 1),
+        // The node after the eviction landed: suspended through the target
+        // epoch with no seat for it, and its other seat in place.
+        fn evicted_node(&self) -> Node {
+            let mut node = self.node_account();
+            node.suspended_until = TARGET_EPOCH;
+            node.clear_seat(TARGET_EPOCH);
+
+            node
+        }
+
+        fn target_epoch(&self) -> Epoch {
+            Epoch {
+                id: TARGET_EPOCH,
+                nonce: self.nonce,
+                joined_count: JOINED_COUNT,
+                joined_stake: JOINED_STAKE,
+                ..Epoch::zeroed()
+            }
+        }
+
+        // The target epoch after the eviction took one join off its counters.
+        fn reduced_epoch(&self) -> Epoch {
+            Epoch {
+                joined_count: JOINED_COUNT - 1,
+                joined_stake: TAPE(JOINED_STAKE.0 - SEAT_STAKE.0),
+                ..self.target_epoch()
             }
         }
 
@@ -280,15 +314,8 @@ mod tests {
                 },
                 ..Epoch::zeroed()
             };
-            let target_epoch = Epoch {
-                id: TARGET_EPOCH,
-                nonce: self.nonce,
-                ..Epoch::zeroed()
-            };
-            let node_account = Node {
-                authority: self.node,
-                ..Node::zeroed()
-            };
+            let target_epoch = self.target_epoch();
+            let node_account = self.node_account();
 
             let signed_indices: Vec<usize> = (0..self.signers).collect();
             let bitmap = SpoolBitmap::from_indices(&signed_indices);
@@ -316,67 +343,48 @@ mod tests {
                 pda(group_pda(VOTING_EPOCH, self.group_id).0, self.group.pack(), tapedrive::ID),
                 pda(self.vote_address(), self.vote().pack_with(&self.vote_bitmap), tapedrive::ID),
                 pda(self.node, node_account.pack(), tapedrive::ID),
-                pda(
-                    self.committee_address(),
-                    self.committee().pack_with(&self.members()),
-                    tapedrive::ID,
-                ),
             ];
 
             test_env().process_instruction(&instruction, &accounts, checks);
         }
     }
 
+    // a landing sets the group's bit, suspends the node, clears its seat for
+    // the target epoch and takes its join and stake off the epoch's counters
     #[test]
     fn vote_eviction_lands() {
         let fixture = Fixture::new();
 
-        // Landing: group bit set, node suspended, member removed (count 1 -> 0).
         let expected_vote = fixture.vote().pack_with(&[1u8]);
-        let expected_node = Node {
-            authority: fixture.node,
-            suspended_until: TARGET_EPOCH,
-            ..Node::zeroed()
-        };
-        let expected_committee = Committee {
-            epoch: TARGET_EPOCH,
-            members: Tail::new(1, 0),
-        };
 
         fixture.run(&[
             Check::success(),
             Check::account(&Pubkey::from(fixture.node))
-                .data(expected_node.pack().as_ref())
+                .data(fixture.evicted_node().pack().as_ref())
                 .build(),
             Check::account(&Pubkey::from(fixture.vote_address()))
                 .data(expected_vote.as_ref())
                 .build(),
-            Check::account(&Pubkey::from(fixture.committee_address()))
-                .data(expected_committee.pack_with(&fixture.members()).as_ref())
+            Check::account(&Pubkey::from(fixture.target_epoch_address()))
+                .data(fixture.reduced_epoch().pack().as_ref())
                 .build(),
         ]);
     }
 
-    // Evict a node that is not seated in the next committee: the removal is a
-    // no-op but the suspension still lands, blocking a later join.
+    // Evict a node that has not joined the target epoch: the counters stay
+    // and the suspension still lands, blocking a later join.
     #[test]
     fn vote_eviction_preemptive() {
         let mut fixture = Fixture::new();
-        fixture.seated = Address::new([0x11; 32]);
-
-        let expected_node = Node {
-            authority: fixture.node,
-            suspended_until: TARGET_EPOCH,
-            ..Node::zeroed()
-        };
+        fixture.has_seat = false;
 
         fixture.run(&[
             Check::success(),
             Check::account(&Pubkey::from(fixture.node))
-                .data(expected_node.pack().as_ref())
+                .data(fixture.evicted_node().pack().as_ref())
                 .build(),
-            Check::account(&Pubkey::from(fixture.committee_address()))
-                .data(fixture.committee().pack_with(&fixture.members()).as_ref())
+            Check::account(&Pubkey::from(fixture.target_epoch_address()))
+                .data(fixture.target_epoch().pack().as_ref())
                 .build(),
         ]);
     }
@@ -422,16 +430,10 @@ mod tests {
     fn trusted_lands() {
         let fixture = Fixture::narrow();
 
-        let expected_node = Node {
-            authority: fixture.node,
-            suspended_until: TARGET_EPOCH,
-            ..Node::zeroed()
-        };
-
         fixture.run(&[
             Check::success(),
             Check::account(&Pubkey::from(fixture.node))
-                .data(expected_node.pack().as_ref())
+                .data(fixture.evicted_node().pack().as_ref())
                 .build(),
         ]);
     }
@@ -453,26 +455,17 @@ mod tests {
         fixture.vote_bitmap = vec![0b0000_0011];
 
         let expected_vote = fixture.vote().pack_with(&[0b0000_0111]);
-        let expected_node = Node {
-            authority: fixture.node,
-            suspended_until: TARGET_EPOCH,
-            ..Node::zeroed()
-        };
-        let expected_committee = Committee {
-            epoch: TARGET_EPOCH,
-            members: Tail::new(1, 0),
-        };
 
         fixture.run(&[
             Check::success(),
             Check::account(&Pubkey::from(fixture.node))
-                .data(expected_node.pack().as_ref())
+                .data(fixture.evicted_node().pack().as_ref())
                 .build(),
             Check::account(&Pubkey::from(fixture.vote_address()))
                 .data(expected_vote.as_ref())
                 .build(),
-            Check::account(&Pubkey::from(fixture.committee_address()))
-                .data(expected_committee.pack_with(&fixture.members()).as_ref())
+            Check::account(&Pubkey::from(fixture.target_epoch_address()))
+                .data(fixture.reduced_epoch().pack().as_ref())
                 .build(),
         ]);
     }
@@ -485,21 +478,17 @@ mod tests {
         fixture.vote_bitmap = vec![0b0000_0111];
 
         let expected_vote = fixture.vote().pack_with(&[0b0000_1111]);
-        let untouched_node = Node {
-            authority: fixture.node,
-            ..Node::zeroed()
-        };
 
         fixture.run(&[
             Check::success(),
             Check::account(&Pubkey::from(fixture.node))
-                .data(untouched_node.pack().as_ref())
+                .data(fixture.node_account().pack().as_ref())
                 .build(),
             Check::account(&Pubkey::from(fixture.vote_address()))
                 .data(expected_vote.as_ref())
                 .build(),
-            Check::account(&Pubkey::from(fixture.committee_address()))
-                .data(fixture.committee().pack_with(&fixture.members()).as_ref())
+            Check::account(&Pubkey::from(fixture.target_epoch_address()))
+                .data(fixture.target_epoch().pack().as_ref())
                 .build(),
         ]);
     }

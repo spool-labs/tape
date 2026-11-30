@@ -4,6 +4,7 @@ use reqwest::StatusCode;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::encoding::{ErasureCode, RSParams};
+use tape_core::spooler::VirtualGroup;
 use tape_core::thresholds::TrustModel;
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
@@ -66,7 +67,7 @@ async fn private_outsider_inner() {
     wait_full_group(&harness, &public).await;
     wait_full_group(&harness, &private).await;
 
-    let holders = owners(&harness, &private).await;
+    let holders = owners(&harness, private.group).await;
     let mut outsider = None;
     for index in 0..node_count {
         if !holders.contains(&index) {
@@ -77,6 +78,16 @@ async fn private_outsider_inner() {
     let holder = Address::from(scenario.node_address(holders[POSITION]));
     let peer_api = harness.nodes()[holders[POSITION + 1]].context().api.clone();
     let outsider_api = harness.nodes()[outsider].context().api.clone();
+
+    // A member with no spool is a committee peer through the next epoch's
+    // active set, which every epoch's joins build again.
+    let member = Address::from(scenario.node_address(outsider));
+    let asked = harness.nodes()[holders[POSITION]].context();
+    let deadline = Instant::now() + EPOCH_TIMEOUT;
+    while !asked.state().next_joined.is_active(member) {
+        assert!(Instant::now() < deadline, "the outsider never joined the next epoch");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let system = scenario.read_system().await.expect("read system");
     let live_group = system.live_group(private.group).expect("live group");
@@ -128,7 +139,7 @@ async fn private_outsider_inner() {
     harness.stop_all().await.expect("stop runtimes");
 }
 
-/// Start a trusted cluster on one group, with every node seated in the committee
+/// Start a trusted cluster on one group, with every node in the active set
 async fn start_cluster(node_count: usize) -> SimnetHarness {
     let mut harness = SimnetBuilder::new()
         .network(PROFILE, TrustModel::Trusted)
@@ -151,7 +162,8 @@ async fn start_cluster(node_count: usize) -> SimnetHarness {
             .set_spool_groups_many(&all, TARGET_GROUPS)
             .await
             .expect("set spool group preferences");
-        // Genesis seats one node per spool, and the last node joins over the next epochs.
+        // Genesis seats one node per spool. The last node joins from epoch 2
+        // on and is in the active set once the voted size is the cap.
         scenario
             .set_committee_size_many(&all, node_count as u64)
             .await
@@ -172,20 +184,22 @@ async fn start_cluster(node_count: usize) -> SimnetHarness {
     scenario
         .wait_committee_size(node_count, EPOCH_TIMEOUT * 2)
         .await
-        .expect("every node seated");
+        .expect("every node in the active set");
+    // The one group has no spool for the last member, which stands by.
+    let holders = owners(&harness, VirtualGroup(0)).await;
     scenario
-        .wait_nodes_active(&all, ACTIVE_TIMEOUT)
+        .wait_nodes_active(&holders, ACTIVE_TIMEOUT)
         .await
-        .expect("all nodes active");
+        .expect("every owner active");
 
     harness
 }
 
-/// The nodes that hold the spools of a track's group this epoch, in spool order
-async fn owners(harness: &SimnetHarness, track: &CompressedTrack) -> Vec<usize> {
+/// The nodes that hold a virtual group's spools this epoch, in spool order
+async fn owners(harness: &SimnetHarness, group: VirtualGroup) -> Vec<usize> {
     let scenario = harness.scenario();
     let system = scenario.read_system().await.expect("read system");
-    let live_group = system.live_group(track.group).expect("live group");
+    let live_group = system.live_group(group).expect("live group");
     let account = scenario
         .read_group(system.current_epoch, live_group)
         .await

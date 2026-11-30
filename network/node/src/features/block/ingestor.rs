@@ -405,6 +405,9 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc>
 mod tests {
     use std::time::Duration;
 
+    use tape_api::compute::JOIN_COMMITTEE_CU;
+    use tape_api::errors::TapeError;
+    use tape_api::instruction::build_join_committee_ix;
     use tape_core::snapshot::replay::{ReplayableEvent, SnapshotEntry};
     use tape_core::system::EpochPhase;
     use tape_core::types::{EpochNumber, SlotNumber};
@@ -415,8 +418,9 @@ mod tests {
     use super::{BlockIngestor, CATCH_UP_WINDOW_SLOTS};
     use crate::chain::{submit_join_committee, submit_set_network_tls};
     use crate::config::node::NodeConfig;
+    use crate::core::chain_tx::{classify_rejection, TxRejectionKind};
     use crate::core::channels::{downstream_channels, store_channel};
-    use crate::features::block::fetch::FETCH_PIPELINE_DEPTH;
+    use crate::features::block::fetch::{fetch_and_parse_block, FETCH_PIPELINE_DEPTH};
     use crate::features::bootstrap::{run, LiveStart};
     use crate::features::replay::manager::ReplayManager;
     use crate::features::replay::types::ReplayBatch;
@@ -497,6 +501,46 @@ mod tests {
         replay_task.abort();
         let _ = replay_task.await;
         batch
+    }
+
+    // the program refuses a node's second join for an epoch, and the block
+    // that carries the failed transaction parses to no join
+    #[tokio::test]
+    async fn refused_join_parses() {
+        let harness = harness().await;
+        let ctx = harness.ctx_for(NODE);
+        let first = join_block(&harness, &ctx).await;
+
+        // sent with no simulation ahead of it, so the refusal lands in a block
+        let payer = ctx.pubkey().into();
+        let join = build_join_committee_ix(payer, payer, ctx.node_address(), EPOCH);
+        let refused = ctx
+            .rpc
+            .send_instructions_with_compute_unit_limit(ctx.signer(), JOIN_COMMITTEE_CU, vec![join])
+            .await
+            .expect_err("the second join is refused");
+        assert_eq!(
+            classify_rejection(&refused),
+            TxRejectionKind::Program(TapeError::AlreadyJoined)
+        );
+        harness.rpc().warp_to_slot(first.0 + 2).expect("confirm the second join");
+        let second = harness
+            .produced_slot(&[first.0 + 1, first.0 + 2])
+            .await
+            .expect("discover the second join's slot");
+
+        let cancel = CancellationToken::new();
+        let joined = fetch_and_parse_block(ctx.clone(), cancel.clone(), first)
+            .await
+            .expect("the first join's block parses")
+            .expect("a block");
+        let repeated = fetch_and_parse_block(ctx.clone(), cancel, second)
+            .await
+            .expect("the second join's block parses")
+            .expect("a block");
+
+        assert_eq!(joined.instructions.len(), 1);
+        assert!(repeated.instructions.is_empty());
     }
 
     // a window the chain lists no block in moves ingest past it

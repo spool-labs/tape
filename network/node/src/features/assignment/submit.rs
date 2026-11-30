@@ -40,7 +40,7 @@ where
 
     let me = ctx.node_address();
     let state = ctx.state();
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Ok(());
     }
 
@@ -167,7 +167,7 @@ where
     Blockchain: Rpc + 'static,
 {
     let me = ctx.node_address();
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Ok(());
     }
 
@@ -227,6 +227,8 @@ where
                 group,
                 bitmap,
                 aggregate,
+                candidate.root,
+                candidate.settings,
             ),
         )
         .await;
@@ -340,7 +342,7 @@ where
 {
     let me = ctx.node_address();
     let state = ctx.state();
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Ok(());
     }
 
@@ -461,6 +463,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
     use tape_api::program::tapedrive::assignment_vote_pda;
     use tape_crypto::Hash;
 
@@ -473,6 +476,8 @@ mod tests {
             voting_epoch: epoch,
             target_epoch: epoch.next(),
             nonce: Hash::default(),
+            root: Hash::new_unique(),
+            settings: Zeroable::zeroed(),
             hash: Hash::new_unique(),
             groups: Vec::new(),
         }

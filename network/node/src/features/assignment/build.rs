@@ -7,16 +7,17 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::cert::{
     AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT, hash_assignment_group_payload,
+    hash_assignment_vote,
 };
 use tape_core::encoding::ErasureCode;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{BlacklistEntry, Member};
+use tape_core::system::{BlacklistEntry, NodePreferences};
 use tape_core::types::{EpochNumber, StorageUnits};
 use tape_crypto::merkle::MerkleLeafTree;
 use tape_crypto::{Address, Hash};
 use tape_protocol::{Api, ProtocolState};
-use tape_spooler::migrate_sainte_lague;
+use tape_spooler::{migrate_sainte_lague, StakedNode};
 use tape_store::TapeStore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -25,12 +26,18 @@ use crate::context::NodeContext;
 use crate::core::error::NodeError;
 use crate::features::blacklist::{BlacklistEntries, blacklist_entries_for_assignment};
 use crate::features::assignment::size::{ActiveTrackFootprint, GroupWeights, group_weights};
+use crate::features::assignment::tally::{collect_votes, tally_preferences, TallyError};
 
 #[derive(Debug, Clone)]
 pub struct AssignmentCandidate {
     pub voting_epoch: EpochNumber,
     pub target_epoch: EpochNumber,
     pub nonce: Hash,
+    /// The assignment root over one payload per target group
+    pub root: Hash,
+    /// The settings result of the tally
+    pub settings: NodePreferences,
+    /// The vote hash over the root and the settings, which the groups sign
     pub hash: Hash,
     pub groups: Vec<GroupCandidate>,
 }
@@ -67,7 +74,9 @@ where
     }
 }
 
-// Assemble the candidate once the next epoch and committee are known.
+// Assemble the candidate once the commit has closed the next epoch's joins.
+// From then on the joined set, its active set and every vote in the tally
+// are fixed, so every node builds the same candidate.
 //
 // The spooler works on a packed layout: n holders per group with no gaps. The
 // chain's arrays are MAX_GROUP_SIZE wide, with positions at or past n left
@@ -80,13 +89,31 @@ pub fn build_assignment_blocking<Db: Store>(
     let Some(next_epoch) = state.next_epoch.as_ref() else {
         return Ok(None);
     };
-    let Some(next_committee) = state.next_committee.as_deref() else {
-        return Ok(None);
-    };
+
+    // The joined set in the order, cut at the cap. Only these nodes can be
+    // given spools.
+    let mut members = Vec::new();
+    for joined in state.next_joined.get_active() {
+        members.push(StakedNode { node: joined.node, stake: joined.stake });
+    }
     // A group puts each of its n spools on its own member.
-    if next_committee.len() < usize::from(profile.n()) {
+    if members.len() < usize::from(profile.n()) {
         return Ok(None);
     }
+
+    let bounds = state
+        .system
+        .get_preference_bounds()
+        .map_err(|e| NodeError::Store(format!("assignment preference bounds: {e:?}")))?;
+    let votes = collect_votes(state);
+    let current = state.current.epoch.preferences;
+    let settings = match tally_preferences(&votes, current, bounds.floor) {
+        Ok(settings) => settings,
+        Err(TallyError::ZeroWeight) => {
+            warn!(epoch = %next_epoch.id, "assignment: no current holder joined the next epoch");
+            return Ok(None);
+        }
+    };
 
     // The next epoch's group count, above or below the current one, and the
     // virtual groups each of its groups will carry.
@@ -113,12 +140,12 @@ pub fn build_assignment_blocking<Db: Store>(
 
     let owners = current_owners(state, &weights.sizes, profile);
     let assignment =
-        migrate_sainte_lague(target_groups, &owners, next_committee, &next_epoch.nonce, profile)
+        migrate_sainte_lague(target_groups, &owners, &members, &next_epoch.nonce, profile)
             .map_err(|e| NodeError::Store(format!("assignment spooler: {e:?}")))?;
 
     let Some(blacklisted) = blacklist_weights(
         store,
-        next_committee,
+        &members,
         &assignment,
         target_groups,
         state.epoch(),
@@ -132,20 +159,21 @@ pub fn build_assignment_blocking<Db: Store>(
     let payloads = group_payloads(
         next_epoch.id,
         &assignment,
-        next_committee,
         &weights.sizes,
         &blacklisted,
         profile,
     )?;
 
     let (root, groups) = group_candidates(payloads)?;
+    let hash = hash_assignment_vote(&root, &settings);
     debug!(
         epoch = %next_epoch.id,
-        hash = %root,
+        %hash,
+        %root,
         tracks = weights.tracks.len(),
         bytes = weights.sizes.iter().map(|size| size.0).sum::<u64>(),
         blacklisted = blacklisted.iter().flatten().map(|units| units.0).sum::<u64>(),
-        committee = next_committee.len(),
+        members = members.len(),
         "assignment: candidate built"
     );
 
@@ -153,7 +181,9 @@ pub fn build_assignment_blocking<Db: Store>(
         voting_epoch: state.epoch(),
         target_epoch: next_epoch.id,
         nonce: next_epoch.nonce,
-        hash: root,
+        root,
+        settings,
+        hash,
         groups,
     }))
 }
@@ -198,17 +228,11 @@ fn current_owners(
 fn group_payloads(
     target_epoch: EpochNumber,
     assignment: &[Address],
-    members: &[Member],
     sizes: &[StorageUnits],
     blacklisted_by_group: &[[StorageUnits; MAX_GROUP_SIZE]],
     profile: ErasureCode,
 ) -> Result<Vec<AssignmentGroupPayload>, NodeError> {
     let width = usize::from(profile.n());
-    let member_indices = members
-        .iter()
-        .enumerate()
-        .map(|(index, member)| (member.node, index as u64))
-        .collect::<HashMap<_, _>>();
     let mut payloads = Vec::with_capacity(assignment.len() / width);
 
     for (group_index, chunk) in assignment.chunks_exact(width).enumerate() {
@@ -227,7 +251,7 @@ fn group_payloads(
             ))
         })?;
 
-        let mut indices = [0u64; MAX_GROUP_SIZE];
+        let mut members = [Address::default(); MAX_GROUP_SIZE];
         for (offset, node) in chunk.iter().enumerate() {
             if blacklisted[offset] > size {
                 return Err(NodeError::Store(format!(
@@ -235,14 +259,10 @@ fn group_payloads(
                     blacklisted[offset].0, size.0, group.0,
                 )));
             }
-            indices[offset] = *member_indices.get(node).ok_or_else(|| {
-                NodeError::Store(format!(
-                    "assignment spooler emitted node outside next committee: {node}"
-                ))
-            })?;
+            members[offset] = *node;
         }
 
-        payloads.push(AssignmentGroupPayload::new(group, indices, size, blacklisted));
+        payloads.push(AssignmentGroupPayload::new(group, members, size, blacklisted));
     }
 
     Ok(payloads)
@@ -287,7 +307,7 @@ fn group_candidates(
 // Sum blacklisted active track weight for each assigned spool owner.
 fn blacklist_weights<Db: Store>(
     store: &TapeStore<Db>,
-    next_committee: &[Member],
+    members: &[StakedNode],
     assignment: &[Address],
     target_groups: usize,
     voting_epoch: EpochNumber,
@@ -296,7 +316,7 @@ fn blacklist_weights<Db: Store>(
     profile: ErasureCode,
 ) -> Result<Option<Vec<[StorageUnits; MAX_GROUP_SIZE]>>, NodeError> {
     let mut entries: HashMap<Address, HashSet<BlacklistEntry>> = HashMap::new();
-    for member in next_committee {
+    for member in members {
         match blacklist_entries_for_assignment(store, member.node, voting_epoch, target_epoch)? {
             BlacklistEntries::Ready(node_entries) => {
                 entries.insert(member.node, node_entries);
@@ -357,15 +377,20 @@ mod tests {
     use tape_core::snapshot::replay::ReplayableEvent;
     use tape_core::track::data::BlobData;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
-    use tape_core::types::{SlotNumber, TapeNumber, TrackNumber};
+    use tape_core::types::coin::TAPE;
+    use tape_core::types::{EpochDuration, SlotNumber, SpoolBitmap, TapeNumber, TrackNumber};
+    use tape_protocol::{EpochBundle, Joined};
     use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
     use tape_store::types::{ObjectInfo, TapeInfo};
 
     use super::*;
     use crate::features::store::apply::{apply_event, DeletePolicy};
-    use tape_api::state::Group;
+    use tape_api::instruction::{build_vote_assignment_ix, VoteAssignment};
+    use tape_api::state::{Epoch, Group, System};
+    use tape_core::bls::BlsSignature;
     use tape_core::cert::verify_assignment_group_payload;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
+    use tape_core::thresholds::TrustModel;
 
     /// Spools in a tapenet group.
     const WIDTH: usize = TAPENET_PROFILE.n() as usize;
@@ -374,10 +399,8 @@ mod tests {
         TapeStore::new(MemoryStore::new())
     }
 
-    fn member(node: Address) -> Member {
-        let mut member = Member::zeroed();
-        member.node = node;
-        member
+    fn member(node: Address) -> StakedNode {
+        StakedNode { node, stake: TAPE(1_000) }
     }
 
     fn active_track(
@@ -463,7 +486,7 @@ mod tests {
     fn payload(group: u64, size: u64) -> AssignmentGroupPayload {
         AssignmentGroupPayload::new(
             GroupIndex(group),
-            [group; MAX_GROUP_SIZE],
+            [Address::from([group as u8 + 1; 32]); MAX_GROUP_SIZE],
             StorageUnits::from_bytes(size),
             [StorageUnits::from_bytes(0); MAX_GROUP_SIZE],
         )
@@ -475,17 +498,17 @@ mod tests {
     fn small_network_layout() {
         let profile = ErasureCode::ReedSolomon(RSParams::new(3, 1));
         let nodes: Vec<Address> = (0..4).map(|_| Address::new_unique()).collect();
-        let committee: Vec<Member> = nodes.iter().map(|node| member(*node)).collect();
 
-        let mut state = ProtocolState::default();
-        state.current.epoch.total_groups = 2;
+        let mut groups = Vec::new();
         for id in 0..2u64 {
             let mut group = Group { id: GroupIndex(id), ..Group::zeroed() };
             for (position, node) in nodes.iter().enumerate() {
                 group.spools[position].node = *node;
             }
-            state.current.groups.push(group);
+            groups.push(group);
         }
+        let epoch = Epoch { total_groups: 2, ..Epoch::zeroed() };
+        let state = ProtocolState::new(System::zeroed(), EpochBundle::new(epoch, groups));
 
         let sizes = [StorageUnits::from_bytes(64); 2];
         let owners = current_owners(&state, &sizes, profile);
@@ -494,26 +517,32 @@ mod tests {
 
         let assignment: Vec<Address> = owners.into_iter().flatten().collect();
         let blacklisted = [[StorageUnits::zero(); MAX_GROUP_SIZE]; 2];
-        let payloads =
-            group_payloads(EpochNumber(5), &assignment, &committee, &sizes, &blacklisted, profile)
-                .expect("payloads");
+        let payloads = group_payloads(EpochNumber(5), &assignment, &sizes, &blacklisted, profile)
+            .expect("payloads");
 
         assert_eq!(payloads.len(), 2);
         for payload in &payloads {
-            assert_eq!(payload.member_indices[..4], [0, 1, 2, 3]);
-            assert!(payload.member_indices[4..].iter().all(|index| *index == 0));
+            assert_eq!(payload.members[..4], nodes[..]);
+            assert!(payload.members[4..].iter().all(|node| *node == Address::default()));
         }
     }
 
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
     const NARROW_WIDTH: usize = 4;
+    /// The narrow network's cap, with room for every node the tests join.
+    const NARROW_CAP: u64 = 64;
+    /// The first holder's stake. Each later holder has one unit less, so the
+    /// order of the next epoch's active set is the holders' own order.
+    const TOP_STAKE: u64 = 1_000_000;
 
     /// A 3 of 4 network of `live` groups, each held by four nodes of its own.
     fn narrow_state(live: u64) -> (ProtocolState, Vec<Vec<Address>>) {
-        let mut state = ProtocolState::default();
-        state.system.live_group_count = live;
-        state.current.epoch.total_groups = live;
+        narrow_state_capped(live, NARROW_CAP)
+    }
 
+    /// The same network with at most `cap` nodes in the next epoch's active set.
+    fn narrow_state_capped(live: u64, cap: u64) -> (ProtocolState, Vec<Vec<Address>>) {
+        let mut groups = Vec::new();
         let mut holders = Vec::new();
         for id in 0..live {
             let nodes: Vec<Address> = (0..NARROW_WIDTH).map(|_| Address::new_unique()).collect();
@@ -521,11 +550,31 @@ mod tests {
             for (position, node) in nodes.iter().enumerate() {
                 group.spools[position].node = *node;
             }
-            state.current.groups.push(group);
+            groups.push(group);
             holders.push(nodes);
         }
 
+        let system = System {
+            committee_size: cap,
+            live_group_count: live,
+            max_epoch_duration: EpochDuration(u64::MAX),
+            profile: NARROW.into(),
+            trust_model: TrustModel::Permissionless.into(),
+            ..System::zeroed()
+        };
+        let epoch = Epoch { total_groups: live, ..Epoch::zeroed() };
+        let state = ProtocolState::new(system, EpochBundle::new(epoch, groups));
+
         (state, holders)
+    }
+
+    /// The settings every holder votes for
+    fn vote(groups: u64) -> NodePreferences {
+        NodePreferences {
+            committee_size: NARROW_CAP,
+            spool_groups: groups,
+            ..NodePreferences::zeroed()
+        }
     }
 
     fn holders_of(owners: &[Option<Address>], group: usize) -> Vec<Option<Address>> {
@@ -549,10 +598,10 @@ mod tests {
         assert_eq!(holders_of(&owners, 0), all(&holders[0]));
         assert_eq!(holders_of(&owners, 1), all(&holders[1]));
 
-        let committee: Vec<Member> = holders
+        let committee: Vec<StakedNode> = holders
             .iter()
             .flatten()
-            .map(|node| Member::new(*node, tape_core::types::coin::TAPE(1_000)))
+            .map(|node| member(*node))
             .collect();
         let assignment = migrate_sainte_lague(2, &owners, &committee, &Hash::default(), NARROW)
             .expect("assignment");
@@ -578,23 +627,24 @@ mod tests {
         assert_eq!(holders_of(&owners, 3), vec![None; NARROW_WIDTH]);
     }
 
-    /// Seat every current holder in the next committee and give the next epoch a nonce.
+    /// Join every current holder to the next epoch and give that epoch a nonce.
     fn with_next_epoch(mut state: ProtocolState, holders: &[Vec<Address>], target: u64) -> ProtocolState {
-        let nodes: Vec<Address> = holders.iter().flatten().copied().collect();
-
         state.system.target_group_count = target;
         state.current.epoch.id = EpochNumber(10);
-        state.next_epoch = Some(tape_api::state::Epoch {
+        state.next_epoch = Some(Epoch {
             id: EpochNumber(11),
             nonce: Hash::from([9u8; 32]),
             ..Zeroable::zeroed()
         });
-        state.next_committee = Some(
-            nodes
-                .iter()
-                .map(|node| Member::new(*node, tape_core::types::coin::TAPE(1_000)))
-                .collect(),
-        );
+
+        for (index, node) in holders.iter().flatten().enumerate() {
+            let joined = Joined {
+                node: *node,
+                stake: TAPE(TOP_STAKE - index as u64),
+                preferences: vote(target),
+            };
+            state.apply_join(EpochNumber(11), joined);
+        }
         state
     }
 
@@ -660,13 +710,142 @@ mod tests {
     }
 
     /// The nodes a candidate seats in a group, in position order.
-    fn seated(candidate: &AssignmentCandidate, state: &ProtocolState, group: usize) -> Vec<Address> {
-        let committee = state.next_committee.as_deref().expect("next committee");
+    fn seated(candidate: &AssignmentCandidate, group: usize) -> Vec<Address> {
+        candidate.groups[group].payload.members[..NARROW_WIDTH].to_vec()
+    }
 
-        candidate.groups[group].payload.member_indices[..NARROW_WIDTH]
-            .iter()
-            .map(|index| committee[*index as usize].node)
-            .collect()
+    // with more nodes joined than the cap admits, the nodes past the cap in
+    // the order are given no spool
+    #[test]
+    fn cap_cuts_active_set() {
+        let store = test_store();
+        let (state, holders) = narrow_state_capped(1, NARROW_WIDTH as u64);
+        let state = with_next_epoch(state, &holders, 1);
+        let newcomers = [Address::new_unique(), Address::new_unique()];
+        for node in newcomers {
+            let joined = Joined {
+                node,
+                stake: TAPE(2 * TOP_STAKE),
+                preferences: vote(1),
+            };
+            state.apply_join(EpochNumber(11), joined);
+        }
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        // Six joined and four are active: the newcomers and the two holders
+        // with the most stake.
+        let members = seated(&candidate, 0);
+        assert_eq!(state.next_joined.len(), 6);
+        assert!(members.contains(&newcomers[0]));
+        assert!(members.contains(&newcomers[1]));
+        assert!(members.contains(&holders[0][0]));
+        assert!(members.contains(&holders[0][1]));
+        assert!(!members.contains(&holders[0][2]));
+        assert!(!members.contains(&holders[0][3]));
+    }
+
+    // a newcomer with a holder's stake and a lower address stays past the
+    // cap, and every holder keeps its spool
+    #[test]
+    fn tie_keeps_holder() {
+        let store = test_store();
+        let (state, holders) = narrow_state_capped(1, NARROW_WIDTH as u64);
+        let state = with_next_epoch(state, &holders, 1);
+        // No unique address is this low.
+        let mut low = [0u8; 32];
+        low[31] = 1;
+        let newcomer = Address::from(low);
+        let last = state.next_joined.get(holders[0][3]).expect("joined");
+        state.apply_join(EpochNumber(11), Joined { node: newcomer, ..last });
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert!(!state.next_joined.is_active(newcomer));
+        assert_eq!(seated(&candidate, 0), holders[0]);
+    }
+
+    // the candidate's vote hash covers its root and the settings the holders
+    // voted, and the data of the vote sent for it hashes back to that hash
+    #[test]
+    fn vote_hash_round_trip() {
+        let store = test_store();
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &holders, 2);
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(candidate.settings.spool_groups, 2);
+        assert_eq!(candidate.settings.committee_size, NARROW_CAP);
+        assert_eq!(candidate.hash, hash_assignment_vote(&candidate.root, &candidate.settings));
+        assert_ne!(candidate.hash, candidate.root);
+
+        let ix = build_vote_assignment_ix(
+            Address::new_unique(),
+            candidate.voting_epoch,
+            candidate.hash,
+            GroupIndex(0),
+            SpoolBitmap::from_indices(&[0]),
+            BlsSignature::zeroed(),
+            candidate.root,
+            candidate.settings,
+        );
+        let sent = VoteAssignment::try_from_bytes(&ix.data[1..]).expect("vote data");
+
+        assert_eq!(sent.hash, candidate.hash);
+        assert_eq!(hash_assignment_vote(&sent.root, &sent.settings), sent.hash);
+    }
+
+    // a holder that votes another way moves the settings and with them the
+    // vote hash, while the root stays
+    #[test]
+    fn settings_move_hash() {
+        let store = test_store();
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &holders, 2);
+        let before = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        // Every holder now asks for a longest reservation of 52 epochs.
+        for joined in state.next_joined.get_active() {
+            let preferences = NodePreferences { max_reservation_epochs: 52, ..joined.preferences };
+            state.apply_join(EpochNumber(11), Joined { preferences, ..joined });
+        }
+        let after = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(after.settings.max_reservation_epochs, 52);
+        assert_eq!(after.root, before.root);
+        assert_ne!(after.hash, before.hash);
+    }
+
+    // with no current holder joined to the next epoch the tally has no vote,
+    // and no candidate is built
+    #[test]
+    fn no_votes() {
+        let store = test_store();
+        let (state, _) = narrow_state(1);
+        let state = with_next_epoch(state, &[], 1);
+        for _ in 0..NARROW_WIDTH {
+            let joined = Joined {
+                node: Address::new_unique(),
+                stake: TAPE(TOP_STAKE),
+                preferences: vote(1),
+            };
+            state.apply_join(EpochNumber(11), joined);
+        }
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW).expect("build");
+
+        assert!(candidate.is_none());
     }
 
     // four groups going to two: the survivors keep their nodes, each weighs
@@ -691,8 +870,8 @@ mod tests {
         assert_eq!(candidate.groups.len(), 2);
         assert_eq!(candidate.groups[0].payload.size, StorageUnits::from_bytes(17));
         assert_eq!(candidate.groups[1].payload.size, StorageUnits::from_bytes(140));
-        assert_eq!(seated(&candidate, &state, 0), holders[0]);
-        assert_eq!(seated(&candidate, &state, 1), holders[1]);
+        assert_eq!(seated(&candidate,0), holders[0]);
+        assert_eq!(seated(&candidate,1), holders[1]);
 
         let again = build_assignment_blocking(&store, &state, NARROW)
             .expect("build")
@@ -919,10 +1098,10 @@ mod tests {
         assert_eq!(candidate.groups[3].payload.size, StorageUnits::from_bytes(40));
 
         // Virtual group 2 was carried by group 0 and virtual group 3 by group 1.
-        assert_eq!(seated(&candidate, &state, 0), holders[0]);
-        assert_eq!(seated(&candidate, &state, 1), holders[1]);
-        assert_eq!(seated(&candidate, &state, 2), holders[0]);
-        assert_eq!(seated(&candidate, &state, 3), holders[1]);
+        assert_eq!(seated(&candidate,0), holders[0]);
+        assert_eq!(seated(&candidate,1), holders[1]);
+        assert_eq!(seated(&candidate,2), holders[0]);
+        assert_eq!(seated(&candidate,3), holders[1]);
     }
 
     // a live group with no data keeps its nodes all the same

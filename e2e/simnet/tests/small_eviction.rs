@@ -24,8 +24,8 @@ const SLICE_TIMEOUT: Duration = Duration::from_secs(120);
 const EVICT_TIMEOUT: Duration = Duration::from_secs(90);
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
 
-// the other three owners vote a node out, the spare takes its spool, and the
-// node returns after its suspension
+// the other three owners vote a node out, the spare takes its spool, and
+// keeps it when the node joins again after its suspension
 #[test]
 fn eviction() {
     run_simnet_test(|| eviction_inner(THREE_OF_FOUR));
@@ -48,20 +48,28 @@ async fn eviction_inner(profile: ErasureCode) {
 
     // An owner of the group, so the other owners carry the vote alone.
     let target = owners(&harness, written.group).await[0];
-    let address = Address::from(harness.scenario().node_address(target));
     let suspended = wait_eviction(&harness, target).await;
 
     advance_to_epoch(&harness, suspended).await;
-    let members = harness
+    let seat = harness
         .scenario()
-        .read_committee(suspended)
+        .read_seat(target, suspended)
         .await
-        .expect("read the committee");
-    assert!(
-        members.iter().all(|member| member.node != address),
-        "the evicted node is still seated"
+        .expect("read the seat");
+    assert!(seat.is_none(), "the evicted node still holds a seat");
+    let epoch = harness
+        .scenario()
+        .read_epoch_at(suspended)
+        .await
+        .expect("read the epoch");
+    assert_eq!(
+        epoch.joined_count, group_size as u64,
+        "the other nodes fill the active set"
     );
-    assert_eq!(members.len(), group_size, "the other nodes fill the committee");
+    assert_eq!(
+        epoch.holder_count, group_size as u64,
+        "the other nodes hold every spool"
+    );
     assert!(
         !owners(&harness, written.group).await.contains(&target),
         "the evicted node still owns a spool"
@@ -71,21 +79,25 @@ async fn eviction_inner(profile: ErasureCode) {
     wait_full_group(&harness, track, &written, EPOCH_TIMEOUT).await;
     assert_eq!(read(&harness, track).await, data);
 
+    // The node joins again with the stake every other node has. A tie goes
+    // to the nodes that hold a spool, so the node that took its spool keeps
+    // it and the returning node stands by.
     let rejoin = suspended.next();
+    let holders = owners(&harness, written.group).await;
     advance_to_epoch(&harness, rejoin).await;
-    harness
+    let seat = harness
         .scenario()
-        .wait_nodes_active(&[target], ACTIVE_TIMEOUT)
+        .read_seat(target, rejoin)
         .await
-        .expect("the evicted node is active again");
-    let members = harness
-        .scenario()
-        .read_committee(rejoin)
-        .await
-        .expect("read the committee");
+        .expect("read the seat");
     assert!(
-        members.iter().any(|member| member.node == address),
-        "the node did not take a seat after its suspension"
+        seat.is_some_and(|seat| seat.spools == 0),
+        "the returning node should hold a seat and no spool"
+    );
+    assert_eq!(
+        owners(&harness, written.group).await,
+        holders,
+        "a spool moved when the evicted node returned"
     );
     assert_eq!(read(&harness, track).await, data);
 
@@ -101,8 +113,8 @@ fn cluster(profile: ErasureCode, node_count: usize) -> SimnetBuilder {
         .file_log(true)
 }
 
-/// Build the cluster and start it with every node registered, staked, active
-/// and seated in the committee
+/// Build the cluster and start it with every node registered, staked and in
+/// the active set, and every spool's owner active
 async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
     let mut harness = builder.build().expect("build harness");
     let node_count = harness.nodes().len();
@@ -121,7 +133,8 @@ async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
             .set_spool_groups_many(&all, groups)
             .await
             .expect("set spool group preferences");
-        // Genesis seats one node per spool, and the rest join over the next epochs.
+        // Genesis seats one node per spool. The spare joins from epoch 2 on
+        // and is in the active set once the voted size is the cap.
         if node_count > group_size {
             scenario
                 .set_committee_size_many(&all, node_count as u64)
@@ -144,12 +157,14 @@ async fn start(builder: SimnetBuilder, groups: u64) -> SimnetHarness {
         .scenario()
         .wait_committee_size(node_count, EPOCH_TIMEOUT * 2)
         .await
-        .expect("every node seated");
+        .expect("every node in the active set");
+    // One group has no spool for the spare, which stands by.
+    let holders = owners(&harness, VirtualGroup(0)).await;
     harness
         .scenario()
-        .wait_nodes_active(&all, ACTIVE_TIMEOUT)
+        .wait_nodes_active(&holders, ACTIVE_TIMEOUT)
         .await
-        .expect("all nodes active");
+        .expect("every owner active");
 
     harness
 }

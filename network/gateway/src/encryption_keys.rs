@@ -107,7 +107,7 @@ fn describe(error: &HelperError) -> String {
         HelperError::JsonParse { .. }
         | HelperError::KeypairFile(_)
         | HelperError::InvalidHex { .. }
-        | HelperError::NodeNotInCommittee(_)
+        | HelperError::NodeHoldsNoSpool(_)
         | HelperError::RpcClient(_) => "the file holds no JSON array of bytes".to_string(),
     }
 }

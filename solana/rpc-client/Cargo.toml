@@ -47,9 +47,6 @@ arc-swap.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 
-# Serialization
-bytemuck.workspace = true
-
 # Logging
 tracing = "0.1"
 
@@ -58,4 +55,5 @@ default = []
 metrics = ["tape-metrics/metrics", "tape-rpc-solana/metrics"]
 
 [dev-dependencies]
+bytemuck.workspace = true
 rpc-litesvm = { path = "../rpc-litesvm" }

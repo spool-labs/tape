@@ -31,33 +31,6 @@ pub fn merge(
                 ParsedInstruction::CreateEpoch { epoch, event }
             }
 
-            RawInstruction::CreateCommittee { epoch } => {
-                let event = match events.pop_front() {
-                    Some(TapedriveEvent::CommitteeCreated(e)) => e,
-                    _ => return Err(ParseError::EventMismatch("expected CommitteeCreated event")),
-                };
-                if event.epoch != epoch {
-                    return Err(ParseError::EventMismatch("unexpected CommitteeCreated event"));
-                }
-                ParsedInstruction::CreateCommittee { epoch, event }
-            }
-
-            RawInstruction::ResizeCommittee => {
-                let event = match events.pop_front() {
-                    Some(TapedriveEvent::CommitteeResized(e)) => e,
-                    _ => return Err(ParseError::EventMismatch("expected CommitteeResized event")),
-                };
-                ParsedInstruction::ResizeCommittee { event }
-            }
-
-            RawInstruction::ResizePeerSet => {
-                let event = match events.pop_front() {
-                    Some(TapedriveEvent::PeerSetResized(e)) => e,
-                    _ => return Err(ParseError::EventMismatch("expected PeerSetResized event")),
-                };
-                ParsedInstruction::ResizePeerSet { event }
-            }
-
             RawInstruction::CommitEpoch => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::EpochCommitted(e)) => e,
@@ -136,7 +109,13 @@ pub fn merge(
                 ParsedInstruction::ProposeAssignment { hash, proposer, event }
             }
 
-            RawInstruction::VoteAssignment { hash, group, submitter } => {
+            RawInstruction::VoteAssignment {
+                hash,
+                group,
+                submitter,
+                root,
+                settings,
+            } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
@@ -147,7 +126,14 @@ pub fn merge(
                 {
                     return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
                 }
-                ParsedInstruction::VoteAssignment { hash, group, submitter, event }
+                ParsedInstruction::VoteAssignment {
+                    hash,
+                    group,
+                    submitter,
+                    root,
+                    settings,
+                    event,
+                }
             }
 
             RawInstruction::FinalizeGroup { epoch, group } => {
@@ -596,7 +582,6 @@ mod tests {
         let event = EpochCommitted {
             epoch: EpochNumber(5),
             next_nonce: Hash::from([0x42; 32]),
-            preferences: NodePreferences::zeroed(),
         };
 
         let merged = merge(

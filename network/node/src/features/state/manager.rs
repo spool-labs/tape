@@ -72,19 +72,8 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> StateManager<Db, Cluster, Blockch
                 ParsedInstruction::CreateEpoch { event, .. } => {
                     handlers.handle_create_epoch(*event).await?;
                 }
-                ParsedInstruction::CreateCommittee { event, .. } => {
-                    handlers.handle_create_committee(*event).await?;
-                }
-                ParsedInstruction::ResizeCommittee { event, .. } => {
-                    handlers.handle_resize_committee(*event).await?;
-                }
-                ParsedInstruction::ResizePeerSet { event } => {
-                    handlers.handle_resize_peer_set(*event).await?;
-                }
                 ParsedInstruction::CommitEpoch { event } => {
-                    handlers
-                        .handle_commit_epoch(event.epoch, event.next_nonce, event.preferences)
-                        .await?;
+                    handlers.handle_commit_epoch(event.epoch, event.next_nonce).await?;
                 }
                 ParsedInstruction::AdvanceEpoch { event } => {
                     handlers.handle_advance_epoch(event.new_epoch, block.slot).await?;
@@ -144,8 +133,8 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> StateManager<Db, Cluster, Blockch
                 ParsedInstruction::FinalizeSnapshot { event, .. } => {
                     handlers.handle_snapshot_finalized(*event).await?;
                 }
-                ParsedInstruction::VoteAssignment { event, .. } => {
-                    handlers.handle_assignment_vote(*event).await?;
+                ParsedInstruction::VoteAssignment { event, root, settings, .. } => {
+                    handlers.handle_assignment_vote(*event, *root, *settings).await?;
                 }
                 ParsedInstruction::FinalizeGroup { event, .. } => {
                     handlers.handle_finalize_group(*event).await?;

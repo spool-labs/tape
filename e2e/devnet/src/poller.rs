@@ -320,22 +320,16 @@ async fn poll_once(
         // Spools a group holds on this chain's profile.
         group_size = system.code().map(|profile| u64::from(profile.n())).unwrap_or(0);
 
-        if let Ok(members) = state.rpc.get_committee(system.current_epoch).await {
-            current_committee_size = members.len();
+        // The previous and the current size count holders. The next size
+        // counts the nodes that joined, up to the cap.
+        if let Some(current) = &epoch_account {
+            current_committee_size = current.holder_count;
         }
-        if let Ok(members) = state
-            .rpc
-            .get_committee(system.current_epoch.prev())
-            .await
-        {
-            previous_committee_size = members.len();
+        if let Ok(previous) = state.rpc.get_epoch(system.current_epoch.prev()).await {
+            previous_committee_size = previous.holder_count;
         }
-        if let Ok(members) = state
-            .rpc
-            .get_committee(system.current_epoch.next())
-            .await
-        {
-            next_committee_size = members.len();
+        if let Ok(next) = state.rpc.get_epoch(system.current_epoch.next()).await {
+            next_committee_size = next.joined_count.min(system.committee_size);
         }
 
         let node_ids_by_address: HashMap<Address, usize> = state

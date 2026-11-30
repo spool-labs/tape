@@ -4,7 +4,7 @@ use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use bytemuck::bytes_of;
 use tape_api::program::tapedrive::{blacklist_pda, TrackAddress};
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{BlacklistEntry, Member};
+use tape_core::system::{BlacklistEntry, Seat};
 use tape_core::track::data::TrackMeta;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::coin::TAPE;
@@ -97,18 +97,18 @@ async fn run(with_blacklist: bool) {
 
     {
         let scenario = harness.scenario();
-        let members = scenario
-            .read_committee(ASSIGNED_EPOCH)
+        let seats = scenario
+            .read_seats(ASSIGNED_EPOCH)
             .await
-            .expect("read assigned committee");
+            .expect("read assigned seats");
         let epoch = scenario
             .read_epoch_at(ASSIGNED_EPOCH)
             .await
             .expect("read assigned epoch");
         let archive = scenario.read_archive().await.expect("read archive");
-        let expected = expected_paid(&members, epoch.total_assigned, archive.rewards_pool);
+        let expected = expected_paid(&seats, epoch.total_assigned, archive.rewards_pool);
         let expected_without_blacklist =
-            expected_paid_without_blacklist(&members, epoch.total_assigned, archive.rewards_pool);
+            expected_paid_without_blacklist(&seats, epoch.total_assigned, archive.rewards_pool);
 
         assert!(expected > TAPE::zero(), "expected non-zero rewards");
         if with_blacklist {
@@ -128,7 +128,7 @@ async fn run(with_blacklist: bool) {
         let archive = scenario.read_archive().await.expect("read archive after pool");
         assert_eq!(
             archive.rewards_paid, expected,
-            "paid rewards should match finalized committee weights"
+            "paid rewards should match finalized seat weights"
         );
     }
 
@@ -273,19 +273,19 @@ async fn assert_cutoff_weights(scenario: &SimnetScenario<'_>) {
         "current-epoch writes should not count in cutoff assignment"
     );
 
-    let members = scenario
-        .read_committee(CUTOFF_EPOCH)
+    let seats = scenario
+        .read_seats(CUTOFF_EPOCH)
         .await
-        .expect("read cutoff committee");
-    assert_eq!(members.len(), NODE_COUNT, "unexpected cutoff committee size");
+        .expect("read cutoff seats");
+    assert_eq!(seats.len(), NODE_COUNT, "unexpected cutoff seat count");
     assert!(
-        members.iter().all(|member| member.assigned == StorageUnits::zero()),
+        seats.iter().all(|seat| seat.assigned == StorageUnits::zero()),
         "current-epoch tracks should not be assigned in cutoff epoch"
     );
     assert!(
-        members
+        seats
             .iter()
-            .all(|member| member.blacklisted == StorageUnits::zero()),
+            .all(|seat| seat.blacklisted == StorageUnits::zero()),
         "current-epoch blacklist entries should not count in cutoff epoch"
     );
 }
@@ -311,38 +311,39 @@ async fn assert_assigned_weights(
         "blacklist node should still own a spool"
     );
 
-    let members = scenario
-        .read_committee(ASSIGNED_EPOCH)
+    let seats = scenario
+        .read_seats(ASSIGNED_EPOCH)
         .await
-        .expect("read assigned committee");
-    assert_eq!(members.len(), NODE_COUNT, "unexpected committee size");
+        .expect("read assigned seats");
+    assert_eq!(seats.len(), NODE_COUNT, "unexpected seat count");
 
-    let member = members
-        .iter()
-        .find(|member| member.node == node)
-        .expect("blacklist node is in committee");
+    let seat = scenario
+        .read_seat(BLACKLIST_NODE, ASSIGNED_EPOCH)
+        .await
+        .expect("read blacklist node seat")
+        .expect("blacklist node joined the assigned epoch");
     assert!(
-        member.assigned >= written.track_size,
+        seat.assigned >= written.track_size,
         "assigned weight should include the active user track"
     );
 
     if with_blacklist {
         assert_eq!(
-            member.blacklisted, written.track_size,
+            seat.blacklisted, written.track_size,
             "track and tape blacklist entries should count the user track once"
         );
     } else {
         assert!(
-            members
+            seats
                 .iter()
-                .all(|member| member.blacklisted == StorageUnits::zero()),
+                .all(|seat| seat.blacklisted == StorageUnits::zero()),
             "baseline should not contain blacklisted weight"
         );
     }
 }
 
 fn expected_paid(
-    members: &[Member],
+    seats: &[Seat],
     total_assigned: StorageUnits,
     rewards_pool: TAPE,
 ) -> TAPE {
@@ -350,11 +351,11 @@ fn expected_paid(
         return TAPE::zero();
     }
 
-    let paid = members.iter().fold(0u128, |paid, member| {
-        let weight = member
+    let paid = seats.iter().fold(0u128, |paid, seat| {
+        let weight = seat
             .assigned
-            .checked_sub(member.blacklisted)
-            .expect("member blacklisted weight exceeds assigned weight");
+            .checked_sub(seat.blacklisted)
+            .expect("seat blacklisted weight exceeds assigned weight");
         paid + rewards_pool.as_u128() * weight.as_u128() / total_assigned.as_u128()
     });
 
@@ -362,7 +363,7 @@ fn expected_paid(
 }
 
 fn expected_paid_without_blacklist(
-    members: &[Member],
+    seats: &[Seat],
     total_assigned: StorageUnits,
     rewards_pool: TAPE,
 ) -> TAPE {
@@ -370,8 +371,8 @@ fn expected_paid_without_blacklist(
         return TAPE::zero();
     }
 
-    let paid = members.iter().fold(0u128, |paid, member| {
-        paid + rewards_pool.as_u128() * member.assigned.as_u128() / total_assigned.as_u128()
+    let paid = seats.iter().fold(0u128, |paid, seat| {
+        paid + rewards_pool.as_u128() * seat.assigned.as_u128() / total_assigned.as_u128()
     });
 
     TAPE(u64::try_from(paid).expect("expected rewards overflow"))

@@ -6,6 +6,7 @@ pub fn process_set_storage_price(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         fee_payer_info,
         authority_info,
         node_info,
+        system_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -15,6 +16,10 @@ pub fn process_set_storage_price(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    let system = system_info
+        .is_system()?
+        .as_account::<System>(&tapedrive::ID)?;
 
     let node = node_info
         .is_writable()?
@@ -26,6 +31,10 @@ pub fn process_set_storage_price(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
 
     node.preferences.storage_price = args.price;
 
+    if !node.preferences.is_within(&system.get_preference_bounds()?) {
+        return Err(ProgramError::InvalidArgument);
+    }
+
     Ok(())
 }
 
@@ -34,48 +43,67 @@ mod tests {
     use super::*;
     use tape_test::*;
 
-    #[test]
-    fn test_set_storage_price() {
+    fn vote(storage_price: Coin<TAPE>, expected: Result<(), ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
-        let old_price = TAPE(500);
-        let new_price = TAPE(1000);
 
         let (node_address, _) = node_pda(authority.into());
+        let (system_address, _) = system_pda();
+        let node_key = Pubkey::from(node_address);
 
-        let instruction = build_set_storage_price_ix(fee_payer.into(), authority.into(), node_address, new_price);
+        let instruction = build_set_storage_price_ix(
+            fee_payer.into(),
+            authority.into(),
+            node_address,
+            storage_price,
+        );
 
+        let system = System {
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
         let node = Node {
             authority: authority.into(),
-            preferences: NodePreferences {
-                storage_price: old_price,
-                ..NodePreferences::zeroed()
-            },
+            preferences: NodePreferences::from(&GenesisConfig::simnet()),
             ..Node::zeroed()
         };
+        let voted = Node {
+            preferences: NodePreferences {
+                storage_price,
+                ..node.preferences
+            },
+            ..node
+        }.pack();
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             pda(node_address, node.pack(), tapedrive::ID),
+            pda(system_address, system.pack(), tapedrive::ID),
         ];
 
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
-            &[
+        let checks = match expected {
+            Ok(()) => vec![
                 Check::success(),
-                Check::account(&Pubkey::from(node_address))
-                    .data(Node {
-                        preferences: NodePreferences {
-                            storage_price: new_price,
-                            ..NodePreferences::zeroed()
-                        },
-                        ..node
-                    }.pack().as_ref())
-                    .build(),
+                Check::account(&node_key).data(voted.as_ref()).build(),
             ],
-        );
+            Err(error) => vec![Check::err(error)],
+        };
+
+        test_env().process_instruction(&instruction, &accounts, &checks);
+    }
+
+    #[test]
+    fn set_storage_price() {
+        vote(TAPE(1000), Ok(()));
+    }
+
+    // storage is never free
+    #[test]
+    fn bounds() {
+        vote(TAPE(MIN_STORAGE_PRICE as u64), Ok(()));
+        vote(TAPE(u64::MAX), Ok(()));
+        vote(TAPE(0), Err(ProgramError::InvalidArgument));
     }
 }

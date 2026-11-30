@@ -141,7 +141,7 @@ impl Challenger {
             return empty;
         };
 
-        for group in &bundle.groups {
+        for group in bundle.groups() {
             if !group.spools.iter().any(|spool| spool.node == self.node) {
                 continue;
             }
@@ -288,7 +288,7 @@ mod tests {
 
     /// An assignment of `groups` groups. `shift` moves every holder along, so
     /// two epochs give one spool to two nodes.
-    fn bundle(epoch: EpochNumber, groups: u64, shift: usize) -> EpochBundle {
+    fn accounts(epoch: EpochNumber, groups: u64, shift: usize) -> Vec<Group> {
         let mut accounts = Vec::new();
         for id in 0..groups {
             let mut group = Group { id: GroupIndex(id), epoch, ..Group::zeroed() };
@@ -298,21 +298,35 @@ mod tests {
             }
             accounts.push(group);
         }
+        accounts
+    }
 
-        EpochBundle {
-            epoch: Epoch { id: epoch, total_groups: groups, start_slot: START, ..Epoch::zeroed() },
-            committee: Vec::new(),
-            groups: accounts,
+    fn bundle(epoch: EpochNumber, accounts: Vec<Group>) -> EpochBundle {
+        let total_groups = accounts.len() as u64;
+        EpochBundle::new(
+            Epoch { id: epoch, total_groups, start_slot: START, ..Epoch::zeroed() },
+            accounts,
+        )
+    }
+
+    fn state_of(current: Vec<Group>) -> ProtocolState {
+        ProtocolState {
+            current: bundle(EPOCH, current),
+            previous: Some(bundle(PREVIOUS, accounts(PREVIOUS, 1, 0))),
+            ..ProtocolState::default()
         }
     }
 
     /// The previous epoch ran one group, and the current one runs two with every holder moved
     fn state() -> ProtocolState {
-        ProtocolState {
-            current: bundle(EPOCH, 2, 1),
-            previous: Some(bundle(PREVIOUS, 1, 0)),
-            ..ProtocolState::default()
-        }
+        state_of(accounts(EPOCH, 2, 1))
+    }
+
+    /// The same state with node 2's group 1 spool given to node 21
+    fn state_with_newcomer() -> ProtocolState {
+        let mut current = accounts(EPOCH, 2, 1);
+        current[1].spools[0].node = node(21);
+        state_of(current)
     }
 
     fn store() -> TapeStore<MemoryStore> {
@@ -643,8 +657,7 @@ mod tests {
         let store = store();
         let base = Instant::now();
         let mut newcomer = Challenger::new(node(21), PROFILE, Board::new(RECENT_ROUNDS));
-        let mut joined = state();
-        joined.current.groups[1].spools[0].node = node(21);
+        let joined = state_with_newcomer();
         newcomer.begin_epoch(EPOCH, Schedule::new(START, CADENCE), false);
 
         let before = newcomer.on_block(&store, &joined, slot(1), seed(1), true, base);
@@ -662,9 +675,8 @@ mod tests {
     #[test]
     fn shared_groups() {
         let store = store();
-        let mut shared = state();
         // Node 2 gives its group 1 spool to node 21, so it shares only group 0 with node 1.
-        shared.current.groups[1].spools[0].node = node(21);
+        let shared = state_with_newcomer();
         let mut sender = challenger(1, RECENT_ROUNDS, true);
 
         let batches = sender.on_block(&store, &shared, slot(1), seed(1), true, Instant::now());
@@ -746,8 +758,8 @@ mod tests {
         }
         // Two groups in the previous epoch, one in the current.
         let shrinking = ProtocolState {
-            current: bundle(EPOCH, 1, 1),
-            previous: Some(bundle(PREVIOUS, 2, 0)),
+            current: bundle(EPOCH, accounts(EPOCH, 1, 1)),
+            previous: Some(bundle(PREVIOUS, accounts(PREVIOUS, 2, 0))),
             ..ProtocolState::default()
         };
         let base = Instant::now();

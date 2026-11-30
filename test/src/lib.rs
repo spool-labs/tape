@@ -1,12 +1,21 @@
+use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use tape_api::program::prelude::*;
 use tape_api::program;
 use tape_core::system::Spool;
 use mollusk_svm::{
     program::{keyed_account_for_system_program, loader_keys::{LOADER_V2, LOADER_V3}},
-    result::Config as CheckConfig,
+    result::{Config as CheckConfig, InstructionResult},
     sysvar::Sysvars,
-    Mollusk,
+    InvocationInspectCallback, Mollusk,
 };
+use solana_program_runtime::invoke_context::{Executable, InvokeContext, RegisterTrace};
+use solana_program_runtime::solana_sbpf::ebpf;
+use solana_svm_log_collector::LogCollector;
+use solana_transaction_context::instruction::InstructionContext;
+use solana_transaction_context::instruction_accounts::InstructionAccount;
 
 use mollusk_svm_programs_token::{
     associated_token as spl_ata_program,
@@ -50,6 +59,15 @@ pub const TEST_MAX_EPOCH_DURATION: EpochDuration = EpochDuration(200);
 /// Slots between challenge rounds used by tests. Stored in
 /// `Epoch.preferences.challenge_cadence` (via test fixtures).
 pub const TEST_CHALLENGE_CADENCE: u64 = 5;
+
+/// The runtime puts this in front of the base64 bytes of each logged event.
+const EVENT_LOG_PREFIX: &str = "Program data: ";
+
+/// Mollusk keeps a register trace only when this is set as it is built.
+const TRACE_SWITCH: &str = "SBF_TRACE_DIR";
+
+/// A register trace row holds r0 to r10 and then the program counter.
+const TRACE_PC: usize = 11;
 
 // Helpers for constructing test accounts.
 
@@ -144,6 +162,7 @@ pub fn make_group_of(
         group.spools[i] = Spool {
             node: addr,
             bls_pubkey: pk,
+            ..Spool::zeroed()
         };
         sks.push(sk);
     }
@@ -267,7 +286,7 @@ pub fn with_programs(programs: &[(&Pubkey, &'static [u8])]) -> TestEnv {
     mollusk.add_program_with_loader_and_elf(&program::tapedrive::ID, &DEFAULT_LOADER_KEY, TAPEDRIVE_ELF);
     mollusk.add_program_with_loader_and_elf(&program::token::ID, &DEFAULT_LOADER_KEY, TOKEN_ELF);
 
-    mollusk.logger = Some(solana_svm_log_collector::LogCollector::new_ref());
+    mollusk.logger = Some(LogCollector::new_ref());
 
     spl_token_program::add_program(&mut mollusk);
     spl_ata_program::add_program(&mut mollusk);
@@ -276,13 +295,14 @@ pub fn with_programs(programs: &[(&Pubkey, &'static [u8])]) -> TestEnv {
         mollusk.add_program_with_loader_and_elf(program_id, &LOADER_V2, elf);
     }
 
-    TestEnv { mollusk }
+    TestEnv { mollusk, heap_peak: Arc::new(AtomicU64::new(0)) }
 }
 
 // Test environment
 
 pub struct TestEnv {
     mollusk: Mollusk,
+    heap_peak: Arc<AtomicU64>,
 }
 
 impl TestEnv {
@@ -324,6 +344,29 @@ impl TestEnv {
         self.mollusk.process_and_validate_instruction_chain(instructions, accounts);
     }
 
+    /// Run one instruction quietly under a compute limit and return its logs
+    pub fn measure(
+        &mut self,
+        instruction: &Instruction,
+        accounts: &[(Pubkey, Account)],
+        compute_limit: u64,
+    ) -> (InstructionResult, Vec<String>) {
+        let logger = LogCollector::new_ref();
+        self.mollusk.logger = Some(logger.clone());
+        self.mollusk.compute_budget.compute_unit_limit = compute_limit;
+
+        let result = self.mollusk.process_instruction(instruction, accounts);
+        let logs = logger.borrow().get_recorded_content().to_vec();
+
+        (result, logs)
+    }
+
+    /// Heap bytes the tapedrive program used in the last instruction, read on
+    /// an environment from `measuring_env`
+    pub fn heap_peak(&self) -> u64 {
+        self.heap_peak.load(Ordering::Relaxed)
+    }
+
     fn print_instruction(&self, instruction: &Instruction) {
         println!("\n");
         println!("--------------------------------------------------------------------------------");
@@ -356,6 +399,27 @@ impl TestEnv {
         println!("\n\n{}\n", pretty_hex(&instruction.data));
     }
 
+    /// The bytes of every event of one type that the instructions run so far logged
+    pub fn events_of(&self, event_type: EventType) -> Vec<Vec<u8>> {
+        let mut events = Vec::new();
+        let Some(logger) = &self.mollusk.logger else {
+            return events;
+        };
+
+        for log in logger.borrow().get_recorded_content() {
+            let Some(encoded) = log.strip_prefix(EVENT_LOG_PREFIX) else {
+                continue;
+            };
+
+            let bytes = base64::decode(encoded).expect("event log is base64");
+            if bytes.first() == Some(&(event_type as u8)) {
+                events.push(bytes);
+            }
+        }
+
+        events
+    }
+
     pub fn now(&self) -> i64 {
         self.mollusk.sysvars.clock.unix_timestamp
     }
@@ -370,6 +434,75 @@ pub fn test_env() -> TestEnv {
     with_programs(&[
         (&program::metaplex::ID, METAPLEX_ELF),
     ])
+}
+
+/// A test environment that records the tapedrive program's heap use
+pub fn measuring_env() -> TestEnv {
+    env::set_var(TRACE_SWITCH, "");
+    let mut measuring = test_env();
+    env::remove_var(TRACE_SWITCH);
+
+    // This takes the place of the callback that writes every trace to disk.
+    let probe = HeapProbe { peak: Arc::clone(&measuring.heap_peak) };
+    measuring.mollusk.invocation_inspect_callback = Box::new(probe);
+
+    measuring
+}
+
+// Reads the program's heap use out of the register trace of each instruction.
+struct HeapProbe {
+    peak: Arc<AtomicU64>,
+}
+
+impl InvocationInspectCallback for HeapProbe {
+    fn before_invocation(
+        &self,
+        _: &Mollusk,
+        _: &Pubkey,
+        _: &[u8],
+        _: &[InstructionAccount],
+        _: &mut InvokeContext,
+        _: bool,
+    ) {
+        self.peak.store(0, Ordering::Relaxed);
+    }
+
+    fn after_invocation(&self, _: &Mollusk, invoke_context: &InvokeContext, _: bool) {
+        let record = |context: InstructionContext,
+                      executable: &Executable,
+                      trace: RegisterTrace| {
+            if context.get_program_key() == Ok(&program::tapedrive::ID) {
+                let used = get_heap_used(executable, trace);
+                self.peak.fetch_max(used, Ordering::Relaxed);
+            }
+        };
+
+        invoke_context.iterate_vm_traces(&record);
+    }
+}
+
+// The program's bump allocator keeps its position in the first word of the
+// heap and moves it down from the end with every allocation, so the lowest
+// position it stores gives the bytes in use.
+fn get_heap_used(executable: &Executable, trace: RegisterTrace) -> u64 {
+    let (_, text) = executable.get_text_bytes();
+    let heap_start = entrypoint::HEAP_START_ADDRESS;
+    let heap_end = heap_start + entrypoint::HEAP_LENGTH as u64;
+
+    let mut lowest = heap_end;
+    for registers in trace {
+        let insn = ebpf::get_insn_unchecked(text, registers[TRACE_PC] as usize);
+        if insn.opc != ebpf::ST_DW_REG {
+            continue;
+        }
+
+        let base = registers[usize::from(insn.dst)];
+        if base.wrapping_add_signed(i64::from(insn.off)) == heap_start {
+            lowest = lowest.min(registers[usize::from(insn.src)]);
+        }
+    }
+
+    heap_end - lowest
 }
 
 // ELF helpers

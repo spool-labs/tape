@@ -12,9 +12,9 @@ pub struct ClusterView {
     pub live_group_count: u64,
     /// Spools a group holds on this chain's profile
     pub group_size: usize,
-    pub committee_prev_size: usize,
-    pub committee_size: usize,
-    pub committee_next_size: usize,
+    pub committee_prev_size: u64,
+    pub committee_size: u64,
+    pub committee_next_size: u64,
     pub total_nodes_registered: u64,
 }
 

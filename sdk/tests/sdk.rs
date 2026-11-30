@@ -8,11 +8,11 @@ use peer_memory::MemoryApi;
 use tape_rpc_client::RpcClient;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::{self, group_pda, tape_pda, TrackAddress};
-use tape_api::state::{Group, Tape};
+use tape_api::state::{Epoch, Group, System, Tape};
 use tape_core::bls::BlsPubkey;
 use tape_core::encoding::TAPENET_PROFILE;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{Member, NodePreferences, Spool};
+use tape_core::system::{NodePreferences, Spool};
 use tape_core::thresholds::TrustModel;
 use tape_core::track::data::BlobData;
 use tape_core::track::archive::TrackArchive;
@@ -41,7 +41,7 @@ use tape_protocol::api::{
     GetTrackDataRes, GetTrackProofRes, GetTrackRes, ListObjectsRes, ListTracksByTapeRes,
     ObjectListItem, PeerReq, PeerRes,
 };
-use tape_protocol::ProtocolState;
+use tape_protocol::{EpochBundle, ProtocolState};
 
 use tape_sdk::error::TapedriveError;
 use tape_sdk::object::ListObjectsQuery;
@@ -329,15 +329,16 @@ fn setup() -> Fixture {
     let node = address(1);
     peer_manager.add_peer(make_peer(node, 3001));
 
-    let mut state = ProtocolState::default();
-    state.system.profile = TAPENET_PROFILE.into();
-    state.system.trust_model = TrustModel::Permissionless.into();
-    state.current.epoch.id = EpochNumber(1);
-    state.current.epoch.total_groups = 1;
-    state
-        .current
-        .committee
-        .push(Member::new(node, TAPE(1000)));
+    let system = System {
+        profile: TAPENET_PROFILE.into(),
+        trust_model: TrustModel::Permissionless.into(),
+        ..System::zeroed()
+    };
+    let epoch = Epoch {
+        id: EpochNumber(1),
+        total_groups: 1,
+        ..Epoch::zeroed()
+    };
     let mut group = Group {
         id: GroupIndex(0),
         epoch: EpochNumber(1),
@@ -345,9 +346,9 @@ fn setup() -> Fixture {
         ..Group::zeroed()
     };
     for position in 0..usize::from(TAPENET_PROFILE.n()) {
-        group.spools[position] = Spool::new(node, BlsPubkey::zeroed());
+        group.spools[position] = Spool { node, ..Spool::zeroed() };
     }
-    state.current.groups.push(group);
+    let state = ProtocolState::new(system, EpochBundle::new(epoch, vec![group]));
     // A hand-built state has never been verified against the chain, so it reads
     // as infinitely old and every query would try to refresh off an empty rpc.
     state.touch();
@@ -640,8 +641,13 @@ async fn reads_from_last_epochs_holder() {
         epoch: EpochNumber(1),
         ..Group::zeroed()
     };
+    let reached_at = NetworkAddress::new_ipv4([127, 0, 0, 1], 3002);
     for position in 0..usize::from(TAPENET_PROFILE.n()) {
-        group.spools[position] = Spool::new(old_holder, BlsPubkey::zeroed());
+        group.spools[position] = Spool {
+            node: old_holder,
+            network_address: reached_at,
+            ..Spool::zeroed()
+        };
     }
     pipe(&fixture.rpc, group_pda(EpochNumber(1), retired).0, &group.pack());
 
@@ -652,6 +658,8 @@ async fn reads_from_last_epochs_holder() {
 
     let read = fixture.client.read(&address).await.unwrap();
     assert_eq!(read, raw);
+    // No current group lists the old holder, so last epoch's entry says where it is.
+    assert_eq!(fixture.client.peer_manager.resolve(old_holder), Some(reached_at));
 }
 
 // reading an object by name asks for the track data straight after the lookup

@@ -1,25 +1,23 @@
 mod assignment;
 mod blacklist;
-mod committee;
 mod epoch;
 mod exchange;
 mod node;
-mod peer;
 mod rewards;
 mod schedule;
 mod schedule_layout;
+mod seat;
 mod status;
 mod vote;
 
 pub use assignment::*;
 pub use blacklist::*;
-pub use committee::*;
 pub use epoch::*;
 pub use exchange::*;
 pub use node::*;
-pub use peer::*;
 pub use rewards::*;
 pub use schedule::*;
 pub use schedule_layout::*;
+pub use seat::*;
 pub use status::*;
 pub use vote::*;

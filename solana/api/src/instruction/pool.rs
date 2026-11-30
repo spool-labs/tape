@@ -49,7 +49,6 @@ pub fn build_advance_pool_ix(
     let (system_address, _) = system_pda();
     let (archive_address, _) = archive_pda();
     let (prev_epoch_address, _) = epoch_pda(prev);
-    let (prev_committee_address, _) = committee_pda(prev);
     let (history_address, _) = history_pda(pool);
 
     Instruction {
@@ -60,7 +59,6 @@ pub fn build_advance_pool_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new(archive_address.into(), false),
             AccountMeta::new_readonly(prev_epoch_address.into(), false),
-            AccountMeta::new_readonly(prev_committee_address.into(), false),
             AccountMeta::new(pool.into(), false),
             AccountMeta::new(history_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),

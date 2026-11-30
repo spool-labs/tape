@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 
+use bytemuck::Zeroable;
 use bytes::Bytes;
 
 use tape_rpc::Rpc;
+use tape_api::state::Epoch;
 use tape_core::prelude::{SpoolIndex, BlobData, VirtualGroup};
 use tape_core::spooler::GroupFold;
 use tape_core::track::types::CompressedTrack;
 use tape_crypto::prelude::{Address, Hash};
 use tape_crypto::hash::hash;
+use tape_peer_manager::PeerNode;
 use tape_protocol::api::{with_share_token, ApiError, GetTrackDataReq};
-use tape_protocol::{Api, ProtocolState};
+use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tokio::task::spawn_blocking;
 
 use crate::codec::decoder::BlobDecoder;
@@ -274,6 +277,15 @@ async fn previous_group_peers<Blockchain: Rpc, Cluster: Api>(
         .get_group(state.epoch().prev(), previous.live_group(group))
         .await
         .ok()?;
+
+    // A node that left the groups is in no current entry, so the directory
+    // learns how to reach it from last epoch's entry. A current entry wins.
+    let entries = EpochBundle::new(Epoch::zeroed(), vec![account]);
+    for holder in entries.holders() {
+        if !client.peer_manager.contains(holder.node) {
+            client.peer_manager.add_peer(PeerNode::from_holder(holder));
+        }
+    }
 
     let width = usize::from(system.code().ok()?.n());
     let peers: Vec<(SpoolIndex, Address)> = account

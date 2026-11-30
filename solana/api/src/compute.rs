@@ -13,17 +13,26 @@ pub const MAX_LOADED_ACCOUNTS_DATA_SIZE: u32 = 64 * 1024 * 1024;
 /// before resending, as a percentage of the measured value.
 pub const MEASURED_CU_HEADROOM_PERCENT: u64 = 25;
 
+// The program's `tests/limits.rs` measures the worst case of every instruction
+// that works on seats. Their budgets leave room above it for two costs its
+// bounds leave out: 1,500 CU for each missed bump when the program derives an
+// address, and about 3,300 CU for each failed hash-to-curve try in a BLS vote.
+
 // BLS aggregate verify is the load. ~250k CU observed in SBF tests.
 pub const CERTIFY_TRACK_CU:    u32 = 400_000;
 pub const INVALIDATE_TRACK_CU: u32 = 400_000;
 pub const FINALIZE_SNAPSHOT_CU: u32 = 400_000;
 pub const VOTE_SNAPSHOT_CU:    u32    = 400_000;
-pub const VOTE_ASSIGNMENT_CU:  u32    = 400_000;
-pub const VOTE_EVICTION_CU:    u32    = 400_000;
 
-// Iteration-heavy: AdvanceEpoch scans Committee(N+1) x PeerSet for
-// preference aggregation.
-pub const ADVANCE_EPOCH_CU:    u32    = 400_000;
+// The same load with every spool of the widest group signing: ~311k CU
+// measured for an assignment vote and ~327k for an eviction vote.
+pub const VOTE_ASSIGNMENT_CU:  u32    = 500_000;
+pub const VOTE_EVICTION_CU:    u32    = 500_000;
+
+// CPI-bearing: AdvanceEpoch moves the subsidy release through SPL Token, and
+// FinalizeGroup creates the Group account. ~20k and ~27k CU measured.
+pub const ADVANCE_EPOCH_CU:    u32    = 100_000;
+pub const FINALIZE_GROUP_CU:   u32    = 100_000;
 
 // CPI-bearing: stake / unstake call into the staking program and SPL Token.
 pub const STAKE_WITH_POOL_CU:  u32    = 150_000;
@@ -31,15 +40,12 @@ pub const UNSTAKE_FROM_POOL_CU: u32   = 150_000;
 
 // Mid-weight on-chain logic (merkle proofs, multi-account writes).
 pub const TRACK_WRITE_CU:         u32 = 100_000;
-pub const COMMIT_EPOCH_CU:        u32 = 100_000;
+pub const COMMIT_EPOCH_CU:        u32 =  50_000;
 pub const ADVANCE_POOL_CU:        u32 =  50_000;
 pub const SETTLE_SPOOL_CU:        u32 =  50_000;
 pub const SYNC_SPOOL_CU:          u32 =  30_000;
 pub const JOIN_COMMITTEE_CU:      u32 =  50_000;
 pub const CREATE_EPOCH_CU:        u32 =  50_000;
-pub const CREATE_COMMITTEE_CU:    u32 =  35_000;
-pub const RESIZE_COMMITTEE_CU:    u32 =  50_000;
-pub const RESIZE_PEER_SET_CU:     u32 =  30_000;
 pub const PROPOSE_SNAPSHOT_CU:    u32 = 100_000;
 pub const PROPOSE_ASSIGNMENT_CU:  u32 = 100_000;
 pub const PROPOSE_EVICTION_CU:    u32 = 100_000;

@@ -1,7 +1,6 @@
 use tape_solana::*;
 use tape_api::program::prelude::*;
 use tape_api::event::EpochAdvanced;
-use tape_core::spooler::MAX_LIVE_GROUPS;
 
 pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let _args = AdvanceEpoch::try_from_bytes(data)?;
@@ -12,14 +11,9 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         archive_ata_info,
 
         curr_epoch_info,
-
         next_epoch_info,
-        next_committee_info,
-
         candidate_epoch_info,
-        candidate_committee_info,
 
-        peer_set_info,
         subsidy_info,
         subsidy_ata_info,
         mint_info,
@@ -97,8 +91,15 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(TapeError::AssignmentIncomplete.into());
     }
 
+    // A node holds at most one spool per group, so a group needs n nodes.
+    if next_epoch.joined_count < u64::from(system.code()?.n()) {
+        return Err(TapeError::InsufficientCommittee.into());
+    }
+
     let preferences = next_epoch.preferences;
-    validate_preferences(system, preferences)?;
+    if !preferences.is_within(&system.get_preference_bounds()?) {
+        return Err(TapeError::BadSettings.into());
+    }
 
     if archive.schedule.current_epoch() != curr {
         return Err(TapeError::BadSchedule.into());
@@ -115,53 +116,10 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(TapeError::BadEpochState.into());
     }
 
-    next_committee_info
-        .is_committee(next)?;
-
-    candidate_committee_info
-        .is_committee(candidate)?;
-
-    let (next_committee, next_members) =
-        Committee::read(next_committee_info, &tapedrive::ID)?;
-
-    if next_committee.epoch != next {
-        return Err(TapeError::BadEpochId.into());
-    }
-    if next_committee.members.capacity != system.committee_size {
-        return Err(TapeError::InsufficientCommittee.into());
-    }
-    if next_committee.members.count < u64::from(system.code()?.n()) {
-        return Err(TapeError::InsufficientCommittee.into());
-    }
-
-    let (candidate_committee, _) =
-        Committee::read(candidate_committee_info, &tapedrive::ID)?;
-
-    if candidate_committee.epoch != candidate {
-        return Err(TapeError::BadEpochId.into());
-    }
-    if candidate_committee.members.capacity != preferences.committee_size {
-        return Err(TapeError::InsufficientCommittee.into());
-    }
-    if candidate_committee.members.count != 0 {
-        return Err(TapeError::UnexpectedState.into());
-    }
-
-    let committee_count = next_committee.members.count;
-    let total_stake = next_members
-        .iter()
-        .fold(0u64, |total, member| total.saturating_add(member.stake.0));
-
-    peer_set_info.is_peer_set()?;
-    let peer_set = PeerSet::header(peer_set_info, &tapedrive::ID)?;
-    let required_peer_capacity = system
-        .committee_size
-        .max(preferences.committee_size)
-        .saturating_mul(3);
-
-    if peer_set.peers.capacity < required_peer_capacity {
-        return Err(TapeError::ListFull.into());
-    }
+    // The next epoch's active set was cut at the committee size in force
+    // while its assignment was built, which the update below replaces.
+    let committee_count = next_epoch.joined_count.min(system.committee_size);
+    let total_stake = next_epoch.joined_stake;
 
     // Archive schedule and rewards rollover. Unspent reward dust from the
     // closing epoch carries into next epoch's pool.
@@ -216,43 +174,12 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         old_epoch: curr,
         new_epoch: next,
         timestamp: clock.unix_timestamp,
-        total_stake: TAPE(total_stake),
+        total_stake,
         committee_count,
         preferences,
         nonce: next_epoch.nonce,
         subsidy: subsidy_release,
     }.log();
-
-    Ok(())
-}
-
-fn validate_preferences(system: &System, preferences: NodePreferences) -> ProgramResult {
-    if preferences.network_capacity.0 < MIN_STORAGE_CAPACITY as u64 {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if preferences.storage_price.0 < MIN_STORAGE_PRICE as u64 {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if preferences.committee_size < u64::from(system.code()?.n()) {
-        return Err(TapeError::InsufficientCommittee.into());
-    }
-    if preferences.spool_groups == 0 || preferences.spool_groups > MAX_LIVE_GROUPS {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if !preferences.burn_fee_bps.is_valid() {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if preferences.subsidy_decay_bps > MAX_SUBSIDY_DECAY_BPS {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if preferences.max_reservation_epochs == 0 {
-        return Err(TapeError::UnexpectedState.into());
-    }
-    if preferences.epoch_duration < system.min_epoch_duration
-        || preferences.epoch_duration > system.max_epoch_duration
-    {
-        return Err(TapeError::UnexpectedState.into());
-    }
 
     Ok(())
 }
@@ -273,11 +200,14 @@ fn subsidy_release(balance: u64, decay: BasisPoints) -> Result<Coin<TAPE>, Progr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_api::state::{Committee, PeerSet};
-    use tape_core::system::{NodePreferences, Peer};
     use tape_test::*;
 
     const COMMITTEE_SIZE: u64 = 128;
+    const JOINED_COUNT: u64 = 20;
+    const JOINED_STAKE: Coin<TAPE> = TAPE(20_000);
+    const CURR: EpochNumber = EpochNumber(10);
+    const NEXT: EpochNumber = EpochNumber(11);
+    const TARGET: EpochNumber = EpochNumber(12);
 
     fn pref(capacity_mb: u64, price: u64, committee: u64, spool_groups: u64) -> NodePreferences {
         NodePreferences {
@@ -295,53 +225,76 @@ mod tests {
         }
     }
 
+    // the next epoch after its assignment vote landed and every group was
+    // finalized
+    fn next_epoch(total_groups: u64, joined_count: u64, prefs: NodePreferences) -> Epoch {
+        Epoch {
+            id: NEXT,
+            total_groups,
+            nonce: Hash([0x77u8; 32]),
+            assignment_hash: Hash::from([0x88; 32]),
+            joined_count,
+            joined_stake: JOINED_STAKE,
+            holder_count: joined_count.min(COMMITTEE_SIZE),
+            preferences: prefs,
+            ..Epoch::zeroed()
+        }
+    }
+
+    // the accounts of an advance out of a Closing epoch
+    fn advance_accounts(
+        fee_payer: Pubkey,
+        system: System,
+        archive: Archive,
+        next_epoch: Epoch,
+    ) -> Vec<(Pubkey, solana_account::Account)> {
+        let (archive_address, _) = archive_pda();
+        let (subsidy_address, _) = subsidy_pda();
+
+        let curr_epoch = Epoch {
+            id: CURR,
+            state: EpochState {
+                phase: EpochPhase::Closing as u64,
+                ..EpochState::zeroed()
+            },
+            ..Epoch::zeroed()
+        };
+        let target_epoch = Epoch { id: TARGET, ..Epoch::zeroed() };
+
+        vec![
+            sol(fee_payer, 1_000_000_000),
+            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(archive_address, archive.pack(), tapedrive::ID),
+            token(archive_ata().0, Pubkey::from(archive_address), 0),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(NEXT).0, next_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(TARGET).0, target_epoch.pack(), tapedrive::ID),
+            empty(subsidy_address),
+            token(subsidy_ata().0, Pubkey::from(subsidy_address), 0),
+            mint(0),
+            token_program(),
+        ]
+    }
+
+    // an advance completes the closing epoch, starts the next one, rolls the
+    // rewards over and puts the voted settings into effect
     #[test]
     fn advance() {
         let fee_payer = Pubkey::new_unique();
 
-        let curr = EpochNumber(10);
-        let next = EpochNumber(11);
-        let target = EpochNumber(12);
-
         let (system_address, _) = system_pda();
         let (archive_address, _) = archive_pda();
-        let (archive_ata_address, _) = archive_ata();
-        let (curr_epoch_address, _) = epoch_pda(curr);
-        let (next_epoch_address, _) = epoch_pda(next);
-        let (next_committee_address, _) = committee_pda(next);
-        let (target_epoch_address, _) = epoch_pda(target);
-        let (target_committee_address, _) = committee_pda(target);
-        let (peer_set_address, _) = peer_set_pda();
-        let (subsidy_address, _) = subsidy_pda();
-        let (subsidy_ata_address, _) = subsidy_ata();
+        let (curr_epoch_address, _) = epoch_pda(CURR);
+        let (next_epoch_address, _) = epoch_pda(NEXT);
 
         let env = test_env();
         let now = env.now();
         let slot = env.slot();
 
         let prefs = pref(2_048, 950, 256, 75);
-        let next_members: Vec<Member> = (0..20)
-            .map(|i| {
-                let mut bytes = [0u8; 32];
-                bytes[0] = (i as u8) + 1;
-                Member {
-                    node: Address::new(bytes),
-                    stake: TAPE(1_000),
-                    assigned: StorageUnits::zero(),
-                    blacklisted: StorageUnits::zero(),
-                    spools: 50,
-                }
-            })
-            .collect();
-        let next_peers: Vec<Peer> = next_members
-            .iter()
-            .map(|m| Peer { node: m.node, preferences: prefs, ..Peer::zeroed() })
-            .collect();
-
-        let nonce_value = Hash([0x77u8; 32]);
 
         let system = System {
-            current_epoch: curr,
+            current_epoch: CURR,
             committee_size: COMMITTEE_SIZE,
             target_group_count: 50,
             live_group_count: 50,
@@ -351,66 +304,17 @@ mod tests {
         };
 
         let mut archive = Archive::zeroed();
-        archive.schedule = EpochSchedule::new_at(curr);
+        archive.schedule = EpochSchedule::new_at(CURR);
         archive.rewards_pool = TAPE(500);
         archive.rewards_paid = TAPE(300);
 
-        let curr_epoch = Epoch {
-            id: curr,
-            state: EpochState {
-                phase: EpochPhase::Closing as u64,
-                ..EpochState::zeroed()
-            },
-            ..Epoch::zeroed()
-        };
+        let next_epoch_data = next_epoch(50, JOINED_COUNT, prefs);
 
-        let next_epoch_data = Epoch {
-            id: next,
-            total_groups: 50,
-            nonce: nonce_value,
-            assignment_hash: Hash::from([0x88; 32]),
-            preferences: prefs,
-            state: EpochState::zeroed(),
-            ..Epoch::zeroed()
-        };
-        let target_epoch_data = Epoch {
-            id: target,
-            state: EpochState::zeroed(),
-            ..Epoch::zeroed()
-        };
-
-        let next_committee_data =
-            Committee { epoch: next, members: Tail::new(COMMITTEE_SIZE, next_members.len() as u64) }
-                .pack_with(&next_members);
-        let target_committee_data =
-            Committee { epoch: target, members: Tail::empty(prefs.committee_size) }
-                .pack_with(&[]);
-        let peer_set_data = PeerSet {
-            peers: Tail::new(prefs.committee_size.saturating_mul(3), next_peers.len() as u64),
-        }
-            .pack_with(&next_peers);
-
-        let instruction = build_advance_epoch_ix(fee_payer.into(), curr);
-
-        let accounts = vec![
-            sol(fee_payer, 1_000_000_000),
-            pda(system_address, system.pack(), tapedrive::ID),
-            pda(archive_address, archive.pack(), tapedrive::ID),
-            token(archive_ata_address, Pubkey::from(archive_address), 0),
-            pda(curr_epoch_address, curr_epoch.pack(), tapedrive::ID),
-            pda(next_epoch_address, next_epoch_data.pack(), tapedrive::ID),
-            pda(next_committee_address, next_committee_data, tapedrive::ID),
-            pda(target_epoch_address, target_epoch_data.pack(), tapedrive::ID),
-            pda(target_committee_address, target_committee_data, tapedrive::ID),
-            pda(peer_set_address, peer_set_data, tapedrive::ID),
-            empty(subsidy_address),
-            token(subsidy_ata_address, Pubkey::from(subsidy_address), 0),
-            mint(0),
-            token_program(),
-        ];
+        let instruction = build_advance_epoch_ix(fee_payer.into(), CURR);
+        let accounts = advance_accounts(fee_payer, system, archive, next_epoch_data);
 
         let expected_system = System {
-            current_epoch: next,
+            current_epoch: NEXT,
             committee_size: 256,
             target_group_count: 75,
             live_group_count: 50,
@@ -419,11 +323,12 @@ mod tests {
         };
 
         let expected_curr_epoch = Epoch {
+            id: CURR,
             state: EpochState {
                 phase: EpochPhase::Completed as u64,
-                ..curr_epoch.state
+                ..EpochState::zeroed()
             },
-            ..curr_epoch
+            ..Epoch::zeroed()
         };
 
         let expected_next_epoch = Epoch {
@@ -473,6 +378,60 @@ mod tests {
                     .build(),
             ],
         );
+    }
+
+    // the event reports the joined stake, and every joined node as a member
+    // while the joins stay within the committee size
+    #[test]
+    fn event_within_cap() {
+        let event = advance_event(JOINED_COUNT);
+
+        assert_eq!(event.old_epoch, CURR);
+        assert_eq!(event.new_epoch, NEXT);
+        assert_eq!(event.total_stake, JOINED_STAKE);
+        assert_eq!(event.committee_count, JOINED_COUNT);
+        assert_eq!(event.nonce, Hash([0x77u8; 32]));
+    }
+
+    // with more joins than seats in the active set, the event reports the
+    // committee size in force before the advance replaced it
+    #[test]
+    fn event_past_cap() {
+        let event = advance_event(COMMITTEE_SIZE + 9);
+
+        assert_eq!(event.total_stake, JOINED_STAKE);
+        assert_eq!(event.committee_count, COMMITTEE_SIZE);
+        assert_eq!(event.preferences.committee_size, 64);
+    }
+
+    // advances into an epoch with `joined_count` joins and returns the event
+    fn advance_event(joined_count: u64) -> EpochAdvanced {
+        let fee_payer = Pubkey::new_unique();
+        let system = System {
+            current_epoch: CURR,
+            committee_size: COMMITTEE_SIZE,
+            target_group_count: 5,
+            live_group_count: 5,
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
+        let archive = Archive {
+            schedule: EpochSchedule::new_at(CURR),
+            ..Archive::zeroed()
+        };
+        let next_epoch_data = next_epoch(5, joined_count, pref(2_048, 950, 64, 5));
+
+        let instruction = build_advance_epoch_ix(fee_payer.into(), CURR);
+        let accounts = advance_accounts(fee_payer, system, archive, next_epoch_data);
+
+        let env = test_env();
+        env.process_instruction(&instruction, &accounts, &[Check::success()]);
+
+        let events = env.events_of(EventType::EpochAdvanced);
+        assert_eq!(events.len(), 1);
+
+        *EpochAdvanced::try_from_bytes(&events[0]).expect("event bytes")
     }
 
     // a committee vote below the current size takes effect
@@ -530,8 +489,9 @@ mod tests {
         advance_case(system, 20, pref(2_048, 950, 64, 20), Ok(expected));
     }
 
+    // settings with no groups are outside the bounds
     #[test]
-    fn zero_groups_refused() {
+    fn zero_groups() {
         let system = System {
             committee_size: 64,
             target_group_count: 5,
@@ -539,12 +499,12 @@ mod tests {
             ..permissionless_system()
         };
 
-        advance_case(system, 5, pref(2_048, 950, 64, 0), Err(TapeError::UnexpectedState.into()));
+        advance_case(system, 5, pref(2_048, 950, 64, 0), Err(TapeError::BadSettings.into()));
     }
 
     // a voted count past half the virtual groups is refused
     #[test]
-    fn groups_above_cap_refused() {
+    fn groups_past_cap() {
         let system = System {
             committee_size: 64,
             target_group_count: 5,
@@ -562,7 +522,36 @@ mod tests {
             system,
             5,
             pref(2_048, 950, 64, MAX_LIVE_GROUPS + 1),
-            Err(TapeError::UnexpectedState.into()),
+            Err(TapeError::BadSettings.into()),
+        );
+    }
+
+    // an epoch with fewer than n joins can't be advanced into
+    #[test]
+    fn too_few_joins() {
+        let fee_payer = Pubkey::new_unique();
+        let system = System {
+            current_epoch: CURR,
+            committee_size: 64,
+            target_group_count: 5,
+            live_group_count: 5,
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
+        let archive = Archive {
+            schedule: EpochSchedule::new_at(CURR),
+            ..Archive::zeroed()
+        };
+        let next_epoch_data = next_epoch(5, JOINED_COUNT - 1, pref(2_048, 950, 64, 5));
+
+        let instruction = build_advance_epoch_ix(fee_payer.into(), CURR);
+        let accounts = advance_accounts(fee_payer, system, archive, next_epoch_data);
+
+        test_env().process_instruction(
+            &instruction,
+            &accounts,
+            &[Check::err(TapeError::InsufficientCommittee.into())],
         );
     }
 
@@ -575,109 +564,23 @@ mod tests {
         expected: Result<System, ProgramError>,
     ) {
         let fee_payer = Pubkey::new_unique();
-
-        let curr = EpochNumber(10);
-        let next = EpochNumber(11);
-        let target = EpochNumber(12);
-
         let (system_address, _) = system_pda();
-        let (archive_address, _) = archive_pda();
-        let (archive_ata_address, _) = archive_ata();
-        let (curr_epoch_address, _) = epoch_pda(curr);
-        let (next_epoch_address, _) = epoch_pda(next);
-        let (next_committee_address, _) = committee_pda(next);
-        let (target_epoch_address, _) = epoch_pda(target);
-        let (target_committee_address, _) = committee_pda(target);
-        let (peer_set_address, _) = peer_set_pda();
-        let (subsidy_address, _) = subsidy_pda();
-        let (subsidy_ata_address, _) = subsidy_ata();
-
-        let next_members: Vec<Member> = (0..20)
-            .map(|i| {
-                let mut bytes = [0u8; 32];
-                bytes[0] = (i as u8) + 1;
-                Member {
-                    node: Address::new(bytes),
-                    stake: TAPE(1_000),
-                    assigned: StorageUnits::zero(),
-                    blacklisted: StorageUnits::zero(),
-                    spools: 50,
-                }
-            })
-            .collect();
-        let next_peers: Vec<Peer> = next_members
-            .iter()
-            .map(|m| Peer { node: m.node, preferences: prefs, ..Peer::zeroed() })
-            .collect();
 
         let system = System {
-            current_epoch: curr,
+            current_epoch: CURR,
             min_epoch_duration: TEST_MIN_EPOCH_DURATION,
             max_epoch_duration: TEST_MAX_EPOCH_DURATION,
             ..base
         };
 
         let archive = Archive {
-            schedule: EpochSchedule::new_at(curr),
+            schedule: EpochSchedule::new_at(CURR),
             ..Archive::zeroed()
         };
+        let next_epoch_data = next_epoch(total_groups, JOINED_COUNT, prefs);
 
-        let curr_epoch = Epoch {
-            id: curr,
-            state: EpochState {
-                phase: EpochPhase::Closing as u64,
-                ..EpochState::zeroed()
-            },
-            ..Epoch::zeroed()
-        };
-
-        let next_epoch_data = Epoch {
-            id: next,
-            total_groups,
-            assignment_hash: Hash::from([0x88; 32]),
-            preferences: prefs,
-            state: EpochState::zeroed(),
-            ..Epoch::zeroed()
-        };
-        let target_epoch_data = Epoch {
-            id: target,
-            state: EpochState::zeroed(),
-            ..Epoch::zeroed()
-        };
-
-        let next_committee_data = Committee {
-            epoch: next,
-            members: Tail::new(system.committee_size, next_members.len() as u64),
-        }
-        .pack_with(&next_members);
-        let target_committee_data = Committee {
-            epoch: target,
-            members: Tail::empty(prefs.committee_size),
-        }
-        .pack_with(&[]);
-        let peer_set_data = PeerSet {
-            peers: Tail::new(system.committee_size.saturating_mul(3), next_peers.len() as u64),
-        }
-            .pack_with(&next_peers);
-
-        let instruction = build_advance_epoch_ix(fee_payer.into(), curr);
-
-        let accounts = vec![
-            sol(fee_payer, 1_000_000_000),
-            pda(system_address, system.pack(), tapedrive::ID),
-            pda(archive_address, archive.pack(), tapedrive::ID),
-            token(archive_ata_address, Pubkey::from(archive_address), 0),
-            pda(curr_epoch_address, curr_epoch.pack(), tapedrive::ID),
-            pda(next_epoch_address, next_epoch_data.pack(), tapedrive::ID),
-            pda(next_committee_address, next_committee_data, tapedrive::ID),
-            pda(target_epoch_address, target_epoch_data.pack(), tapedrive::ID),
-            pda(target_committee_address, target_committee_data, tapedrive::ID),
-            pda(peer_set_address, peer_set_data, tapedrive::ID),
-            empty(subsidy_address),
-            token(subsidy_ata_address, Pubkey::from(subsidy_address), 0),
-            mint(0),
-            token_program(),
-        ];
+        let instruction = build_advance_epoch_ix(fee_payer.into(), CURR);
+        let accounts = advance_accounts(fee_payer, system, archive, next_epoch_data);
 
         let env = test_env();
         let expected = match expected {
@@ -689,7 +592,7 @@ mod tests {
         };
 
         let expected_system = System {
-            current_epoch: next,
+            current_epoch: NEXT,
             min_epoch_duration: TEST_MIN_EPOCH_DURATION,
             max_epoch_duration: TEST_MAX_EPOCH_DURATION,
             ..expected

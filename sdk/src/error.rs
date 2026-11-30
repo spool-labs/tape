@@ -70,9 +70,6 @@ pub enum DownloadError {
     #[error("no nodes available")]
     NoNodesAvailable,
 
-    #[error("committee not found for epoch {0}")]
-    CommitteeNotFound(u64),
-
     #[error("slice verification failed")]
     VerificationFailed,
 

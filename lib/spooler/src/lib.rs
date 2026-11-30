@@ -13,8 +13,7 @@
 
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::SpoolerError;
-use tape_core::types::SpoolCount;
-use tape_core::system::Member;
+use tape_core::types::{Coin, SpoolCount, TAPE};
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
 
@@ -27,6 +26,13 @@ pub mod migrate;
 pub use dhondt::{DhondtSpooler, dhondt_allocate};
 pub use sainte_lague::{SainteLagueSpooler, sainte_lague_allocate};
 pub use migrate::{migrate_spools, initial_assignment};
+
+/// One node of the next epoch's active set, with the stake its join counted
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StakedNode {
+    pub node: Address,
+    pub stake: Coin<TAPE>,
+}
 
 /// Compute the per-node spool cap.
 ///
@@ -49,11 +55,12 @@ pub fn cap_spools(node_count: u64, spool_count: u64, profile: ErasureCode) -> u6
 /// Allocate + migrate in one call using Sainte-Lague.
 ///
 /// `current_spools` holds the profile's n holders for each of `group_count`
-/// groups. With n or more staked members this always returns an assignment.
+/// groups. `next` is the active set in its order, which breaks ties between
+/// equal stakes. With n or more staked nodes this always returns an assignment.
 pub fn migrate_sainte_lague(
     group_count: usize,
     current_spools: &[Option<Address>],
-    next: &[Member],
+    next: &[StakedNode],
     seed: &Hash,
     profile: ErasureCode,
 ) -> Result<Vec<Address>, SpoolerError> {

@@ -14,22 +14,23 @@ use tape_api::compute::MAX_COMPUTE_UNIT_LIMIT;
 use tape_api::errors::{ProgramError, TapeError};
 use tape_api::helpers::{build_authority_with_tokens_ix, build_close_ata_ix};
 use tape_api::instruction::{
-    build_advance_pool_ix, build_create_archive_ix, build_create_committee_ix,
-    build_create_epoch_ix, build_create_peer_set_ix, build_create_system_ix,
-    build_initialize_mint_ix, build_join_committee_ix, build_stake_with_pool_ix,
-    build_stage_genesis_node_ix, build_start_network_ix,
+    build_advance_pool_ix, build_create_archive_ix, build_create_epoch_ix,
+    build_create_system_ix, build_initialize_mint_ix, build_join_committee_ix,
+    build_stake_with_pool_ix, build_stage_genesis_node_ix, build_start_network_ix,
 };
 use tape_api::genesis::GenesisConfig;
 use tape_api::program::tapedrive::node_pda;
 use tape_core::types::coin::TAPE;
 use tape_core::types::EpochNumber;
 use tape_protocol::fetch::fetch_state_with_commitment;
+use tape_protocol::{Joined, JoinedSet};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tracing::info;
 
 const CU_MED: u32 = 400_000;
-const BOOTSTRAP_EPOCHS: [EpochNumber; 3] = [EpochNumber(0), EpochNumber(1), EpochNumber(2)];
+const GENESIS_EPOCH: EpochNumber = EpochNumber(1);
+const BOOTSTRAP_EPOCHS: [EpochNumber; 3] = [EpochNumber(0), GENESIS_EPOCH, EpochNumber(2)];
 
 pub struct ChainManager {
     rpc: RpcClient<SolanaRpc>,
@@ -128,27 +129,17 @@ impl ChainManager {
         .await?;
 
         self.send_idempotent(
-            "create_peer_set",
-            vec![build_create_peer_set_ix(admin_address)],
-        )
-        .await?;
-
-        self.send_idempotent(
             "create_archive",
             vec![build_create_archive_ix(admin_address, admin_address, &self.genesis)],
         )
         .await?;
 
+        // Every join for epoch 2 writes to its account, so it exists before
+        // the network starts.
         for epoch in BOOTSTRAP_EPOCHS {
             self.send_idempotent(
                 &format!("create_epoch({})", epoch.0),
                 vec![build_create_epoch_ix(admin_address, epoch)],
-            )
-            .await?;
-
-            self.send_idempotent(
-                &format!("create_committee({})", epoch.0),
-                vec![build_create_committee_ix(admin_address, epoch)],
             )
             .await?;
         }
@@ -312,7 +303,8 @@ impl ChainManager {
         genesis_authorities: &[Keypair],
         spool_groups: u64,
     ) -> Result<()> {
-        if self.current_epoch().await? != EpochNumber(0) {
+        let system = self.rpc.get_system().await.context("get_system")?;
+        if system.current_epoch != EpochNumber(0) {
             info!("network already started");
             return Ok(());
         }
@@ -329,10 +321,33 @@ impl ChainManager {
             anyhow::bail!("spool_groups must be > 0");
         }
 
+        // StartNetwork takes the Node accounts in group 0's order: the stake
+        // each staged seat counted, descending, then the address, ascending.
+        // No node holds a spool before genesis.
+        let staged = JoinedSet::new(system.committee_size);
         for authority in genesis_authorities {
-            self.stage_genesis_node(authority)
+            let address = self
+                .stage_genesis_node(authority)
                 .await
                 .context("stage genesis node")?;
+            let node = self
+                .rpc
+                .get_node_by_address(&address)
+                .await
+                .context("get staged node")?;
+            let Some(seat) = node.get_seat(GENESIS_EPOCH) else {
+                anyhow::bail!("node {address} holds no seat for {GENESIS_EPOCH} after staging");
+            };
+            let joined = Joined {
+                node: address,
+                stake: seat.stake,
+                preferences: node.preferences,
+            };
+            staged.insert(joined, false);
+        }
+        let mut nodes = Vec::with_capacity(genesis_nodes);
+        for joined in staged.get_active() {
+            nodes.push(joined.node);
         }
 
         let config = GenesisConfig {
@@ -343,6 +358,7 @@ impl ChainManager {
             self.admin.pubkey().into(),
             self.admin.pubkey().into(),
             &config,
+            &nodes,
         );
 
         let result = self.rpc.send_instructions(&self.admin_signer, vec![ix]).await;
@@ -362,7 +378,8 @@ impl ChainManager {
         }
     }
 
-    async fn stage_genesis_node(&self, authority_keypair: &Keypair) -> Result<()> {
+    /// Stage one genesis node and return its Node account's address
+    async fn stage_genesis_node(&self, authority_keypair: &Keypair) -> Result<Address> {
         let authority = authority_keypair.pubkey();
         let authority_address = Address::from(authority);
         let (node_address, _) = node_pda(authority_address);
@@ -378,7 +395,7 @@ impl ChainManager {
             .send_instructions_with_signers(&self.admin_signer, vec![ix], &[&authority_signer])
             .await
             .context("stage_genesis_node")?;
-        Ok(())
+        Ok(node_address)
     }
 
     pub async fn join_committee(&self, authority_keypair: &Keypair) -> Result<()> {
@@ -437,7 +454,7 @@ fn is_join_done(error: &tape_rpc::RpcError) -> bool {
     matches!(
         program_error(error),
         Some(ProgramError::Tape(
-            TapeError::UnexpectedState | TapeError::NodeStale
+            TapeError::AlreadyJoined | TapeError::UnexpectedState | TapeError::NodeStale
         ))
     )
 }

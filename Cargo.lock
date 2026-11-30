@@ -5582,8 +5582,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7926024cefb20fe555c34ccf66ab3e9e8fd407e8399149ce386b86999c967253"
 dependencies = [
  "bincode",
+ "hex",
  "mollusk-svm-error",
  "mollusk-svm-result",
+ "sha2 0.10.9",
  "solana-account 4.3.2",
  "solana-bpf-loader-program",
  "solana-clock",
@@ -10801,6 +10803,7 @@ dependencies = [
  "tape-cli-common",
  "tape-core",
  "tape-crypto",
+ "tape-protocol",
  "tape-rpc",
  "tape-rpc-client",
  "tape-rpc-solana",
@@ -11492,7 +11495,6 @@ dependencies = [
 name = "tape-peer-manager"
 version = "0.6.0"
 dependencies = [
- "arc-swap",
  "bytemuck",
  "tape-api",
  "tape-core",
@@ -11502,7 +11504,6 @@ dependencies = [
  "tape-rpc-client",
  "thiserror 2.0.20",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -11938,6 +11939,7 @@ dependencies = [
 name = "tape-test"
 version = "0.6.0"
 dependencies = [
+ "base64 0.13.1",
  "mollusk-svm",
  "mollusk-svm-programs-token",
  "pretty-hex",
@@ -11945,10 +11947,12 @@ dependencies = [
  "solana-instruction",
  "solana-program-option",
  "solana-program-pack",
+ "solana-program-runtime",
  "solana-pubkey 4.2.1",
  "solana-rent 4.3.0",
  "solana-svm-log-collector",
  "solana-system-interface 3.2.0",
+ "solana-transaction-context",
  "spl-associated-token-account",
  "spl-token",
  "tape-api",
@@ -12055,12 +12059,14 @@ dependencies = [
  "rand 0.8.5",
  "solana-account 4.3.2",
  "solana-client",
+ "solana-hash",
  "solana-program",
  "spl-associated-token-account",
  "spl-token",
  "tape-api",
  "tape-core",
  "tape-crypto",
+ "tape-rpc-client",
  "tape-solana",
  "tape-test",
  "thiserror 2.0.20",

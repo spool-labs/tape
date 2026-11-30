@@ -14,7 +14,7 @@ use tape_core::encoding::TAPENET_PROFILE;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent, SnapshotEntry, SnapshotLog};
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{Member, Spool};
+use tape_core::system::Spool;
 use tape_core::thresholds::TrustModel;
 use tape_core::track::archive::TrackArchive;
 use tape_core::track::blob::BlobEncoding;
@@ -120,28 +120,18 @@ fn routing_state() -> ProtocolState {
         }
         groups.push(group);
     }
-    let mut committee = Vec::new();
-    for position in 0..size {
-        committee.push(Member::new(member_at(position), TAPE(100)));
-    }
-    ProtocolState {
-        system: System {
-            profile: TAPENET_PROFILE.into(),
-            trust_model: TrustModel::Permissionless.into(),
-            ..System::zeroed()
-        },
-        current: EpochBundle {
-            epoch: Epoch {
-                id: EPOCH,
-                nonce: Hash::from([7; 32]),
-                total_groups: TOTAL_GROUPS as u64,
-                ..Epoch::zeroed()
-            },
-            committee,
-            groups,
-        },
-        ..ProtocolState::default()
-    }
+    let system = System {
+        profile: TAPENET_PROFILE.into(),
+        trust_model: TrustModel::Permissionless.into(),
+        ..System::zeroed()
+    };
+    let epoch = Epoch {
+        id: EPOCH,
+        nonce: Hash::from([7; 32]),
+        total_groups: TOTAL_GROUPS as u64,
+        ..Epoch::zeroed()
+    };
+    ProtocolState::new(system, EpochBundle::new(epoch, groups))
 }
 
 fn fixture() -> Fixture {

@@ -466,43 +466,39 @@ where
         context.peer_manager.get(node).map(|p| tape_api::utils::from_name(&p.name)).unwrap_or_default()
     };
 
-    // Committee members first, keeping their committee index; then every other
-    // registered node so operators that opted out of the committee still show.
-    let in_committee: std::collections::HashSet<_> =
-        state.current.committee.iter().map(|m| m.node).collect();
-    let mut committee: Vec<NetworkNode> = state
-        .current
-        .committee
-        .iter()
-        .enumerate()
-        .map(|(index, m)| {
-            let (status, source, stats) = liveness(m.node);
-            NetworkNode {
-                index,
-                address: m.node.to_string(),
-                name: name_of(m.node),
-                spools: m.spools,
-                status,
-                source,
-                non_committee: false,
-                endpoint: None,
-                stake: Some(m.stake.as_u64()),
-                stats,
-            }
-        })
-        .collect();
+    // The current holders first, in address order; then every other registered
+    // node so operators that hold no spool still show. A holder's stake comes
+    // from the peer directory, since a Group entry carries none.
+    let holder_count = state.current.holder_count();
+    let mut committee: Vec<NetworkNode> = Vec::with_capacity(holder_count);
+    for (index, holder) in state.current.holders().enumerate() {
+        let (status, source, stats) = liveness(holder.node);
+        let peer = context.peer_manager.get(holder.node);
+        committee.push(NetworkNode {
+            index,
+            address: holder.node.to_string(),
+            name: name_of(holder.node),
+            spools: holder.spools,
+            status,
+            source,
+            non_committee: false,
+            endpoint: None,
+            stake: peer.map(|peer| peer.stake.as_u64()),
+            stats,
+        });
+    }
 
     let mut extras: Vec<_> = context
         .peer_manager
         .all()
         .into_iter()
-        .filter(|p| !in_committee.contains(&p.node))
+        .filter(|p| state.find_holder(p.node).is_none())
         .collect();
     extras.sort_by_key(|p| p.node.to_string());
     for (offset, p) in extras.into_iter().enumerate() {
         let (status, source, stats) = liveness(p.node);
         committee.push(NetworkNode {
-            index: in_committee.len() + offset,
+            index: holder_count + offset,
             address: p.node.to_string(),
             name: tape_api::utils::from_name(&p.name),
             spools: 0,
@@ -519,7 +515,7 @@ where
         committee.iter().map(|m| (m.address.clone(), m.index)).collect();
 
     let mut spools: Vec<NetworkSpool> = Vec::new();
-    for own in state.current.groups.iter().filter_map(|group| state.virtual_group(group.id)) {
+    for own in state.current.groups().iter().filter_map(|group| state.virtual_group(group.id)) {
         for (spool, owner) in state.group_peers(own) {
             let owner = owner.to_string();
             let owner_index = idx.get(&owner).copied();
@@ -536,15 +532,15 @@ where
         phase: phase_name(u64::from(state.phase()) as u8).to_string(),
         phase_index: u64::from(state.phase()) as u8,
         slot,
-        groups: state.current.groups.len() as u64,
+        groups: state.current.groups().len() as u64,
         prev_committee_size: state
             .previous
             .as_ref()
-            .map(|p| p.committee.len() as u64)
+            .map(|p| p.holder_count() as u64)
             .unwrap_or(0),
-        committee_size: state.current.committee.len() as u64,
-        next_committee_size: state.next_committee.as_ref().map(|c| c.len() as u64).unwrap_or(0),
-        peers: state.peers.len() as u64,
+        committee_size: holder_count as u64,
+        next_committee_size: state.next_joined.count_active() as u64,
+        peers: context.peer_manager.count() as u64,
         committee,
         spools,
     }
@@ -619,13 +615,12 @@ where
             phase: phase_name(u64::from(state.phase()) as u8).to_string(),
             phase_index: u64::from(state.phase()) as u8,
             synced_count: synced_groups(&state),
-            committee_size: state.current.committee.len() as u64,
-            groups: state.current.groups.len() as u64,
-            peers: state.peers.len() as u64,
-            peer_capacity: state.peer_capacity,
+            committee_size: state.current.holder_count() as u64,
+            groups: state.current.groups().len() as u64,
+            peers: context.peer_manager.count() as u64,
             shards_owned: owned_spool_count,
             next_epoch: state.next_epoch.as_ref().map(|e| e.id.0),
-            next_committee_size: state.next_committee.as_ref().map(|c| c.len() as u64),
+            next_committee_size: Some(state.next_joined.count_active() as u64),
         },
         ingest: IngestInfo {
             tip_slot,
@@ -731,7 +726,7 @@ fn synced_groups(state: &ProtocolState) -> u64 {
 
     state
         .current
-        .groups
+        .groups()
         .iter()
         .filter(|group| group.synced.count_ones() as u64 >= required)
         .count() as u64
@@ -740,8 +735,8 @@ fn synced_groups(state: &ProtocolState) -> u64 {
 #[cfg(test)]
 mod tests {
     use tape_core::types::SpoolBitmap;
-    use tape_core::types::bitmap::BitmapWrite;
     use tape_observe_api::{SPOOL_OP_REPAIR, SPOOL_STAGE_FETCHED};
+    use tape_protocol::EpochBundle;
 
     use super::*;
     use crate::harness::{NodeHarness, TestContext};
@@ -773,18 +768,21 @@ mod tests {
         let thresholds = ctx.params().thresholds;
         let synced = thresholds.synced as usize;
 
-        for group in &mut state.current.groups {
+        let mut groups = state.current.groups().to_vec();
+        for group in &mut groups {
             group.synced = SpoolBitmap::from_indices(&[]);
         }
+        let first = groups[0].id;
+        state.current = EpochBundle::new(state.current.epoch, groups);
         assert_eq!(synced_groups(&state), 0);
 
         // One position short of the program's synced count is not a synced group.
         for position in 0..synced - 1 {
-            state.current.groups[0].synced.set(position);
+            state.current.mark_synced(first, position);
         }
         assert_eq!(synced_groups(&state), 0);
 
-        state.current.groups[0].synced.set(synced - 1);
+        state.current.mark_synced(first, synced - 1);
         assert_eq!(synced_groups(&state), 1);
 
         // In the epoch after the group count drops a group is ready at the certify count.
@@ -792,7 +790,7 @@ mod tests {
         assert_eq!(synced_groups(&state), 0);
 
         for position in synced..thresholds.certify as usize {
-            state.current.groups[0].synced.set(position);
+            state.current.mark_synced(first, position);
         }
         assert_eq!(synced_groups(&state), 1);
     }

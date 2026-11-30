@@ -19,8 +19,8 @@
 //   Snapshot  | pool done                                    | None (snapshot manager)
 //   Active    | pool not done                                | AdvancePool
 //   Active    | next epoch setup incomplete                  | PrepareNextEpoch
-//   Active    | setup done, join not done                    | JoinCommittee
-//   Active    | join done, commit not done                   | CommitEpoch
+//   Active    | setup done, no join for the next epoch       | JoinCommittee
+//   Active    | joined, duration elapsed, n nodes joined     | CommitEpoch
 //   Active    | all done                                     | None (wait)
 //   Closing   | assignment incomplete                        | None (assignment manager)
 //   Closing   | assignment complete, advance not done        | AdvanceEpoch
@@ -96,6 +96,7 @@ use std::time::Duration;
 
 use tape_rpc::Rpc;
 use tape_store_api::Store;
+use tape_core::encoding::ErasureCode;
 use tape_core::system::EpochPhase;
 use tape_core::types::EpochNumber;
 use tape_crypto::Address;
@@ -238,8 +239,9 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
         let state = self.context.state();
         let node = self.context.node_address();
         let now = self.context.chain_now();
+        let profile = self.context.params().profile;
 
-        let Some(action) = next_action(&state, node, done, now) else {
+        let Some(action) = next_action(&state, node, done, now, profile) else {
             return;
         };
 
@@ -308,18 +310,19 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
 
 /// Determine the next epoch action based on current state.
 ///
-/// The now argument is chain unix seconds, used to gate JoinCommittee and
-/// CommitEpoch on the elapsed epoch duration. Returns None if no action is
-/// needed (waiting for a phase change, the commit window, or the next epoch).
+/// The now argument is chain unix seconds, used to gate CommitEpoch on the
+/// elapsed epoch duration. Returns None if no action is needed (waiting for a
+/// phase change, the commit window, or the next epoch).
 pub fn next_action(
     state: &ProtocolState,
     node: Address,
     done: &HashSet<Action>,
     now: i64,
+    profile: ErasureCode,
 ) -> Option<Action> {
 
-    let in_current = state.find_member(node).is_some();
-    let in_next = state.find_member_next(node).is_some();
+    let in_current = state.find_holder(node).is_some();
+    let in_next = state.next_joined.get(node).is_some();
 
     let phase = state.phase();
 
@@ -360,37 +363,22 @@ pub fn next_action(
                 return None;
             }
 
-            // JoinCommittee: gated to the last fifth of the epoch. Joining early
-            // only starts the commit-eligibility clock sooner and races other
-            // members for the same window; a fifth leaves room for the
-            // pipeline to land every join before commits open. The program
-            // does not reject an early join, so this gate is local.
+            // JoinCommittee: a join is the node's seat for the next epoch and
+            // its vote on the settings. The program refuses a second join, so
+            // a node with a join on record sends no other.
             if !in_next && !done.contains(&Action::JoinCommittee) {
                 return Some(Action::JoinCommittee);
             }
 
-            // A member the next committee lost after our first join resolved
-            // leaves it short with nobody retrying, and the commit cannot pass
-            // a committee under the group floor: whoever is unseated joins
-            // again while the commit is held, or the epoch wedges. An eviction
-            // landing late in the epoch is exactly this.
-            if !in_next
-                && commit_window_open(state, now)
-                && !next_committee_filled(state)
-            {
-                return Some(Action::JoinCommittee);
-            }
-
             // CommitEpoch: captures the next-epoch nonce and enters Closing.
-            // Gated on the elapsed epoch duration so we never spawn a task that
-            // would only submit TooSoon-rejected transactions until the window
-            // opens; the 1s heartbeat re-evaluates cheaply. While the next
-            // committee is still filling the commit is held for a bounded
-            // grace, so a fast joiner does not close the epoch on peers whose
-            // joins are in flight.
+            // Sent as soon as the program accepts it: the epoch's duration has
+            // elapsed and n nodes joined the next epoch. Until both hold every
+            // submit is refused, so no task is spawned; the 1s heartbeat
+            // re-evaluates cheaply. The commit closes the joins, and a node
+            // that has yet to join holds no spools in the next epoch.
             if !done.contains(&Action::CommitEpoch)
                 && commit_window_open(state, now)
-                && (next_committee_filled(state) || commit_grace_over(state, now))
+                && state.next_joined.len() >= usize::from(profile.n())
             {
                 return Some(Action::CommitEpoch);
             }
@@ -430,34 +418,6 @@ fn commit_window_open(state: &ProtocolState, now: i64) -> bool {
     now >= commit_at(state)
 }
 
-/// Fraction of the epoch a commit is held past its window while the next
-/// committee is below strength, bounding the wait so a dead peer cannot stall
-/// the epoch.
-const COMMIT_GRACE_NUM: i64 = 1;
-const COMMIT_GRACE_DENOM: i64 = 10;
-
-/// True once the bounded commit grace has elapsed against `now`.
-fn commit_grace_over(state: &ProtocolState, now: i64) -> bool {
-    let grace = (state.current.epoch.preferences.epoch_duration.0 as i64)
-        .saturating_mul(COMMIT_GRACE_NUM)
-        / COMMIT_GRACE_DENOM;
-    now >= commit_at(state).saturating_add(grace)
-}
-
-/// True when the next committee is full to its declared capacity. Capacity is
-/// the operator's intent for the serving set, so the commit waits (bounded by
-/// the grace) for every declared slot, including growth beyond the current
-/// membership.
-pub fn next_committee_filled(state: &ProtocolState) -> bool {
-    let capacity = state
-        .next_committee_capacity
-        .unwrap_or(state.system.committee_size);
-    state
-        .next_committee
-        .as_ref()
-        .is_some_and(|committee| committee.len() as u64 >= capacity)
-}
-
 fn assignment_ready(state: &ProtocolState) -> bool {
     let Some(next_epoch) = state.next_epoch.as_ref() else {
         return false;
@@ -468,15 +428,10 @@ fn assignment_ready(state: &ProtocolState) -> bool {
 
 fn next_epoch_setup_ready(state: &ProtocolState) -> bool {
     let next = state.epoch().next();
-    let next_epoch_ready = state
+    state
         .next_epoch
         .as_ref()
-        .is_some_and(|epoch| epoch.id == next);
-    let next_committee_ready = state.next_committee.is_some()
-        && state
-            .next_committee_capacity
-            .is_some_and(|capacity| capacity == state.system.committee_size);
-    next_epoch_ready && next_committee_ready
+        .is_some_and(|epoch| epoch.id == next)
 }
 
 fn phase_allows_advance_pool(phase: EpochPhase) -> bool {
@@ -493,13 +448,14 @@ mod tests {
     use std::collections::HashSet;
 
     use bytemuck::Zeroable;
-    use tape_api::state::{Epoch, Group};
+    use tape_api::state::{Epoch, Group, System};
+    use tape_core::encoding::{ErasureCode, RSParams};
     use tape_core::spooler::GroupIndex;
-    use tape_core::system::{EpochPhase, Member};
+    use tape_core::system::{EpochPhase, NodePreferences};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{EpochDuration, EpochNumber, StorageUnits};
+    use tape_core::types::{EpochDuration, EpochNumber};
     use tape_crypto::{Address, Hash};
-    use tape_protocol::{EpochBundle, ProtocolState};
+    use tape_protocol::{EpochBundle, Joined, ProtocolState};
 
     use super::{commit_at, next_action};
     use crate::features::lifecycle::types::Action;
@@ -507,13 +463,22 @@ mod tests {
     // A wall-clock instant well past any zeroed epoch's commit window.
     const NOW: i64 = 1_000_000_000;
 
-    fn member(node: Address) -> Member {
-        Member {
+    // A 3 of 4 network, where four joins open the commit.
+    const PROFILE: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const GROUP_SIZE: usize = 4;
+
+    fn join(state: &ProtocolState, node: Address) {
+        let joined = Joined {
             node,
             stake: TAPE(100),
-            assigned: StorageUnits::zero(),
-            blacklisted: StorageUnits::zero(),
-            spools: 1,
+            preferences: NodePreferences::zeroed(),
+        };
+        state.apply_join(state.epoch().next(), joined);
+    }
+
+    fn join_others(state: &ProtocolState, count: usize) {
+        for _ in 0..count {
+            join(state, Address::new_unique());
         }
     }
 
@@ -536,14 +501,13 @@ mod tests {
         group.spools[0].node = node;
 
         state.current.epoch.id = curr;
-        state.previous = Some(EpochBundle {
-            epoch: Epoch {
+        state.previous = Some(EpochBundle::new(
+            Epoch {
                 id: prev,
                 ..Epoch::zeroed()
             },
-            committee: vec![member(node)],
-            groups: vec![group],
-        });
+            vec![group],
+        ));
         state
     }
 
@@ -570,7 +534,7 @@ mod tests {
         let state = state_with_previous_spool(node, EpochPhase::Snapshot);
         let done = HashSet::new();
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::AdvancePool));
     }
@@ -582,7 +546,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -594,26 +558,26 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
 
+    // a node with a join on record plans no second join
     #[test]
-    fn active_skips_join_when_already_in_next_committee() {
+    fn joined_skips_join() {
         let node = Address::new_unique();
         let mut state = state_with_phase(EpochPhase::Active);
         state.next_epoch = Some(Epoch {
             id: state.epoch().next(),
             ..Epoch::zeroed()
         });
-        state.next_committee = Some(vec![member(node)]);
-        state.next_committee_capacity = Some(state.system.committee_size);
-        state.peer_capacity = state.system.committee_size.saturating_mul(3);
+        join(&state, node);
+        join_others(&state, GROUP_SIZE - 1);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::CommitEpoch));
     }
@@ -625,7 +589,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -637,7 +601,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -649,7 +613,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::AdvanceEpoch));
     }
@@ -660,24 +624,32 @@ mod tests {
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::from([7; 32]), 8, 8);
         let done = HashSet::new();
 
-        let action = next_action(&state, node, &done, NOW);
+        let action = next_action(&state, node, &done, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::PrepareNextEpoch));
     }
 
-    // An Active-phase, next-epoch-ready state where the local node is already in
-    // the next committee, so the only remaining action is CommitEpoch.
-    fn commit_ready_state(node: Address, start_time: i64, duration: u64) -> ProtocolState {
-        let mut state = state_with_phase(EpochPhase::Active);
+    // An Active-phase state with the next epoch's account in place, a cap of
+    // 20 on its active set, and `others` nodes joined to it.
+    fn active_state(start_time: i64, duration: u64, others: usize) -> ProtocolState {
+        let system = System { committee_size: 20, ..System::zeroed() };
+        let mut state = ProtocolState::new(system, EpochBundle::default());
+        state.current.epoch.state.phase = EpochPhase::Active as u64;
         state.current.epoch.start_time = start_time;
         state.current.epoch.preferences.epoch_duration = EpochDuration(duration);
         state.next_epoch = Some(Epoch {
             id: state.epoch().next(),
             ..Epoch::zeroed()
         });
-        state.next_committee = Some(vec![member(node)]);
-        state.next_committee_capacity = Some(state.system.committee_size);
-        state.peer_capacity = state.system.committee_size.saturating_mul(3);
+        join_others(&state, others);
+        state
+    }
+
+    // An active state where the local node and enough others have joined, so
+    // the only remaining action is CommitEpoch.
+    fn commit_ready_state(node: Address, start_time: i64, duration: u64) -> ProtocolState {
+        let state = active_state(start_time, duration, GROUP_SIZE - 1);
+        join(&state, node);
         state
     }
 
@@ -690,89 +662,60 @@ mod tests {
         done.insert(Action::AdvancePool);
 
         assert_eq!(commit_at(&state), 600);
-        assert_eq!(next_action(&state, node, &done, 599), None);
+        assert_eq!(next_action(&state, node, &done, 599, PROFILE), None);
     }
 
-    // CommitEpoch is planned the moment the window opens.
+    // CommitEpoch is planned the moment the window opens with n joins on
+    // record, with room left under the cap for nodes that have yet to join.
     #[test]
-    fn commit_after_window() {
+    fn commit_no_hold() {
         let node = Address::new_unique();
         let state = commit_ready_state(node, 500, 100);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
+        assert!((state.next_joined.len() as u64) < state.next_joined.cap());
         assert_eq!(
-            next_action(&state, node, &done, 600),
+            next_action(&state, node, &done, 600, PROFILE),
             Some(Action::CommitEpoch)
         );
     }
 
-    // Setup-ready Active state where this node is NOT yet in the next committee,
-    // so JoinCommittee is the pending action once the join window opens.
-    fn join_ready_state(start_time: i64, duration: u64) -> ProtocolState {
-        let mut state = state_with_phase(EpochPhase::Active);
-        state.current.epoch.start_time = start_time;
-        state.current.epoch.preferences.epoch_duration = EpochDuration(duration);
-        state.next_epoch = Some(Epoch {
-            id: state.epoch().next(),
-            ..Epoch::zeroed()
-        });
-        // Next committee is full, but with a different node, so this one must join.
-        state.next_committee = Some(vec![member(Address::new_unique())]);
-        state.next_committee_capacity = Some(state.system.committee_size);
-        state.peer_capacity = state.system.committee_size.saturating_mul(3);
-        state
-    }
-
-    // JoinCommittee is planned as soon as the next epoch is set up, at any point
-    // in the epoch.
+    // Under n joins the program refuses the commit, so it waits for the n-th
+    // join, and no stretch of time stands in for that join.
     #[test]
-    fn join_planned_once_setup_ready() {
+    fn commit_waits_for_joins() {
         let node = Address::new_unique();
-        let state = join_ready_state(500, 100);
+        let state = active_state(500, 100, GROUP_SIZE - 2);
+        join(&state, node);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        for now in [500, 540, 580, 599] {
+        assert_eq!(next_action(&state, node, &done, 600, PROFILE), None);
+        assert_eq!(next_action(&state, node, &done, NOW, PROFILE), None);
+
+        join_others(&state, 1);
+        assert_eq!(
+            next_action(&state, node, &done, 600, PROFILE),
+            Some(Action::CommitEpoch)
+        );
+    }
+
+    // JoinCommittee is planned as soon as the next epoch is set up, at any point
+    // in the epoch, for a node the others joined ahead of.
+    #[test]
+    fn join_planned_once_setup_ready() {
+        let node = Address::new_unique();
+        let state = active_state(500, 100, GROUP_SIZE);
+        let mut done = HashSet::new();
+        done.insert(Action::AdvancePool);
+
+        for now in [500, 540, 580, 599, 600] {
             assert_eq!(
-                next_action(&state, node, &done, now),
+                next_action(&state, node, &done, now, PROFILE),
                 Some(Action::JoinCommittee),
                 "epoch start 500, now {now}"
             );
         }
-    }
-
-    // A commit past its window is held while the next committee is below the
-    // current committee's strength, then released by the bounded grace.
-    #[test]
-    fn commit_held_while_next_committee_fills() {
-        let node = Address::new_unique();
-        let mut state = join_ready_state(500, 100); // commit window opens at 600
-        state.system.committee_size = 2;
-        state.next_committee_capacity = Some(2);
-        state.current.committee = vec![member(node), member(Address::new_unique())];
-        state.next_committee = Some(vec![member(node)]);
-        let mut done = HashSet::new();
-        done.insert(Action::AdvancePool);
-        done.insert(Action::JoinCommittee);
-
-        // Window open, next committee one short: held.
-        assert_eq!(next_action(&state, node, &done, 600), None);
-        // Grace (a tenth of the epoch) elapsed: released regardless.
-        assert_eq!(
-            next_action(&state, node, &done, 610),
-            Some(Action::CommitEpoch)
-        );
-
-        // Full next committee commits at the window with no grace.
-        state
-            .next_committee
-            .as_mut()
-            .expect("next committee")
-            .push(member(Address::new_unique()));
-        assert_eq!(
-            next_action(&state, node, &done, 600),
-            Some(Action::CommitEpoch)
-        );
     }
 }

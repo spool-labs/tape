@@ -36,7 +36,7 @@ where
     }
 
     let me = ctx.node_address();
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Ok(VoteSummary::default());
     }
 

@@ -6,6 +6,7 @@ pub fn process_set_challenge_cadence(accounts: &[AccountInfo<'_>], data: &[u8]) 
         fee_payer_info,
         authority_info,
         node_info,
+        system_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -15,6 +16,10 @@ pub fn process_set_challenge_cadence(accounts: &[AccountInfo<'_>], data: &[u8]) 
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    let system = system_info
+        .is_system()?
+        .as_account::<System>(&tapedrive::ID)?;
 
     let node = node_info
         .is_writable()?
@@ -26,6 +31,10 @@ pub fn process_set_challenge_cadence(accounts: &[AccountInfo<'_>], data: &[u8]) 
 
     node.preferences.challenge_cadence = args.challenge_cadence;
 
+    if !node.preferences.is_within(&system.get_preference_bounds()?) {
+        return Err(ProgramError::InvalidArgument);
+    }
+
     Ok(())
 }
 
@@ -34,50 +43,69 @@ mod tests {
     use super::*;
     use tape_test::*;
 
-    // the node's authority changes its vote
-    #[test]
-    fn set_challenge_cadence() {
+    fn vote(challenge_cadence: u64, expected: Result<(), ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
-        let old_cadence = 5;
-        let new_cadence = 10;
 
         let (node_address, _) = node_pda(authority.into());
+        let (system_address, _) = system_pda();
+        let node_key = Pubkey::from(node_address);
 
-        let instruction = build_set_challenge_cadence_ix(fee_payer.into(), authority.into(), node_address, new_cadence);
+        let instruction = build_set_challenge_cadence_ix(
+            fee_payer.into(),
+            authority.into(),
+            node_address,
+            challenge_cadence,
+        );
 
+        let system = System {
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
         let node = Node {
             authority: authority.into(),
-            preferences: NodePreferences {
-                challenge_cadence: old_cadence,
-                ..NodePreferences::zeroed()
-            },
+            preferences: NodePreferences::from(&GenesisConfig::simnet()),
             ..Node::zeroed()
         };
+        let voted = Node {
+            preferences: NodePreferences {
+                challenge_cadence,
+                ..node.preferences
+            },
+            ..node
+        }.pack();
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             pda(node_address, node.pack(), tapedrive::ID),
+            pda(system_address, system.pack(), tapedrive::ID),
         ];
 
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
-            &[
+        let checks = match expected {
+            Ok(()) => vec![
                 Check::success(),
-                Check::account(&Pubkey::from(node_address))
-                    .data(Node {
-                        preferences: NodePreferences {
-                            challenge_cadence: new_cadence,
-                            ..NodePreferences::zeroed()
-                        },
-                        ..node
-                    }.pack().as_ref())
-                    .build(),
+                Check::account(&node_key).data(voted.as_ref()).build(),
             ],
-        );
+            Err(error) => vec![Check::err(error)],
+        };
+
+        test_env().process_instruction(&instruction, &accounts, &checks);
+    }
+
+    // the node's authority changes its vote
+    #[test]
+    fn set_challenge_cadence() {
+        vote(10, Ok(()));
+    }
+
+    // rounds are at least one slot apart
+    #[test]
+    fn bounds() {
+        vote(1, Ok(()));
+        vote(u64::MAX, Ok(()));
+        vote(0, Err(ProgramError::InvalidArgument));
     }
 
     // a signer other than the node's authority can't change its vote
@@ -88,6 +116,7 @@ mod tests {
         let new_cadence = 10;
 
         let (node_address, _) = node_pda(authority.into());
+        let (system_address, _) = system_pda();
 
         let instruction = build_set_challenge_cadence_ix(fee_payer.into(), authority.into(), node_address, new_cadence);
 
@@ -100,6 +129,7 @@ mod tests {
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             pda(node_address, node.pack(), tapedrive::ID),
+            pda(system_address, permissionless_system().pack(), tapedrive::ID),
         ];
 
         let env = test_env();

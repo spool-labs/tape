@@ -1,10 +1,11 @@
 //! New spool owners whose previous owners are gone get every slice from repair.
 //!
-//! Two late nodes out-stake the two lowest genesis nodes and take their seats
-//! and spools. The two bumped nodes stop before the turn, so the new owners'
-//! sync reaches nobody and queues everything for repair. The other eighteen
-//! members still hold slices, more than Clay repair's sixteen helpers, and
-//! they clear every group threshold, which tops out at fourteen.
+//! Two late nodes out-stake the two lowest genesis nodes and take their places
+//! in the active set and their spools. The two bumped nodes stop before the
+//! turn, so the new owners' sync reaches nobody and queues everything for
+//! repair. The other eighteen members still hold slices, more than Clay
+//! repair's sixteen helpers, and they clear every group threshold, which tops
+//! out at fourteen.
 //!
 //! One simnet per test binary: two of them in one file race for ports.
 
@@ -74,7 +75,7 @@ async fn inner() {
             .expect("stake late nodes");
     }
 
-    let closing = wait_handover(&harness.scenario(), &late, &bumped).await;
+    let closing = wait_handover(&harness.scenario()).await;
     // Before the turn, so no sync request reaches them: the new owners sync
     // within milliseconds of it, and a later stop could pass without repair
     harness.stop_nodes(&BUMPED).await.expect("stop bumped nodes");
@@ -102,6 +103,23 @@ async fn inner() {
         moved += 1;
     }
     assert!(moved > 0, "no spool moved to a late node");
+
+    // The bumped nodes joined too, and the cap left them with no spools.
+    let turned_epoch = scenario.read_epoch_at(turned).await.expect("read turned epoch");
+    assert_eq!(
+        turned_epoch.holder_count, TAPENET_GROUP_SIZE as u64,
+        "the cap should hold the nodes with spools at the genesis size"
+    );
+    for &node in &BUMPED {
+        let seat = scenario
+            .read_seat(node, turned)
+            .await
+            .expect("read bumped node seat");
+        assert!(
+            seat.is_none_or(|seat| seat.spools == 0),
+            "bumped node {node} holds a spool past the cap"
+        );
+    }
 
     for (track, _) in &coded {
         wait_full_group(&scenario, track).await;
@@ -212,29 +230,33 @@ async fn write_tracks(harness: &SimnetHarness) -> (Vec<Written>, Written) {
     (coded, (track, raw))
 }
 
-/// Wait for an epoch whose next committee seats the late nodes and drops the
-/// bumped ones, and for it to reach Closing, when that committee is fixed
-async fn wait_handover(
-    scenario: &SimnetScenario<'_>,
-    late: &[Address],
-    bumped: &[Address],
-) -> EpochNumber {
+/// Wait for an epoch in which the late nodes joined the next one, and for it
+/// to reach Closing, when the joins are fixed
+///
+/// Every node joins, and the cap cuts the active set at the genesis size, so
+/// the late nodes' stake pushes the bumped ones out of it.
+async fn wait_handover(scenario: &SimnetScenario<'_>) -> EpochNumber {
     let deadline = Instant::now() + EPOCH_TIMEOUT;
     loop {
         let epoch = scenario.read_epoch().await.expect("read epoch");
         if epoch.state.phase() == Some(EpochPhase::Closing) {
-            let next = scenario
-                .read_committee(epoch.id.next())
-                .await
-                .expect("read next committee");
-            let is_seated = |node: &Address| next.iter().any(|member| member.node == *node);
-            if late.iter().all(is_seated) && !bumped.iter().any(is_seated) {
+            let mut joined = 0;
+            for &node in &LATE {
+                let seat = scenario
+                    .read_seat(node, epoch.id.next())
+                    .await
+                    .expect("read late node seat");
+                if seat.is_some() {
+                    joined += 1;
+                }
+            }
+            if joined == LATE.len() {
                 return epoch.id;
             }
         }
         assert!(
             Instant::now() < deadline,
-            "the late nodes never took the bumped nodes' seats"
+            "the late nodes never joined an epoch"
         );
         tokio::time::sleep(POLL).await;
     }

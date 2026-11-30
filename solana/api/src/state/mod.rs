@@ -1,10 +1,8 @@
 mod archive;
-mod committee;
 mod epoch;
 mod exchange;
 mod group;
 mod node;
-mod peer;
 mod stake;
 mod system;
 mod tape;
@@ -12,12 +10,10 @@ mod treasury;
 mod vote;
 
 pub use archive::*;
-pub use committee::*;
 pub use epoch::*;
 pub use exchange::*;
 pub use group::*;
 pub use node::*;
-pub use peer::*;
 pub use stake::*;
 pub use system::*;
 pub use tape::*;
@@ -31,12 +27,10 @@ use tape_solana::*;
 pub enum AccountType {
     Unknown = 0,
     Archive,
-    Committee,
     Epoch,
     Exchange,
     Group,
     Node,
-    PeerSet,
     Stake,
     System,
     Tape,

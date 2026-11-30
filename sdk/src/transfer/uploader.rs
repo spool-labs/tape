@@ -1,7 +1,7 @@
 //! Distributed uploader for parallel slice uploads.
 //!
 //! Uploads slices to storage nodes based on spool assignments from the
-//! on-chain committee. Each slice goes to the node that owns that spool.
+//! on-chain groups. Each slice goes to the node that owns that spool.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -115,7 +115,7 @@ impl SliceWithProof {
 
 /// Distributed uploader for parallel slice uploads to storage nodes.
 ///
-/// Uses proper spool-based routing from the on-chain committee. Each slice
+/// Uses proper spool-based routing from the on-chain groups. Each slice
 /// is sent to the node that owns that slice's spool according to the
 /// SpoolAssignment.
 pub struct DistributedUploader {
@@ -760,16 +760,16 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use peer_memory::MemoryApi;
-    use tape_api::state::Group;
-    use tape_core::bls::{BlsPubkey, BlsSignature};
+    use tape_api::state::{Epoch, Group, System};
+    use tape_core::bls::BlsSignature;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::spooler::GroupIndex;
-    use tape_core::system::{Member, Spool};
+    use tape_core::system::Spool;
     use tape_core::thresholds::TrustModel;
-    use tape_core::types::coin::TAPE;
     use tape_core::types::{EpochNumber, StorageUnits};
     use tape_core::prelude::CompressedTrack;
     use tape_protocol::api::{GetTrackRes, PeerReq, PeerRes, PutSliceRes};
+    use tape_protocol::EpochBundle;
     use tape_slicer::SLICE_TREE_HEIGHT;
     use tape_crypto::address::Address;
 
@@ -804,20 +804,24 @@ mod tests {
             .collect()
     }
 
+    /// The node that holds spool `index` when a state has a node per spool
+    fn member(index: usize) -> Address {
+        let mut bytes = [0u8; 32];
+        bytes[0] = index as u8 + 1;
+        Address::new(bytes)
+    }
+
     fn make_test_state(member_count: usize) -> ProtocolState {
-        let mut state = ProtocolState::default();
-        state.system.profile = TAPENET_PROFILE.into();
-        state.system.trust_model = TrustModel::Permissionless.into();
-        state.current.epoch.id = EpochNumber(1);
-        state.current.epoch.total_groups = 1;
-        for i in 0..member_count {
-            let mut bytes = [0u8; 32];
-            bytes[0] = i as u8 + 1;
-            state.current.committee.push(Member::new(
-                Address::new(bytes),
-                TAPE(1000 - i as u64),
-            ));
-        }
+        let system = System {
+            profile: TAPENET_PROFILE.into(),
+            trust_model: TrustModel::Permissionless.into(),
+            ..System::zeroed()
+        };
+        let epoch = Epoch {
+            id: EpochNumber(1),
+            total_groups: 1,
+            ..Epoch::zeroed()
+        };
 
         let mut group = Group {
             id: GroupIndex(0),
@@ -826,11 +830,10 @@ mod tests {
             ..Group::zeroed()
         };
         for i in 0..WIDTH {
-            let owner = state.current.committee[i % member_count].node;
-            group.spools[i] = Spool::new(owner, BlsPubkey::zeroed());
+            let node = member(i % member_count);
+            group.spools[i] = Spool { node, ..Spool::zeroed() };
         }
-        state.current.groups.push(group);
-        state
+        ProtocolState::new(system, EpochBundle::new(epoch, vec![group]))
     }
 
     fn receipt(node: Address) -> CertifyRes {
@@ -845,10 +848,7 @@ mod tests {
     #[tokio::test]
     async fn missing_spools() {
         let state = make_test_state(WIDTH);
-        let failing: Vec<Address> = state.current.committee[..WIDTH / 2]
-            .iter()
-            .map(|member| member.node)
-            .collect();
+        let failing: Vec<Address> = (0..WIDTH / 2).map(member).collect();
         let is_healed = Arc::new(AtomicBool::new(false));
         let pushes = Arc::new(AtomicUsize::new(0));
         let api = Arc::new(MemoryApi::new({
@@ -990,7 +990,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn straggler_accepts_late() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, move |attempt| match attempt < 5 {
             true => refused(ApiError::NotFound),
             false => accepted(straggler),
@@ -1011,7 +1011,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn straggler_accepts_within_a_slot() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, move |attempt| match attempt < 2 {
             true => refused(ApiError::NotFound),
             false => accepted(straggler),
@@ -1034,7 +1034,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn large_slice_waits_for_the_track() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let probes = Arc::new(AtomicUsize::new(0));
         let pushes = Arc::new(AtomicUsize::new(0));
         let (probed, pushed) = (probes.clone(), pushes.clone());
@@ -1078,7 +1078,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn straggler_gives_up() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, |_| refused(ApiError::NotFound));
         let reputation = ephemeral_reputation();
 
@@ -1106,7 +1106,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn transport_failure_counts() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, attempts) =
             api_with_straggler(straggler, |_| refused(ApiError::ConnectionFailed("refused".into())));
         let reputation = ephemeral_reputation();
@@ -1136,7 +1136,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reports_slices() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, _attempts) = api_with_straggler(straggler, move |attempt| match attempt < 3 {
             true => refused(ApiError::Timeout),
             false => accepted(straggler),
@@ -1159,7 +1159,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn quorum_keeps_pushing() {
         let state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
+        let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, |_| refused(ApiError::NotFound));
         let reputation = ephemeral_reputation();
 
@@ -1211,8 +1211,10 @@ mod tests {
     async fn not_responsible_still_stored() {
         // The owner holds two spools here, so it answers twice.
         let mut state = make_test_state(WIDTH);
-        let straggler = state.current.committee[0].node;
-        state.current.groups[0].spools[1] = Spool::new(straggler, BlsPubkey::zeroed());
+        let straggler = member(0);
+        let mut groups = state.current.groups().to_vec();
+        groups[0].spools[1] = Spool { node: straggler, ..Spool::zeroed() };
+        state.current = EpochBundle::new(state.current.epoch, groups);
         let (api, _) = api_with_straggler(straggler, move |attempt| match attempt {
             1 => refused(ApiError::NotResponsible),
             _ => accepted(straggler),
@@ -1232,7 +1234,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn quarantined_pushed_once() {
         let state = make_test_state(WIDTH);
-        let down = state.current.committee[0].node;
+        let down = member(0);
         let (api, attempts) = api_with_straggler(down, |_| refused(ApiError::NotFound));
         let reputation = ephemeral_reputation();
         for _ in 0..QUARANTINE_THRESHOLD {

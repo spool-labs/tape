@@ -9,4 +9,4 @@ pub use snapshot::{
     read_snapshot_epoch, DecodedSnapshot, DecodedSnapshotTrack, ReaderScores,
     SnapshotReaderError,
 };
-pub use state::{EpochBundle, Freshness, ProtocolState};
+pub use state::{EpochBundle, Freshness, Holder, Joined, JoinedSet, ProtocolState};

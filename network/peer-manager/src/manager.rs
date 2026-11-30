@@ -1,14 +1,12 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use arc_swap::ArcSwap;
 use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::RpcClient;
-use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
-use tape_core::types::tls::NetworkTlsPubkey;
+use tape_core::types::tls::{NetworkTlsPubkey, NETWORK_TLS_PUBKEY_LEN};
 use tape_crypto::Address;
-use tape_protocol::{ProtocolState, fetch::fetch_state};
+use tape_protocol::{EpochBundle, ProtocolState, fetch::fetch_state};
 
 use crate::PeerNode;
 
@@ -16,16 +14,16 @@ use crate::PeerNode;
 pub enum PeerManagerError {
     #[error("rpc: {0}")]
     Rpc(#[from] RpcError),
-
-    #[error("node {0} not found in protocol peer set")]
-    NodeNotFound(Address),
-
-    #[error("required peers unresolved: {0:?}")]
-    UnresolvedPeers(Vec<Address>),
 }
 
+/// The peer directory: how to reach each node
+///
+/// It plays no part in deciding who is a member. A storage node fills it from
+/// the Group entries of its state and then from the Node accounts, which
+/// replace an entry, and patches it from parsed instructions. A reader that
+/// loads no Node accounts fills it from the Group entries alone.
 pub struct PeerManager {
-    peers: ArcSwap<HashMap<Address, PeerNode>>,
+    directory: Mutex<Directory>,
 }
 
 impl Default for PeerManager {
@@ -37,85 +35,78 @@ impl Default for PeerManager {
 impl PeerManager {
     pub fn new() -> Self {
         Self {
-            peers: ArcSwap::from_pointee(HashMap::new()),
+            directory: Mutex::new(Directory::default()),
         }
     }
 
-    /// Resolve all current, previous, and next committee peers from protocol state.
+    /// Fill the directory from the Group entries of the previous and the
+    /// current epoch.
     ///
-    /// Current-committee peers are required. Previous and next committee peers
-    /// are best effort because those sets are useful for repair, handoff, and
-    /// fanout, but should not block serving the current epoch.
-    pub fn resolve_peers(&self, state: &ProtocolState) -> Result<(), PeerManagerError> {
-        let peers = self.resolve_peer_map(state)?;
-        self.merge_peers(peers);
-        Ok(())
+    /// An entry carries the address and keys its group took when it was
+    /// finalized, and the current epoch's entry wins. A peer already in the
+    /// directory keeps its preferences, stake and name.
+    pub fn resolve_peers(&self, state: &ProtocolState) {
+        let mut directory = self.lock();
+        if let Some(previous) = &state.previous {
+            directory.upsert_holders(previous);
+        }
+        directory.upsert_holders(&state.current);
     }
 
-    /// Fetch current protocol state and resolve the committee peer map.
+    /// Fetch current protocol state and fill the directory from its groups.
     pub async fn bootstrap<R: Rpc>(
         &self,
         rpc: &RpcClient<R>,
     ) -> Result<ProtocolState, PeerManagerError> {
         let state = fetch_state(rpc).await?;
-        self.resolve_peers(&state)?;
+        self.resolve_peers(&state);
         Ok(state)
-    }
-
-    /// Resolve one peer from already-fetched protocol state and insert it into the cache.
-    pub fn resolve_peer(
-        &self,
-        state: &ProtocolState,
-        node: Address,
-    ) -> Result<PeerNode, PeerManagerError> {
-        let peer = Self::peer_directory(state)
-            .remove(&node)
-            .ok_or(PeerManagerError::NodeNotFound(node))?;
-        self.add_peer(peer.clone());
-        Ok(peer)
     }
 
     // Peer lookup
 
     /// Resolve a node's network address.
     pub fn resolve(&self, node: Address) -> Option<NetworkAddress> {
-        self.peers.load().get(&node).map(|p| p.network_address)
+        self.lock().peers.get(&node).map(|p| p.network_address)
     }
 
     /// Get a full PeerNode by node account address.
     pub fn get(&self, node: Address) -> Option<PeerNode> {
-        self.peers.load().get(&node).cloned()
+        self.lock().peers.get(&node).cloned()
     }
 
     /// Reverse lookup: find the node account whose on-chain `network_tls`
     /// matches the given Ed25519 pubkey. Used by peer-auth middleware to map an
-    /// mTLS client cert's SPKI back to a known committee member.
+    /// mTLS client cert's SPKI back to a known node.
     pub fn node_for_tls_pubkey(&self, tls_pubkey: NetworkTlsPubkey) -> Option<Address> {
-        self.peer_for_tls_pubkey(tls_pubkey).map(|peer| peer.node)
+        self.lock().find_node_by_tls(tls_pubkey)
     }
 
     /// Reverse lookup: return the full cached peer for an mTLS client cert.
     pub fn peer_for_tls_pubkey(&self, tls_pubkey: NetworkTlsPubkey) -> Option<PeerNode> {
-        self.peers
-            .load()
-            .values()
-            .find(|peer| peer.tls_pubkey == tls_pubkey)
-            .cloned()
+        let directory = self.lock();
+        let node = directory.find_node_by_tls(tls_pubkey)?;
+        directory.peers.get(&node).cloned()
     }
 
     /// Check if a node is in the trusted set.
     pub fn contains(&self, node: Address) -> bool {
-        self.peers.load().contains_key(&node)
+        self.lock().peers.contains_key(&node)
+    }
+
+    /// Count the peers in the directory.
+    pub fn count(&self) -> usize {
+        self.lock().peers.len()
     }
 
     /// Return all trusted peers.
     pub fn all(&self) -> Vec<PeerNode> {
-        self.peers.load().values().cloned().collect()
+        self.lock().peers.values().cloned().collect()
     }
 
     /// Insert or update a peer.
     pub fn add_peer(&self, peer: PeerNode) {
-        self.merge_peers(std::iter::once((peer.node, peer)).collect());
+        self.lock().insert(peer);
     }
 
     /// Insert a newly registered peer, or refresh an existing entry's
@@ -140,154 +131,107 @@ impl PeerManager {
 
     /// Fetch all registered Node accounts and merge them into the peer cache.
     ///
-    /// This keeps non-committee gateway/read peers discoverable without a
-    /// dedicated on-chain GatewaySet. Committee resolution remains responsible
-    /// for validating the active storage peer set.
+    /// This keeps gateway/read peers that hold no spool discoverable without
+    /// a dedicated on-chain GatewaySet.
     pub async fn refresh_registered_nodes<R: Rpc>(
         &self,
         rpc: &RpcClient<R>,
     ) -> Result<(), PeerManagerError> {
         let nodes = rpc.get_all_nodes().await?;
-        let peers = nodes
-            .into_iter()
-            .filter(|(address, _)| *address != Address::default())
-            .map(|(address, node)| {
-                (
-                    address,
-                    PeerNode {
-                        node: address,
-                        bls_pubkey: node.metadata.bls_pubkey,
-                        tls_pubkey: node.metadata.network_tls,
-                        network_address: node.metadata.network_address,
-                        preferences: node.preferences,
-                        stake: node.pool.stake,
-                        name: node.metadata.name,
-                    },
-                )
-            })
-            .collect();
-        self.merge_peers(peers);
+
+        let mut directory = self.lock();
+        for (address, node) in nodes {
+            if address == Address::default() {
+                continue;
+            }
+            directory.insert(PeerNode {
+                node: address,
+                bls_pubkey: node.metadata.bls_pubkey,
+                tls_pubkey: node.metadata.network_tls,
+                network_address: node.metadata.network_address,
+                preferences: node.preferences,
+                stake: node.pool.stake,
+                name: node.metadata.name,
+            });
+        }
         Ok(())
     }
 
-    fn merge_peers(&self, peers: HashMap<Address, PeerNode>) {
-        let guard = self.peers.load();
-        let mut map = (**guard).clone();
-        map.extend(peers);
-        self.peers.store(Arc::new(map));
+    // No call panics while it holds the lock, so a poisoned lock still guards
+    // a whole directory.
+    fn lock(&self) -> MutexGuard<'_, Directory> {
+        self.directory.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    fn committee_nodes(state: &ProtocolState) -> Vec<Address> {
-        let mut seen = HashSet::new();
-        let current = state.current.committee.iter();
-        let previous = state
-            .previous
-            .as_ref()
-            .into_iter()
-            .flat_map(|bundle| bundle.committee.iter());
-        let next = state
-            .next_committee
-            .as_ref()
-            .into_iter()
-            .flat_map(|committee| committee.iter());
+/// Every known peer, with the TLS keys that lead back to them
+#[derive(Default)]
+struct Directory {
+    peers: HashMap<Address, PeerNode>,
+    /// The nodes registered under each TLS key. Nothing on chain keeps two
+    /// nodes from registering the same key.
+    by_tls: HashMap<[u8; NETWORK_TLS_PUBKEY_LEN], BTreeSet<Address>>,
+}
 
-        current
-            .chain(previous)
-            .chain(next)
-            .map(|member| member.node)
-            .filter(|node| *node != Address::default())
-            .filter(|node| seen.insert(*node))
-            .collect()
-    }
-
-    fn committee_stake(state: &ProtocolState, node: Address) -> Coin<TAPE> {
-        let current = state.current.committee.iter();
-        let previous = state
-            .previous
-            .as_ref()
-            .into_iter()
-            .flat_map(|bundle| bundle.committee.iter());
-        let next = state
-            .next_committee
-            .as_ref()
-            .into_iter()
-            .flat_map(|committee| committee.iter());
-
-        current
-            .chain(previous)
-            .chain(next)
-            .find(|member| member.node == node)
-            .map(|member| member.stake)
-            .unwrap_or(TAPE(0))
-    }
-
-    fn required_nodes(state: &ProtocolState) -> HashSet<Address> {
-        state
-            .current
-            .committee
-            .iter()
-            .map(|member| member.node)
-            .filter(|node| *node != Address::default())
-            .collect()
-    }
-
-    fn peer_directory(state: &ProtocolState) -> HashMap<Address, PeerNode> {
-        state
-            .peers
-            .iter()
-            .filter_map(|peer| PeerNode::from_peer(*peer))
-            .map(|peer| (peer.node, peer))
-            .collect()
-    }
-
-    fn resolve_peer_map(
-        &self,
-        state: &ProtocolState,
-    ) -> Result<HashMap<Address, PeerNode>, PeerManagerError> {
-        let directory = Self::peer_directory(state);
-        let required = Self::required_nodes(state);
-        let mut peers = HashMap::new();
-        let mut unresolved_required = Vec::new();
-
-        for node in Self::committee_nodes(state) {
-            match directory.get(&node) {
-                Some(peer) => {
-                    peers.insert(node, peer.clone().with_stake(Self::committee_stake(state, node)));
-                }
-                None if required.contains(&node) => {
-                    unresolved_required.push(node);
-                }
-                None => {
-                    tracing::warn!(
-                        node = %node,
-                        "best-effort peer resolve failed: node missing from protocol peer set"
-                    );
-                }
+impl Directory {
+    fn upsert_holders(&mut self, bundle: &EpochBundle) {
+        for holder in bundle.holders() {
+            let mut peer = PeerNode::from_holder(holder);
+            if let Some(known) = self.peers.get(&holder.node) {
+                peer.preferences = known.preferences;
+                peer.stake = known.stake;
+                peer.name = known.name;
             }
+            self.insert(peer);
         }
-
-        if !unresolved_required.is_empty() {
-            return Err(PeerManagerError::UnresolvedPeers(unresolved_required));
-        }
-
-        Ok(peers)
     }
 
+    fn insert(&mut self, peer: PeerNode) {
+        let node = peer.node;
+        let tls_pubkey = peer.tls_pubkey;
+
+        if let Some(earlier) = self.peers.insert(node, peer) {
+            if earlier.tls_pubkey == tls_pubkey {
+                return;
+            }
+            self.unlink_tls(earlier.tls_pubkey, node);
+        }
+
+        // An unset key belongs to no node, so no certificate maps to it.
+        if !tls_pubkey.is_zero() {
+            self.by_tls.entry(tls_pubkey.into_bytes()).or_default().insert(node);
+        }
+    }
+
+    fn unlink_tls(&mut self, tls_pubkey: NetworkTlsPubkey, node: Address) {
+        let key = tls_pubkey.into_bytes();
+        let Some(nodes) = self.by_tls.get_mut(&key) else {
+            return;
+        };
+        nodes.remove(&node);
+        if nodes.is_empty() {
+            self.by_tls.remove(&key);
+        }
+    }
+
+    // Nodes that share a key resolve to the lowest address, the same one on
+    // every call.
+    fn find_node_by_tls(&self, tls_pubkey: NetworkTlsPubkey) -> Option<Address> {
+        self.by_tls.get(tls_pubkey.as_bytes())?.first().copied()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
-    use tape_api::state::Group;
+    use tape_api::state::{Epoch, Group};
     use tape_core::bls::BlsPubkey;
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::GroupIndex;
-    use tape_core::system::{Member, Peer, Spool};
+    use tape_core::system::Spool;
     use tape_core::types::EpochNumber;
     use tape_core::types::coin::TAPE;
-    use tape_crypto::Hash;
-    use tape_protocol::EpochBundle;
 
     fn address(byte: u8) -> Address {
         let mut bytes = [0u8; 32];
@@ -345,25 +289,18 @@ mod tests {
         }
     }
 
-    fn peer_entry(node: Address, port: u16) -> Peer {
-        Peer {
-            node,
-            bls_pubkey: BlsPubkey::zeroed(),
-            network_tls: NetworkTlsPubkey::new_unique(),
-            network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], port),
-            preferences: Zeroable::zeroed(),
-        }
+    fn tls_key(byte: u8) -> NetworkTlsPubkey {
+        NetworkTlsPubkey::new([byte; NETWORK_TLS_PUBKEY_LEN])
     }
 
-    fn member(node: Address) -> Member {
-        Member::new(node, TAPE(1))
-    }
-
-    fn member_with_stake(node: Address, stake: u64) -> Member {
-        Member::new(node, TAPE(stake))
-    }
-
-    fn group(epoch: EpochNumber, owner: Address) -> Group {
+    /// One epoch whose single group is held by `owner`, reached at `port`
+    /// under `tls_pubkey`
+    fn bundle(
+        epoch: EpochNumber,
+        owner: Address,
+        port: u16,
+        tls_pubkey: NetworkTlsPubkey,
+    ) -> EpochBundle {
         let mut group = Group {
             epoch,
             id: GroupIndex(0),
@@ -372,28 +309,17 @@ mod tests {
         for i in 0..MAX_GROUP_SIZE {
             group.spools[i] = Spool {
                 node: owner,
+                network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], port),
+                network_tls: tls_pubkey,
                 ..Spool::zeroed()
             };
         }
-        group
-    }
-
-    fn state_with_peer_set(peers: Vec<Peer>, committee: Vec<Member>) -> ProtocolState {
-        let epoch = EpochNumber(3);
-        ProtocolState {
-            peers,
-            current: EpochBundle {
-                epoch: tape_api::state::Epoch {
-                    id: epoch,
-                    nonce: Hash::from([7; 32]),
-                    total_groups: 1,
-                    ..Zeroable::zeroed()
-                },
-                committee,
-                groups: vec![group(epoch, address(1))],
-            },
-            ..ProtocolState::default()
-        }
+        let epoch = Epoch {
+            id: epoch,
+            total_groups: 1,
+            ..Epoch::zeroed()
+        };
+        EpochBundle::new(epoch, vec![group])
     }
 
     #[test]
@@ -439,47 +365,100 @@ mod tests {
         assert_eq!(pm.node_for_tls_pubkey(tls), Some(node));
     }
 
+    // a reader with no Node accounts reaches a holder at its group entry
     #[test]
-    fn resolve_peers_sets_committee_stake() {
+    fn group_entries() {
         let pm = PeerManager::new();
         let node = address(1);
-        let peer = peer_entry(node, 8001);
-        let tls = peer.network_tls;
-        let state = state_with_peer_set(vec![peer], vec![member_with_stake(node, 42)]);
+        let current = bundle(EpochNumber(3), node, 8001, tls_key(1));
+        let state = ProtocolState::new(Zeroable::zeroed(), current);
 
-        pm.resolve_peers(&state).unwrap();
+        pm.resolve_peers(&state);
 
-        let cached = pm.get(node).unwrap();
-        assert_eq!(cached.stake, TAPE(42));
-        assert_eq!(pm.peer_for_tls_pubkey(tls).unwrap().stake, TAPE(42));
+        let peer = pm.get(node).expect("peer");
+        assert_eq!(peer.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 8001));
+        assert_eq!(peer.tls_pubkey, tls_key(1));
+        assert_eq!(peer.stake, TAPE(0));
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(1)), Some(node));
     }
 
+    // the current epoch's entry wins, and last epoch's holders stay reachable
     #[test]
-    fn resolve_peers_uses_protocol_peer_set() {
+    fn previous_entries() {
         let pm = PeerManager::new();
-        let node = address(1);
-        let state = state_with_peer_set(vec![peer_entry(node, 8001)], vec![member(node)]);
+        let stayed = address(1);
+        let left = address(2);
+        let current = bundle(EpochNumber(3), stayed, 9001, tls_key(3));
+        let mut state = ProtocolState::new(Zeroable::zeroed(), current);
+        state.previous = Some(bundle(EpochNumber(2), left, 8002, tls_key(2)));
+        pm.add_peer(make_peer(stayed, 8001));
 
-        pm.resolve_peers(&state).unwrap();
+        pm.resolve_peers(&state);
 
-        let peer = pm.get(node).unwrap();
-        assert_eq!(peer.node, node);
-        assert_eq!(
-            peer.network_address,
-            NetworkAddress::new_ipv4([127, 0, 0, 1], 8001)
-        );
+        assert_eq!(pm.resolve(stayed), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 9001)));
+        assert_eq!(pm.resolve(left), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 8002)));
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(2)), Some(left));
     }
 
+    // a group entry changes how a known peer is reached and nothing else
     #[test]
-    fn resolve_peers_requires_current_committee_peers() {
+    fn entries_keep_stake() {
         let pm = PeerManager::new();
         let node = address(1);
-        let state = state_with_peer_set(Vec::new(), vec![member(node)]);
+        let mut known = make_peer(node, 4000).with_stake(TAPE(500));
+        known.name[0] = b'x';
+        pm.add_peer(known);
+        let current = bundle(EpochNumber(3), node, 8001, tls_key(1));
 
-        let err = pm.resolve_peers(&state).unwrap_err();
-        match err {
-            PeerManagerError::UnresolvedPeers(nodes) => assert_eq!(nodes, vec![node]),
-            other => panic!("unexpected error: {other:?}"),
+        pm.resolve_peers(&ProtocolState::new(Zeroable::zeroed(), current));
+
+        let peer = pm.get(node).expect("peer");
+        assert_eq!(peer.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 8001));
+        assert_eq!(peer.stake, TAPE(500));
+        assert_eq!(peer.name[0], b'x');
+    }
+
+    // a changed TLS key resolves under the new key and no longer under the old one
+    #[test]
+    fn tls_key_change() {
+        let pm = PeerManager::new();
+        let node = address(1);
+        let mut peer = make_peer(node, 8001);
+        peer.tls_pubkey = tls_key(1);
+        pm.add_peer(peer);
+
+        pm.patch_peer(node, |peer| peer.tls_pubkey = tls_key(2));
+
+        assert!(pm.peer_for_tls_pubkey(tls_key(1)).is_none());
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(2)), Some(node));
+    }
+
+    // nodes that share a TLS key resolve to the lowest address until it moves off the key
+    #[test]
+    fn shared_tls_key() {
+        let pm = PeerManager::new();
+        for node in [address(2), address(1)] {
+            let mut peer = make_peer(node, 8001);
+            peer.tls_pubkey = tls_key(7);
+            pm.add_peer(peer);
         }
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(7)), Some(address(1)));
+
+        pm.patch_peer(address(1), |peer| peer.tls_pubkey = tls_key(8));
+
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(7)), Some(address(2)));
+        assert_eq!(pm.node_for_tls_pubkey(tls_key(8)), Some(address(1)));
+    }
+
+    // an unset TLS key maps back to no node
+    #[test]
+    fn unset_tls_key() {
+        let pm = PeerManager::new();
+        let mut peer = make_peer(address(1), 8001);
+        peer.tls_pubkey = NetworkTlsPubkey::default();
+        pm.add_peer(peer);
+
+        assert!(pm.contains(address(1)));
+        assert!(pm.peer_for_tls_pubkey(NetworkTlsPubkey::default()).is_none());
     }
 }

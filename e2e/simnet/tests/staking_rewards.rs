@@ -8,7 +8,7 @@ use tape_api::instruction::build_claim_commission_ix;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_api::utils::ata;
-use tape_core::system::Member;
+use tape_core::system::Seat;
 use tape_core::types::coin::TAPE;
 use tape_core::types::{BasisPoints, EpochNumber, StorageUnits};
 use tape_crypto::Address;
@@ -340,17 +340,13 @@ async fn assert_target_assigned(
                 .expect("read track")
         })
         .expect("track metadata");
-    let members = scenario
-        .read_committee(ASSIGNED_EPOCH)
+    let seat = scenario
+        .read_seat(POOL, ASSIGNED_EPOCH)
         .await
-        .expect("read assigned committee");
-    let node = Address::from(scenario.node_address(POOL));
-    let member = members
-        .iter()
-        .find(|member| member.node == node)
-        .expect("target node is in committee");
+        .expect("read assigned seat")
+        .expect("target node joined the assigned epoch");
     assert!(
-        member.assigned >= track_info.size,
+        seat.assigned >= track_info.size,
         "target node should be assigned the active user track"
     );
 }
@@ -422,18 +418,16 @@ async fn expected_pool_claim_at(
         .await
         .expect("read previous epoch");
     let archive = scenario.read_archive().await.expect("read archive");
-    let members = scenario
-        .read_committee(prev)
+    let seat = scenario
+        .read_seat(node_index, prev)
         .await
-        .expect("read previous committee");
-    let node = Address::from(scenario.node_address(node_index));
+        .expect("read previous seat");
 
-    member_reward(node, &members, epoch.total_assigned, archive.rewards_pool)
+    seat_reward(seat, epoch.total_assigned, archive.rewards_pool)
 }
 
-fn member_reward(
-    node: Address,
-    members: &[Member],
+fn seat_reward(
+    seat: Option<Seat>,
     total_assigned: StorageUnits,
     rewards_pool: TAPE,
 ) -> TAPE {
@@ -441,12 +435,12 @@ fn member_reward(
         return TAPE::zero();
     }
 
-    let Some(member) = members.iter().find(|member| member.node == node) else {
+    let Some(seat) = seat else {
         return TAPE::zero();
     };
-    let weight = member
+    let weight = seat
         .assigned
-        .checked_sub(member.blacklisted)
+        .checked_sub(seat.blacklisted)
         .expect("blacklisted weight exceeds assigned weight");
 
     let raw = rewards_pool.as_u128() * weight.as_u128() / total_assigned.as_u128();

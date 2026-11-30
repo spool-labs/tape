@@ -36,7 +36,7 @@ where
     }
 
     let me = ctx.node_address();
-    if state.find_member(me).is_none() {
+    if state.find_holder(me).is_none() {
         return Ok(VoteSummary::default());
     }
 
@@ -65,5 +65,55 @@ pub fn vote_candidate(candidate: &AssignmentCandidate) -> VoteCandidate {
         voting_epoch: candidate.voting_epoch,
         target_epoch: candidate.target_epoch,
         hash: candidate.hash,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_core::system::EpochPhase;
+
+    use super::*;
+    use crate::core::ingest::IngestState;
+    use crate::features::assignment::build::build_assignment;
+    use crate::harness::NodeHarness;
+
+    // a node signs the vote hash of the candidate it built, and files the
+    // signature under that hash, so a proposal for any other hash gets none
+    #[tokio::test]
+    async fn signs_own_hash() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(20)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(0);
+        ctx.ingest.publish(IngestState::AtTip);
+        let cancel = CancellationToken::new();
+        let state = ctx.state();
+        let me = ctx.node_address();
+        let candidate = build_assignment(&ctx, state.clone(), &cancel)
+            .await
+            .expect("build")
+            .expect("a candidate");
+
+        let summary = create_assignment_votes(&ctx, &state, &candidate, &cancel)
+            .await
+            .expect("votes");
+
+        let vote = vote_candidate(&candidate);
+        let group = member_groups(&state, me)[0];
+        let signatures = ctx.store.iter_vote_sigs(vote, group).expect("signatures");
+        let signed = AssignmentVoteMessage::new(candidate.target_epoch, candidate.nonce, candidate.hash);
+        let pubkey = ctx.bls_pubkey().expect("bls pubkey");
+        assert!(summary.votes > 0);
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0].0, me);
+        assert!(signatures[0].1.verify_aggregate(signed.to_bytes(), &[pubkey]).is_ok());
+
+        // Nothing is filed under the root, which no proposal is keyed by.
+        let by_root = VoteCandidate { hash: candidate.root, ..vote };
+        assert!(ctx.store.iter_vote_sigs(by_root, group).expect("signatures").is_empty());
     }
 }

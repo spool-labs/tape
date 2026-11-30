@@ -135,9 +135,9 @@ pub async fn read_snapshot_epoch<A: Api + 'static>(
         .system
         .code()
         .map_err(|_| SnapshotReaderError::NoProfile)?;
-    let mut committee = Vec::with_capacity(state.current.committee.len());
-    for member in &state.current.committee {
-        committee.push(member.node);
+    let mut committee = Vec::with_capacity(state.current.holder_count());
+    for holder in state.current.holders() {
+        committee.push(holder.node);
     }
     if committee.is_empty() {
         return Err(SnapshotReaderError::NoCandidatePeers(tape));

@@ -82,10 +82,10 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 kind: TxRejectionKind::Program(TapeError::InsufficientCommittee),
                 ..
             } => {
-                // A short committee is not always someone else's problem: if we
-                // are the unseated member, the right action is JoinCommittee,
-                // and holding the running slot here would starve that replan.
-                info!(epoch = epoch.0, "commit_epoch: next committee below floor, replanning");
+                // The program counted fewer joins than this node had seen, as
+                // after an eviction that landed ahead of this commit. The
+                // planner sends again once n nodes have joined.
+                info!(epoch = epoch.0, "commit_epoch: fewer than n joins, replanning");
                 return TaskDone::Rejected(Action::CommitEpoch, epoch);
             }
             TxOutcome::Rejected {
@@ -124,7 +124,7 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
             }
         }
 
-        // Program rejections (phase, committee fullness) flip on state; transient
+        // Program rejections (phase, join count) flip on state; transient
         // rejections back off. Pace accordingly.
         if wait_by_pace(pace, &mut backoff, &mut state_rx, &cancel).await {
             break;

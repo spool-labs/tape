@@ -4,11 +4,10 @@ use std::collections::BTreeSet;
 
 use tape_core::encoding::{ErasureCode, RSParams, TAPENET_PROFILE};
 use tape_core::spooler::{GroupFold, SpoolerError, VirtualGroup};
-use tape_core::system::Member;
 use tape_core::types::TAPE;
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
-use tape_spooler::migrate_sainte_lague;
+use tape_spooler::{migrate_sainte_lague, StakedNode};
 
 const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
 
@@ -35,10 +34,10 @@ fn node(id: u64) -> Address {
     Address::new(bytes)
 }
 
-fn members(stakes: &[(u64, u64)]) -> Vec<Member> {
+fn members(stakes: &[(u64, u64)]) -> Vec<StakedNode> {
     stakes
         .iter()
-        .map(|(id, stake)| Member::new(node(*id), TAPE(*stake)))
+        .map(|(id, stake)| StakedNode { node: node(*id), stake: TAPE(*stake) })
         .collect()
 }
 
@@ -56,7 +55,7 @@ fn holders(assignment: &[Address]) -> Vec<Option<Address>> {
     assignment.iter().copied().map(Some).collect()
 }
 
-fn spools_of(assignment: &[Address], members: &[Member]) -> Vec<u64> {
+fn spools_of(assignment: &[Address], members: &[StakedNode]) -> Vec<u64> {
     members
         .iter()
         .map(|member| assignment.iter().filter(|holder| **holder == member.node).count() as u64)
@@ -72,7 +71,7 @@ fn moved(before: &[Option<Address>], after: &[Address]) -> u64 {
 }
 
 // Every group holds n different committee nodes.
-fn assert_valid(assignment: &[Address], committee: &[Member], groups: usize, profile: ErasureCode) {
+fn assert_valid(assignment: &[Address], committee: &[StakedNode], groups: usize, profile: ErasureCode) {
     let width = usize::from(profile.n());
     let nodes: BTreeSet<Address> = committee.iter().map(|member| member.node).collect();
 
@@ -177,7 +176,7 @@ fn too_few_nodes() {
 }
 
 // Spools the new counts take away from nodes that hold more than their share.
-fn spools_to_shed(owners: &[Option<Address>], after: &[Address], committee: &[Member]) -> u64 {
+fn spools_to_shed(owners: &[Option<Address>], after: &[Address], committee: &[StakedNode]) -> u64 {
     committee
         .iter()
         .map(|member| {

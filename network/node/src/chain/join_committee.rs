@@ -53,16 +53,12 @@ mod tests {
             .expect("submit join committee");
 
         let next_epoch = EPOCH.next();
-        let committee = ctx
-            .rpc
-            .get_committee(next_epoch)
-            .await
-            .expect("fetch next committee");
-        let peers = ctx.rpc.get_peer_set().await.expect("fetch peer set");
-        let node = ctx.node_address();
+        let authority = ctx.pubkey().address();
+        let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
+        let next = ctx.rpc.get_epoch(next_epoch).await.expect("fetch next epoch");
 
-        assert!(committee.iter().any(|member| member.node == node));
-        assert!(peers.iter().any(|peer| peer.node == node));
+        assert!(node.get_seat(next_epoch).is_some());
+        assert_eq!(next.joined_count, 1);
     }
 
     #[tokio::test]

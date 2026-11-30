@@ -202,7 +202,7 @@ async fn main() -> Result<(), Failure> {
     println!(
         "epoch {}, committee {}, {} snapshot epochs to fetch as {}",
         state.epoch().0,
-        state.current.committee.len(),
+        state.current.holder_count(),
         epochs.len(),
         context.node_address()
     );
@@ -282,9 +282,9 @@ fn set_slow_peers(context: &Arc<Probe>, slow: &[SlowPeer]) -> Result<(), Failure
     let mut delays = HashMap::new();
     for peer in slow {
         let mut found = None;
-        for member in &state.current.committee {
-            if get_peer_name(&context.peer_manager, member.node) == peer.name {
-                found = Some(member.node);
+        for holder in state.current.holders() {
+            if get_peer_name(&context.peer_manager, holder.node) == peer.name {
+                found = Some(holder.node);
             }
         }
         let Some(node) = found else {

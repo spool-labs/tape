@@ -24,7 +24,7 @@ pub fn holder(bundle: &EpochBundle, spool: SpoolIndex) -> Option<Address> {
     let group = GroupIndex::containing(spool);
     let position = group.position_of(spool)?;
 
-    for candidate in &bundle.groups {
+    for candidate in bundle.groups() {
         if candidate.id == group {
             return assigned(candidate.spools[position].node);
         }
@@ -55,7 +55,7 @@ pub fn answers_for(state: &ProtocolState, sender: Address, batch: &Batch) -> boo
 /// List the live spools a node holds
 pub fn own_spools(bundle: &EpochBundle, node: Address) -> Vec<SpoolIndex> {
     let mut spools = Vec::new();
-    for group in &bundle.groups {
+    for group in bundle.groups() {
         for (position, spool) in group.spools.iter().enumerate() {
             if spool.node == node {
                 spools.push(group.id.spool_at(position));
@@ -68,7 +68,7 @@ pub fn own_spools(bundle: &EpochBundle, node: Address) -> Vec<SpoolIndex> {
 /// List the other nodes' live spools, with their holders, in every group the node holds a spool of
 pub fn peer_spools(bundle: &EpochBundle, node: Address) -> Vec<(SpoolIndex, Address)> {
     let mut peers = Vec::new();
-    for group in &bundle.groups {
+    for group in bundle.groups() {
         if !group.spools.iter().any(|spool| spool.node == node) {
             continue;
         }

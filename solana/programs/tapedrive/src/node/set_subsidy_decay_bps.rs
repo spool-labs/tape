@@ -6,6 +6,7 @@ pub fn process_set_subsidy_decay_bps(accounts: &[AccountInfo<'_>], data: &[u8]) 
         fee_payer_info,
         authority_info,
         node_info,
+        system_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -16,6 +17,10 @@ pub fn process_set_subsidy_decay_bps(accounts: &[AccountInfo<'_>], data: &[u8]) 
     authority_info
         .is_signer()?;
 
+    let system = system_info
+        .is_system()?
+        .as_account::<System>(&tapedrive::ID)?;
+
     let node = node_info
         .is_writable()?
         .as_account_mut::<Node>(&tapedrive::ID)?;
@@ -24,13 +29,83 @@ pub fn process_set_subsidy_decay_bps(accounts: &[AccountInfo<'_>], data: &[u8]) 
         return Err(ProgramError::InvalidAccountData);
     }
 
-    let subsidy_decay_bps = args.subsidy_decay_bps;
-    if subsidy_decay_bps > MAX_SUBSIDY_DECAY_BPS {
+    node.preferences.subsidy_decay_bps = args.subsidy_decay_bps;
+
+    if !node.preferences.is_within(&system.get_preference_bounds()?) {
         return Err(ProgramError::InvalidArgument);
     }
-
-    node.preferences.subsidy_decay_bps = subsidy_decay_bps;
 
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tape_test::*;
+
+    fn vote(subsidy_decay_bps: BasisPoints, expected: Result<(), ProgramError>) {
+        let fee_payer = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+
+        let (node_address, _) = node_pda(authority.into());
+        let (system_address, _) = system_pda();
+        let node_key = Pubkey::from(node_address);
+
+        let instruction = build_set_subsidy_decay_bps_ix(
+            fee_payer.into(),
+            authority.into(),
+            node_address,
+            subsidy_decay_bps,
+        );
+
+        let system = System {
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
+        let node = Node {
+            authority: authority.into(),
+            preferences: NodePreferences::from(&GenesisConfig::simnet()),
+            ..Node::zeroed()
+        };
+        let voted = Node {
+            preferences: NodePreferences {
+                subsidy_decay_bps,
+                ..node.preferences
+            },
+            ..node
+        }.pack();
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(authority, 0),
+            pda(node_address, node.pack(), tapedrive::ID),
+            pda(system_address, system.pack(), tapedrive::ID),
+        ];
+
+        let checks = match expected {
+            Ok(()) => vec![
+                Check::success(),
+                Check::account(&node_key).data(voted.as_ref()).build(),
+            ],
+            Err(error) => vec![Check::err(error)],
+        };
+
+        test_env().process_instruction(&instruction, &accounts, &checks);
+    }
+
+    #[test]
+    fn set_subsidy_decay_bps() {
+        vote(BasisPoints(250), Ok(()));
+    }
+
+    // the decay stops at the fastest rate the archive accepts
+    #[test]
+    fn bounds() {
+        let above = BasisPoints(MAX_SUBSIDY_DECAY_BPS.0 + 1);
+
+        vote(BasisPoints(0), Ok(()));
+        vote(MAX_SUBSIDY_DECAY_BPS, Ok(()));
+        vote(above, Err(ProgramError::InvalidArgument));
+    }
+}

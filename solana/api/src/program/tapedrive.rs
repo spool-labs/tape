@@ -19,6 +19,7 @@ pub const DEFAULT_SUBSIDY_DECAY_BPS:    BasisPoints = BasisPoints(100);
 pub const MAX_SUBSIDY_DECAY_BPS:        BasisPoints = BasisPoints(500);
 
 pub const EPOCH_VALUES:           usize = 4;    // Epoch N, N+1, N+2, N+3
+pub const SEAT_COUNT:             usize = 3;    // Epoch N-1, N, N+1
 
 tape_solana::declare_id!("Bw16tK3tLoCpEHGCTmrdtgbXKiYUmDxkqi15ciwdhUGd");
 
@@ -33,9 +34,7 @@ pub const SYSTEM:             &[u8] = b"system";
 pub const ARCHIVE:            &[u8] = b"archive";
 pub const SUBSIDY:            &[u8] = b"subsidy";
 pub const EPOCH:              &[u8] = b"epoch";
-pub const COMMITTEE:          &[u8] = b"committee";
 pub const GROUP:              &[u8] = b"group";
-pub const PEER_SET:           &[u8] = b"peer_set";
 pub const NODE:               &[u8] = b"node";
 pub const BLACKLIST:          &[u8] = b"blacklist";
 pub const HISTORY:            &[u8] = b"history";
@@ -67,12 +66,6 @@ pub const SUBSIDY_ADDRESS: Address =
 
 pub const SUBSIDY_BUMP: u8 =
     ed25519::derive_program_address(&[SUBSIDY], &PROGRAM_ID).1;
-
-pub const PEER_SET_ADDRESS: Address =
-    Address::new(ed25519::derive_program_address(&[PEER_SET], &PROGRAM_ID).0);
-
-pub const PEER_SET_BUMP: u8 =
-    ed25519::derive_program_address(&[PEER_SET], &PROGRAM_ID).1;
 
 pub const STAKE_AUTHORITY_ADDRESS: Address =
     Address::new(ed25519::derive_program_address(&[STAKE_AUTHORITY], &PROGRAM_ID).0);
@@ -147,24 +140,8 @@ pub fn epoch_pda(epoch: EpochNumber) -> (Address, u8) {
 }
 
 #[inline(always)]
-pub fn committee_pda(epoch: EpochNumber) -> (Address, u8) {
-    Address::find_program_address(&[COMMITTEE, &epoch.pack()], id())
-}
-
-#[inline(always)]
 pub fn group_pda(epoch: EpochNumber, group: GroupIndex) -> (Address, u8) {
     Address::find_program_address(&[GROUP, &epoch.pack(), &group.pack()], id())
-}
-
-#[cfg(debug_assertions)]
-pub fn peer_set_pda() -> (Address, u8) {
-    Address::find_program_address(&[PEER_SET], id())
-}
-
-#[cfg(not(debug_assertions))]
-#[inline(always)]
-pub fn peer_set_pda() -> (Address, u8) {
-    (PEER_SET_ADDRESS, PEER_SET_BUMP)
 }
 
 #[cfg(debug_assertions)]
@@ -341,10 +318,6 @@ mod tests {
         assert_eq!(pda, ARCHIVE_ATA);
         assert_eq!(bump, ARCHIVE_ATA_BUMP);
 
-        let (pda, bump) = peer_set_pda();
-        assert_eq!(pda, PEER_SET_ADDRESS);
-        assert_eq!(bump, PEER_SET_BUMP);
-
         let (pda, bump) = stake_authority_pda();
         assert_eq!(pda, STAKE_AUTHORITY_ADDRESS);
         assert_eq!(bump, STAKE_AUTHORITY_BUMP);
@@ -356,26 +329,17 @@ mod tests {
         let group = GroupIndex(7);
 
         let (epoch_pda_addr, _) = epoch_pda(epoch);
-        let (committee, _) = committee_pda(epoch);
         let (group_addr, _) = group_pda(epoch, group);
-        let (peers, _) = peer_set_pda();
         let (snapshot_tape, _) = snapshot_tape_pda(epoch);
 
-        assert_ne!(epoch_pda_addr, committee);
         assert_ne!(epoch_pda_addr, group_addr);
-        assert_ne!(epoch_pda_addr, peers);
-        assert_ne!(committee, group_addr);
-        assert_ne!(committee, peers);
-        assert_ne!(group_addr, peers);
         assert_ne!(snapshot_tape, epoch_pda_addr);
 
         // Different epochs produce distinct addresses.
         let other = EpochNumber(43);
         let (epoch_pda_other, _) = epoch_pda(other);
-        let (committee_other, _) = committee_pda(other);
         let (group_other, _) = group_pda(other, group);
         assert_ne!(epoch_pda_addr, epoch_pda_other);
-        assert_ne!(committee, committee_other);
         assert_ne!(group_addr, group_other);
 
         // Different groups within the same epoch are distinct.
@@ -383,12 +347,11 @@ mod tests {
         assert_ne!(group_addr, group_neighbor);
 
         // PDAs are reproducible.
-        let (committee_recomputed, committee_bump) =
-            Pubkey::find_program_address(&[COMMITTEE, &epoch.pack()], &id());
-        let (committee_check, _) = committee_pda(epoch);
-        assert_eq!(committee_check, Address::from(committee_recomputed));
-        let (_, expected_bump) = committee_pda(epoch);
-        assert_eq!(expected_bump, committee_bump);
+        let (epoch_recomputed, epoch_bump) =
+            Pubkey::find_program_address(&[EPOCH, &epoch.pack()], &id());
+        let (epoch_check, expected_bump) = epoch_pda(epoch);
+        assert_eq!(epoch_check, Address::from(epoch_recomputed));
+        assert_eq!(expected_bump, epoch_bump);
     }
 
     fn track() -> CompressedTrack {

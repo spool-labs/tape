@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +9,7 @@ use tape_core::system::EpochPhase;
 use tape_core::thresholds::TrustModel;
 use tape_core::types::{EpochNumber, SpoolIndex};
 use tape_crypto::Address;
-use tape_protocol::ProtocolState;
+use tape_protocol::{JoinedSet, ProtocolState};
 
 use crate::TEST_EPOCH_DURATION;
 use crate::fixture::ChainFixture;
@@ -62,8 +63,14 @@ impl ChainHarness {
         self.spec.phase
     }
 
-    pub fn protocol_state(&self) -> &ProtocolState {
-        &self.protocol_state
+    /// The seeded state, with a joined set of its own
+    ///
+    /// Clones of one state share their joined set, so each caller gets a
+    /// copy that no other node's join events reach.
+    pub fn protocol_state(&self) -> ProtocolState {
+        let mut state = self.protocol_state.clone();
+        state.next_joined = Arc::new(JoinedSet::clone(&state.next_joined));
+        state
     }
 
     pub fn node(&self, index: usize) -> &HarnessNode {
@@ -380,10 +387,6 @@ fn seed_fixture(fixture: &ChainFixture, seeded: &SeededWorld) -> Result<()> {
     for account in &seeded.epochs {
         fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
     }
-    for account in &seeded.committees {
-        fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
-    }
-    fixture.seed_account(&seeded.peer_set.address, &tapedrive::ID, &seeded.peer_set.data)?;
     for account in &seeded.groups {
         fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
     }
@@ -494,6 +497,17 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
+    use tape_api::state::Node;
+    use tape_core::system::NodePreferences;
+    use tape_core::types::coin::TAPE;
+
+    const DISCRIMINATOR_LEN: usize = 8;
+
+    /// Read back the Node account seeded for the node at `index`
+    fn seeded_node(seeded: &SeededWorld, index: usize) -> Node {
+        bytemuck::pod_read_unaligned(&seeded.node_accounts[index].data[DISCRIMINATOR_LEN..])
+    }
 
     #[test]
     fn default_builder_uses_current_committee_threshold() {
@@ -540,10 +554,11 @@ mod tests {
             .expect("spec");
 
         let seeded = build_seeded_world(&spec).expect("seeded world");
+        let state = &seeded.protocol_state;
 
-        assert_eq!(seeded.nodes[7].member_index, Some(0));
-        assert_eq!(seeded.nodes[3].member_index, Some(1));
-        assert_eq!(seeded.nodes[1].member_index, Some(2));
+        assert_eq!(state.spool_owner(SpoolIndex(0)), Some(seeded.nodes[7].node_address.into()));
+        assert_eq!(state.spool_owner(SpoolIndex(1)), Some(seeded.nodes[3].node_address.into()));
+        assert_eq!(state.spool_owner(SpoolIndex(2)), Some(seeded.nodes[1].node_address.into()));
         assert_eq!(
             seeded
                 .protocol_state
@@ -551,5 +566,100 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    // each committee node has a seat for its epoch, and each epoch counts its joins and holders
+    #[test]
+    fn seats_and_counters() {
+        let spec = ChainHarness::builder()
+            .nodes(25)
+            .prev_committee_size(20)
+            .next_committee_size(22)
+            .finalize_spec()
+            .expect("spec");
+        let seeded = build_seeded_world(&spec).expect("seeded world");
+        let state = &seeded.protocol_state;
+        let (previous, current, next) = (EpochNumber(2), EpochNumber(3), EpochNumber(4));
+
+        let holder = seeded_node(&seeded, 0);
+        let joined = seeded_node(&seeded, 21);
+        let outsider = seeded_node(&seeded, 24);
+
+        assert_eq!(holder.get_seat(previous).map(|seat| seat.spools), Some(1));
+        assert_eq!(holder.get_seat(current).map(|seat| seat.spools), Some(1));
+        assert_eq!(holder.get_seat(next).map(|seat| seat.spools), Some(0));
+        assert_eq!(holder.get_seat(current).map(|seat| seat.stake), Some(spec.nodes[0].stake));
+        assert!(joined.get_seat(current).is_none());
+        assert!(joined.get_seat(next).is_some());
+        assert_eq!(outsider.seats, Node::zeroed().seats);
+
+        assert_eq!(state.current.epoch.joined_count, 20);
+        assert_eq!(state.current.epoch.holder_count, 20);
+        assert_eq!(state.current.epoch.joined_stake, TAPE(20 * spec.nodes[0].stake.as_u64()));
+        let next_epoch = state.next_epoch.expect("next epoch");
+        assert_eq!(next_epoch.joined_count, 22);
+        assert_eq!(next_epoch.holder_count, 0);
+        assert!(!next_epoch.has_assignment_hash());
+        assert_eq!(next_epoch.preferences, NodePreferences::zeroed());
+    }
+
+    // the state holds the next epoch's joins, and every group entry is a holder
+    #[test]
+    fn joined_and_holders() {
+        let spec = ChainHarness::builder()
+            .nodes(25)
+            .next_committee_size(22)
+            .finalize_spec()
+            .expect("spec");
+        let seeded = build_seeded_world(&spec).expect("seeded world");
+        let state = &seeded.protocol_state;
+        let node = |index: usize| Address::from(seeded.nodes[index].node_address);
+
+        assert_eq!(state.system.committee_size, 22);
+        assert_eq!(state.next_joined.len(), 22);
+        assert_eq!(state.next_joined.count_active(), 22);
+        assert!(state.next_joined.is_active(node(21)));
+        assert!(state.next_joined.get(node(22)).is_none());
+        assert_eq!(state.current.holder_count(), 20);
+        assert!(state.find_holder(node(19)).is_some());
+        assert!(state.find_holder(node(20)).is_none());
+        assert!(state.is_committee_peer(node(21)));
+        assert!(!state.is_committee_peer(node(22)));
+    }
+
+    // a finalized next epoch carries the settings its voters all ask for
+    #[test]
+    fn seeded_settings() {
+        let spec = ChainHarness::builder()
+            .nodes(20)
+            .next_committee_size(20)
+            .advance_ready()
+            .finalize_spec()
+            .expect("spec");
+        let seeded = build_seeded_world(&spec).expect("seeded world");
+        let state = &seeded.protocol_state;
+        let next_epoch = state.next_epoch.expect("next epoch");
+        let bounds = state.system.get_preference_bounds().expect("bounds");
+
+        assert!(next_epoch.has_assignment_hash());
+        assert_eq!(next_epoch.holder_count, 20);
+        assert_eq!(next_epoch.preferences.committee_size, 20);
+        assert_eq!(next_epoch.preferences.storage_price, spec.nodes[0].storage_price);
+        assert!(next_epoch.preferences.is_within(&bounds));
+        assert_eq!(seeded_node(&seeded, 0).get_seat(EpochNumber(4)).map(|seat| seat.spools), Some(1));
+    }
+
+    // voters that ask for different settings leave the harness with no result to seed
+    #[test]
+    fn split_settings() {
+        let spec = ChainHarness::builder()
+            .nodes(20)
+            .next_committee_size(20)
+            .advance_ready()
+            .node(3, |node| node.storage_price = TAPE(11))
+            .finalize_spec()
+            .expect("spec");
+
+        assert!(build_seeded_world(&spec).is_err());
     }
 }

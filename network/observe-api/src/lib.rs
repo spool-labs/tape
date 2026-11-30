@@ -397,7 +397,6 @@ pub struct EpochInfo {
     pub committee_size: u64,
     pub groups: u64,
     pub peers: u64,
-    pub peer_capacity: u64,
     pub shards_owned: u64,
     pub next_epoch: Option<u64>,
     pub next_committee_size: Option<u64>,

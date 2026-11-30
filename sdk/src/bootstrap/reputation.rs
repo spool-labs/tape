@@ -136,7 +136,7 @@ impl Reputation {
     /// Wrap loaded state, repairing anything the clock cannot justify.
     fn from_state(store: BootstrapStore, mut state: BootstrapState) -> Self {
         let now = now_secs();
-        for record in &mut state.peers {
+        for record in state.peers.values_mut() {
             record.reconcile_clock(now);
             record.expire_quarantine(now);
         }

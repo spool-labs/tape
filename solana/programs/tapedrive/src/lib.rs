@@ -2,11 +2,9 @@
 
 pub mod archive;
 pub mod blacklist;
-pub mod committee;
 pub mod epoch;
 pub mod error;
 pub mod node;
-pub mod peer;
 pub mod pool;
 pub mod system;
 pub mod tape;
@@ -24,10 +22,6 @@ use crate::system::{
     process_start_network,
 };
 use crate::blacklist::{process_add_to_blacklist, process_remove_from_blacklist};
-use crate::committee::{
-    process_create_committee,
-    process_resize_committee,
-};
 use crate::epoch::{
     process_advance_epoch,
     process_commit_epoch,
@@ -56,7 +50,6 @@ use crate::node::{
     process_set_storage_price,
     process_set_subsidy_decay_bps,
 };
-use crate::peer::{process_create_peer_set, process_resize_peer_set};
 use crate::pool::{
     process_advance_pool,
     process_merge_pool_stake,
@@ -117,11 +110,7 @@ pub fn process_instruction(
         // System
         TapeInstruction::CreateSystem => process_create_system(accounts, data)?,
         TapeInstruction::CreateArchive => process_create_archive(accounts, data)?,
-        TapeInstruction::CreateCommittee => process_create_committee(accounts, data)?,
         TapeInstruction::CreateEpoch => process_create_epoch(accounts, data)?,
-        TapeInstruction::CreatePeerSet => process_create_peer_set(accounts, data)?,
-        TapeInstruction::ResizeCommittee => process_resize_committee(accounts, data)?,
-        TapeInstruction::ResizePeerSet => process_resize_peer_set(accounts, data)?,
         TapeInstruction::StageGenesisNode => process_stage_genesis_node(accounts, data)?,
         TapeInstruction::StartNetwork => process_start_network(accounts, data)?,
 

@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable, bytes_of};
 use tape_crypto::Hash;
+use tape_crypto::address::Address;
 use tape_crypto::merkle::{hash_leaf, verify_proof};
 
 use crate::erasure::MAX_GROUP_SIZE;
@@ -14,8 +15,8 @@ pub struct AssignmentGroupPayload {
     /// Group index within the target epoch.
     pub group: GroupIndex,
 
-    /// Indices into the target epoch committee.
-    pub member_indices: [u64; MAX_GROUP_SIZE],
+    /// Node account address of each spool's holder.
+    pub members: [Address; MAX_GROUP_SIZE],
 
     /// Uniform size assigned to every spool in this group.
     pub size: StorageUnits,
@@ -27,13 +28,13 @@ pub struct AssignmentGroupPayload {
 impl AssignmentGroupPayload {
     pub const fn new(
         group: GroupIndex,
-        member_indices: [u64; MAX_GROUP_SIZE],
+        members: [Address; MAX_GROUP_SIZE],
         size: StorageUnits,
         blacklisted: [StorageUnits; MAX_GROUP_SIZE],
     ) -> Self {
         Self {
             group,
-            member_indices,
+            members,
             size,
             blacklisted,
         }
@@ -70,13 +71,27 @@ pub fn verify_assignment_group_payload(
 
 #[cfg(test)]
 mod tests {
+    use core::mem::size_of;
+
     use super::*;
+
+    const PAYLOAD_SIZE: usize = 816;
+
+    fn members() -> [Address; MAX_GROUP_SIZE] {
+        core::array::from_fn(|position| Address::new([position as u8 + 1; 32]))
+    }
+
+    // group 8, members 20 x 32, size 8 and blacklisted 20 x 8, with no padding
+    #[test]
+    fn payload_size() {
+        assert_eq!(size_of::<AssignmentGroupPayload>(), PAYLOAD_SIZE);
+    }
 
     #[test]
     fn payload_hash_deterministic() {
         let payload = AssignmentGroupPayload::new(
             GroupIndex(3),
-            core::array::from_fn(|i| i as u64),
+            members(),
             StorageUnits::mb(100),
             [StorageUnits::zero(); MAX_GROUP_SIZE],
         );
@@ -88,12 +103,12 @@ mod tests {
     fn payload_hash_sensitive_to_input() {
         let payload1 = AssignmentGroupPayload::new(
             GroupIndex(3),
-            core::array::from_fn(|i| i as u64),
+            members(),
             StorageUnits::mb(100),
             [StorageUnits::zero(); MAX_GROUP_SIZE],
         );
         let mut payload2 = payload1;
-        payload2.member_indices[0] = 99;
+        payload2.members[0] = Address::new([99; 32]);
 
         assert_ne!(payload1.hash(), payload2.hash());
 

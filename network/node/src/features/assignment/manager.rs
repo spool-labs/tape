@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::blacklist_pda;
+use tape_api::state::Epoch;
 use tape_blocks::ParsedInstruction;
-use tape_core::system::{EpochPhase, VoteKind};
+use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::EpochNumber;
@@ -139,7 +140,7 @@ where
     async fn on_block(&mut self, block: Arc<ParsedBlock>) -> Result<(), NodeError> {
         for ix in &block.instructions {
             match ix {
-                ParsedInstruction::VoteAssignment { event, .. } => {
+                ParsedInstruction::VoteAssignment { event, root, settings, .. } => {
 
                     if event.kind != VoteKind::Assignment as u64 {
                         continue;
@@ -163,7 +164,7 @@ where
                             continue;
                         }
 
-                        self.on_assignment_canonical(state, event.target_epoch, event.hash)
+                        self.on_assignment_canonical(state, event.target_epoch, *root, *settings)
                             .await?;
                     }
                 }
@@ -192,8 +193,9 @@ where
             return Ok(());
         };
 
-        if let Some(hash) = canonical_assignment_hash(&state, target_epoch) {
-            self.on_assignment_canonical(state, target_epoch, hash).await?;
+        if let Some(next) = get_landed_assignment(&state, target_epoch) {
+            self.on_assignment_canonical(state, target_epoch, next.assignment_hash, next.preferences)
+                .await?;
             return Ok(());
         }
 
@@ -219,22 +221,29 @@ where
         });
     }
 
+    // The landed vote wrote `root` and `settings` to the target epoch.
     async fn on_assignment_canonical(
         &mut self,
         state: Arc<ProtocolState>,
         epoch: EpochNumber,
-        hash: Hash,
+        root: Hash,
+        settings: NodePreferences,
     ) -> Result<(), NodeError> {
         let Some(candidate) = self.build_candidate(state).await? else {
             return Ok(());
         };
 
-        if candidate.target_epoch != epoch || candidate.hash != hash {
+        if candidate.target_epoch != epoch
+            || candidate.root != root
+            || candidate.settings != settings
+        {
             warn!(
                 epoch = epoch.0,
                 local_epoch = candidate.target_epoch.0,
-                local_hash = %candidate.hash,
-                canonical_hash = %hash,
+                local_root = %candidate.root,
+                canonical_root = %root,
+                local_settings = ?candidate.settings,
+                canonical_settings = ?settings,
                 "assignment: local candidate does not match canonical assignment"
             );
             self.cache.reject(Instant::now());
@@ -282,12 +291,9 @@ where
         let Some(next_epoch) = state.next_epoch.as_ref() else {
             return Ok(true);
         };
-        let Some(next_committee) = state.next_committee.as_ref() else {
-            return Ok(true);
-        };
         let target_epoch = next_epoch.id;
         let voting_epoch = state.epoch();
-        let members = next_committee.clone();
+        let members = state.next_joined.get_active();
 
         let mut complete = true;
         for member in members {
@@ -450,16 +456,14 @@ where
     Ok(())
 }
 
-fn canonical_assignment_hash(
-    state: &tape_protocol::ProtocolState,
-    target_epoch: EpochNumber,
-) -> Option<Hash> {
+/// The target epoch, once the assignment vote wrote its root and settings
+fn get_landed_assignment(state: &ProtocolState, target_epoch: EpochNumber) -> Option<Epoch> {
     let next_epoch = state.next_epoch.as_ref()?;
     if next_epoch.id != target_epoch || !next_epoch.has_assignment_hash() {
         return None;
     }
 
-    Some(next_epoch.assignment_hash)
+    Some(*next_epoch)
 }
 
 fn heartbeat_assignment_target(state: &ProtocolState) -> Option<EpochNumber> {
@@ -515,6 +519,8 @@ mod tests {
             voting_epoch,
             target_epoch,
             nonce: Hash::default(),
+            root: Hash::new_unique(),
+            settings: Zeroable::zeroed(),
             hash: Hash::new_unique(),
             groups: Vec::new(),
         }
@@ -591,6 +597,43 @@ mod tests {
 
         ctx.ingest.publish(IngestState::AtTip);
         assert!(manager.build_candidate(ctx.state()).await.expect("build").is_some());
+    }
+
+    // a landed vote is this node's candidate only when both the root and the
+    // settings match: a match starts the finalize, and other settings with
+    // the same root drop the candidate
+    #[tokio::test]
+    async fn settings_mismatch() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(20)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(0);
+        ctx.ingest.publish(IngestState::AtTip);
+        let (_block_tx, block_rx) = mpsc::channel(1);
+        let mut manager = AssignmentManager::new(ctx.clone(), block_rx, CancellationToken::new());
+        let candidate = manager.build_candidate(ctx.state()).await.expect("build").expect("a candidate");
+        let target = candidate.target_epoch;
+
+        manager
+            .on_assignment_canonical(ctx.state(), target, candidate.root, candidate.settings)
+            .await
+            .expect("matching vote handled");
+        assert!(manager.finalize.is_some());
+        assert!(manager.cache.candidate.is_some());
+
+        let other = NodePreferences {
+            max_reservation_epochs: candidate.settings.max_reservation_epochs + 1,
+            ..candidate.settings
+        };
+        manager
+            .on_assignment_canonical(ctx.state(), target, candidate.root, other)
+            .await
+            .expect("other settings handled");
+        assert!(manager.cache.candidate.is_none());
     }
 
     // a proposal for a hash no node holds, landing in the commit block, leaves

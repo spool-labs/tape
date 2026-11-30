@@ -1,21 +1,51 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 use tape_api::state::{Epoch, Group, System};
+use tape_core::bls::BlsPubkey;
+use tape_core::erasure::MAX_GROUP_SIZE;
+use tape_core::snapshot::replay::{ReplayableEvent, SnapshotEntry};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, VIRTUAL_GROUP_COUNT};
-use tape_core::system::{EpochPhase, Member, Peer, Spool};
-use tape_core::types::{EpochNumber, SpoolIndex};
+use tape_core::system::{EpochPhase, Spool};
+use tape_core::types::network::NetworkAddress;
+use tape_core::types::tls::NetworkTlsPubkey;
+use tape_core::types::{BitmapRead, BitmapWrite, EpochNumber, SpoolIndex};
 use tape_crypto::Address;
 
+use crate::state::joined::{Joined, JoinedSet};
+
 /// On-chain state for one epoch, normalized for off-chain protocol use.
+///
+/// The holders are indexed from the groups once, so the two never disagree.
+/// A clone shares both until `mark_synced` changes a group.
 #[derive(Debug, Clone)]
 pub struct EpochBundle {
     pub epoch: Epoch,
-    pub committee: Vec<Member>,
-    pub groups: Vec<Group>,
+    groups: Arc<Vec<Group>>,
+    holders: Arc<BTreeMap<Address, Holder>>,
+}
+
+/// A node that holds a spool in one epoch, as that epoch's Group accounts list it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Holder {
+    /// The Node account's address
+    pub node: Address,
+
+    /// The node's BLS key in the first group that lists it
+    pub bls_pubkey: BlsPubkey,
+
+    /// The node's network address in the first group that lists it
+    pub network_address: NetworkAddress,
+
+    /// The node's TLS key in the first group that lists it
+    pub network_tls: NetworkTlsPubkey,
+
+    /// The node holds this many live spools in the epoch, which is its weight
+    /// in the settings tally
+    pub spools: u64,
 }
 
 /// Snapshot of on-chain protocol state.
@@ -23,18 +53,18 @@ pub struct EpochBundle {
 /// This is address-first. `NodeId` remains useful for logs and local node
 /// metadata, but peer routing and spool ownership are keyed by node account
 /// `Address`.
+///
+/// A node is a member of the current or the previous epoch when it holds a
+/// spool in that epoch's Group accounts. The next epoch has no groups yet, so
+/// its members are the active set of `next_joined`.
 #[derive(Debug, Clone)]
 pub struct ProtocolState {
     pub system: System,
-    pub peers: Vec<Peer>,
-    pub peer_capacity: u64,
     pub current: EpochBundle,
     pub previous: Option<EpochBundle>,
     pub next_epoch: Option<Epoch>,
-    pub next_committee: Option<Vec<Member>>,
-    pub next_committee_capacity: Option<u64>,
+    pub next_joined: Arc<JoinedSet>,
     pub candidate_epoch: Option<Epoch>,
-    pub candidate_committee_capacity: Option<u64>,
     pub verified_at: Freshness,
 }
 
@@ -54,33 +84,33 @@ impl Clone for Freshness {
 
 impl Default for EpochBundle {
     fn default() -> Self {
-        Self {
-            epoch: Epoch::zeroed(),
-            committee: Vec::new(),
-            groups: Vec::new(),
-        }
+        Self::new(Epoch::zeroed(), Vec::new())
     }
 }
 
 impl Default for ProtocolState {
     fn default() -> Self {
-        Self {
-            system: System::zeroed(),
-            peers: Vec::new(),
-            peer_capacity: 0,
-            current: EpochBundle::default(),
-            previous: None,
-            next_epoch: None,
-            next_committee: None,
-            next_committee_capacity: None,
-            candidate_epoch: None,
-            candidate_committee_capacity: None,
-            verified_at: Freshness::default(),
-        }
+        Self::new(System::zeroed(), EpochBundle::default())
     }
 }
 
 impl ProtocolState {
+    /// Build the state of one epoch, with no node joined to the next one yet
+    ///
+    /// The next epoch's active set is cut at the system's committee size,
+    /// which is the cap while that epoch's assignment is built.
+    pub fn new(system: System, current: EpochBundle) -> Self {
+        Self {
+            system,
+            current,
+            previous: None,
+            next_epoch: None,
+            next_joined: Arc::new(JoinedSet::new(system.committee_size)),
+            candidate_epoch: None,
+            verified_at: Freshness::default(),
+        }
+    }
+
     /// Age since this state was last verified against the chain.
     ///
     /// State that was never verified is infinitely old, so a default snapshot
@@ -117,41 +147,56 @@ impl ProtocolState {
         self.current.epoch.nonce
     }
 
-    /// Find peer directory information by node account address.
-    pub fn peer(&self, node: Address) -> Option<&Peer> {
-        self.peers.iter().find(|peer| peer.node == node)
+    /// Find a node that holds a spool in the current epoch.
+    pub fn find_holder(&self, node: Address) -> Option<&Holder> {
+        self.current.find_holder(node)
     }
 
-    /// Find a member in the current committee by node account address.
-    pub fn find_member(&self, node: Address) -> Option<&Member> {
-        self.current
-            .committee
-            .iter()
-            .find(|member| member.node == node)
+    /// Find a node that held a spool in the previous epoch.
+    pub fn find_holder_prev(&self, node: Address) -> Option<&Holder> {
+        self.previous.as_ref()?.find_holder(node)
     }
 
-    /// Find a member in the next committee by node account address.
-    pub fn find_member_next(&self, node: Address) -> Option<&Member> {
-        self.next_committee
-            .as_deref()?
-            .iter()
-            .find(|member| member.node == node)
-    }
-
-    /// Find a member in the previous committee by node account address.
-    pub fn find_member_prev(&self, node: Address) -> Option<&Member> {
-        self.previous
-            .as_ref()?
-            .committee
-            .iter()
-            .find(|member| member.node == node)
-    }
-
-    /// True if `node` is in the current, previous, or next committee.
+    /// True if `node` holds a spool in the current or the previous epoch, or
+    /// is in the next epoch's active set.
     pub fn is_committee_peer(&self, node: Address) -> bool {
-        self.find_member(node).is_some()
-            || self.find_member_prev(node).is_some()
-            || self.find_member_next(node).is_some()
+        self.find_holder(node).is_some()
+            || self.find_holder_prev(node).is_some()
+            || self.next_joined.is_active(node)
+    }
+
+    /// Record a join event. True when it joined the node to the next epoch,
+    /// which is the only epoch a join can still change.
+    ///
+    /// The set orders a node that holds a spool in the current epoch ahead of
+    /// an equal stake that holds none. This call reads that from the current
+    /// epoch's holders, so a state's set is filled through it.
+    pub fn apply_join(&self, epoch: EpochNumber, joined: Joined) -> bool {
+        if epoch != self.epoch().next() {
+            return false;
+        }
+        let is_holder = self.find_holder(joined.node).is_some();
+        self.next_joined.insert(joined, is_holder);
+        true
+    }
+
+    /// Record an eviction event. True when it took the node out of the next
+    /// epoch's joined set.
+    pub fn apply_eviction(&self, epoch: EpochNumber, node: Address) -> bool {
+        epoch == self.epoch().next() && self.next_joined.remove(node)
+    }
+
+    /// Replay the current epoch's stored events into the next epoch's
+    /// joined set, in block order
+    ///
+    /// A fetched state has no joins. A node that comes up fetches its state,
+    /// then calls this once with its event log for the current epoch.
+    pub fn replay_events(&self, entries: &[SnapshotEntry]) {
+        for entry in entries {
+            for record in &entry.records {
+                self.replay_event(&record.event);
+            }
+        }
     }
 
     /// Where each virtual group lives in the current epoch, once a group is live.
@@ -199,12 +244,12 @@ impl ProtocolState {
 
     /// Find a current-epoch group account by index.
     pub fn group(&self, group: GroupIndex) -> Option<&Group> {
-        group_inner(&self.current.groups, group)
+        group_inner(self.current.groups(), group)
     }
 
     /// Find a previous-epoch group account by index.
     pub fn group_prev(&self, group: GroupIndex) -> Option<&Group> {
-        group_inner(&self.previous.as_ref()?.groups, group)
+        group_inner(self.previous.as_ref()?.groups(), group)
     }
 
     /// Find the current-epoch assignment that holds a stored spool.
@@ -324,6 +369,39 @@ impl ProtocolState {
             .unwrap_or_default()
     }
 
+    fn replay_event(&self, event: &ReplayableEvent) {
+        match event {
+            ReplayableEvent::JoinCommittee { node, stake, preferences, activation_epoch, .. } => {
+                let joined = Joined { node: *node, stake: *stake, preferences: *preferences };
+                self.apply_join(*activation_epoch, joined);
+            }
+            ReplayableEvent::NodeEvicted { node, target_epoch } => {
+                self.apply_eviction(*target_epoch, *node);
+            }
+            ReplayableEvent::Track(_)
+            | ReplayableEvent::CertifyTrack { .. }
+            | ReplayableEvent::DeleteTrack { .. }
+            | ReplayableEvent::InvalidateTrack { .. }
+            | ReplayableEvent::AdvanceEpoch { .. }
+            | ReplayableEvent::SyncSpool { .. }
+            | ReplayableEvent::ReserveTape { .. }
+            | ReplayableEvent::CloseTape { .. }
+            | ReplayableEvent::ExtendTape { .. }
+            | ReplayableEvent::RegisterNode { .. }
+            | ReplayableEvent::SnapshotFinalized { .. }
+            | ReplayableEvent::AssignmentFinalized { .. }
+            | ReplayableEvent::StakeDeposited { .. }
+            | ReplayableEvent::StakeUnlockRequested { .. }
+            | ReplayableEvent::StakeWithdrawn { .. }
+            | ReplayableEvent::VoteProposed { .. }
+            | ReplayableEvent::VoteRecorded { .. }
+            | ReplayableEvent::SetTapeDelegate { .. }
+            | ReplayableEvent::AdvanceTapeNonce { .. }
+            | ReplayableEvent::RewindTape { .. }
+            | ReplayableEvent::RenewTape { .. } => {}
+        }
+    }
+
     fn current_groups(&self) -> Option<EpochGroups<'_>> {
         EpochGroups::of(&self.current)
     }
@@ -345,6 +423,53 @@ impl ProtocolState {
 }
 
 impl EpochBundle {
+    /// Build one epoch's bundle and index the holders its groups list
+    pub fn new(epoch: Epoch, groups: Vec<Group>) -> Self {
+        let holders = index_holders(&groups);
+        Self {
+            epoch,
+            groups: Arc::new(groups),
+            holders: Arc::new(holders),
+        }
+    }
+
+    /// The epoch's Group accounts.
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// Every node that holds a spool in this epoch, in address order.
+    pub fn holders(&self) -> impl Iterator<Item = &Holder> + '_ {
+        self.holders.values()
+    }
+
+    /// Find a node that holds a spool in this epoch.
+    pub fn find_holder(&self, node: Address) -> Option<&Holder> {
+        self.holders.get(&node)
+    }
+
+    /// Count the nodes that hold a spool in this epoch.
+    pub fn holder_count(&self) -> usize {
+        self.holders.len()
+    }
+
+    /// Mark one spool of a group as synced. False when the bundle has no
+    /// such group or the group has no such position.
+    pub fn mark_synced(&mut self, group: GroupIndex, position: usize) -> bool {
+        if position >= MAX_GROUP_SIZE {
+            return false;
+        }
+        let Some(index) = self.groups.iter().position(|candidate| candidate.id == group) else {
+            return false;
+        };
+
+        // A set bit needs no write, so the groups stay shared with every clone.
+        if !self.groups[index].synced.is_set(position) {
+            Arc::make_mut(&mut self.groups)[index].synced.set(position);
+        }
+        true
+    }
+
     /// Where each virtual group lives in this epoch, once a group is live.
     ///
     /// The epoch's own group count decides it.
@@ -363,7 +488,7 @@ struct EpochGroups<'a> {
 impl<'a> EpochGroups<'a> {
     fn of(bundle: &'a EpochBundle) -> Option<Self> {
         Some(Self {
-            groups: &bundle.groups,
+            groups: bundle.groups(),
             fold: bundle.fold()?,
         })
     }
@@ -451,6 +576,29 @@ impl<'a> EpochGroups<'a> {
     }
 }
 
+// The address and keys come from the first group that lists the node. A node
+// that changed them between two finalized groups is reached at the earlier
+// values until the next epoch.
+fn index_holders(groups: &[Group]) -> BTreeMap<Address, Holder> {
+    let mut holders = BTreeMap::new();
+    for group in groups {
+        for spool in &group.spools {
+            if assigned_node(spool.node).is_none() {
+                continue;
+            }
+            let holder = holders.entry(spool.node).or_insert(Holder {
+                node: spool.node,
+                bls_pubkey: spool.bls_pubkey,
+                network_address: spool.network_address,
+                network_tls: spool.network_tls,
+                spools: 0,
+            });
+            holder.spools += 1;
+        }
+    }
+    holders
+}
+
 fn group_inner(groups: &[Group], group: GroupIndex) -> Option<&Group> {
     groups.iter().find(|candidate| candidate.id == group)
 }
@@ -485,9 +633,11 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use tape_core::erasure::MAX_GROUP_SIZE;
-    use tape_core::system::Spool;
+    use tape_core::snapshot::replay::ReplayRecord;
+    use tape_core::system::{NodePreferences, Spool};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::StorageUnits;
+    use tape_core::types::SlotNumber;
+    use tape_crypto::tx::Txid;
     use tape_crypto::Hash;
 
     fn address(byte: u8) -> Address {
@@ -496,13 +646,11 @@ mod tests {
         Address::new(bytes)
     }
 
-    fn member(node: Address, stake: u64) -> Member {
-        Member {
+    fn joined(node: Address, stake: u64) -> Joined {
+        Joined {
             node,
             stake: TAPE(stake),
-            assigned: StorageUnits::zero(),
-            blacklisted: StorageUnits::zero(),
-            spools: 0,
+            preferences: NodePreferences::zeroed(),
         }
     }
 
@@ -526,41 +674,52 @@ mod tests {
         group
     }
 
+    /// One group held by three nodes in turn, with a next epoch that has
+    /// room for two members
     fn state_with_groups() -> ProtocolState {
+        state_held_by(&[address(1), address(2), address(3)])
+    }
+
+    fn state_held_by(owners: &[Address]) -> ProtocolState {
         let epoch = EpochNumber(5);
-        let a = address(1);
-        let b = address(2);
-        let c = address(3);
-        ProtocolState {
-            current: EpochBundle {
-                epoch: Epoch {
-                    id: epoch,
-                    nonce: Hash::from([7; 32]),
-                    total_groups: 1,
-                    ..Epoch::zeroed()
-                },
-                committee: vec![member(a, 100), member(b, 90), member(c, 80)],
-                groups: vec![group(epoch, GroupIndex(0), &[a, b, c])],
+        let system = System {
+            current_epoch: epoch,
+            committee_size: 2,
+            ..System::zeroed()
+        };
+        let current = EpochBundle::new(
+            Epoch {
+                id: epoch,
+                nonce: Hash::from([7; 32]),
+                total_groups: 1,
+                ..Epoch::zeroed()
             },
-            next_committee: Some(vec![member(address(9), 50)]),
-            ..ProtocolState::default()
+            vec![group(epoch, GroupIndex(0), owners)],
+        );
+        ProtocolState::new(system, current)
+    }
+
+    fn next_active(state: &ProtocolState) -> Vec<Address> {
+        let mut nodes = Vec::new();
+        for joined in state.next_joined.get_active() {
+            nodes.push(joined.node);
         }
+        nodes
     }
 
     /// An epoch of `count` groups, where group g is held by the one node
     /// `address(base + g)`.
     fn bundle_of(epoch: EpochNumber, count: u64, base: u8) -> EpochBundle {
-        EpochBundle {
-            epoch: Epoch {
+        EpochBundle::new(
+            Epoch {
                 id: epoch,
                 total_groups: count,
                 ..Epoch::zeroed()
             },
-            committee: Vec::new(),
-            groups: (0..count)
+            (0..count)
                 .map(|id| group(epoch, GroupIndex(id), &[address(base + id as u8)]))
                 .collect(),
-        }
+        )
     }
 
     /// Ten groups last epoch, five now, with different nodes in each epoch.
@@ -689,18 +848,198 @@ mod tests {
     #[test]
     fn missing_group_has_no_holder() {
         let mut state = shrunk_state();
-        state.current.groups.truncate(3);
+        let groups = state.current.groups()[..3].to_vec();
+        state.current = EpochBundle::new(state.current.epoch, groups);
 
         assert!(state.group_peers(VirtualGroup(7)).is_empty());
         assert!(state.spool_owner(VirtualGroup(4).spool_at(0)).is_none());
         assert_eq!(state.spool_owner(VirtualGroup(6).spool_at(0)), Some(address(101)));
+        assert!(state.find_holder(address(103)).is_none());
     }
 
+    // an empty state has no holder, no joined node and no committee peer
     #[test]
-    fn find_member_empty() {
+    fn empty_state() {
         let state = ProtocolState::default();
-        assert!(state.find_member(address(1)).is_none());
-        assert!(state.find_member_next(address(1)).is_none());
+        assert!(state.find_holder(address(1)).is_none());
+        assert!(state.find_holder_prev(address(1)).is_none());
+        assert!(state.next_joined.get(address(1)).is_none());
+        assert!(!state.is_committee_peer(address(1)));
+    }
+
+    // a holder is counted once per spool, with the address and keys of its group entry
+    #[test]
+    fn holders_from_groups() {
+        let epoch = EpochNumber(5);
+        let mut entries = group(epoch, GroupIndex(0), &[address(1), address(2), address(3)]);
+        entries.spools[1].network_address = NetworkAddress::new_ipv4([127, 0, 0, 1], 9002);
+        entries.spools[1].network_tls = NetworkTlsPubkey::new([2; 32]);
+        entries.spools[19] = Spool::zeroed();
+        let bundle = EpochBundle::new(Epoch { id: epoch, total_groups: 1, ..Epoch::zeroed() }, vec![entries]);
+
+        let nodes: Vec<Address> = bundle.holders().map(|holder| holder.node).collect();
+        let second = bundle.find_holder(address(2)).expect("holder");
+
+        assert_eq!(nodes, vec![address(1), address(2), address(3)]);
+        assert_eq!(bundle.holder_count(), 3);
+        assert_eq!(bundle.find_holder(address(1)).map(|holder| holder.spools), Some(7));
+        assert_eq!(second.spools, 6);
+        assert_eq!(second.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 9002));
+        assert_eq!(second.network_tls, NetworkTlsPubkey::new([2; 32]));
+        assert!(bundle.find_holder(Address::default()).is_none());
+        assert!(bundle.find_holder(address(4)).is_none());
+    }
+
+    // a join or an eviction for any epoch but the next one changes nothing
+    #[test]
+    fn join_and_eviction() {
+        let state = state_with_groups();
+        let node = address(9);
+
+        assert!(!state.apply_join(EpochNumber(5), joined(node, 50)));
+        assert!(!state.apply_join(EpochNumber(7), joined(node, 50)));
+        assert!(state.next_joined.is_empty());
+
+        assert!(state.apply_join(EpochNumber(6), joined(node, 50)));
+        assert_eq!(state.next_joined.get(node), Some(joined(node, 50)));
+
+        assert!(!state.apply_eviction(EpochNumber(5), node));
+        assert!(state.next_joined.get(node).is_some());
+        assert!(state.apply_eviction(EpochNumber(6), node));
+        assert!(state.next_joined.get(node).is_none());
+        assert!(!state.apply_eviction(EpochNumber(6), node));
+    }
+
+    // a replayed event log leaves the joins for the next epoch, less the evictions
+    #[test]
+    fn replayed_log() {
+        let state = state_with_groups();
+        let join = |node: Address, stake: u64, epoch: u64| ReplayableEvent::JoinCommittee {
+            node,
+            stake: TAPE(stake),
+            key: BlsPubkey::zeroed(),
+            preferences: NodePreferences::zeroed(),
+            activation_epoch: EpochNumber(epoch),
+        };
+        let evict = |node: Address, epoch: u64| ReplayableEvent::NodeEvicted {
+            node,
+            target_epoch: EpochNumber(epoch),
+        };
+        let events = [
+            join(address(9), 50, 6),
+            join(address(10), 40, 6),
+            join(address(11), 30, 5),
+            ReplayableEvent::CertifyTrack { track: address(1), epoch: EpochNumber(5) },
+            evict(address(9), 6),
+            evict(address(10), 5),
+            join(address(12), 20, 6),
+        ];
+        let mut records = Vec::new();
+        for event in events {
+            records.push(ReplayRecord { tx_id: Txid::new([9; Txid::LEN]), actor: None, event });
+        }
+        let entry = SnapshotEntry { slot: SlotNumber(100), block_time: None, records };
+
+        state.replay_events(&[entry]);
+
+        let active: Vec<Address> = state
+            .next_joined
+            .get_active()
+            .iter()
+            .map(|joined| joined.node)
+            .collect();
+        assert_eq!(active, vec![address(10), address(12)]);
+        assert_eq!(state.next_joined.len(), 2);
+    }
+
+    // at equal stake a current holder is in the next active set ahead of a lower address
+    #[test]
+    fn holder_tie() {
+        let state = state_held_by(&[address(7), address(8)]);
+        for byte in [1, 7, 2, 8] {
+            state.apply_join(EpochNumber(6), joined(address(byte), 10));
+        }
+
+        assert_eq!(next_active(&state), vec![address(7), address(8)]);
+        assert!(!state.next_joined.is_active(address(1)));
+
+        // A higher stake goes ahead of a holder.
+        state.apply_join(EpochNumber(6), joined(address(2), 11));
+        assert_eq!(next_active(&state), vec![address(2), address(7)]);
+    }
+
+    // one event log replayed into two states gives each the order of its own current holders
+    #[test]
+    fn replayed_holders() {
+        let mut records = Vec::new();
+        for node in [address(1), address(7)] {
+            let event = ReplayableEvent::JoinCommittee {
+                node,
+                stake: TAPE(10),
+                key: BlsPubkey::zeroed(),
+                preferences: NodePreferences::zeroed(),
+                activation_epoch: EpochNumber(6),
+            };
+            records.push(ReplayRecord { tx_id: Txid::new([9; Txid::LEN]), actor: None, event });
+        }
+        let entries = [SnapshotEntry { slot: SlotNumber(100), block_time: None, records }];
+        let held_by_seven = state_held_by(&[address(7)]);
+        let held_by_three = state_held_by(&[address(3)]);
+
+        held_by_seven.replay_events(&entries);
+        held_by_three.replay_events(&entries);
+
+        assert_eq!(next_active(&held_by_seven), vec![address(7), address(1)]);
+        assert_eq!(next_active(&held_by_three), vec![address(1), address(7)]);
+    }
+
+    // a committee peer holds a spool now or last epoch, or is in the next active set
+    #[test]
+    fn committee_peers() {
+        let mut state = state_with_groups();
+        let previous = EpochNumber(4);
+        state.previous = Some(EpochBundle::new(
+            Epoch { id: previous, total_groups: 1, ..Epoch::zeroed() },
+            vec![group(previous, GroupIndex(0), &[address(8)])],
+        ));
+        state.apply_join(EpochNumber(6), joined(address(9), 50));
+        state.apply_join(EpochNumber(6), joined(address(10), 40));
+        state.apply_join(EpochNumber(6), joined(address(11), 30));
+
+        assert!(state.is_committee_peer(address(1)));
+        assert!(state.is_committee_peer(address(8)));
+        assert!(state.is_committee_peer(address(9)));
+        assert!(state.is_committee_peer(address(10)));
+        // Joined, and past the cap of two.
+        assert!(!state.is_committee_peer(address(11)));
+        assert!(!state.is_committee_peer(address(12)));
+    }
+
+    // a clone of the state reads the joins that land after it was taken
+    #[test]
+    fn clone_shares_joined() {
+        let state = state_with_groups();
+        let copy = state.clone();
+
+        state.apply_join(EpochNumber(6), joined(address(9), 50));
+
+        assert!(copy.next_joined.is_active(address(9)));
+    }
+
+    // a synced spool is marked on one bundle and leaves its clones as they were
+    #[test]
+    fn synced_mark() {
+        let mut state = state_with_groups();
+        let before = state.clone();
+
+        assert!(state.current.mark_synced(GroupIndex(0), 3));
+        assert!(state.current.mark_synced(GroupIndex(0), 3));
+        assert!(!state.current.mark_synced(GroupIndex(1), 3));
+        assert!(!state.current.mark_synced(GroupIndex(0), MAX_GROUP_SIZE));
+
+        assert!(state.current.groups()[0].synced.is_set(3));
+        assert!(!before.current.groups()[0].synced.is_set(3));
+        assert_eq!(state.current.holder_count(), 3);
     }
 
     #[test]
@@ -725,14 +1064,13 @@ mod tests {
         let owners = [address(1), address(2), address(3), address(4)];
         let second = VirtualGroup(1);
         let state = ProtocolState {
-            current: EpochBundle {
-                epoch: Epoch { id: epoch, total_groups: 2, ..Epoch::zeroed() },
-                committee: owners.iter().map(|owner| member(*owner, 100)).collect(),
-                groups: vec![
+            current: EpochBundle::new(
+                Epoch { id: epoch, total_groups: 2, ..Epoch::zeroed() },
+                vec![
                     group_of(epoch, GroupIndex(0), &owners, 4),
                     group_of(epoch, GroupIndex(1), &owners, 4),
                 ],
-            },
+            ),
             ..ProtocolState::default()
         };
 
@@ -784,22 +1122,22 @@ mod tests {
     fn default_address_is_not_treated_as_owner() {
         let epoch = EpochNumber(5);
         let state = ProtocolState {
-            current: EpochBundle {
-                epoch: Epoch {
+            current: EpochBundle::new(
+                Epoch {
                     id: epoch,
                     total_groups: 1,
                     ..Epoch::zeroed()
                 },
-                groups: vec![Group {
+                vec![Group {
                     epoch,
                     id: GroupIndex(0),
                     ..Group::zeroed()
                 }],
-                ..EpochBundle::default()
-            },
+            ),
             ..ProtocolState::default()
         };
 
+        assert_eq!(state.current.holder_count(), 0);
         assert!(state.spool_owner(SpoolIndex(0)).is_none());
         assert!(state.member_spools(Address::default()).is_empty());
         assert!(state.member_live_spools(Address::default()).is_empty());
@@ -812,26 +1150,22 @@ mod tests {
         let prev_epoch = EpochNumber(4);
         let prev_owner = address(8);
         let mut state = state_with_groups();
-        state.previous = Some(EpochBundle {
-            epoch: Epoch {
+        state.previous = Some(EpochBundle::new(
+            Epoch {
                 id: prev_epoch,
                 total_groups: 1,
                 ..Epoch::zeroed()
             },
-            committee: vec![member(prev_owner, 10)],
-            groups: vec![group(prev_epoch, GroupIndex(0), &[prev_owner])],
-        });
+            vec![group(prev_epoch, GroupIndex(0), &[prev_owner])],
+        ));
 
         assert_eq!(state.spool_owner_prev(SpoolIndex(0)), Some(prev_owner));
         assert_eq!(state.group_member_count_prev(VirtualGroup(0)), 1);
-    }
-
-
-    #[test]
-    fn find_member_next_uses_next_committee() {
-        let state = state_with_groups();
-        let member = state.find_member_next(address(9)).unwrap();
-        assert_eq!(member.node, address(9));
+        assert_eq!(
+            state.find_holder_prev(prev_owner).map(|holder| holder.spools),
+            Some(MAX_GROUP_SIZE as u64),
+        );
+        assert!(state.find_holder(prev_owner).is_none());
     }
 
     // unverified state is infinitely old however early in the process it is read

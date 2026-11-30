@@ -26,10 +26,9 @@ const INGEST_TIP: (&str, &str) = ("tape_node_ingest_tip_slot", "Last known confi
 const INGEST_LAG: (&str, &str) = ("tape_node_ingest_lag_slots", "Slots between tip and last dispatched");
 const EPOCH: (&str, &str) = ("tape_node_epoch", "Current committee epoch number");
 const EPOCH_PHASE: (&str, &str) = ("tape_node_epoch_phase", "Current epoch phase (EpochPhase discriminant)");
-const COMMITTEE_SIZE: (&str, &str) = ("tape_node_committee_size", "Members in the current committee");
+const COMMITTEE_SIZE: (&str, &str) = ("tape_node_committee_size", "Spool holders in the current epoch");
 const GROUPS_TOTAL: (&str, &str) = ("tape_node_groups_total", "Spool groups in the current epoch");
 const PEERS_TOTAL: (&str, &str) = ("tape_node_peers_total", "Known peers in the directory");
-const PEER_CAPACITY: (&str, &str) = ("tape_node_peer_capacity", "Configured peer directory capacity");
 const EPOCH_SYNCED: (&str, &str) = ("tape_node_epoch_synced_groups", "Groups past the sync threshold this epoch");
 const FEE_PAYER_BALANCE: (&str, &str) = ("tape_node_fee_payer_lamports", "Fee payer balance sampled by the balance monitor");
 
@@ -114,7 +113,6 @@ pub struct NodeStatusCollector<Db: Store, Cluster: Api, Blockchain: Rpc> {
     committee: IntGauge,
     groups: IntGauge,
     peers: IntGauge,
-    peer_capacity: IntGauge,
     synced: IntGauge,
     fee_payer: IntGauge,
 }
@@ -132,13 +130,12 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeStatusCollector<Db, Cluster, 
             committee: int_gauge(COMMITTEE_SIZE),
             groups: int_gauge(GROUPS_TOTAL),
             peers: int_gauge(PEERS_TOTAL),
-            peer_capacity: int_gauge(PEER_CAPACITY),
             synced: int_gauge(EPOCH_SYNCED),
             fee_payer: int_gauge(FEE_PAYER_BALANCE),
         }
     }
 
-    fn gauges(&self) -> [&IntGauge; 11] {
+    fn gauges(&self) -> [&IntGauge; 10] {
         [
             &self.status,
             &self.shards,
@@ -149,7 +146,6 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeStatusCollector<Db, Cluster, 
             &self.committee,
             &self.groups,
             &self.peers,
-            &self.peer_capacity,
             &self.synced,
         ]
     }
@@ -188,10 +184,9 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static> Col
         super::epoch::sample_lag(lag as u64);
         self.epoch.set(state.epoch().0 as i64);
         self.phase.set(u64::from(state.phase()) as i64);
-        self.committee.set(state.current.committee.len() as i64);
-        self.groups.set(state.current.groups.len() as i64);
-        self.peers.set(state.peers.len() as i64);
-        self.peer_capacity.set(state.peer_capacity as i64);
+        self.committee.set(state.current.holder_count() as i64);
+        self.groups.set(state.current.groups().len() as i64);
+        self.peers.set(self.context.peer_manager.count() as i64);
         self.synced.set(state.current.epoch.state.synced_count as i64);
 
         let mut families: Vec<MetricFamily> =

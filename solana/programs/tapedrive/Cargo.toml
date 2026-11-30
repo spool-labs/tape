@@ -38,9 +38,11 @@ bytemuck_derive="1.9.3"
 half = "=2.4.1"
 
 [dev-dependencies]
+tape-rpc-client.workspace = true
 tape-test.workspace = true
 
 solana-account.workspace = true
+solana-hash.workspace = true
 mollusk-svm = "0.15.0"
 mollusk-svm-programs-token = "0.15.0"
 pretty-hex = "0.4.1"

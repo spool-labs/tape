@@ -78,7 +78,7 @@ pub fn check_readiness<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let state = ctx.state();
     let node = ctx.node_address();
 
-    if state.find_member(node).is_none() {
+    if state.find_holder(node).is_none() {
         return Ok(Readiness::Ready);
     }
 

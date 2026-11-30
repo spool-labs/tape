@@ -12,7 +12,6 @@ pub fn process_create_archive(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         archive_ata_info,
         subsidy_info,
         subsidy_ata_info,
-        peer_set_info,
 
         mint_info,
         system_program_info,
@@ -86,9 +85,6 @@ pub fn process_create_archive(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         .is_writable()?
         .has_address(&subsidy_ata_address.into())?;
 
-    peer_set_info
-        .is_peer_set()?;
-
     mint_info
         .is_mint()?;
 
@@ -134,7 +130,6 @@ pub fn process_create_archive(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_api::state::PeerSet;
     use tape_test::*;
 
     #[test]
@@ -147,10 +142,8 @@ mod tests {
         let (archive_ata, _) = archive_ata();
         let (subsidy_address, _) = subsidy_pda();
         let (subsidy_ata, _) = subsidy_ata();
-        let (peer_set_address, _) = peer_set_pda();
 
         let system = System::zeroed();
-        let peer_set = PeerSet::zeroed();
 
         let config = GenesisConfig::simnet();
         let instruction = build_create_archive_ix(
@@ -169,7 +162,6 @@ mod tests {
             empty(archive_ata),
             empty(subsidy_address),
             empty(subsidy_ata),
-            pda(peer_set_address, peer_set.pack(), tapedrive::ID),
 
             mint(MAX_SUPPLY),
             system_program(),

@@ -6,10 +6,10 @@ use solana_signature::Signature;
 use solana_signer::Signer;
 use tape_api::consts::NAME_LENGTH;
 use tape_api::instruction::{
-    build_create_archive_ix, build_create_committee_ix, build_create_epoch_ix,
-    build_create_peer_set_ix, build_create_system_ix, build_initialize_mint_ix,
-    build_register_node_ix, build_set_name_ix, build_set_network_address_ix,
-    build_set_network_tls_ix, build_stage_genesis_node_ix, build_start_network_ix,
+    build_create_archive_ix, build_create_epoch_ix, build_create_system_ix,
+    build_initialize_mint_ix, build_register_node_ix, build_set_name_ix,
+    build_set_network_address_ix, build_set_network_tls_ix, build_stage_genesis_node_ix,
+    build_start_network_ix,
 };
 use tape_api::program::tapedrive::node_pda;
 use tape_api::genesis::GenesisConfig;
@@ -18,6 +18,8 @@ use tape_api::utils::to_name;
 use tape_core::types::{BasisPoints, EpochNumber};
 use tape_core::types::network::NetworkAddress;
 use tape_crypto::address::Address;
+use tape_protocol::{Joined, JoinedSet};
+use tape_rpc_client::RpcClient;
 
 use crate::chain::ChainFixture;
 use crate::gateway::TestGateway;
@@ -69,14 +71,11 @@ impl<'a> SimnetScenario<'a> {
             .chain()
             .send_instructions_and_advance(
                 admin,
-                vec![
-                    build_create_system_ix(admin_pub.into(), admin_pub.into(), &genesis),
-                    build_create_peer_set_ix(admin_pub.into()),
-                ],
+                vec![build_create_system_ix(admin_pub.into(), admin_pub.into(), &genesis)],
                 slot_bump,
             )
             .await
-            .context("create_system/peer_set")?;
+            .context("create_system")?;
 
         self.harness
             .chain()
@@ -97,16 +96,13 @@ impl<'a> SimnetScenario<'a> {
                 admin,
                 vec![
                     build_create_epoch_ix(admin_pub.into(), bootstrap_epoch),
-                    build_create_committee_ix(admin_pub.into(), bootstrap_epoch),
                     build_create_epoch_ix(admin_pub.into(), genesis_epoch),
-                    build_create_committee_ix(admin_pub.into(), genesis_epoch),
                     build_create_epoch_ix(admin_pub.into(), candidate_epoch),
-                    build_create_committee_ix(admin_pub.into(), candidate_epoch),
                 ],
                 slot_bump,
             )
             .await
-            .context("create bootstrap epochs/committees")?;
+            .context("create bootstrap epochs")?;
 
         Ok(())
     }
@@ -124,8 +120,13 @@ impl<'a> SimnetScenario<'a> {
         let admin = self.harness.admin();
         let admin_pub = admin.pubkey();
         let genesis = self.genesis()?;
+        let client = RpcClient::from_rpc(self.harness.chain().rpc().clone());
         // Genesis seats one node on each spool of the first group.
         let genesis_nodes = usize::from(genesis.profile.n());
+        // StartNetwork takes the Node accounts in group 0's order: the stake
+        // each staged seat counted, descending, then the address, ascending.
+        // No node holds a spool before genesis.
+        let staged = JoinedSet::new(genesis.committee_size);
         for (index, node) in self.harness.nodes().iter().take(genesis_nodes).enumerate() {
             let authority = Address::from(node.authority());
             let (node_address, _) = node_pda(authority);
@@ -144,9 +145,27 @@ impl<'a> SimnetScenario<'a> {
                 )
                 .await
                 .with_context(|| format!("stage genesis node {index}"))?;
+
+            let account = client
+                .get_node_by_address(&node_address)
+                .await
+                .with_context(|| format!("read staged node {index}"))?;
+            let seat = account
+                .get_seat(EpochNumber(1))
+                .with_context(|| format!("node {index} holds no seat after staging"))?;
+            let joined = Joined {
+                node: node_address,
+                stake: seat.stake,
+                preferences: account.preferences,
+            };
+            staged.insert(joined, false);
+        }
+        let mut nodes = Vec::with_capacity(genesis_nodes);
+        for joined in staged.get_active() {
+            nodes.push(joined.node);
         }
 
-        let ix = build_start_network_ix(admin_pub.into(), admin_pub.into(), &genesis);
+        let ix = build_start_network_ix(admin_pub.into(), admin_pub.into(), &genesis, &nodes);
 
         self.harness
             .chain()

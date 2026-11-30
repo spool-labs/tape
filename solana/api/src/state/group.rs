@@ -20,8 +20,7 @@ pub struct Group {
     /// Bitmap of spools that are done syncing.
     pub synced: SpoolBitmap,
 
-    /// Owners and BLS keys for this group's spools. A network with n spools
-    /// per group fills the first n and leaves the rest zeroed.
+    /// Spools in this group.
     pub spools: [Spool; MAX_GROUP_SIZE],
 }
 
@@ -29,3 +28,19 @@ unsafe impl Zeroable for Group {}
 unsafe impl Pod for Group {}
 
 tape_solana::state!(AccountType, Group);
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::*;
+
+    const GROUP_SIZE: usize = 5_152;
+
+    // four 8-byte fields and twenty 256-byte entries, with no padding
+    #[test]
+    fn group_size() {
+        assert_eq!(size_of::<Group>(), GROUP_SIZE);
+        assert_eq!(size_of::<Group>(), 32 + MAX_GROUP_SIZE * size_of::<Spool>());
+    }
+}

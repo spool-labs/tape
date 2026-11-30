@@ -8,8 +8,8 @@ use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use tape_api::genesis::GenesisConfig;
 use tape_api::instruction::{
-    build_create_archive_ix, build_create_committee_ix, build_create_epoch_ix,
-    build_create_peer_set_ix, build_create_system_ix, build_initialize_mint_ix,
+    build_create_archive_ix, build_create_epoch_ix, build_create_system_ix,
+    build_initialize_mint_ix,
 };
 use tape_api::prelude::EpochNumber;
 use tape_crypto::address::Address;
@@ -65,8 +65,8 @@ async fn initialize_system_with_tapedrive_programs() {
     let config = GenesisConfig::simnet();
 
     // Genesis singleton bringup, mirroring tape-admin `init_all`: mint, system,
-    // peer set, archive, then the bootstrap/genesis/candidate epoch + committee
-    // accounts. Node staging and StartNetwork are out of scope for this smoke test.
+    // archive, then the bootstrap/genesis/candidate epoch accounts. Node
+    // staging and StartNetwork are out of scope for this smoke test.
     client
         .send_instructions(&signer, vec![build_initialize_mint_ix(admin, admin)])
         .await
@@ -78,11 +78,6 @@ async fn initialize_system_with_tapedrive_programs() {
         .expect("create system");
 
     client
-        .send_instructions(&signer, vec![build_create_peer_set_ix(admin)])
-        .await
-        .expect("create peer set");
-
-    client
         .send_instructions(&signer, vec![build_create_archive_ix(admin, admin, &config)])
         .await
         .expect("create archive");
@@ -92,10 +87,6 @@ async fn initialize_system_with_tapedrive_programs() {
             .send_instructions(&signer, vec![build_create_epoch_ix(admin, epoch)])
             .await
             .expect("create epoch");
-        client
-            .send_instructions(&signer, vec![build_create_committee_ix(admin, epoch)])
-            .await
-            .expect("create committee");
     }
 
     client.get_system().await.expect("fetch system");

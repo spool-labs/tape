@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use tape_rpc_client::RpcClient;
 use tape_api::prelude::{Archive, Epoch, Group, Node, System};
 use tape_core::spooler::GroupIndex;
-use tape_core::system::Member;
+use tape_core::system::Seat;
 use tape_core::types::EpochNumber;
 use tape_crypto::Address;
 
@@ -47,12 +47,23 @@ impl SimnetScenario<'_> {
             .with_context(|| format!("read node {node}"))
     }
 
-    pub async fn read_committee(&self, epoch: EpochNumber) -> Result<Vec<Member>> {
-        let client = RpcClient::from_rpc(self.harness.chain().rpc().clone());
-        client
-            .get_committee(epoch)
-            .await
-            .with_context(|| format!("read committee for epoch {}", epoch.0))
+    /// Read one node's seat for an epoch, or nothing when it holds none
+    pub async fn read_seat(&self, node: usize, epoch: EpochNumber) -> Result<Option<Seat>> {
+        Ok(self.read_node(node).await?.get_seat(epoch))
+    }
+
+    /// Read the seat of every harness node that joined an epoch, in node order
+    ///
+    /// A Node account keeps three seats, so this reads an epoch no older than
+    /// the previous one.
+    pub async fn read_seats(&self, epoch: EpochNumber) -> Result<Vec<Seat>> {
+        let mut seats = Vec::new();
+        for node in 0..self.harness.nodes().len() {
+            if let Some(seat) = self.read_seat(node, epoch).await? {
+                seats.push(seat);
+            }
+        }
+        Ok(seats)
     }
 
     pub async fn read_groups(
@@ -79,23 +90,37 @@ impl SimnetScenario<'_> {
             .with_context(|| format!("read group {} for epoch {}", group.0, epoch.0))
     }
 
+    /// Count the current epoch's active set: the nodes that joined it, cut at
+    /// the cap its assignment was built under
+    ///
+    /// That cap was `System.committee_size` during the previous epoch, which
+    /// the previous Epoch account still holds in its settings. Epoch 1 has no
+    /// cut: genesis stages exactly one node per spool of a group.
     pub async fn committee_size(&self) -> Result<usize> {
-        let system = self.read_system().await?;
-        self.committee_len(system.current_epoch).await
+        let epoch = self.read_epoch().await?;
+        if epoch.id <= EpochNumber(1) {
+            return Ok(epoch.joined_count as usize);
+        }
+
+        let previous = self.read_epoch_at(epoch.id.prev()).await?;
+        let cap = previous.preferences.committee_size;
+        Ok(epoch.joined_count.min(cap) as usize)
     }
 
+    /// Count the next epoch's active set as it stands: the nodes that have
+    /// joined it so far, cut at the current cap
     pub async fn committee_next_size(&self) -> Result<usize> {
         let system = self.read_system().await?;
-        self.committee_len(system.current_epoch.next()).await
+        let next = self.read_epoch_at(system.current_epoch.next()).await?;
+        Ok(next.joined_count.min(system.committee_size) as usize)
     }
 
-    /// Wait for the active committee to reach `min_size`, over as many epochs as
-    /// the timeout allows.
+    /// Wait for the active set to reach `min_size`, over as many epochs as the
+    /// timeout allows.
     ///
-    /// A raised committee size is not promised in any one epoch: the program
-    /// commits an epoch once one member per spool of a group is seated, so
-    /// joiners that miss a window are seated in a later one. Tests that assert a
-    /// target size must wait for it to converge.
+    /// A voted committee size is copied to `System` at the next advance and
+    /// cuts the active set built during the epoch after it, so a wider set
+    /// appears two epochs after the vote is counted.
     pub async fn wait_committee_size(&self, min_size: usize, timeout: Duration) -> Result<usize> {
         let start = Instant::now();
         loop {
@@ -121,15 +146,6 @@ impl SimnetScenario<'_> {
                 bail!("timed out waiting for committee_next size >= {min_size}, got {size}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn committee_len(&self, epoch: EpochNumber) -> Result<usize> {
-        let client = RpcClient::from_rpc(self.harness.chain().rpc().clone());
-        match client.get_committee(epoch).await {
-            Ok(members) => Ok(members.len()),
-            Err(tape_rpc::RpcError::AccountNotFound(_)) => Ok(0),
-            Err(error) => Err(error).context("read committee"),
         }
     }
 }

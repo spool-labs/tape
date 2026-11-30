@@ -197,9 +197,7 @@ pub fn build_join_committee_ix(
     let (system_address, _) = system_pda();
     let next_epoch = current_epoch.next();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
-    let (curr_committee_address, _) = committee_pda(current_epoch);
-    let (next_committee_address, _) = committee_pda(next_epoch);
-    let (peer_set_address, _) = peer_set_pda();
+    let (next_epoch_address, _) = epoch_pda(next_epoch);
 
     Instruction {
         program_id: tapedrive::ID,
@@ -208,9 +206,7 @@ pub fn build_join_committee_ix(
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
-            AccountMeta::new_readonly(curr_committee_address.into(), false),
-            AccountMeta::new(next_committee_address.into(), false),
-            AccountMeta::new(peer_set_address.into(), false),
+            AccountMeta::new(next_epoch_address.into(), false),
             AccountMeta::new(node_address.into(), false),
         ],
         data: JoinCommittee {}.to_bytes(),
@@ -272,15 +268,12 @@ pub fn build_set_bls_pubkey_ix(
     bls_pubkey: BlsPubkey,
     bls_pop: BlsSignature,
 ) -> Instruction {
-    let (peer_set_address, _) = peer_set_pda();
-
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
-            AccountMeta::new(peer_set_address.into(), false),
         ],
         data: SetBlsPubkey {
             bls_pubkey,
@@ -406,12 +399,15 @@ pub fn build_set_network_capacity_ix(
     node_address: Address,
     capacity: StorageUnits,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetNetworkCapacity {
             capacity,
@@ -425,12 +421,15 @@ pub fn build_set_spool_size_ix(
     node_address: Address,
     spool_size: StorageUnits,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetSpoolSize {
             spool_size,
@@ -444,12 +443,15 @@ pub fn build_set_max_reservation_epochs_ix(
     node_address: Address,
     max_reservation_epochs: u64,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetMaxReservationEpochs {
             max_reservation_epochs,
@@ -463,12 +465,15 @@ pub fn build_set_challenge_cadence_ix(
     node_address: Address,
     challenge_cadence: u64,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetChallengeCadence {
             challenge_cadence,
@@ -482,12 +487,15 @@ pub fn build_set_storage_price_ix(
     node_address: Address,
     price: Coin<TAPE>,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetStoragePrice {
             price,
@@ -501,12 +509,15 @@ pub fn build_set_access_threshold_ix(
     node_address: Address,
     access_threshold: Coin<TAPE>,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetAccessThreshold {
             access_threshold,
@@ -521,12 +532,15 @@ pub fn build_set_burn_fee_bps_ix(
     node_address: Address,
     burn_fee_bps: BasisPoints,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetBurnFeeBps {
             burn_fee_bps,
@@ -540,12 +554,15 @@ pub fn build_set_subsidy_decay_bps_ix(
     node_address: Address,
     subsidy_decay_bps: BasisPoints,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetSubsidyDecayBps {
             subsidy_decay_bps,
@@ -581,12 +598,15 @@ pub fn build_set_committee_size_ix(
     node_address: Address,
     committee_size: u64,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetCommitteeSize {
             committee_size,
@@ -600,12 +620,15 @@ pub fn build_set_spool_groups_ix(
     node_address: Address,
     spool_groups: u64,
 ) -> Instruction {
+    let (system_address, _) = system_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetSpoolGroups {
             spool_groups,

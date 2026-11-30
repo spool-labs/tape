@@ -7,7 +7,6 @@ pub fn process_set_bls_pubkey(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         fee_payer_info,
         authority_info,
         node_info,
-        peer_set_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -33,16 +32,6 @@ pub fn process_set_bls_pubkey(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
 
     node.metadata.bls_pubkey = bls_pubkey;
 
-    peer_set_info
-        .is_writable()?
-        .is_peer_set()?;
-
-    let (_, peers) = PeerSet::read_mut(peer_set_info, &tapedrive::ID)?;
-    let node_address: Address = (*node_info.key).into();
-    if let Some(idx) = peers.iter().position(|p| p.node == node_address) {
-        peers[idx].bls_pubkey = bls_pubkey;
-    }
-
     Ok(())
 }
 
@@ -62,7 +51,6 @@ mod tests {
         let new_bls_pop = new_secret.proof_of_possession().expect("pop");
 
         let (node_address, _) = node_pda(authority.into());
-        let (peer_set_address, _) = peer_set_pda();
 
         let instruction = build_set_bls_pubkey_ix(
             fee_payer.into(),
@@ -81,24 +69,11 @@ mod tests {
             ..Node::zeroed()
         };
 
-        // Peer entry for this node — should get its bls_pubkey updated.
-        let peer = Peer {
-            node: node_address,
-            bls_pubkey: old_bls_pubkey,
-            ..Peer::zeroed()
-        };
-        let peer_set_data = PeerSet { peers: Tail::new(8, 1) }.pack_with(&[peer]);
-
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             pda(node_address, node.pack(), tapedrive::ID),
-            pda(peer_set_address, peer_set_data, tapedrive::ID),
         ];
-
-        let expected_peer = Peer { bls_pubkey: new_bls_pubkey, ..peer };
-        let expected_peer_set =
-            PeerSet { peers: Tail::new(8, 1) }.pack_with(&[expected_peer]);
 
         let env = test_env();
         env.process_instruction(
@@ -115,9 +90,6 @@ mod tests {
                         ..node
                     }.pack().as_ref()
                 ).build(),
-                Check::account(&Pubkey::from(peer_set_address))
-                    .data(expected_peer_set.as_ref())
-                    .build(),
             ],
         );
     }

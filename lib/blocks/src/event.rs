@@ -1,9 +1,9 @@
 //! Tapedrive event parsing from transaction logs.
 
 use tape_api::event::{
-    AssignmentFinalized, CommitteeCreated, CommitteeResized, EpochAdvanced, EpochCommitted,
+    AssignmentFinalized, EpochAdvanced, EpochCommitted,
     EpochCreated, EventType, CommissionClaimed, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
-    PeerSetResized, PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
+    PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
     StakeUnlockRequested, StakeWithdrawn, TapeClosed, TapeExtended, TapeNonceAdvanced,
     TapeRenewed, TapeReserved, TapeRewound, TrackCertified, TrackDeleted, TrackInvalidated,
     TrackWritten, VoteProposed, VoteRecorded,
@@ -23,9 +23,6 @@ pub enum TapedriveEvent {
     SnapshotFinalized(SnapshotFinalized),
     AssignmentFinalized(AssignmentFinalized),
     EpochCreated(EpochCreated),
-    CommitteeCreated(CommitteeCreated),
-    CommitteeResized(CommitteeResized),
-    PeerSetResized(PeerSetResized),
     EpochCommitted(EpochCommitted),
     EpochAdvanced(EpochAdvanced),
     TrackCertified(TrackCertified),
@@ -102,21 +99,6 @@ pub fn parse_event_data(log: &str) -> Result<Option<TapedriveEvent>, ParseError>
             let event = bytemuck::try_from_bytes::<EpochCreated>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
             Ok(Some(TapedriveEvent::EpochCreated(*event)))
-        }
-        EventType::CommitteeCreated => {
-            let event = bytemuck::try_from_bytes::<CommitteeCreated>(event_data)
-                .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::CommitteeCreated(*event)))
-        }
-        EventType::CommitteeResized => {
-            let event = bytemuck::try_from_bytes::<CommitteeResized>(event_data)
-                .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::CommitteeResized(*event)))
-        }
-        EventType::PeerSetResized => {
-            let event = bytemuck::try_from_bytes::<PeerSetResized>(event_data)
-                .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::PeerSetResized(*event)))
         }
         EventType::EpochAdvanced => {
             let event = bytemuck::try_from_bytes::<EpochAdvanced>(event_data)
@@ -225,7 +207,6 @@ pub fn parse_event_data(log: &str) -> Result<Option<TapedriveEvent>, ParseError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytemuck::Zeroable;
     use tape_core::prelude::*;
     use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::system::{NodePreferences, VoteKind};
@@ -247,7 +228,6 @@ mod tests {
         let event = EpochCommitted {
             epoch: EpochNumber(5),
             next_nonce: Hash::from([0x42; 32]),
-            preferences: NodePreferences::zeroed(),
         };
 
         let log = encode_event(EventType::EpochCommitted, &event);

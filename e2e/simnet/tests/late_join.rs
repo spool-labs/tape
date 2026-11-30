@@ -109,7 +109,7 @@ async fn late_join_inner() {
         scenario
             .wait_next_quorum(TAPENET_GROUP_SIZE, active_timeout)
             .await
-            .expect("epoch 6 committee account ready");
+            .expect("every initial node joined epoch 6");
 
         (track_address, track)
     };

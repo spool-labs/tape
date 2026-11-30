@@ -55,46 +55,35 @@ async fn main() -> anyhow::Result<()> {
 
     for e in [81u64, 82] {
         let epoch = EpochNumber(e);
-        match client.get_committee(epoch).await {
-            Ok(members) => {
-                println!("committee {} ({} members):", e, members.len());
-                for m in &members {
-                    println!(
-                        "  {:<22} stake={:?} spools={} node={}",
-                        name_of(&m.node),
-                        m.stake,
-                        m.spools,
-                        m.node,
-                    );
-                }
-            }
-            Err(err) => println!("committee {e}: <{err}>"),
+        println!("seats for epoch {e}:");
+        for (addr, node) in &nodes {
+            let Some(seat) = node.get_seat(epoch) else {
+                continue;
+            };
+            println!(
+                "  {:<22} stake={:?} spools={} node={}",
+                name_of(addr),
+                seat.stake,
+                seat.spools,
+                addr,
+            );
         }
     }
 
-    let committee_82 = client
-        .get_committee(EpochNumber(82))
-        .await
-        .unwrap_or_default();
-    let committee_81 = client
-        .get_committee(EpochNumber(81))
-        .await
-        .unwrap_or_default();
-
-    println!("staked nodes NOT in committee 82:");
-    for (addr, node) in &nodes {
+    println!("staked nodes with no seat for epoch 82:");
+    for (_, node) in &nodes {
         if node.pool.stake.is_zero() {
             continue;
         }
-        if committee_82.iter().any(|m| &m.node == addr) {
+        if node.get_seat(EpochNumber(82)).is_some() {
             continue;
         }
-        let in_81 = committee_81.iter().any(|m| &m.node == addr);
+        let in_81 = node.get_seat(EpochNumber(81)).is_some();
         let name = String::from_utf8_lossy(&node.metadata.name)
             .trim_end_matches('\0')
             .to_string();
         println!(
-            "  {:<22} in_committee_81={} latest_advance_epoch={} latest_sync_epoch={} registered={} stake={:?}",
+            "  {:<22} seat_81={} latest_advance_epoch={} latest_sync_epoch={} registered={} stake={:?}",
             name,
             in_81,
             node.latest_advance_epoch.0,

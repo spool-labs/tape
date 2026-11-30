@@ -6,6 +6,7 @@ pub fn process_set_max_reservation_epochs(accounts: &[AccountInfo<'_>], data: &[
         fee_payer_info,
         authority_info,
         node_info,
+        system_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -15,6 +16,10 @@ pub fn process_set_max_reservation_epochs(accounts: &[AccountInfo<'_>], data: &[
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    let system = system_info
+        .is_system()?
+        .as_account::<System>(&tapedrive::ID)?;
 
     let node = node_info
         .is_writable()?
@@ -26,6 +31,10 @@ pub fn process_set_max_reservation_epochs(accounts: &[AccountInfo<'_>], data: &[
 
     node.preferences.max_reservation_epochs = args.max_reservation_epochs;
 
+    if !node.preferences.is_within(&system.get_preference_bounds()?) {
+        return Err(ProgramError::InvalidArgument);
+    }
+
     Ok(())
 }
 
@@ -34,49 +43,68 @@ mod tests {
     use super::*;
     use tape_test::*;
 
-    // the node's authority changes its vote
-    #[test]
-    fn set_max_reservation_epochs() {
+    fn vote(max_reservation_epochs: u64, expected: Result<(), ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
-        let old_epochs = 520;
-        let new_epochs = 260;
 
         let (node_address, _) = node_pda(authority.into());
+        let (system_address, _) = system_pda();
+        let node_key = Pubkey::from(node_address);
 
-        let instruction = build_set_max_reservation_epochs_ix(fee_payer.into(), authority.into(), node_address, new_epochs);
+        let instruction = build_set_max_reservation_epochs_ix(
+            fee_payer.into(),
+            authority.into(),
+            node_address,
+            max_reservation_epochs,
+        );
 
+        let system = System {
+            min_epoch_duration: TEST_MIN_EPOCH_DURATION,
+            max_epoch_duration: TEST_MAX_EPOCH_DURATION,
+            ..permissionless_system()
+        };
         let node = Node {
             authority: authority.into(),
-            preferences: NodePreferences {
-                max_reservation_epochs: old_epochs,
-                ..NodePreferences::zeroed()
-            },
+            preferences: NodePreferences::from(&GenesisConfig::simnet()),
             ..Node::zeroed()
         };
+        let voted = Node {
+            preferences: NodePreferences {
+                max_reservation_epochs,
+                ..node.preferences
+            },
+            ..node
+        }.pack();
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             pda(node_address, node.pack(), tapedrive::ID),
+            pda(system_address, system.pack(), tapedrive::ID),
         ];
 
-        let env = test_env();
-        env.process_instruction(
-            &instruction,
-            &accounts,
-            &[
+        let checks = match expected {
+            Ok(()) => vec![
                 Check::success(),
-                Check::account(&Pubkey::from(node_address))
-                    .data(Node {
-                        preferences: NodePreferences {
-                            max_reservation_epochs: new_epochs,
-                            ..NodePreferences::zeroed()
-                        },
-                        ..node
-                    }.pack().as_ref())
-                    .build(),
+                Check::account(&node_key).data(voted.as_ref()).build(),
             ],
-        );
+            Err(error) => vec![Check::err(error)],
+        };
+
+        test_env().process_instruction(&instruction, &accounts, &checks);
+    }
+
+    // the node's authority changes its vote
+    #[test]
+    fn set_max_reservation_epochs() {
+        vote(260, Ok(()));
+    }
+
+    // a reservation lasts at least one epoch
+    #[test]
+    fn bounds() {
+        vote(1, Ok(()));
+        vote(u64::MAX, Ok(()));
+        vote(0, Err(ProgramError::InvalidArgument));
     }
 }

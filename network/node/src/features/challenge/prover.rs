@@ -36,7 +36,7 @@ pub fn build_batches<Db: Store>(
     };
 
     let mut by_peer: BTreeMap<Address, Vec<SpoolProof>> = BTreeMap::new();
-    for group in &bundle.groups {
+    for group in bundle.groups() {
         if empty.contains(&group.id) {
             continue;
         }

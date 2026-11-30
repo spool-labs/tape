@@ -4,15 +4,17 @@ use tape_solana::system_program;
 
 use tape_core::bls::BlsSignature;
 use tape_core::cert::{AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT};
+use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
+use tape_core::system::NodePreferences;
 use tape_core::types::{EpochNumber, SpoolBitmap};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    assignment_vote_pda, committee_pda, epoch_pda, eviction_vote_pda, group_pda, peer_set_pda,
-    snapshot_tape_pda, snapshot_vote_pda, system_pda,
+    assignment_vote_pda, epoch_pda, eviction_vote_pda, group_pda, snapshot_tape_pda,
+    snapshot_vote_pda, system_pda,
 };
 use crate::state::Tape;
 
@@ -41,16 +43,30 @@ pub struct FinalizeSnapshot {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ProposeAssignment {
+    /// The vote hash, over the assignment root and the settings result.
     pub hash: Hash,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct VoteAssignment {
+    /// The group signed this vote hash.
     pub hash: Hash,
+
+    /// This group of the current epoch signed.
     pub group: GroupIndex,
+
+    /// The holders of these spools signed.
     pub bitmap: SpoolBitmap,
+
+    /// The signers' aggregate signature.
     pub signature: BlsSignature,
+
+    /// The assignment root. With `settings` it hashes to `hash`.
+    pub root: Hash,
+
+    /// The settings result for the target epoch.
+    pub settings: NodePreferences,
 }
 
 #[repr(C)]
@@ -197,6 +213,8 @@ pub fn build_vote_assignment_ix(
     group: GroupIndex,
     bitmap: SpoolBitmap,
     signature: BlsSignature,
+    root: Hash,
+    settings: NodePreferences,
 ) -> Instruction {
     let target_epoch = current_epoch.next();
     let (system_address, _) = system_pda();
@@ -220,35 +238,45 @@ pub fn build_vote_assignment_ix(
             group,
             bitmap,
             signature,
+            root,
+            settings,
         }
         .to_bytes(),
     }
 }
 
+/// Finalize one group of the target epoch from its signed payload.
+///
+/// The group's holders follow the fixed accounts as writable Node accounts,
+/// one per position, for the first n positions of the payload.
 pub fn build_finalize_group_ix(
     fee_payer: Address,
     epoch: EpochNumber,
     payload: AssignmentGroupPayload,
     proof: [Hash; ASSIGNMENT_TREE_HEIGHT],
+    profile: ErasureCode,
 ) -> Instruction {
     let group = payload.group();
     let (system_address, _) = system_pda();
     let (epoch_address, _) = epoch_pda(epoch);
     let (group_address, _) = group_pda(epoch, group);
-    let (committee_address, _) = committee_pda(epoch);
-    let (peer_set_address, _) = peer_set_pda();
+
+    let mut accounts = vec![
+        AccountMeta::new(fee_payer.into(), true),
+        AccountMeta::new_readonly(system_address.into(), false),
+        AccountMeta::new(epoch_address.into(), false),
+        AccountMeta::new(group_address.into(), false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ];
+
+    let width = usize::from(profile.n());
+    for member in &payload.members[..width] {
+        accounts.push(AccountMeta::new((*member).into(), false));
+    }
 
     Instruction {
         program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new(epoch_address.into(), false),
-            AccountMeta::new(group_address.into(), false),
-            AccountMeta::new(committee_address.into(), false),
-            AccountMeta::new_readonly(peer_set_address.into(), false),
-            AccountMeta::new_readonly(system_program::ID, false),
-        ],
+        accounts,
         data: FinalizeGroup {
             epoch,
             payload,
@@ -297,7 +325,6 @@ pub fn build_vote_eviction_ix(
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
     let (vote_address, _) = eviction_vote_pda(current_epoch, target_epoch, node);
-    let (committee_address, _) = committee_pda(target_epoch);
 
     Instruction {
         program_id: tapedrive::ID,
@@ -305,11 +332,10 @@ pub fn build_vote_eviction_ix(
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
-            AccountMeta::new_readonly(target_epoch_address.into(), false),
+            AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new(node.into(), false),
-            AccountMeta::new(committee_address.into(), false),
         ],
         data: VoteEviction {
             node,
@@ -318,5 +344,130 @@ pub fn build_vote_eviction_ix(
             signature,
         }
         .to_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use tape_core::encoding::{RSParams, TAPENET_PROFILE};
+    use tape_core::erasure::MAX_GROUP_SIZE;
+    use tape_core::types::StorageUnits;
+
+    use super::*;
+
+    const VOTE_ASSIGNMENT_SIZE: usize = 200;
+    const FINALIZE_GROUP_SIZE: usize = 1_336;
+    const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 5;
+
+    fn payload() -> AssignmentGroupPayload {
+        let mut members = [Address::new([0; 32]); MAX_GROUP_SIZE];
+        for (position, member) in members.iter_mut().enumerate() {
+            *member = Address::new([position as u8 + 1; 32]);
+        }
+
+        AssignmentGroupPayload::new(
+            GroupIndex(2),
+            members,
+            StorageUnits::mb(100),
+            [StorageUnits::zero(); MAX_GROUP_SIZE],
+        )
+    }
+
+    // hash 32, group 8, bitmap 8, signature 32, root 32 and settings 88
+    #[test]
+    fn vote_assignment_size() {
+        assert_eq!(size_of::<VoteAssignment>(), VOTE_ASSIGNMENT_SIZE);
+    }
+
+    // the root and the settings ride in the data and read back as sent
+    #[test]
+    fn vote_assignment_data() {
+        let root = Hash::from([5; 32]);
+        let settings = NodePreferences { spool_groups: 4, ..NodePreferences::zeroed() };
+        let ix = build_vote_assignment_ix(
+            Address::new_unique(),
+            EpochNumber(9),
+            Hash::from([7; 32]),
+            GroupIndex(1),
+            SpoolBitmap::from_indices(&[0, 1]),
+            BlsSignature::zeroed(),
+            root,
+            settings,
+        );
+
+        let decoded = VoteAssignment::try_from_bytes(&ix.data[1..]).expect("decode");
+
+        assert_eq!(decoded.hash, Hash::from([7; 32]));
+        assert_eq!(decoded.root, root);
+        assert_eq!(decoded.settings, settings);
+    }
+
+    // epoch 8, payload 816 and a proof of sixteen hashes
+    #[test]
+    fn finalize_group_size() {
+        assert_eq!(size_of::<FinalizeGroup>(), FINALIZE_GROUP_SIZE);
+    }
+
+    // the holders follow the fixed accounts, writable, in payload order
+    #[test]
+    fn finalize_group_accounts() {
+        let payload = payload();
+        let proof = [Hash::from([0; 32]); ASSIGNMENT_TREE_HEIGHT];
+
+        let ix = build_finalize_group_ix(
+            Address::new_unique(),
+            EpochNumber(9),
+            payload,
+            proof,
+            TAPENET_PROFILE,
+        );
+
+        let holders = &ix.accounts[FINALIZE_GROUP_FIXED_ACCOUNTS..];
+        assert_eq!(holders.len(), MAX_GROUP_SIZE);
+        for (holder, member) in holders.iter().zip(payload.members) {
+            assert_eq!(Address::from(holder.pubkey), member);
+            assert!(holder.is_writable);
+            assert!(!holder.is_signer);
+        }
+    }
+
+    // a narrow group passes only its first n holders
+    #[test]
+    fn finalize_group_narrow() {
+        let narrow = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+        let proof = [Hash::from([0; 32]); ASSIGNMENT_TREE_HEIGHT];
+
+        let ix = build_finalize_group_ix(
+            Address::new_unique(),
+            EpochNumber(9),
+            payload(),
+            proof,
+            narrow,
+        );
+
+        assert_eq!(ix.accounts.len(), FINALIZE_GROUP_FIXED_ACCOUNTS + 4);
+    }
+
+    // the target epoch is writable, since an eviction takes a join off it
+    #[test]
+    fn vote_eviction_accounts() {
+        let node = Address::new_unique();
+        let ix = build_vote_eviction_ix(
+            Address::new_unique(),
+            EpochNumber(9),
+            node,
+            GroupIndex(0),
+            SpoolBitmap::from_indices(&[0]),
+            BlsSignature::zeroed(),
+        );
+
+        let (target_epoch_address, _) = epoch_pda(EpochNumber(10));
+
+        assert_eq!(ix.accounts.len(), 7);
+        assert_eq!(Address::from(ix.accounts[3].pubkey), target_epoch_address);
+        assert!(ix.accounts[3].is_writable);
+        assert_eq!(Address::from(ix.accounts[6].pubkey), node);
     }
 }

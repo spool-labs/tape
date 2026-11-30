@@ -15,11 +15,9 @@ tape-core = { workspace = true, features = ["wincode"] }
 tape-crypto = { workspace = true, features = ["wincode"] }
 tape-rpc.workspace = true
 tape-rpc-client.workspace = true
-arc-swap.workspace = true
+bytemuck.workspace = true
 thiserror.workspace = true
-tracing = "0.1"
 
 [dev-dependencies]
 tape-api = { workspace = true }
-bytemuck.workspace = true
 tokio.workspace = true

@@ -94,16 +94,12 @@ pub(crate) async fn queryable_peers<Blockchain: Rpc, Cluster: Api>(
     }
 
     let state = bootstrap_network_state(client, None).await?;
-    let mut peers = Vec::with_capacity(state.current.committee.len());
-    for member in &state.current.committee {
-        if !peers.contains(&member.node) {
-            peers.push(member.node);
-        }
-    }
+    // The holders are indexed by node, so each one is listed once
+    let peers: Vec<Address> = state.current.holders().map(|holder| holder.node).collect();
 
     if peers.is_empty() {
         return Err(TapedriveError::Peer(ApiError::Other(
-            "no committee peers available".into(),
+            "no node holds a spool in the current epoch".into(),
         )));
     }
 
