@@ -10,7 +10,8 @@ use tracing::warn;
 use tape_api::compute::{MAX_COMPUTE_UNIT_LIMIT, TRACK_WRITE_CU};
 use tape_api::event::TrackWritten;
 use tape_api::instruction::{build_track_write_ix, track_write_ix_len, MAX_INLINE_WRITE};
-use tape_blocks::{parse_event_data, TapedriveEvent};
+use tape_blocks::wire::Transaction;
+use tape_blocks::{parse_events, TapedriveEvent};
 use tape_core::prelude::{BlobEncoding, CompressedTrack, StorageUnits};
 use tape_core::track::data::{
     get_key_hash, BlobData, BlobDataSlice, BlobInfo, KeyInput, KeyInputSlice, TrackMeta,
@@ -546,21 +547,6 @@ fn check_event(track: &CompressedTrack, written: &TrackWritten) -> Result<(), Ta
     Ok(())
 }
 
-/// Every track a confirmed transaction wrote, in instruction order
-async fn fetch_track_written_events<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    signature: &SentTransaction,
-) -> Result<Vec<TrackWritten>, TapedriveError> {
-    let transaction = read_after_confirmation(
-        client.rpc().rpc().wait_for_signature(signature),
-        || client.rpc().get_transaction(&signature.txid),
-    )
-    .await
-    .map_err(TapedriveError::Rpc)?;
-
-    extract_track_written_events(&transaction)
-}
-
 /// Read a sent transaction once it has confirmed
 async fn read_after_confirmation<Output, Wait, Read, ReadFuture>(
     wait: Wait,
@@ -588,21 +574,33 @@ fn read_retry_config() -> RetryConfig {
     }
 }
 
-fn extract_track_written_events(
-    transaction: &EncodedConfirmedTransactionWithStatusMeta,
+/// Every track a confirmed transaction wrote, in instruction order
+async fn fetch_track_written_events<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    signature: &SentTransaction,
 ) -> Result<Vec<TrackWritten>, TapedriveError> {
-    let logs = transaction
-        .transaction
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.log_messages.as_ref().map(|logs| logs))
-        .ok_or_else(|| TapedriveError::InvalidArgument("transaction missing log messages".into()))?;
+    let transaction = read_after_confirmation(
+        client.rpc().rpc().wait_for_signature(signature),
+        || client.rpc().get_transaction(&signature.txid),
+    )
+    .await
+    .map_err(TapedriveError::Rpc)?;
+
+    extract_track_written_events(transaction)
+}
+
+/// Read the tracks a transaction wrote from the events among its inner instructions
+fn extract_track_written_events(
+    transaction: EncodedConfirmedTransactionWithStatusMeta,
+) -> Result<Vec<TrackWritten>, TapedriveError> {
+    let transaction = Transaction::try_from(transaction.transaction)
+        .map_err(|error| TapedriveError::InvalidArgument(format!("read transaction: {error}")))?;
+    let emitted = parse_events(&transaction)
+        .map_err(|error| TapedriveError::InvalidArgument(format!("parse event: {error}")))?;
 
     let mut events = Vec::new();
-    for log in logs {
-        if let Some(TapedriveEvent::TrackWritten(event)) = parse_event_data(log)
-            .map_err(|error| TapedriveError::InvalidArgument(format!("parse event: {error}")))?
-        {
+    for event in emitted {
+        if let TapedriveEvent::TrackWritten(event) = event {
             events.push(event);
         }
     }

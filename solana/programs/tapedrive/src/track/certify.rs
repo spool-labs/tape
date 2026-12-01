@@ -16,6 +16,9 @@ pub fn process_certify_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         system_info,
         group_info,
         tape_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -26,6 +29,11 @@ pub fn process_certify_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -125,7 +133,7 @@ pub fn process_certify_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         epoch: curr,
         signer_count,
         signer_weight: weight,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

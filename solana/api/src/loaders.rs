@@ -3,8 +3,8 @@ use tape_core::spooler::GroupIndex;
 use tape_core::types::EpochNumber;
 
 use crate::program::{
-    metaplex, tapedrive, ARCHIVE_ADDRESS, ARCHIVE_ATA, METADATA_ADDRESS, MINT_ADDRESS,
-    SUBSIDY_ADDRESS, SUBSIDY_ATA, SYSTEM_ADDRESS, TREASURY_ADDRESS,
+    metaplex, tapedrive, ARCHIVE_ADDRESS, ARCHIVE_ATA, EVENT_ADDRESS, METADATA_ADDRESS,
+    MINT_ADDRESS, SUBSIDY_ADDRESS, SUBSIDY_ATA, SYSTEM_ADDRESS, TREASURY_ADDRESS,
 };
 use crate::errors::TapeError;
 use crate::program::tapedrive::{epoch_pda, group_pda, snapshot_tape_pda};
@@ -22,6 +22,7 @@ pub trait AccountInfoLoader {
     fn is_mint(&self) -> Result<&Self, ProgramError>;
     fn is_metadata(&self) -> Result<&Self, ProgramError>;
     fn is_treasury(&self) -> Result<&Self, ProgramError>;
+    fn is_event(&self) -> Result<&Self, ProgramError>;
 }
 
 impl AccountInfoLoader for AccountInfo<'_> {
@@ -110,6 +111,12 @@ impl AccountInfoLoader for AccountInfo<'_> {
 
         self.has_address(&treasury_address)?
             .is_type::<Treasury>(&tapedrive::ID)
+    }
+
+    fn is_event(&self) -> Result<&Self, ProgramError> {
+        let event_address: Pubkey = EVENT_ADDRESS.into();
+
+        self.has_address(&event_address)
     }
 }
 

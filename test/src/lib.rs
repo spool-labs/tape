@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,11 +25,13 @@ use mollusk_svm_programs_token::{
 
 use solana_account::Account;
 use solana_instruction::Instruction;
+use solana_message::SanitizedMessage;
 use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
 use solana_system_interface::program as system_program;
+use solana_transaction_status_client_types::InnerInstruction;
 
 pub const DEFAULT_LOADER_KEY: Pubkey = LOADER_V3;
 use pretty_hex::*;
@@ -59,9 +62,6 @@ pub const TEST_MAX_EPOCH_DURATION: EpochDuration = EpochDuration(200);
 /// Slots between challenge rounds used by tests. Stored in
 /// `Epoch.preferences.challenge_cadence` (via test fixtures).
 pub const TEST_CHALLENGE_CADENCE: u64 = 5;
-
-/// The runtime puts this in front of the base64 bytes of each logged event.
-const EVENT_LOG_PREFIX: &str = "Program data: ";
 
 /// Mollusk keeps a register trace only when this is set as it is built.
 const TRACE_SWITCH: &str = "SBF_TRACE_DIR";
@@ -295,7 +295,11 @@ pub fn with_programs(programs: &[(&Pubkey, &'static [u8])]) -> TestEnv {
         mollusk.add_program_with_loader_and_elf(program_id, &LOADER_V2, elf);
     }
 
-    TestEnv { mollusk, heap_peak: Arc::new(AtomicU64::new(0)) }
+    TestEnv {
+        mollusk,
+        heap_peak: Arc::new(AtomicU64::new(0)),
+        events: RefCell::new(Vec::new()),
+    }
 }
 
 // Test environment
@@ -303,6 +307,7 @@ pub fn with_programs(programs: &[(&Pubkey, &'static [u8])]) -> TestEnv {
 pub struct TestEnv {
     mollusk: Mollusk,
     heap_peak: Arc<AtomicU64>,
+    events: RefCell<Vec<Vec<u8>>>,
 }
 
 impl TestEnv {
@@ -315,7 +320,7 @@ impl TestEnv {
         self.print_instruction(instruction);
 
 
-        let result = self.mollusk.process_instruction(instruction, accounts);
+        let result = self.run(instruction, accounts);
 
         println!("size:\t{:?}", wincode::serialize(instruction).unwrap().len());
         println!("cu:\t{:?}", result.compute_units_consumed);
@@ -341,7 +346,41 @@ impl TestEnv {
             self.print_instruction(instruction);
         }
 
-        self.mollusk.process_and_validate_instruction_chain(instructions, accounts);
+        let mut accounts = accounts.to_vec();
+        for (instruction, checks) in instructions {
+            let result = self.run(instruction, &accounts);
+            result.run_checks(checks, &CheckConfig::default(), &self.mollusk);
+
+            if result.program_result.is_err() {
+                break;
+            }
+
+            accounts = result.resulting_accounts;
+        }
+    }
+
+    /// Run instructions as one transaction over the same accounts, and report
+    /// whether every one of them succeeded
+    pub fn process_transaction(
+        &self,
+        instructions: &[Instruction],
+        accounts: &[(Pubkey, Account)],
+    ) -> bool {
+        let accounts = with_event_account(accounts);
+        let result = self
+            .mollusk
+            .process_transaction_instructions(instructions, &accounts, None);
+
+        let is_ok = result.program_result.is_ok();
+        if let Some(message) = &result.message {
+            if is_ok {
+                for calls in &result.inner_instructions {
+                    self.record_events(message, calls);
+                }
+            }
+        }
+
+        is_ok
     }
 
     /// Run one instruction quietly under a compute limit and return its logs
@@ -355,7 +394,7 @@ impl TestEnv {
         self.mollusk.logger = Some(logger.clone());
         self.mollusk.compute_budget.compute_unit_limit = compute_limit;
 
-        let result = self.mollusk.process_instruction(instruction, accounts);
+        let result = self.run(instruction, accounts);
         let logs = logger.borrow().get_recorded_content().to_vec();
 
         (result, logs)
@@ -399,25 +438,56 @@ impl TestEnv {
         println!("\n\n{}\n", pretty_hex(&instruction.data));
     }
 
-    /// The bytes of every event of one type that the instructions run so far logged
+    /// The bytes of every event of one type that the instructions run so far emitted
     pub fn events_of(&self, event_type: EventType) -> Vec<Vec<u8>> {
         let mut events = Vec::new();
-        let Some(logger) = &self.mollusk.logger else {
-            return events;
-        };
 
-        for log in logger.borrow().get_recorded_content() {
-            let Some(encoded) = log.strip_prefix(EVENT_LOG_PREFIX) else {
-                continue;
-            };
-
-            let bytes = base64::decode(encoded).expect("event log is base64");
-            if bytes.first() == Some(&(event_type as u8)) {
-                events.push(bytes);
+        for event in self.events.borrow().iter() {
+            if event.first() == Some(&(event_type as u8)) {
+                events.push(event.clone());
             }
         }
 
         events
+    }
+
+    // Runs one instruction and keeps the events it emitted if it succeeded.
+    fn run(
+        &self,
+        instruction: &Instruction,
+        accounts: &[(Pubkey, Account)],
+    ) -> InstructionResult {
+        let accounts = with_event_account(accounts);
+        let result = self.mollusk.process_instruction(instruction, &accounts);
+
+        if let Some(message) = &result.message {
+            if result.program_result.is_ok() {
+                self.record_events(message, &result.inner_instructions);
+            }
+        }
+
+        result
+    }
+
+    // Keeps the data of each `Event` call the tapedrive program made to itself.
+    fn record_events(&self, message: &SanitizedMessage, calls: &[InnerInstruction]) {
+        let keys = message.account_keys();
+        let mut events = self.events.borrow_mut();
+
+        for inner in calls {
+            let call = &inner.instruction;
+            let program = keys.get(usize::from(call.program_id_index));
+            if program != Some(&program::tapedrive::ID) {
+                continue;
+            }
+
+            let Some((kind, event)) = call.data.split_first() else {
+                continue;
+            };
+            if *kind == TapeInstruction::Event as u8 {
+                events.push(event.to_vec());
+            }
+        }
     }
 
     pub fn now(&self) -> i64 {
@@ -434,6 +504,24 @@ pub fn test_env() -> TestEnv {
     with_programs(&[
         (&program::metaplex::ID, METAPLEX_ELF),
     ])
+}
+
+// Adds the event address account, which every instruction that emits an
+// event takes.
+fn with_event_account(accounts: &[(Pubkey, Account)]) -> Vec<(Pubkey, Account)> {
+    let event_address = Pubkey::from(EVENT_ADDRESS);
+
+    let mut has_event_account = false;
+    for (key, _) in accounts {
+        has_event_account |= *key == event_address;
+    }
+
+    let mut accounts = accounts.to_vec();
+    if !has_event_account {
+        accounts.push(empty(event_address));
+    }
+
+    accounts
 }
 
 /// A test environment that records the tapedrive program's heap use

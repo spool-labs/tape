@@ -305,13 +305,14 @@ macro_rules! error {
     };
 }
 
-/// Defines an event type with logging support.
+/// Defines an event type.
 ///
 /// Generates:
 /// - `to_bytes()` with discriminator
 /// - `try_from_bytes()` with discriminator validation
 /// - `size_of()` - total size including discriminator
-/// - `log()` - emits via sol_log_data
+/// - `emit()` - hands the event's bytes to the discriminator type's `emit`,
+///   which carries them as the data of an inner instruction
 #[macro_export]
 macro_rules! event {
     ($struct_name:ident) => {
@@ -319,10 +320,6 @@ macro_rules! event {
         $crate::impl_from_bytes!($struct_name);
 
         impl $crate::Loggable for $struct_name {
-            fn log(&self) {
-                solana_program::log::sol_log_data(&[self.to_bytes()]);
-            }
-
             fn log_return(&self) {
                 solana_program::program::set_return_data(self.to_bytes());
             }
@@ -339,8 +336,12 @@ macro_rules! event {
                 core::mem::size_of::<Self>() + Self::DISCRIMINATOR_SIZE
             }
 
-            pub fn log(&self) {
-                solana_program::log::sol_log_data(&[&self.to_bytes()]);
+            pub fn emit<'info>(
+                &self,
+                event_info: &solana_program::account_info::AccountInfo<'info>,
+                program_info: &solana_program::account_info::AccountInfo<'info>,
+            ) -> solana_program::entrypoint::ProgramResult {
+                $discriminator_name::emit(&self.to_bytes(), event_info, program_info)
             }
         }
     };

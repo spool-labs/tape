@@ -14,7 +14,7 @@ use tape_crypto::Hash;
 use tape_solana::*;
 
 use crate::helpers::read_instruction_pod;
-use crate::program::tapedrive::{self, group_pda, system_pda};
+use crate::program::tapedrive::{self, event_pda, group_pda, system_pda};
 
 /// Largest inline payload.
 pub const MAX_INLINE_WRITE: usize = 1024;
@@ -66,6 +66,7 @@ pub fn build_track_write_ix(
     flags: u64,
 ) -> Result<Instruction, ProgramError> {
     let (system_address, _) = system_pda();
+    let (event_address, _) = event_pda();
 
     Ok(Instruction {
         program_id: tapedrive::ID,
@@ -76,6 +77,9 @@ pub fn build_track_write_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new(tape.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: make_track_write(blob, flags)?,
     })
@@ -86,12 +90,16 @@ pub fn build_delete_track_ix(
     authority: Address,
     track: CompressedTrackProof,
 ) -> Instruction {
+    let (event_address, _) = event_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(track.state.tape.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: DeleteTrack { track }.to_bytes(),
     }
@@ -108,6 +116,7 @@ pub fn build_certify_track_ix(
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (group_address, _) = group_pda(epoch, group);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -118,6 +127,9 @@ pub fn build_certify_track_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(group_address.into(), false),
             AccountMeta::new(track.state.tape.into(), false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: CertifyTrack {
             track,
@@ -137,6 +149,7 @@ pub fn build_invalidate_track_ix(
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (group_address, _) = group_pda(epoch, group);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -146,6 +159,9 @@ pub fn build_invalidate_track_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(group_address.into(), false),
             AccountMeta::new(track.state.tape.into(), false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: InvalidateTrack {
             track,

@@ -14,6 +14,8 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         target_epoch_info,
         vote_info,
         system_program_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -24,6 +26,10 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
 
     system_program_info
         .is_program(&system_program::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     if args.node == Address::zeroed() {
         return Err(ProgramError::InvalidInstructionData);
@@ -101,7 +107,7 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         hash: node_hash,
         total_groups: voting_epoch.total_groups,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

@@ -10,6 +10,8 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         target_epoch_info,
         group_info,
         system_program_info,
+        event_info,
+        program_info,
         node_infos @ ..,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -21,6 +23,10 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
 
     system_program_info
         .is_program(&system_program::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -182,7 +188,7 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         total_groups: target_epoch.total_groups,
         total_assigned: target_epoch.total_assigned,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }
@@ -214,7 +220,7 @@ mod tests {
     const TARGET_EPOCH: EpochNumber = EpochNumber(13);
     const GROUP_ID: GroupIndex = GroupIndex(0);
     const TARGET_GROUPS: u64 = 2;
-    const FIXED_ACCOUNTS: usize = 5;
+    const FIXED_ACCOUNTS: usize = 7;
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
 
     // One group's finalize. The defaults give every position a node that

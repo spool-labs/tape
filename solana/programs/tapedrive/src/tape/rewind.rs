@@ -15,6 +15,8 @@ pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         tape_info,
         system_info,
         slot_hashes_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -25,6 +27,11 @@ pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -60,7 +67,7 @@ pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         tree_start: tape.tracks.tree_start(),
         nonce: tape.nonce,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

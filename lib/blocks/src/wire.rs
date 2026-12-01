@@ -11,10 +11,12 @@
 //! them. Balances alone are 40% of a mainnet block and are never read.
 //!
 //! The transaction arrives as one base64 blob, not a tree of strings to parse
-//! and base58-decode. Meta keeps its json shape, so the event path is unchanged.
+//! and base58-decode. Meta keeps its json shape. Events are read from its
+//! inner instructions, which carry the stack height each one ran at.
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use solana_transaction::versioned::VersionedTransaction;
 use tape_crypto::address::Address;
 
 /// Ceiling on one decoded transaction, above what solana accepts today so a
@@ -60,6 +62,9 @@ pub struct CompiledInstruction {
     /// Raw payload. Base58 on the meta side, already bytes on the wire side.
     #[serde(deserialize_with = "base58_bytes")]
     pub data: Vec<u8>,
+    /// Depth in the call stack, 2 for a call made by a transaction's own
+    /// instruction. Only an inner instruction carries one.
+    pub stack_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -68,7 +73,6 @@ pub struct Meta {
     /// Null on success. Held as `IgnoredAny` because only its presence is read,
     /// so a failed transaction never builds its error tree.
     pub err: Option<IgnoredAny>,
-    pub log_messages: Option<Vec<String>>,
     pub inner_instructions: Option<Vec<InnerInstructions>>,
     pub loaded_addresses: Option<LoadedAddresses>,
 }
@@ -92,26 +96,18 @@ pub struct LoadedAddresses {
 /// A transaction signature, kept as bytes so a txid needs no decode.
 pub type Signature = [u8; 64];
 
-impl<'de> Deserialize<'de> for TransactionBody {
-    /// Reads the `[payload, "base64"]` pair. The encoding name is checked, so an
-    /// rpc still answering json fails loudly instead of dropping every event.
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-
-        let (payload, encoding) = <(String, String)>::deserialize(de)?;
-        if encoding != "base64" {
-            return Err(D::Error::custom(format!("transaction encoding {encoding}, want base64")));
-        }
-        let raw = base64::decode(payload)
-            .map_err(|_| D::Error::custom("transaction is not base64"))?;
+impl TransactionBody {
+    /// Decode the base64 payload an rpc returns for a transaction
+    fn try_from_base64(payload: &str) -> Result<Self, &'static str> {
+        let raw = base64::decode(payload).map_err(|_| "transaction is not base64")?;
         // The limit is what keeps a length prefix from asking for an allocation;
         // wincode's own default ceiling is 4 MiB.
-        let tx: solana_transaction::versioned::VersionedTransaction = wincode::config::deserialize(
+        let tx: VersionedTransaction = wincode::config::deserialize(
             &raw,
             wincode::config::Configuration::default()
                 .with_preallocation_size_limit::<MAX_TRANSACTION_BYTES>(),
         )
-        .map_err(|_| D::Error::custom("transaction did not decode"))?;
+        .map_err(|_| "transaction did not decode")?;
 
         Ok(Self {
             signatures: tx.signatures.iter().filter_map(|sig| sig.as_ref().try_into().ok()).collect(),
@@ -130,10 +126,25 @@ impl<'de> Deserialize<'de> for TransactionBody {
                         program_id_index: ix.program_id_index,
                         accounts: ix.accounts.clone(),
                         data: ix.data.clone(),
+                        stack_height: None,
                     })
                     .collect(),
             },
         })
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionBody {
+    /// Reads the `[payload, "base64"]` pair. The encoding name is checked, so an
+    /// rpc still answering json fails loudly instead of dropping every event.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let (payload, encoding) = <(String, String)>::deserialize(de)?;
+        if encoding != "base64" {
+            return Err(D::Error::custom(format!("transaction encoding {encoding}, want base64")));
+        }
+        Self::try_from_base64(&payload).map_err(D::Error::custom)
     }
 }
 
@@ -157,17 +168,32 @@ impl Transaction {
     pub fn is_failed(&self) -> bool {
         self.meta.as_ref().is_none_or(|meta| meta.err.is_some())
     }
+
+    /// List every account an instruction index can point at
+    ///
+    /// Solana resolves compiled-instruction indices against static keys, then
+    /// ALT-loaded writable, then ALT-loaded readonly. Order is load-bearing.
+    pub fn get_account_keys(&self) -> Vec<Address> {
+        let mut keys = self.transaction.message.account_keys.clone();
+        let loaded = self.meta.as_ref().and_then(|meta| meta.loaded_addresses.as_ref());
+        if let Some(loaded) = loaded {
+            keys.extend(loaded.writable.iter().copied());
+            keys.extend(loaded.readonly.iter().copied());
+        }
+        keys
+    }
 }
 
 /// Build the wire shape from the typed one.
 ///
 /// The hot path deserialises straight into these types. litesvm has no JSON at
 /// all, it builds `UiConfirmedBlock` structurally, so it converts rather than
-/// growing a second construction path. The parser tests do the same.
+/// growing a second construction path. The parser tests do the same, and so
+/// does a reader of one `getTransaction` result.
 mod from_typed {
     use solana_transaction_status::{
-        EncodedTransaction, EncodedTransactionWithStatusMeta, UiCompiledInstruction,
-        UiConfirmedBlock, UiInstruction, UiMessage,
+        EncodedTransaction, EncodedTransactionWithStatusMeta, TransactionBinaryEncoding,
+        UiCompiledInstruction, UiConfirmedBlock, UiInstruction, UiMessage,
     };
 
     use super::{
@@ -235,6 +261,7 @@ mod from_typed {
                 data: bs58::decode(&ix.data)
                     .into_vec()
                     .map_err(|_| "instruction data is not base58".to_owned())?,
+                stack_height: ix.stack_height,
             })
         }
     }
@@ -280,7 +307,11 @@ mod from_typed {
                         }
                     },
                 },
-                _ => return Err("non-JSON transaction encoding is unsupported".to_owned()),
+                // What `getTransaction` returns under the encoding the client asks for.
+                EncodedTransaction::Binary(payload, TransactionBinaryEncoding::Base64) => {
+                    TransactionBody::try_from_base64(&payload)?
+                }
+                _ => return Err("transaction encoding is unsupported".to_owned()),
             };
 
             let meta = tx
@@ -337,7 +368,6 @@ mod from_typed {
 
                     Ok::<Meta, String>(Meta {
                         err: meta.status.is_err().then_some(IgnoredAny),
-                        log_messages: meta.log_messages.into(),
                         inner_instructions,
                         loaded_addresses,
                     })
@@ -451,15 +481,13 @@ mod tests {
         assert_eq!(ix.data, vec![1, 2, 3], "instruction payload survives as bytes");
 
         let meta = tx.meta.as_ref().expect("meta present");
-        assert_eq!(
-            meta.log_messages.as_deref().expect("logs present"),
-            ["Program ProgramOne invoke [1]", "Program ProgramOne success"]
-        );
 
         let inner = meta.inner_instructions.as_deref().expect("inner present");
         assert_eq!(inner[0].index, 0);
         assert_eq!(inner[0].instructions[0].program_id_index, 1);
         assert_eq!(inner[0].instructions[0].accounts, [0, 1]);
+        assert_eq!(inner[0].instructions[0].stack_height, Some(2));
+        assert_eq!(ix.stack_height, None, "a top-level instruction carries none");
         assert_eq!(
             inner[0].instructions[0].data,
             bs58::decode("3Bxs").into_vec().expect("base58"),

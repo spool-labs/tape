@@ -24,6 +24,7 @@ pub fn build_create_epoch_ix(
     epoch: EpochNumber,
 ) -> Instruction {
     let (epoch_address, _) = epoch_pda(epoch);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -32,6 +33,8 @@ pub fn build_create_epoch_ix(
             AccountMeta::new(epoch_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(sysvar::rent::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: CreateEpoch { epoch }.to_bytes(),
     }
@@ -48,6 +51,7 @@ pub fn build_commit_epoch_ix(
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (next_epoch_address, _) = epoch_pda(next_epoch);
     let (snapshot_tape_address, _) = snapshot_tape_pda(prev_epoch);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -58,6 +62,8 @@ pub fn build_commit_epoch_ix(
             AccountMeta::new(next_epoch_address.into(), false),
             AccountMeta::new_readonly(snapshot_tape_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: CommitEpoch {}.to_bytes(),
     }
@@ -79,6 +85,7 @@ pub fn build_advance_epoch_ix(
     let (subsidy_address, _) = subsidy_pda();
     let (subsidy_ata, _) = subsidy_ata();
     let (mint_address, _) = mint_pda();
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -94,6 +101,8 @@ pub fn build_advance_epoch_ix(
             AccountMeta::new(subsidy_ata.into(), false),
             AccountMeta::new_readonly(mint_address.into(), false),
             AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: AdvanceEpoch {}.to_bytes(),
     }

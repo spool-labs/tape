@@ -13,6 +13,8 @@ pub fn process_invalidate_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         system_info,
         group_info,
         tape_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -20,6 +22,11 @@ pub fn process_invalidate_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
     fee_payer_info
         .is_signer()?
         .is_writable()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -107,7 +114,7 @@ pub fn process_invalidate_track(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
     TrackInvalidated {
         track: track_address,
         epoch: curr,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

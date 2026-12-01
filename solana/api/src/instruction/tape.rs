@@ -70,6 +70,7 @@ pub fn build_reserve_tape_ix(
     let (mint_address, _) = mint_pda();
 
     let (tape_address, _) = tape_pda(authority);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -88,6 +89,9 @@ pub fn build_reserve_tape_ix(
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(sysvar::rent::ID, false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: ReserveTape {
             storage_units,
@@ -133,6 +137,7 @@ fn extend_tape_accounts(
     let (archive_address, _) = archive_pda();
     let (archive_ata, _) = archive_ata();
     let (mint_address, _) = mint_pda();
+    let (event_address, _) = event_pda();
 
     vec![
         AccountMeta::new(fee_payer.into(), true),
@@ -146,6 +151,9 @@ fn extend_tape_accounts(
         AccountMeta::new(mint_address.into(), false),
 
         AccountMeta::new_readonly(spl_token::ID, false),
+
+        AccountMeta::new_readonly(event_address.into(), false),
+        AccountMeta::new_readonly(tapedrive::ID, false),
     ]
 }
 
@@ -187,6 +195,8 @@ pub fn build_advance_tape_nonce_ix(
     signer: Address,
     tape: Address,
 ) -> Instruction {
+    let (event_address, _) = event_pda();
+
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
@@ -194,6 +204,8 @@ pub fn build_advance_tape_nonce_ix(
             AccountMeta::new_readonly(signer.into(), true),
             AccountMeta::new(tape.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: AdvanceTapeNonce {}.to_bytes(),
     }
@@ -205,6 +217,7 @@ pub fn build_close_tape_ix(
     tape: Address,
 ) -> Instruction {
     let (system_address, _) = system_pda();
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -213,6 +226,8 @@ pub fn build_close_tape_ix(
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(tape.into(), false),
             AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: CloseTape {}.to_bytes(),
     }
@@ -224,6 +239,7 @@ pub fn build_rewind_tape_ix(
     tape: Address,
 ) -> Instruction {
     let (system_address, _) = system_pda();
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -233,6 +249,8 @@ pub fn build_rewind_tape_ix(
             AccountMeta::new(tape.into(), false),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: RewindTape {}.to_bytes(),
     }
@@ -250,6 +268,7 @@ pub fn build_renew_tape_ix(
     let (archive_address, _) = archive_pda();
     let (archive_ata, _) = archive_ata();
     let (mint_address, _) = mint_pda();
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -266,6 +285,9 @@ pub fn build_renew_tape_ix(
 
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: RenewTape {
             storage_units,

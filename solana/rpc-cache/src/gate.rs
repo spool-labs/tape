@@ -452,6 +452,38 @@ mod tests {
         assert_eq!(gate.check_transaction_result(&Value::Null), Ok(()));
     }
 
+    // the read the SDK learns its written tracks from passes, request and
+    // result: the events sit in the result's inner instructions
+    #[test]
+    fn transaction_events() {
+        let gate = Gate::new();
+        let payer = payer();
+        let params = json!(["signature", {
+            "encoding": "base64",
+            "commitment": "confirmed",
+            "maxSupportedTransactionVersion": 1,
+        }]);
+        let result = json!({
+            "slot": 7,
+            "transaction": [v1(payer, &[call(PROGRAM_ID, payer)]), "base64"],
+            "meta": {
+                "err": null,
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 1,
+                        "accounts": [2],
+                        "data": "3Bxs",
+                        "stackHeight": 2,
+                    }],
+                }],
+            },
+        });
+
+        assert_eq!(gate.check_request("getTransaction", &params), Ok(()));
+        assert_eq!(gate.check_transaction_result(&result), Ok(()));
+    }
+
     // json results name programs by account index, jsonParsed results by id
     #[test]
     fn json_results() {

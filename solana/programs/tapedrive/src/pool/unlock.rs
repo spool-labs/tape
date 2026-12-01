@@ -11,6 +11,8 @@ pub fn process_request_stake_unlock(accounts: &[AccountInfo<'_>], data: &[u8]) -
         system_info,
         node_info,
         history_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -21,6 +23,11 @@ pub fn process_request_stake_unlock(accounts: &[AccountInfo<'_>], data: &[u8]) -
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let (stake_address, _) = stake_pda((*authority_info.key).into());
     let (history_address, _) = history_pda((*node_info.key).into());
@@ -102,7 +109,7 @@ pub fn process_request_stake_unlock(accounts: &[AccountInfo<'_>], data: &[u8]) -
         pool: (*node_info.key).into(),
         amount: staked_tape.amount,
         withdraw_epoch,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

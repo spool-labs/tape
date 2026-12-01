@@ -196,6 +196,8 @@ pub fn create_tape_account<'account_info>(
     tape_info: &AccountInfo<'account_info>,
     system_program_info: &AccountInfo<'account_info>,
     fee_payer_info: &AccountInfo<'account_info>,
+    event_info: &AccountInfo<'account_info>,
+    program_info: &AccountInfo<'account_info>,
     seeds: &[&[u8]],
     reservation: TapeReservation,
     slot_hash: Hash,
@@ -231,7 +233,7 @@ pub fn create_tape_account<'account_info>(
         scheduled: reservation.payment.scheduled,
         nonce: tape.nonce,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

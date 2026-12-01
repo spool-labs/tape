@@ -9,6 +9,8 @@ pub fn process_remove_from_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) 
         authority_info,
         node_info,
         blacklist_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -19,6 +21,11 @@ pub fn process_remove_from_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) 
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let node = node_info.as_account::<Node>(&tapedrive::ID)?;
     if node.authority != (*authority_info.key).into() {
@@ -42,7 +49,7 @@ pub fn process_remove_from_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) 
         return Err(ProgramError::InvalidInstructionData);
     }
 
-    delete_track(tape, blacklist_address, proof)?;
+    delete_track(tape, event_info, program_info, blacklist_address, proof)?;
 
     Ok(())
 }

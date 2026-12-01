@@ -8,6 +8,10 @@ use tape_core::types::{EpochNumber, NodeId, SpoolBitmap, SpoolIndex, StorageUnit
 use tape_core::types::coin::{Coin, TAPE};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
+use tape_solana::{invoke_signed_with_bump, AccountInfo, ProgramResult};
+
+use crate::instruction::build_event_ix;
+use crate::program::tapedrive::{EVENT, EVENT_BUMP};
 
 /// Discriminator for event types.
 /// Events are grouped in 0x10-sized ranges for extensibility.
@@ -59,6 +63,23 @@ pub enum EventType {
 
     // Assignment
     AssignmentFinalized = 0x80,
+}
+
+impl EventType {
+    /// Call the program's `Event` instruction with an event's bytes as its
+    /// data, signed by the event address
+    pub fn emit<'info>(
+        event: &[u8],
+        event_info: &AccountInfo<'info>,
+        program_info: &AccountInfo<'info>,
+    ) -> ProgramResult {
+        invoke_signed_with_bump(
+            &build_event_ix(event),
+            &[event_info.clone(), program_info.clone()],
+            &[EVENT],
+            EVENT_BUMP,
+        )
+    }
 }
 
 /// Emitted when a track achieves certification quorum.

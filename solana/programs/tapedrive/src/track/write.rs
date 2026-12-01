@@ -19,6 +19,8 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         system_info,
         tape_info,
         slot_hashes_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -29,6 +31,11 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -58,6 +65,8 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         system,
         tape,
         slot_hashes_info,
+        event_info,
+        program_info,
         tape_address,
         key_kind,
         key_hash,
@@ -103,6 +112,9 @@ mod tests {
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
     const PAYLOAD: &[u8] = b"chunk-data";
     const GIVEN: Hash = Hash([0x55; 32]);
+
+    /// A transaction holds this many instructions, counting inner ones.
+    const TRACE_LENGTH: usize = 64;
 
     // A blob whose first `set` leaves are filled, committed over the profile's n leaves.
     fn blob_of(set: usize, profile: ErasureCode) -> BlobEncoding {
@@ -273,6 +285,23 @@ mod tests {
         for (key_kind, trailer) in cases {
             refused_case(key_kind as u8, trailer);
         }
+    }
+
+    // every write takes two places in the instruction trace, its own and its
+    // event's. A client's transaction also carries a compute budget
+    // instruction, which takes one place, so it holds one write fewer than
+    // the transaction of writes alone that this test sends. The most writes
+    // the compute budget allows fit in a client's transaction
+    #[test]
+    fn batch_trace() {
+        let by_budget = (MAX_COMPUTE_UNIT_LIMIT / TRACK_WRITE_CU) as usize;
+        let alone = TRACE_LENGTH / 2;
+        let by_client = (TRACE_LENGTH - 1) / 2;
+
+        assert!(by_budget <= by_client);
+        assert_eq!(write_batch(by_budget), Some(by_budget));
+        assert_eq!(write_batch(alone), Some(alone));
+        assert_eq!(write_batch(alone + 1), None);
     }
 
     fn write_case(base: System, blob: BlobEncoding, flags: u64, error: Option<ProgramError>) {
@@ -461,6 +490,48 @@ mod tests {
                     .build(),
             ],
         );
+    }
+
+    // Sends this many unnamed inline writes to one tape as one transaction.
+    // Gives the write events it emitted, or nothing if it failed.
+    fn write_batch(count: usize) -> Option<usize> {
+        let fee_payer = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let delegate = Pubkey::new_unique();
+
+        let (system_address, _) = system_pda();
+        let (tape_address, _) = tape_pda(authority.into());
+
+        let instruction = build_track_write_ix(
+            fee_payer.into(),
+            delegate.into(),
+            tape_address,
+            BlobInfo {
+                key_input: KeyInput::Value(None),
+                data: BlobData::Inline(PAYLOAD.to_vec()),
+            },
+            TrackFlags::NONE,
+        )
+        .expect("valid blob write instruction");
+
+        let system = fifty_groups(permissionless_system());
+        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(delegate, 0),
+
+            pda(system_address, system.pack(), tapedrive::ID),
+            pda(tape_address, tape.pack(), tapedrive::ID),
+            slot_hashes_account(),
+        ];
+
+        let env = test_env();
+        if !env.process_transaction(&vec![instruction; count], &accounts) {
+            return None;
+        }
+
+        Some(env.events_of(EventType::TrackWritten).len())
     }
 
     fn empty_tape(authority: Pubkey, delegate: Pubkey, tape_flags: u64) -> Tape {

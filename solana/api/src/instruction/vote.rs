@@ -13,8 +13,8 @@ use tape_crypto::Hash;
 
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    assignment_vote_pda, epoch_pda, eviction_vote_pda, group_pda, snapshot_tape_pda,
-    snapshot_vote_pda, system_pda,
+    assignment_vote_pda, epoch_pda, event_pda, eviction_vote_pda, group_pda,
+    snapshot_tape_pda, snapshot_vote_pda, system_pda,
 };
 use crate::state::Tape;
 
@@ -102,6 +102,7 @@ pub fn build_propose_snapshot_ix(
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (vote_address, _) = snapshot_vote_pda(current_epoch, target_epoch, hash);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -112,6 +113,8 @@ pub fn build_propose_snapshot_ix(
             AccountMeta::new_readonly(target_epoch_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: ProposeSnapshot { hash }.to_bytes(),
     }
@@ -131,6 +134,7 @@ pub fn build_vote_snapshot_ix(
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
     let (vote_address, _) = snapshot_vote_pda(current_epoch, target_epoch, hash);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -141,6 +145,8 @@ pub fn build_vote_snapshot_ix(
             AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteSnapshot {
             hash,
@@ -162,6 +168,7 @@ pub fn build_finalize_snapshot_ix(
     let (voting_epoch_address, _) = epoch_pda(voting_epoch);
     let (target_epoch_address, _) = epoch_pda(epoch);
     let (snapshot_tape_address, _) = snapshot_tape_pda(epoch);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -172,6 +179,8 @@ pub fn build_finalize_snapshot_ix(
             AccountMeta::new_readonly(target_epoch_address.into(), false),
             AccountMeta::new(snapshot_tape_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: FinalizeSnapshot {
             epoch,
@@ -191,6 +200,7 @@ pub fn build_propose_assignment_ix(
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (vote_address, _) = assignment_vote_pda(current_epoch, target_epoch, hash);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -201,6 +211,8 @@ pub fn build_propose_assignment_ix(
             AccountMeta::new_readonly(target_epoch_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: ProposeAssignment { hash }.to_bytes(),
     }
@@ -222,6 +234,7 @@ pub fn build_vote_assignment_ix(
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
     let (vote_address, _) = assignment_vote_pda(current_epoch, target_epoch, hash);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -232,6 +245,8 @@ pub fn build_vote_assignment_ix(
             AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteAssignment {
             hash,
@@ -260,6 +275,7 @@ pub fn build_finalize_group_ix(
     let (system_address, _) = system_pda();
     let (epoch_address, _) = epoch_pda(epoch);
     let (group_address, _) = group_pda(epoch, group);
+    let (event_address, _) = event_pda();
 
     let mut accounts = vec![
         AccountMeta::new(fee_payer.into(), true),
@@ -267,6 +283,8 @@ pub fn build_finalize_group_ix(
         AccountMeta::new(epoch_address.into(), false),
         AccountMeta::new(group_address.into(), false),
         AccountMeta::new_readonly(system_program::ID, false),
+        AccountMeta::new_readonly(event_address.into(), false),
+        AccountMeta::new_readonly(tapedrive::ID, false),
     ];
 
     let width = usize::from(profile.n());
@@ -296,6 +314,7 @@ pub fn build_propose_eviction_ix(
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (vote_address, _) = eviction_vote_pda(current_epoch, target_epoch, node);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -306,6 +325,8 @@ pub fn build_propose_eviction_ix(
             AccountMeta::new_readonly(target_epoch_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: ProposeEviction { node }.to_bytes(),
     }
@@ -325,6 +346,7 @@ pub fn build_vote_eviction_ix(
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
     let (vote_address, _) = eviction_vote_pda(current_epoch, target_epoch, node);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -336,6 +358,8 @@ pub fn build_vote_eviction_ix(
             AccountMeta::new_readonly(curr_group_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new(node.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteEviction {
             node,
@@ -359,7 +383,7 @@ mod tests {
 
     const VOTE_ASSIGNMENT_SIZE: usize = 200;
     const FINALIZE_GROUP_SIZE: usize = 1_336;
-    const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 5;
+    const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 7;
 
     fn payload() -> AssignmentGroupPayload {
         let mut members = [Address::new([0; 32]); MAX_GROUP_SIZE];
@@ -465,7 +489,7 @@ mod tests {
 
         let (target_epoch_address, _) = epoch_pda(EpochNumber(10));
 
-        assert_eq!(ix.accounts.len(), 7);
+        assert_eq!(ix.accounts.len(), 9);
         assert_eq!(Address::from(ix.accounts[3].pubkey), target_epoch_address);
         assert!(ix.accounts[3].is_writable);
         assert_eq!(Address::from(ix.accounts[6].pubkey), node);

@@ -3,7 +3,7 @@ use solana_program::pubkey::Pubkey;
 use tape_core::{
     spooler::GroupIndex,
     track::types::CompressedTrack,
-    types::{coin::TAPE, BasisPoints, EpochNumber, SlotNumber, StorageUnits},
+    types::{coin::TAPE, BasisPoints, EpochNumber, StorageUnits},
 };
 use tape_crypto::{Address, Hash};
 
@@ -72,6 +72,12 @@ pub const STAKE_AUTHORITY_ADDRESS: Address =
 
 pub const STAKE_AUTHORITY_BUMP: u8 =
     ed25519::derive_program_address(&[STAKE_AUTHORITY], &PROGRAM_ID).1;
+
+pub const EVENT_ADDRESS: Address =
+    Address::new(ed25519::derive_program_address(&[EVENT], &PROGRAM_ID).0);
+
+pub const EVENT_BUMP: u8 =
+    ed25519::derive_program_address(&[EVENT], &PROGRAM_ID).1;
 
 pub const ARCHIVE_ATA: Address = Address::new(
     ed25519::derive_program_address(
@@ -271,9 +277,16 @@ pub fn snapshot_tape_pda(epoch: EpochNumber) -> (Address, u8) {
     Address::find_program_address(&[SNAPSHOT_TAPE, &epoch.pack()], id())
 }
 
+#[cfg(debug_assertions)]
 #[inline(always)]
-pub fn event_pda(slot: SlotNumber, seq: u16) -> (Address, u8) {
-    Address::find_program_address(&[EVENT, &slot.pack(), &seq.to_le_bytes()], id())
+pub fn event_pda() -> (Address, u8) {
+    Address::find_program_address(&[EVENT], id())
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn event_pda() -> (Address, u8) {
+    (EVENT_ADDRESS, EVENT_BUMP)
 }
 
 #[inline(always)]
@@ -321,6 +334,10 @@ mod tests {
         let (pda, bump) = stake_authority_pda();
         assert_eq!(pda, STAKE_AUTHORITY_ADDRESS);
         assert_eq!(bump, STAKE_AUTHORITY_BUMP);
+
+        let (pda, bump) = event_pda();
+        assert_eq!(pda, EVENT_ADDRESS);
+        assert_eq!(bump, EVENT_BUMP);
     }
 
     #[test]

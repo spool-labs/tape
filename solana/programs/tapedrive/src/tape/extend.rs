@@ -18,6 +18,9 @@ pub fn process_extend_tape_capacity(accounts: &[AccountInfo<'_>], data: &[u8]) -
         mint_info,
 
         token_program_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -37,6 +40,10 @@ pub fn process_extend_tape_capacity(accounts: &[AccountInfo<'_>], data: &[u8]) -
 
     token_program_info
         .is_program(&spl_token::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -83,6 +90,8 @@ pub fn process_extend_tape_capacity(accounts: &[AccountInfo<'_>], data: &[u8]) -
         mint_info,
         token_program_info,
         tape_info,
+        event_info,
+        program_info,
         tape,
         payment,
     )
@@ -102,6 +111,9 @@ pub fn process_extend_tape_expiry(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         mint_info,
 
         token_program_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -121,6 +133,10 @@ pub fn process_extend_tape_expiry(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
 
     token_program_info
         .is_program(&spl_token::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -173,6 +189,8 @@ pub fn process_extend_tape_expiry(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         mint_info,
         token_program_info,
         tape_info,
+        event_info,
+        program_info,
         tape,
         payment,
     )
@@ -185,6 +203,8 @@ fn settle_extension<'account_info>(
     mint_info: &AccountInfo<'account_info>,
     token_program_info: &AccountInfo<'account_info>,
     tape_info: &AccountInfo<'account_info>,
+    event_info: &AccountInfo<'account_info>,
+    program_info: &AccountInfo<'account_info>,
     tape: &Tape,
     payment: SchedulePayment,
 ) -> ProgramResult {
@@ -207,7 +227,7 @@ fn settle_extension<'account_info>(
         burned: payment.burned,
         scheduled: payment.scheduled,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

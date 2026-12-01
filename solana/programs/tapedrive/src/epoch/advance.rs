@@ -18,6 +18,8 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         subsidy_ata_info,
         mint_info,
         token_program_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -25,6 +27,11 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     fee_payer_info
         .is_signer()?
         .is_writable()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_writable()?
@@ -179,7 +186,7 @@ pub fn process_advance_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         preferences,
         nonce: next_epoch.nonce,
         subsidy: subsidy_release,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

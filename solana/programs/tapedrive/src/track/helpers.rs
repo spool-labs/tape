@@ -9,10 +9,12 @@ use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_crypto::hash::hashv;
 use tape_crypto::Hash;
 
-pub fn append_track(
+pub fn append_track<'info>(
     system: &System,
     tape: &mut Tape,
-    slot_hashes_info: &AccountInfo<'_>,
+    slot_hashes_info: &AccountInfo<'info>,
+    event_info: &AccountInfo<'info>,
+    program_info: &AccountInfo<'info>,
     tape_address: Address,
     key_kind: KeyKind,
     key_hash: Hash,
@@ -70,13 +72,15 @@ pub fn append_track(
         flags,
         track_hash,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }
 
-pub fn delete_track(
+pub fn delete_track<'info>(
     tape: &mut Tape,
+    event_info: &AccountInfo<'info>,
+    program_info: &AccountInfo<'info>,
     tape_address: Address,
     proof: CompressedTrackProof,
 ) -> ProgramResult {
@@ -93,7 +97,7 @@ pub fn delete_track(
         key_hash,
         size,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

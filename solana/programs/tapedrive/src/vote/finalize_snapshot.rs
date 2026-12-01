@@ -12,6 +12,8 @@ pub fn process_finalize_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         target_epoch_info,
         snapshot_tape_info,
         system_program_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -22,6 +24,10 @@ pub fn process_finalize_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
 
     system_program_info
         .is_program(&system_program::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -87,7 +93,7 @@ pub fn process_finalize_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         hash: snapshot_hash,
         snapshot_tape: snapshot_tape_address,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

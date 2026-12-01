@@ -15,6 +15,9 @@ pub fn process_claim_commission(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         node_info,
 
         token_program_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -24,6 +27,11 @@ pub fn process_claim_commission(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     authority_ata_info
         .is_writable()?
@@ -67,7 +75,7 @@ pub fn process_claim_commission(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         node: (*node_info.key).into(),
         authority: (*authority_info.key).into(),
         amount: commission,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

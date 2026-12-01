@@ -135,6 +135,9 @@ pub enum TapeInstruction {
     FinalizeGroup,
     ProposeEviction,
     VoteEviction,
+
+    // Event
+    Event = 0xD0,
 }
 
 

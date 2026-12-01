@@ -2,27 +2,25 @@
 
 use crate::error::ParseError;
 use crate::event::TapedriveEvent;
-use crate::instruction::{ParsedInstruction, RawInstruction};
+use crate::instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
 use std::collections::VecDeque;
 use tape_core::cert::eviction_vote_hash;
 use tape_core::system::VoteKind;
 
-/// Merge raw instructions with their corresponding events.
+/// Merge each raw instruction with the events it emitted.
 ///
-/// This function matches events to instructions based on their order
-/// in the transaction.
-pub fn merge(
-    instructions: Vec<RawInstruction>,
-    events: Vec<TapedriveEvent>,
-) -> Result<Vec<ParsedInstruction>, ParseError> {
+/// An instruction must have emitted the events its kind calls for, in
+/// order, and no others.
+pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruction>, ParseError> {
     let mut result = Vec::new();
-    let mut events: VecDeque<TapedriveEvent> = events.into();
 
-    for ix in instructions {
-        let parsed = match ix {
+    for emitted in instructions {
+        let mut events: VecDeque<TapedriveEvent> = emitted.events.into();
+        let parsed = match emitted.instruction {
             RawInstruction::CreateEpoch { epoch } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::EpochCreated(e)) => e,
+                    None => return Err(ParseError::MissingEvent("EpochCreated")),
                     _ => return Err(ParseError::EventMismatch("expected EpochCreated event")),
                 };
                 if event.epoch != epoch {
@@ -34,6 +32,7 @@ pub fn merge(
             RawInstruction::CommitEpoch => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::EpochCommitted(e)) => e,
+                    None => return Err(ParseError::MissingEvent("EpochCommitted")),
                     _ => return Err(ParseError::EventMismatch("expected EpochCommitted event")),
                 };
                 ParsedInstruction::CommitEpoch { event }
@@ -42,6 +41,7 @@ pub fn merge(
             RawInstruction::AdvanceEpoch => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::EpochAdvanced(e)) => e,
+                    None => return Err(ParseError::MissingEvent("EpochAdvanced")),
                     _ => return Err(ParseError::EventMismatch("expected EpochAdvanced event")),
                 };
                 ParsedInstruction::AdvanceEpoch { event }
@@ -53,6 +53,7 @@ pub fn merge(
             RawInstruction::SyncSpool { node, spool } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::SpoolSynced(e)) => e,
+                    None => return Err(ParseError::MissingEvent("SpoolSynced")),
                     _ => return Err(ParseError::EventMismatch("expected SpoolSynced event")),
                 };
                 ParsedInstruction::SyncSpool { node, spool, event }
@@ -61,6 +62,7 @@ pub fn merge(
             RawInstruction::ProposeSnapshot { hash, proposer } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteProposed")),
                     _ => return Err(ParseError::EventMismatch("expected VoteProposed event")),
                 };
                 if event.kind != VoteKind::Snapshot as u64 || event.hash != hash {
@@ -72,6 +74,7 @@ pub fn merge(
             RawInstruction::VoteSnapshot { hash, group, submitter } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Snapshot as u64
@@ -86,6 +89,7 @@ pub fn merge(
             RawInstruction::FinalizeSnapshot { epoch } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::SnapshotFinalized(e)) => e,
+                    None => return Err(ParseError::MissingEvent("SnapshotFinalized")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected SnapshotFinalized event",
@@ -101,6 +105,7 @@ pub fn merge(
             RawInstruction::ProposeAssignment { hash, proposer } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteProposed")),
                     _ => return Err(ParseError::EventMismatch("expected VoteProposed event")),
                 };
                 if event.kind != VoteKind::Assignment as u64 || event.hash != hash {
@@ -118,6 +123,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Assignment as u64
@@ -139,6 +145,7 @@ pub fn merge(
             RawInstruction::FinalizeGroup { epoch, group } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::AssignmentFinalized(e)) => e,
+                    None => return Err(ParseError::MissingEvent("AssignmentFinalized")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected AssignmentFinalized event",
@@ -156,6 +163,7 @@ pub fn merge(
             RawInstruction::ProposeEviction { node, proposer } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteProposed")),
                     _ => return Err(ParseError::EventMismatch("expected VoteProposed event")),
                 };
                 if event.kind != VoteKind::Eviction as u64
@@ -166,7 +174,7 @@ pub fn merge(
                 ParsedInstruction::ProposeEviction { node, proposer, event }
             }
 
-            // A vote reaching supermajority logs the removal before the vote
+            // A vote reaching supermajority emits the removal before the vote
             // record. Emit the removal so a replay takes the node out of the
             // joined set, then drain the vote record.
             RawInstruction::VoteEviction => {
@@ -176,10 +184,14 @@ pub fn merge(
                 }
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Eviction as u64 {
                     return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
+                }
+                if !events.is_empty() {
+                    return Err(ParseError::EventMismatch("unmatched event"));
                 }
                 continue;
             }
@@ -193,6 +205,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackWritten(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackWritten")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TrackWritten event",
@@ -213,6 +226,7 @@ pub fn merge(
             RawInstruction::CertifyTrack { track } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackCertified(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackCertified")),
                     _ => return Err(ParseError::EventMismatch("expected TrackCertified event")),
                 };
                 ParsedInstruction::CertifyTrack { track, event }
@@ -221,6 +235,7 @@ pub fn merge(
             RawInstruction::DeleteTrack { owner, track } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackDeleted(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackDeleted")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TrackDeleted event",
@@ -237,6 +252,7 @@ pub fn merge(
             RawInstruction::InvalidateTrack { track } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackInvalidated(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackInvalidated")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TrackInvalidated event",
@@ -252,6 +268,7 @@ pub fn merge(
             RawInstruction::ReserveTape { owner, tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeReserved(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeReserved")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeReserved event",
@@ -268,6 +285,7 @@ pub fn merge(
             RawInstruction::ExtendTape { payer, tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeExtended(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeExtended")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeExtended event",
@@ -294,6 +312,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::NodeRegistered(e)) => e,
+                    None => return Err(ParseError::MissingEvent("NodeRegistered")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected NodeRegistered event",
@@ -318,6 +337,7 @@ pub fn merge(
             RawInstruction::AdvanceTapeNonce { tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeNonceAdvanced(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeNonceAdvanced")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeNonceAdvanced event",
@@ -333,6 +353,7 @@ pub fn merge(
             RawInstruction::CloseTape { authority, tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeClosed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeClosed")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeClosed event",
@@ -348,6 +369,7 @@ pub fn merge(
             RawInstruction::RewindTape { authority, tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeRewound(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeRewound")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeRewound event",
@@ -363,6 +385,7 @@ pub fn merge(
             RawInstruction::RenewTape { authority, tape } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TapeRenewed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeRenewed")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TapeRenewed event",
@@ -390,6 +413,7 @@ pub fn merge(
             RawInstruction::JoinCommittee { node } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::NodeJoinedCommittee(e)) => e,
+                    None => return Err(ParseError::MissingEvent("NodeJoinedCommittee")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected NodeJoinedCommittee event",
@@ -405,6 +429,7 @@ pub fn merge(
             RawInstruction::AddToBlacklist { node, entry } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackWritten(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackWritten")),
                     _ => return Err(ParseError::EventMismatch("expected TrackWritten event")),
                 };
                 ParsedInstruction::AddToBlacklist { node, entry, event }
@@ -413,6 +438,7 @@ pub fn merge(
             RawInstruction::RemoveFromBlacklist { node, track } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::TrackDeleted(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackDeleted")),
                     _ => return Err(ParseError::EventMismatch("expected TrackDeleted event")),
                 };
                 ParsedInstruction::RemoveFromBlacklist { node, track, event }
@@ -421,10 +447,12 @@ pub fn merge(
             RawInstruction::AdvancePool { node } => {
                 let track_event = match events.pop_front() {
                     Some(TapedriveEvent::TrackWritten(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TrackWritten")),
                     _ => return Err(ParseError::EventMismatch("expected TrackWritten event")),
                 };
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::PoolAdvanced(e)) => e,
+                    None => return Err(ParseError::MissingEvent("PoolAdvanced")),
                     _ => return Err(ParseError::EventMismatch("expected PoolAdvanced event")),
                 };
                 if event.node != node
@@ -450,6 +478,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::StakeDeposited(e)) => e,
+                    None => return Err(ParseError::MissingEvent("StakeDeposited")),
                     _ => return Err(ParseError::EventMismatch("expected StakeDeposited event")),
                 };
                 if event.authority != authority
@@ -474,6 +503,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::StakeUnlockRequested(e)) => e,
+                    None => return Err(ParseError::MissingEvent("StakeUnlockRequested")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected StakeUnlockRequested event",
@@ -500,6 +530,7 @@ pub fn merge(
             } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::StakeWithdrawn(e)) => e,
+                    None => return Err(ParseError::MissingEvent("StakeWithdrawn")),
                     _ => return Err(ParseError::EventMismatch("expected StakeWithdrawn event")),
                 };
                 if event.authority != authority || event.pool != pool || event.stake != stake {
@@ -516,6 +547,7 @@ pub fn merge(
             RawInstruction::ClaimCommission { authority, node } => {
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::CommissionClaimed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("CommissionClaimed")),
                     _ => return Err(ParseError::EventMismatch("expected CommissionClaimed event")),
                 };
                 if event.authority != authority || event.node != node {
@@ -529,11 +561,10 @@ pub fn merge(
             }
         };
 
+        if !events.is_empty() {
+            return Err(ParseError::EventMismatch("unmatched event"));
+        }
         result.push(parsed);
-    }
-
-    if !events.is_empty() {
-        return Err(ParseError::EventMismatch("unmatched event"));
     }
 
     Ok(result)
@@ -564,6 +595,10 @@ mod tests {
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
 
+    fn emitted(instruction: RawInstruction, events: Vec<TapedriveEvent>) -> EmittedInstruction {
+        EmittedInstruction { instruction, events }
+    }
+
     fn epoch_advanced_event() -> EpochAdvanced {
         EpochAdvanced {
             old_epoch: EpochNumber(5),
@@ -584,10 +619,10 @@ mod tests {
             next_nonce: Hash::from([0x42; 32]),
         };
 
-        let merged = merge(
-            vec![RawInstruction::CommitEpoch],
+        let merged = merge(vec![emitted(
+            RawInstruction::CommitEpoch,
             vec![TapedriveEvent::EpochCommitted(event)],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -603,10 +638,12 @@ mod tests {
     fn merge_advance_epoch() {
         let event = epoch_advanced_event();
 
-        let instructions = vec![RawInstruction::AdvanceEpoch];
-        let events = vec![TapedriveEvent::EpochAdvanced(event)];
+        let instructions = vec![emitted(
+            RawInstruction::AdvanceEpoch,
+            vec![TapedriveEvent::EpochAdvanced(event)],
+        )];
 
-        let merged = merge(instructions, events).unwrap();
+        let merged = merge(instructions).unwrap();
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {
@@ -620,15 +657,51 @@ mod tests {
 
     #[test]
     fn merge_start_network_consumes_no_event() {
-        // StartNetwork emits no event; it must not steal a following event.
-        let instructions = vec![RawInstruction::StartNetwork, RawInstruction::AdvanceEpoch];
-        let events = vec![TapedriveEvent::EpochAdvanced(epoch_advanced_event())];
+        // StartNetwork emits no event, and the advance after it keeps its own.
+        let instructions = vec![
+            emitted(RawInstruction::StartNetwork, vec![]),
+            emitted(
+                RawInstruction::AdvanceEpoch,
+                vec![TapedriveEvent::EpochAdvanced(epoch_advanced_event())],
+            ),
+        ];
 
-        let merged = merge(instructions, events).unwrap();
+        let merged = merge(instructions).unwrap();
 
         assert_eq!(merged.len(), 2);
         assert!(matches!(merged[0], ParsedInstruction::StartNetwork));
         assert!(matches!(merged[1], ParsedInstruction::AdvanceEpoch { .. }));
+    }
+
+    // an event under an instruction that emits none is refused
+    #[test]
+    fn unmatched_event() {
+        let event = TapedriveEvent::EpochAdvanced(epoch_advanced_event());
+
+        let stray = merge(vec![emitted(RawInstruction::StartNetwork, vec![event.clone()])]);
+        let extra = merge(vec![emitted(
+            RawInstruction::AdvanceEpoch,
+            vec![event.clone(), event],
+        )]);
+
+        assert!(matches!(stray, Err(ParseError::EventMismatch("unmatched event"))));
+        assert!(matches!(extra, Err(ParseError::EventMismatch("unmatched event"))));
+    }
+
+    // an event stays with its own instruction, whatever the next one calls for
+    #[test]
+    fn neighbour_event() {
+        let instructions = vec![
+            emitted(RawInstruction::AdvanceEpoch, vec![]),
+            emitted(
+                RawInstruction::StartNetwork,
+                vec![TapedriveEvent::EpochAdvanced(epoch_advanced_event())],
+            ),
+        ];
+
+        let merged = merge(instructions);
+
+        assert!(matches!(merged, Err(ParseError::MissingEvent("EpochAdvanced"))));
     }
 
     #[test]
@@ -646,16 +719,14 @@ mod tests {
             bitmap: SpoolBitmap::from_indices(&[0, 1, 2]),
         };
 
-        let merged = merge(
-            vec![
-                RawInstruction::VoteSnapshot {
-                    hash: Hash::from([0x55; 32]),
-                    group: GroupIndex(3),
-                    submitter: Address::new_unique(),
-                },
-            ],
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteSnapshot {
+                hash: Hash::from([0x55; 32]),
+                group: GroupIndex(3),
+                submitter: Address::new_unique(),
+            },
             vec![TapedriveEvent::VoteRecorded(voted)],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -697,10 +768,10 @@ mod tests {
             total_groups: 1,
         };
 
-        let merged = merge(
-            vec![RawInstruction::ProposeEviction { node, proposer }],
+        let merged = merge(vec![emitted(
+            RawInstruction::ProposeEviction { node, proposer },
             vec![TapedriveEvent::VoteProposed(proposed)],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -726,10 +797,10 @@ mod tests {
             total_groups: 1,
         };
 
-        let merged = merge(
-            vec![RawInstruction::ProposeEviction { node, proposer: Address::new_unique() }],
+        let merged = merge(vec![emitted(
+            RawInstruction::ProposeEviction { node, proposer: Address::new_unique() },
             vec![TapedriveEvent::VoteProposed(proposed)],
-        );
+        )]);
 
         assert!(merged.is_err());
     }
@@ -742,13 +813,13 @@ mod tests {
             target_epoch: EpochNumber(9),
         };
 
-        let merged = merge(
-            vec![RawInstruction::VoteEviction],
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteEviction,
             vec![
                 TapedriveEvent::NodeEvicted(evicted),
                 TapedriveEvent::VoteRecorded(eviction_vote_recorded(node, 1, 1)),
             ],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -765,13 +836,27 @@ mod tests {
     fn merge_eviction_non_landing_vote_produces_nothing() {
         let node = Address::new_unique();
 
-        let merged = merge(
-            vec![RawInstruction::VoteEviction],
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteEviction,
             vec![TapedriveEvent::VoteRecorded(eviction_vote_recorded(node, 1, 2))],
-        )
+        )])
         .unwrap();
 
         assert!(merged.is_empty());
+    }
+
+    // an eviction vote with an event after its vote record is refused
+    #[test]
+    fn eviction_vote_extra_event() {
+        let node = Address::new_unique();
+        let recorded = TapedriveEvent::VoteRecorded(eviction_vote_recorded(node, 1, 2));
+
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteEviction,
+            vec![recorded.clone(), recorded],
+        )]);
+
+        assert!(matches!(merged, Err(ParseError::EventMismatch("unmatched event"))));
     }
 
     #[test]
@@ -809,31 +894,35 @@ mod tests {
             total_assigned: StorageUnits::mb(200),
         };
 
-        let merged = merge(
-            vec![
+        let merged = merge(vec![
+            emitted(
                 RawInstruction::ProposeSnapshot {
                     hash: snapshot_hash,
                     proposer: Address::new_unique(),
                 },
+                vec![TapedriveEvent::VoteProposed(snapshot_vote)],
+            ),
+            emitted(
                 RawInstruction::FinalizeSnapshot {
                     epoch: EpochNumber(7),
                 },
+                vec![TapedriveEvent::SnapshotFinalized(snapshot_finalized)],
+            ),
+            emitted(
                 RawInstruction::ProposeAssignment {
                     hash: assignment_hash,
                     proposer: Address::new_unique(),
                 },
+                vec![TapedriveEvent::VoteProposed(assignment_vote)],
+            ),
+            emitted(
                 RawInstruction::FinalizeGroup {
                     epoch: EpochNumber(9),
                     group: GroupIndex(2),
                 },
-            ],
-            vec![
-                TapedriveEvent::VoteProposed(snapshot_vote),
-                TapedriveEvent::SnapshotFinalized(snapshot_finalized),
-                TapedriveEvent::VoteProposed(assignment_vote),
-                TapedriveEvent::AssignmentFinalized(group_finalized),
-            ],
-        )
+                vec![TapedriveEvent::AssignmentFinalized(group_finalized)],
+            ),
+        ])
         .unwrap();
 
         assert_eq!(merged.len(), 4);
@@ -869,10 +958,10 @@ mod tests {
             signer_weight: 0,
         };
 
-        let merged = merge(
-            vec![RawInstruction::CertifyTrack { track }],
+        let merged = merge(vec![emitted(
+            RawInstruction::CertifyTrack { track },
             vec![TapedriveEvent::TrackCertified(event)],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -887,15 +976,15 @@ mod tests {
 
     #[test]
     fn merge_advance_epoch_missing_event() {
-        let result = merge(vec![RawInstruction::AdvanceEpoch], vec![]);
-        assert!(matches!(result, Err(ParseError::EventMismatch(_))));
+        let result = merge(vec![emitted(RawInstruction::AdvanceEpoch, vec![])]);
+        assert!(matches!(result, Err(ParseError::MissingEvent("EpochAdvanced"))));
     }
 
     #[test]
     fn merge_certify_track_missing_event() {
         let track = Address::new_unique();
-        let result = merge(vec![RawInstruction::CertifyTrack { track }], vec![]);
-        assert!(matches!(result, Err(ParseError::EventMismatch(_))));
+        let result = merge(vec![emitted(RawInstruction::CertifyTrack { track }, vec![])]);
+        assert!(matches!(result, Err(ParseError::MissingEvent("TrackCertified"))));
     }
 
     #[test]
@@ -925,30 +1014,33 @@ mod tests {
         };
 
         let instructions = vec![
-            RawInstruction::AdvanceEpoch,
-            RawInstruction::TrackWrite {
-                authority: owner,
-                key_kind: KeyKind::Value,
-                key_hash: Hash::default(),
-                object: None,
-                value: BlobData::Coded(BlobEncoding {
-                    size: StorageUnits::mb(100),
-                    commitment: Hash::default(),
-                    stripe_size: StorageUnits::from_bytes(64),
-                    stripe_count: StripeCount(1),
-                    leaves: [Hash::default(); MAX_GROUP_SIZE],
-                }),
-            },
-            RawInstruction::CertifyTrack { track: track2 },
+            emitted(
+                RawInstruction::AdvanceEpoch,
+                vec![TapedriveEvent::EpochAdvanced(epoch_event)],
+            ),
+            emitted(
+                RawInstruction::TrackWrite {
+                    authority: owner,
+                    key_kind: KeyKind::Value,
+                    key_hash: Hash::default(),
+                    object: None,
+                    value: BlobData::Coded(BlobEncoding {
+                        size: StorageUnits::mb(100),
+                        commitment: Hash::default(),
+                        stripe_size: StorageUnits::from_bytes(64),
+                        stripe_count: StripeCount(1),
+                        leaves: [Hash::default(); MAX_GROUP_SIZE],
+                    }),
+                },
+                vec![TapedriveEvent::TrackWritten(register_event)],
+            ),
+            emitted(
+                RawInstruction::CertifyTrack { track: track2 },
+                vec![TapedriveEvent::TrackCertified(certify_event)],
+            ),
         ];
 
-        let events = vec![
-            TapedriveEvent::EpochAdvanced(epoch_event),
-            TapedriveEvent::TrackWritten(register_event),
-            TapedriveEvent::TrackCertified(certify_event),
-        ];
-
-        let merged = merge(instructions, events).unwrap();
+        let merged = merge(instructions).unwrap();
 
         assert_eq!(merged.len(), 3);
 
@@ -980,8 +1072,8 @@ mod tests {
     fn merge_required_events_missing() {
         let track = Address::new_unique();
         let owner = Address::new_unique();
-        let result = merge(vec![RawInstruction::DeleteTrack { owner, track }], vec![]);
-        assert!(matches!(result, Err(ParseError::EventMismatch(_))));
+        let result = merge(vec![emitted(RawInstruction::DeleteTrack { owner, track }, vec![])]);
+        assert!(matches!(result, Err(ParseError::MissingEvent("TrackDeleted"))));
     }
 
     fn required_events_missing_cases() -> Vec<RawInstruction> {
@@ -1034,8 +1126,8 @@ mod tests {
     #[test]
     fn merge_required_events_missing_all() {
         for raw in required_events_missing_cases() {
-            let result = merge(vec![raw], vec![]);
-            assert!(matches!(result, Err(ParseError::EventMismatch(_))));
+            let result = merge(vec![emitted(raw, vec![])]);
+            assert!(matches!(result, Err(ParseError::MissingEvent(_))));
         }
     }
 
@@ -1149,7 +1241,7 @@ mod tests {
     #[test]
     fn merge_required_events_success_all() {
         for (raw, event) in required_events_success_cases() {
-            let merged = merge(vec![raw], vec![event]).unwrap();
+            let merged = merge(vec![emitted(raw, vec![event])]).unwrap();
             assert_eq!(merged.len(), 1);
 
             match &merged[0] {
@@ -1167,7 +1259,7 @@ mod tests {
     #[test]
     fn merge_required_events_wrong_event_type_all() {
         for raw in required_events_missing_cases() {
-            let result = merge(vec![raw], vec![required_event_mismatch_case()]);
+            let result = merge(vec![emitted(raw, vec![required_event_mismatch_case()])]);
             assert!(matches!(result, Err(ParseError::EventMismatch(_))));
         }
     }
@@ -1194,10 +1286,10 @@ mod tests {
             nonce: Hash::new_unique(),
         };
 
-        let merged = merge(
-            vec![RawInstruction::AdvanceTapeNonce { tape }],
+        let merged = merge(vec![emitted(
+            RawInstruction::AdvanceTapeNonce { tape },
             vec![TapedriveEvent::TapeNonceAdvanced(event)],
-        )
+        )])
         .expect("merge succeeds");
 
         match &merged[..] {
@@ -1230,18 +1322,20 @@ mod tests {
             ..TapeRenewed::zeroed()
         };
 
-        let merged = merge(
-            vec![
+        let merged = merge(vec![
+            emitted(
                 RawInstruction::RewindTape { authority, tape },
+                vec![TapedriveEvent::TapeRewound(rewound)],
+            ),
+            emitted(
                 RawInstruction::CloseTape { authority, tape },
+                vec![TapedriveEvent::TapeClosed(closed)],
+            ),
+            emitted(
                 RawInstruction::RenewTape { authority, tape },
-            ],
-            vec![
-                TapedriveEvent::TapeRewound(rewound),
-                TapedriveEvent::TapeClosed(closed),
-                TapedriveEvent::TapeRenewed(renewed),
-            ],
-        )
+                vec![TapedriveEvent::TapeRenewed(renewed)],
+            ),
+        ])
         .expect("merge succeeds");
 
         match &merged[..] {
@@ -1270,10 +1364,10 @@ mod tests {
             epoch: EpochNumber(5),
         };
 
-        let merged = merge(
-            vec![RawInstruction::CloseTape { authority, tape: Address::new_unique() }],
+        let merged = merge(vec![emitted(
+            RawInstruction::CloseTape { authority, tape: Address::new_unique() },
             vec![TapedriveEvent::TapeClosed(event)],
-        );
+        )]);
 
         assert!(matches!(merged, Err(ParseError::EventMismatch(_))));
     }
@@ -1285,10 +1379,10 @@ mod tests {
         let tape = Address::new_unique();
         let event = tape_extended_event(payer, tape);
 
-        let merged = merge(
-            vec![RawInstruction::ExtendTape { payer, tape }],
+        let merged = merge(vec![emitted(
+            RawInstruction::ExtendTape { payer, tape },
             vec![TapedriveEvent::TapeExtended(event)],
-        )
+        )])
         .expect("merge succeeds");
 
         assert_eq!(merged.len(), 1);
@@ -1307,13 +1401,13 @@ mod tests {
     // Pairing an extend with a different event type fails.
     #[test]
     fn merge_extend_wrong_event() {
-        let result = merge(
-            vec![RawInstruction::ExtendTape {
+        let result = merge(vec![emitted(
+            RawInstruction::ExtendTape {
                 payer: Address::new_unique(),
                 tape: Address::new_unique(),
-            }],
+            },
             vec![required_event_mismatch_case()],
-        );
+        )]);
 
         assert!(matches!(result, Err(ParseError::EventMismatch(_))));
     }
@@ -1324,13 +1418,13 @@ mod tests {
         let payer = Address::new_unique();
         let event = tape_extended_event(payer, Address::new_unique());
 
-        let result = merge(
-            vec![RawInstruction::ExtendTape {
+        let result = merge(vec![emitted(
+            RawInstruction::ExtendTape {
                 payer,
                 tape: Address::new_unique(),
-            }],
+            },
             vec![TapedriveEvent::TapeExtended(event)],
-        );
+        )]);
 
         assert!(matches!(result, Err(ParseError::EventMismatch(_))));
     }
@@ -1345,10 +1439,10 @@ mod tests {
             spool: SpoolIndex(3),
             phase: EpochPhase::Sync as u64,
         };
-        let merged = merge(
-            vec![RawInstruction::SyncSpool { node, spool: 3 }],
+        let merged = merge(vec![emitted(
+            RawInstruction::SyncSpool { node, spool: 3 },
             vec![TapedriveEvent::SpoolSynced(event)],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -1379,13 +1473,13 @@ mod tests {
             stake: TAPE(0),
         };
         let track_event = TrackWritten::zeroed();
-        let merged = merge(
-            vec![RawInstruction::AdvancePool { node }],
+        let merged = merge(vec![emitted(
+            RawInstruction::AdvancePool { node },
             vec![
                 TapedriveEvent::TrackWritten(track_event),
                 TapedriveEvent::PoolAdvanced(event),
             ],
-        )
+        )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
@@ -1400,15 +1494,15 @@ mod tests {
 
     #[test]
     fn merge_wrong_event_type() {
-        let result = merge(
-            vec![RawInstruction::AdvanceEpoch],
+        let result = merge(vec![emitted(
+            RawInstruction::AdvanceEpoch,
             vec![TapedriveEvent::TrackCertified(TrackCertified {
                 track: Address::new_unique(),
                 epoch: EpochNumber(1),
                 signer_count: 0,
                 signer_weight: 0,
             })],
-        );
+        )]);
         assert!(result.is_err());
     }
 }

@@ -23,6 +23,9 @@ pub fn process_unstake_from_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         token_program_info,
         staking_program_info,
         stake_authority_info,
+
+        event_info,
+        program_info,
     ] = accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -54,6 +57,10 @@ pub fn process_unstake_from_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         .is_program(&spl_token::ID)?;
     staking_program_info
         .is_program(&staking::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -179,7 +186,7 @@ pub fn process_unstake_from_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> P
         pool: (*node_info.key).into(),
         principal: staked_tape.amount,
         rewards: total_rewards,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     close_account(
         stake_info,

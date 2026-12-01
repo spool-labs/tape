@@ -5617,6 +5617,7 @@ dependencies = [
  "solana-sysvar-id",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-transaction-status-client-types",
 ]
 
 [[package]]
@@ -5667,10 +5668,12 @@ checksum = "d466fd9a244ca531289a707ae68e9720b1fbbb87989ee4e859f3e848c3561806"
 dependencies = [
  "solana-account 4.3.2",
  "solana-instruction",
+ "solana-message",
  "solana-program-error",
  "solana-pubkey 4.2.1",
  "solana-rent 4.3.0",
  "solana-transaction-error",
+ "solana-transaction-status-client-types",
 ]
 
 [[package]]
@@ -11939,12 +11942,12 @@ dependencies = [
 name = "tape-test"
 version = "0.6.0"
 dependencies = [
- "base64 0.13.1",
  "mollusk-svm",
  "mollusk-svm-programs-token",
  "pretty-hex",
  "solana-account 4.3.2",
  "solana-instruction",
+ "solana-message",
  "solana-program-option",
  "solana-program-pack",
  "solana-program-runtime",
@@ -11953,6 +11956,7 @@ dependencies = [
  "solana-svm-log-collector",
  "solana-system-interface 3.2.0",
  "solana-transaction-context",
+ "solana-transaction-status-client-types",
  "spl-associated-token-account",
  "spl-token",
  "tape-api",

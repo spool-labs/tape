@@ -643,7 +643,7 @@ const BLOCK_CONFIG: RpcBlockConfig = RpcBlockConfig {
 /// Serialises to exactly the config `get_transaction` sends; commitment is
 /// filled in per call from the configured level.
 const TRANSACTION_CONFIG: RpcTransactionConfig = RpcTransactionConfig {
-    // Base64: the event comes out of the log messages, and the tapesvm daemon refuses json.
+    // Base64: the event comes out of the inner instructions, and the tapesvm daemon refuses json.
     encoding: Some(UiTransactionEncoding::Base64),
     commitment: None,
     max_supported_transaction_version: Some(1),
@@ -1460,6 +1460,8 @@ pub fn redact_url_query(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_blocks::wire::Transaction;
+    use tape_blocks::{pair_events, ParseError};
     use tape_rpc::looks_like_transaction_error;
     use solana_instruction_error::InstructionError;
     use solana_transaction::TransactionError;
@@ -2405,6 +2407,123 @@ async fn a_listed_window_reads_no_tip() {
         // program the one instruction calls.
         assert_eq!(txs[0].transaction.message.account_keys.len(), 2);
         assert_eq!(txs[0].transaction.message.instructions.len(), 1);
+    }
+
+    /// The throwaway devnet program behind the fixtures. It emits an event as
+    /// tapedrive does, by calling its own instruction with its PDA as signer.
+    const FIXTURE_PROGRAM: &str = "BmUMxVBqx75YgJ4e65GPpSCjTTVQAJaepBC83iG9WmSV";
+    /// The PDA that signs the fixture program's event instruction
+    const FIXTURE_EVENT_ADDRESS: &str = "CGKmu8AUBpJkk9WvycWkQHKVpw3Y2VxgpaG7hS88S8eJ";
+    /// First data byte of the fixture program's event instruction
+    const FIXTURE_EVENT_TAG: u8 = 1;
+    /// Every payload the fixture program emits opens with these bytes
+    const FIXTURE_PAYLOAD_TAG: [u8; 8] = [0xE0, 0x1E, 0x5E, 0x1F, 0xA1, 0xB2, 0xC3, 0xD4];
+
+    /// A payload as the fixture program fills it: the tag, then each byte's own position
+    fn fixture_payload(len: usize) -> Vec<u8> {
+        let mut payload = FIXTURE_PAYLOAD_TAG.to_vec();
+        for position in payload.len()..len {
+            payload.push(position as u8);
+        }
+        payload
+    }
+
+    /// The one transaction a fixture holds, through the decode `get_block` runs
+    fn fixture_transaction(body: &[u8]) -> Transaction {
+        let block = decode_block_response(body).expect("fixture decodes");
+        let mut transactions = block.transactions.expect("transactions");
+        assert_eq!(transactions.len(), 1);
+        transactions.remove(0)
+    }
+
+    /// The inner instructions of a real `getBlock` response arrive whole, and
+    /// the events pair with the top-level instruction that emitted them
+    fn assert_fixture_events(body: &[u8], emitter_index: usize, expected: &[Vec<u8>]) {
+        let program: Address = FIXTURE_PROGRAM.parse().expect("program id");
+        let event_address: Address = FIXTURE_EVENT_ADDRESS.parse().expect("event address");
+        let tx = fixture_transaction(body);
+        let keys = tx.get_account_keys();
+        let meta = tx.meta.as_ref().expect("meta");
+        let sets = meta.inner_instructions.as_deref().expect("inner instructions");
+
+        assert!(!tx.is_failed());
+        assert_eq!(sets.len(), 1);
+        assert_eq!(usize::from(sets[0].index), emitter_index);
+        assert_eq!(sets[0].instructions.len(), expected.len());
+        for (inner, payload) in sets[0].instructions.iter().zip(expected) {
+            assert_eq!(keys[usize::from(inner.program_id_index)], program);
+            assert_eq!(inner.accounts.len(), 1);
+            assert_eq!(keys[usize::from(inner.accounts[0])], event_address);
+            assert_eq!(inner.data[0], FIXTURE_EVENT_TAG);
+            assert_eq!(&inner.data[1..], payload.as_slice());
+            assert_eq!(inner.stack_height, Some(2));
+        }
+
+        let paired = pair_events(&tx, &keys, program, FIXTURE_EVENT_TAG).expect("events pair");
+
+        let emitter = &tx.transaction.message.instructions[emitter_index];
+        assert_eq!(keys[usize::from(emitter.program_id_index)], program);
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].instruction.data, emitter.data);
+        assert_eq!(paired[0].events, expected);
+    }
+
+    // devnet slot 528165307: one event of 300 bytes behind 13 KB of logs
+    #[test]
+    fn real_event() {
+        let body = include_bytes!("../tests/fixtures/self_call_one_event.json");
+
+        assert_fixture_events(body, 0, &[fixture_payload(300)]);
+    }
+
+    // devnet slot 528165374: the event of the last instruction, after 50 memos
+    #[test]
+    fn real_event_after_memos() {
+        let body = include_bytes!("../tests/fixtures/self_call_after_memos.json");
+
+        assert_fixture_events(body, 51, &[fixture_payload(300)]);
+    }
+
+    // devnet slot 528165563: eight events of 200 bytes from one instruction
+    #[test]
+    fn real_eight_events() {
+        let body = include_bytes!("../tests/fixtures/self_call_eight_events.json");
+
+        assert_fixture_events(body, 1, &vec![fixture_payload(200); 8]);
+    }
+
+    // devnet slot 528165307, a version 1 transaction of another project: a
+    // call two levels down follows its caller, with a stack height on each
+    #[test]
+    fn real_nested_calls() {
+        let caller: Address = "pytd2yyk641x7ak7mkaasSJVXh6YYZnC7wTmtgAyxPt"
+            .parse()
+            .expect("caller id");
+        let callee: Address = "11111111111111111111111111111111".parse().expect("callee id");
+        // First data byte of the transfer the caller makes
+        let transfer_tag = 2;
+        let tx = fixture_transaction(include_bytes!("../tests/fixtures/nested_calls.json"));
+        let keys = tx.get_account_keys();
+        let meta = tx.meta.as_ref().expect("meta");
+        let sets = meta.inner_instructions.as_deref().expect("inner instructions");
+
+        assert_eq!(sets.len(), 13);
+        for set in sets {
+            assert_eq!(set.instructions.len(), 2);
+            assert_eq!(keys[usize::from(set.instructions[0].program_id_index)], caller);
+            assert_eq!(set.instructions[0].stack_height, Some(2));
+            assert_eq!(keys[usize::from(set.instructions[1].program_id_index)], callee);
+            assert_eq!(set.instructions[1].stack_height, Some(3));
+        }
+
+        // Read for the caller, it is 13 instructions reached by CPI with no
+        // event. Read for the callee with the transfer as its event, every
+        // event sits under another program.
+        let reached = pair_events(&tx, &keys, caller, 0xFF).expect("calls pair");
+        let orphaned = pair_events(&tx, &keys, callee, transfer_tag);
+
+        assert_eq!(reached.len(), 13);
+        assert!(matches!(orphaned, Err(ParseError::OrphanEvent)));
     }
 
     #[test]

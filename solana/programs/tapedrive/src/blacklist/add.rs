@@ -15,6 +15,8 @@ pub fn process_add_to_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         system_info,
         blacklist_info,
         slot_hashes_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -25,6 +27,11 @@ pub fn process_add_to_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     if !args.entry.is_valid() {
         return Err(ProgramError::InvalidInstructionData);
@@ -63,6 +70,8 @@ pub fn process_add_to_blacklist(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         system,
         tape,
         slot_hashes_info,
+        event_info,
+        program_info,
         blacklist_address,
         KeyKind::System,
         args.entry.key(),

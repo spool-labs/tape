@@ -8,10 +8,13 @@ use tape_crypto::address::Address;
 use crate::genesis::GenesisConfig;
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    archive_ata, archive_pda, epoch_pda, group_pda, subsidy_ata, subsidy_pda, system_pda,
+    archive_ata, archive_pda, epoch_pda, event_pda, group_pda, subsidy_ata, subsidy_pda,
+    system_pda, EVENT_ADDRESS,
 };
 use crate::program::token::mint_pda;
 use crate::utils::ata;
+
+use super::TapeInstruction;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -132,6 +135,7 @@ pub fn build_stage_genesis_node_ix(
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (epoch_address, _) = epoch_pda(EpochNumber(1));
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -141,6 +145,8 @@ pub fn build_stage_genesis_node_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new(epoch_address.into(), false),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: StageGenesisNode {}.to_bytes(),
     }
@@ -194,5 +200,23 @@ pub fn build_start_network_ix(
             challenge_cadence: config.challenge_cadence,
             subsidy_amount: config.subsidy_amount,
         }.to_bytes(),
+    }
+}
+
+/// Carry an event's bytes as the data of the program's call to itself.
+///
+/// Only the program can sign for the event address, so no transaction can
+/// send this instruction.
+pub fn build_event_ix(event: &[u8]) -> Instruction {
+    let mut data = Vec::with_capacity(1 + event.len());
+    data.push(TapeInstruction::Event as u8);
+    data.extend_from_slice(event);
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new_readonly(EVENT_ADDRESS.into(), true),
+        ],
+        data,
     }
 }

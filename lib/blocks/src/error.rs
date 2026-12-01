@@ -21,6 +21,18 @@ pub enum ParseError {
     #[error("event/instruction mismatch: {0}")]
     EventMismatch(&'static str),
 
+    #[error("instruction emitted no {0} event")]
+    MissingEvent(&'static str),
+
+    #[error("event instruction has no tapedrive instruction as its caller")]
+    OrphanEvent,
+
     #[error("invalid event data")]
     InvalidEvent,
+
+    #[error("inner instruction has no stack height")]
+    MissingStackHeight,
+
+    #[error("inner instructions are out of place: {0}")]
+    InnerStructure(&'static str),
 }

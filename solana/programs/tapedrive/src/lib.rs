@@ -18,6 +18,7 @@ use tape_solana::{AccountInfo, ProgramError, ProgramResult, Pubkey, TryFromPrimi
 use crate::archive::process_create_archive;
 use crate::system::{
     process_create_system,
+    process_event,
     process_stage_genesis_node,
     process_start_network,
 };
@@ -177,6 +178,9 @@ pub fn process_instruction(
         TapeInstruction::FinalizeGroup => process_finalize_group(accounts, data)?,
         TapeInstruction::ProposeEviction => process_propose_eviction(accounts, data)?,
         TapeInstruction::VoteEviction => process_vote_eviction(accounts, data)?,
+
+        // Event
+        TapeInstruction::Event => process_event(accounts, data)?,
     }
 
     Ok(())

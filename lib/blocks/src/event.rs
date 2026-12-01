@@ -1,4 +1,4 @@
-//! Tapedrive event parsing from transaction logs.
+//! Tapedrive event parsing from the data of `Event` inner instructions.
 
 use tape_api::event::{
     AssignmentFinalized, EpochAdvanced, EpochCommitted,
@@ -11,7 +11,10 @@ use tape_api::event::{
 
 use crate::error::ParseError;
 
-/// Parsed tapedrive event from transaction logs.
+/// Bytes of discriminator ahead of an event's struct
+const EVENT_DISCRIMINATOR_SIZE: usize = 8;
+
+/// Parsed tapedrive event from a transaction's inner instructions.
 ///
 /// This enum wraps all event types emitted by the tapedrive program.
 /// Events contain execution-time state that enables correct processing
@@ -46,161 +49,153 @@ pub enum TapedriveEvent {
     CommissionClaimed(CommissionClaimed),
 }
 
-/// Parse event data from a "Program data:" log line.
-pub fn parse_event_data(log: &str) -> Result<Option<TapedriveEvent>, ParseError> {
-    let Some(encoded_data) = log.strip_prefix("Program data: ") else {
-        return Ok(None);
-    };
-
-    let data = base64::decode(encoded_data).map_err(|_| ParseError::InvalidEvent)?;
-
-    if data.len() < 8 {
-        return Ok(None);
+/// Parse the bytes an `Event` instruction carries after its own discriminator
+///
+/// They are the event's `to_bytes()`: an 8-byte discriminator, then the struct.
+pub fn parse_event_data(data: &[u8]) -> Result<TapedriveEvent, ParseError> {
+    if data.len() < EVENT_DISCRIMINATOR_SIZE {
+        return Err(ParseError::InvalidEvent);
     }
 
     // First byte of discriminator is the EventType
-    let discriminator = data[0];
-    let event_type = EventType::try_from(discriminator).ok();
+    let event_type = EventType::try_from(data[0]).map_err(|_| ParseError::InvalidEvent)?;
 
-    let Some(event_type) = event_type else {
-        return Ok(None);
-    };
-
-    // Event data starts after 8-byte discriminator
-    let event_data = &data[8..];
+    // The payload sits at any offset of an instruction's data, so every read
+    // below copies the struct out with no alignment requirement.
+    let event_data = &data[EVENT_DISCRIMINATOR_SIZE..];
 
     match event_type {
         EventType::VoteProposed => {
-            let event = bytemuck::try_from_bytes::<VoteProposed>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<VoteProposed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::VoteProposed(*event)))
+            Ok(TapedriveEvent::VoteProposed(event))
         }
         EventType::VoteRecorded => {
-            let event = bytemuck::try_from_bytes::<VoteRecorded>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<VoteRecorded>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::VoteRecorded(*event)))
+            Ok(TapedriveEvent::VoteRecorded(event))
         }
         EventType::SnapshotFinalized => {
-            let event = bytemuck::try_from_bytes::<SnapshotFinalized>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<SnapshotFinalized>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::SnapshotFinalized(*event)))
+            Ok(TapedriveEvent::SnapshotFinalized(event))
         }
         EventType::AssignmentFinalized => {
-            let event = bytemuck::try_from_bytes::<AssignmentFinalized>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<AssignmentFinalized>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::AssignmentFinalized(*event)))
+            Ok(TapedriveEvent::AssignmentFinalized(event))
         }
         EventType::EpochCommitted => {
-            let event = bytemuck::try_from_bytes::<EpochCommitted>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<EpochCommitted>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::EpochCommitted(*event)))
+            Ok(TapedriveEvent::EpochCommitted(event))
         }
         EventType::EpochCreated => {
-            let event = bytemuck::try_from_bytes::<EpochCreated>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<EpochCreated>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::EpochCreated(*event)))
+            Ok(TapedriveEvent::EpochCreated(event))
         }
         EventType::EpochAdvanced => {
-            let event = bytemuck::try_from_bytes::<EpochAdvanced>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<EpochAdvanced>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::EpochAdvanced(*event)))
+            Ok(TapedriveEvent::EpochAdvanced(event))
         }
         EventType::TrackCertified => {
-            let event = bytemuck::try_from_bytes::<TrackCertified>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TrackCertified>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TrackCertified(*event)))
+            Ok(TapedriveEvent::TrackCertified(event))
         }
         EventType::TrackDeleted => {
-            let event = bytemuck::try_from_bytes::<TrackDeleted>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TrackDeleted>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TrackDeleted(*event)))
+            Ok(TapedriveEvent::TrackDeleted(event))
         }
         EventType::TrackInvalidated => {
-            let event = bytemuck::try_from_bytes::<TrackInvalidated>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TrackInvalidated>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TrackInvalidated(*event)))
+            Ok(TapedriveEvent::TrackInvalidated(event))
         }
         EventType::TrackWritten => {
-            let event = bytemuck::try_from_bytes::<TrackWritten>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TrackWritten>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TrackWritten(*event)))
+            Ok(TapedriveEvent::TrackWritten(event))
         }
         EventType::TapeReserved => {
-            let event = bytemuck::try_from_bytes::<TapeReserved>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeReserved>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeReserved(*event)))
+            Ok(TapedriveEvent::TapeReserved(event))
         }
         EventType::TapeExtended => {
-            let event = bytemuck::try_from_bytes::<TapeExtended>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeExtended>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeExtended(*event)))
+            Ok(TapedriveEvent::TapeExtended(event))
         }
         EventType::TapeNonceAdvanced => {
-            let event = bytemuck::try_from_bytes::<TapeNonceAdvanced>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeNonceAdvanced>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeNonceAdvanced(*event)))
+            Ok(TapedriveEvent::TapeNonceAdvanced(event))
         }
         EventType::NodeRegistered => {
-            let event = bytemuck::try_from_bytes::<NodeRegistered>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<NodeRegistered>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::NodeRegistered(*event)))
+            Ok(TapedriveEvent::NodeRegistered(event))
         }
         EventType::NodeJoinedCommittee => {
-            let event = bytemuck::try_from_bytes::<NodeJoinedCommittee>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<NodeJoinedCommittee>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::NodeJoinedCommittee(*event)))
+            Ok(TapedriveEvent::NodeJoinedCommittee(event))
         }
         EventType::NodeEvicted => {
-            let event = bytemuck::try_from_bytes::<NodeEvicted>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<NodeEvicted>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::NodeEvicted(*event)))
+            Ok(TapedriveEvent::NodeEvicted(event))
         }
         EventType::SpoolSynced => {
-            let event = bytemuck::try_from_bytes::<SpoolSynced>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<SpoolSynced>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::SpoolSynced(*event)))
+            Ok(TapedriveEvent::SpoolSynced(event))
         }
         EventType::PoolAdvanced => {
-            let event = bytemuck::try_from_bytes::<PoolAdvanced>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<PoolAdvanced>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::PoolAdvanced(*event)))
+            Ok(TapedriveEvent::PoolAdvanced(event))
         }
         EventType::StakeDeposited => {
-            let event = bytemuck::try_from_bytes::<StakeDeposited>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<StakeDeposited>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::StakeDeposited(*event)))
+            Ok(TapedriveEvent::StakeDeposited(event))
         }
         EventType::StakeUnlockRequested => {
-            let event = bytemuck::try_from_bytes::<StakeUnlockRequested>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<StakeUnlockRequested>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::StakeUnlockRequested(*event)))
+            Ok(TapedriveEvent::StakeUnlockRequested(event))
         }
         EventType::StakeWithdrawn => {
-            let event = bytemuck::try_from_bytes::<StakeWithdrawn>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<StakeWithdrawn>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::StakeWithdrawn(*event)))
+            Ok(TapedriveEvent::StakeWithdrawn(event))
         }
         EventType::CommissionClaimed => {
-            let event = bytemuck::try_from_bytes::<CommissionClaimed>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<CommissionClaimed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::CommissionClaimed(*event)))
+            Ok(TapedriveEvent::CommissionClaimed(event))
         }
         EventType::TapeClosed => {
-            let event = bytemuck::try_from_bytes::<TapeClosed>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeClosed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeClosed(*event)))
+            Ok(TapedriveEvent::TapeClosed(event))
         }
         EventType::TapeRewound => {
-            let event = bytemuck::try_from_bytes::<TapeRewound>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeRewound>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeRewound(*event)))
+            Ok(TapedriveEvent::TapeRewound(event))
         }
         EventType::TapeRenewed => {
-            let event = bytemuck::try_from_bytes::<TapeRenewed>(event_data)
+            let event = bytemuck::try_pod_read_unaligned::<TapeRenewed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(Some(TapedriveEvent::TapeRenewed(*event)))
+            Ok(TapedriveEvent::TapeRenewed(event))
         }
-        EventType::Unknown => Ok(None),
+        EventType::Unknown => Err(ParseError::InvalidEvent),
     }
 }
 
@@ -215,12 +210,11 @@ mod tests {
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
 
-    fn encode_event<T: bytemuck::Pod>(event_type: EventType, event: &T) -> String {
+    fn encode_event<T: bytemuck::Pod>(event_type: EventType, event: &T) -> Vec<u8> {
         let mut data = vec![event_type as u8];
         data.extend_from_slice(&[0u8; 7]); // Rest of 8-byte discriminator
         data.extend_from_slice(bytemuck::bytes_of(event));
-        let encoded = base64::encode(&data);
-        format!("Program data: {}", encoded)
+        data
     }
 
     #[test]
@@ -230,8 +224,8 @@ mod tests {
             next_nonce: Hash::from([0x42; 32]),
         };
 
-        let log = encode_event(EventType::EpochCommitted, &event);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::EpochCommitted, &event);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::EpochCommitted(e) => {
@@ -267,8 +261,8 @@ mod tests {
             subsidy: TAPE(0),
         };
 
-        let log = encode_event(EventType::EpochAdvanced, &event);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::EpochAdvanced, &event);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::EpochAdvanced(e) => {
@@ -289,8 +283,8 @@ mod tests {
             signer_weight: 100,
         };
 
-        let log = encode_event(EventType::TrackCertified, &event);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::TrackCertified, &event);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::TrackCertified(e) => {
@@ -316,8 +310,8 @@ mod tests {
             track_hash: Hash::default(),
         };
 
-        let log = encode_event(EventType::TrackWritten, &event);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::TrackWritten, &event);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::TrackWritten(e) => {
@@ -344,9 +338,9 @@ mod tests {
             total_groups: 5,
         };
 
-        let log = encode_event(EventType::VoteProposed, &proposed);
+        let data = encode_event(EventType::VoteProposed, &proposed);
 
-        match parse_event_data(&log).unwrap().unwrap() {
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::VoteProposed(decoded) => {
                 assert_eq!(decoded.kind, VoteKind::Snapshot as u64);
                 assert_eq!(decoded.vote, vote);
@@ -373,9 +367,9 @@ mod tests {
             bitmap: SpoolBitmap::from_indices(&[0, 3, 7]),
         };
 
-        let log = encode_event(EventType::VoteRecorded, &recorded);
+        let data = encode_event(EventType::VoteRecorded, &recorded);
 
-        match parse_event_data(&log).unwrap().unwrap() {
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::VoteRecorded(decoded) => {
                 assert_eq!(decoded.kind, VoteKind::Assignment as u64);
                 assert_eq!(decoded.vote, vote);
@@ -397,8 +391,8 @@ mod tests {
             snapshot_tape,
         };
 
-        let log = encode_event(EventType::SnapshotFinalized, &finalized);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::SnapshotFinalized, &finalized);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::SnapshotFinalized(decoded) => {
@@ -423,8 +417,8 @@ mod tests {
             total_assigned: StorageUnits::mb(800),
         };
 
-        let log = encode_event(EventType::AssignmentFinalized, &finalized);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::AssignmentFinalized, &finalized);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::AssignmentFinalized(decoded) => {
@@ -456,8 +450,8 @@ mod tests {
             nonce: Hash::default(),
         };
 
-        let log = encode_event(EventType::TapeReserved, &event);
-        let parsed = parse_event_data(&log).unwrap().unwrap();
+        let data = encode_event(EventType::TapeReserved, &event);
+        let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
             TapedriveEvent::TapeReserved(e) => {
@@ -469,7 +463,7 @@ mod tests {
         }
     }
 
-    // A tape extended event decodes from an encoded program data log line.
+    // A tape extended event decodes from its encoded bytes.
     #[test]
     fn parse_tape_extended_event() {
         let tape = Address::new_unique();
@@ -485,10 +479,8 @@ mod tests {
             scheduled: TAPE(90),
         };
 
-        let log = encode_event(EventType::TapeExtended, &event);
-        let parsed = parse_event_data(&log)
-            .expect("parse succeeds")
-            .expect("event present");
+        let data = encode_event(EventType::TapeExtended, &event);
+        let parsed = parse_event_data(&data).expect("parse succeeds");
 
         match parsed {
             TapedriveEvent::TapeExtended(e) => {
@@ -515,8 +507,8 @@ mod tests {
             amount: TAPE(10),
             activation_epoch: EpochNumber(8),
         };
-        let log = encode_event(EventType::StakeDeposited, &deposited);
-        match parse_event_data(&log).unwrap().unwrap() {
+        let data = encode_event(EventType::StakeDeposited, &deposited);
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::StakeDeposited(event) => {
                 assert_eq!(event.stake, stake);
                 assert_eq!(event.amount, TAPE(10));
@@ -531,8 +523,8 @@ mod tests {
             amount: TAPE(9),
             withdraw_epoch: EpochNumber(10),
         };
-        let log = encode_event(EventType::StakeUnlockRequested, &unlock);
-        match parse_event_data(&log).unwrap().unwrap() {
+        let data = encode_event(EventType::StakeUnlockRequested, &unlock);
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::StakeUnlockRequested(event) => {
                 assert_eq!(event.stake, stake);
                 assert_eq!(event.withdraw_epoch, EpochNumber(10));
@@ -547,8 +539,8 @@ mod tests {
             principal: TAPE(8),
             rewards: TAPE(7),
         };
-        let log = encode_event(EventType::StakeWithdrawn, &withdrawn);
-        match parse_event_data(&log).unwrap().unwrap() {
+        let data = encode_event(EventType::StakeWithdrawn, &withdrawn);
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::StakeWithdrawn(event) => {
                 assert_eq!(event.stake, stake);
                 assert_eq!(event.rewards, TAPE(7));
@@ -561,8 +553,8 @@ mod tests {
             authority,
             amount: TAPE(6),
         };
-        let log = encode_event(EventType::CommissionClaimed, &commission);
-        match parse_event_data(&log).unwrap().unwrap() {
+        let data = encode_event(EventType::CommissionClaimed, &commission);
+        match parse_event_data(&data).unwrap() {
             TapedriveEvent::CommissionClaimed(event) => {
                 assert_eq!(event.node, node);
                 assert_eq!(event.amount, TAPE(6));
@@ -571,26 +563,44 @@ mod tests {
         }
     }
 
+    // bytes shorter than the discriminator, or with a struct of the wrong size, are refused
     #[test]
     fn parse_invalid_event_data() {
-        // Too short
-        let result = parse_event_data("Program data: AAAA").unwrap();
-        assert!(result.is_none());
+        let short = parse_event_data(&[EventType::EpochCommitted as u8, 0, 0]);
+        assert!(matches!(short, Err(ParseError::InvalidEvent)));
 
-        // Invalid base64
-        let result = parse_event_data("Program data: !!!invalid!!!");
-        assert!(result.is_err());
+        let event = EpochCommitted {
+            epoch: EpochNumber(5),
+            next_nonce: Hash::default(),
+        };
+        let mut cut = encode_event(EventType::EpochCommitted, &event);
+        cut.pop();
+        assert!(matches!(parse_event_data(&cut), Err(ParseError::InvalidEvent)));
     }
 
+    // the program emits no event the parser has no type for, so one is refused
     #[test]
     fn parse_unknown_event_type() {
-        // Create data with unknown discriminator (0xFF)
         let mut data = vec![0xFFu8; 8];
-        data.extend_from_slice(&[0u8; 32]); // Some padding
-        let encoded = base64::encode(&data);
-        let log = format!("Program data: {}", encoded);
+        data.extend_from_slice(&[0u8; 32]);
 
-        let result = parse_event_data(&log).unwrap();
-        assert!(result.is_none()); // Unknown events are skipped, not errors
+        let result = parse_event_data(&data);
+
+        assert!(matches!(result, Err(ParseError::InvalidEvent)));
+    }
+
+    // an event decodes at an odd offset, as it sits in an instruction's data
+    #[test]
+    fn parse_unaligned_event() {
+        let event = EpochCommitted {
+            epoch: EpochNumber(7),
+            next_nonce: Hash::from([0x11; 32]),
+        };
+        let mut data = vec![0u8];
+        data.extend_from_slice(&encode_event(EventType::EpochCommitted, &event));
+
+        let parsed = parse_event_data(&data[1..]).expect("event decodes");
+
+        assert!(matches!(parsed, TapedriveEvent::EpochCommitted(e) if e.epoch == EpochNumber(7)));
     }
 }

@@ -18,8 +18,6 @@ pub fn trace(msg: &str, error: ProgramError) -> ProgramError {
 
 /// Trait for types that support logging.
 pub trait Loggable {
-    /// Log the data via sol_log_data.
-    fn log(&self);
     /// Set the data as program return data.
     fn log_return(&self);
 }

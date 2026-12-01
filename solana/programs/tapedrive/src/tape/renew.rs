@@ -25,6 +25,9 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
 
         token_program_info,
         slot_hashes_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -44,6 +47,10 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
 
     token_program_info
         .is_program(&spl_token::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -116,7 +123,7 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
         tree_start: tape.tracks.tree_start(),
         nonce: tape.nonce,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

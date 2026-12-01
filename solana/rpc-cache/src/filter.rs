@@ -353,6 +353,28 @@ mod tests {
         assert_eq!(loaded.readonly.len(), 1);
     }
 
+    // a real devnet block keeps its inner instructions, stack heights included,
+    // in the body the cache stores and serves
+    #[test]
+    fn keeps_inner_instructions() {
+        let fixture = include_str!("../../rpc-solana/tests/fixtures/self_call_eight_events.json");
+        let response: serde_json::Value = serde_json::from_str(fixture).expect("fixture is json");
+        let upstream = &response["result"]["transactions"][0]["meta"]["innerInstructions"];
+        let block: UiConfirmedBlock =
+            serde_json::from_value(response["result"].clone()).expect("fixture is a block");
+        let program: Address = "BmUMxVBqx75YgJ4e65GPpSCjTTVQAJaepBC83iG9WmSV"
+            .parse()
+            .expect("program id");
+
+        let filtered = filter_block(block, &[program]);
+
+        let stored = serde_json::to_value(&filtered.block).expect("block serialises");
+        let kept = &stored["transactions"][0]["meta"]["innerInstructions"];
+        assert_eq!(kept, upstream);
+        assert_eq!(kept[0]["instructions"].as_array().map(Vec::len), Some(8));
+        assert_eq!(kept[0]["instructions"][0]["stackHeight"], 2);
+    }
+
     // block-level noise goes, the header fields stay
     #[test]
     fn strips_block_noise() {

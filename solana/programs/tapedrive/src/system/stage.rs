@@ -10,6 +10,8 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         system_info,
         epoch_info,
         node_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -19,6 +21,11 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -109,7 +116,7 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         preferences: node.preferences,
         activation_epoch: target,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }
@@ -159,7 +166,7 @@ mod tests {
     }
 
     // stages the authority's node into the given epoch 1, runs the checks and
-    // returns the join events it logged
+    // returns the join events it emitted
     fn stage_case(
         base: System,
         authority: Pubkey,
@@ -188,7 +195,7 @@ mod tests {
     }
 
     // expects the stage to leave the node with a seat for epoch 1 at its pool
-    // stake and epoch 1 with the given counters, and to log one join event
+    // stake and epoch 1 with the given counters, and to emit one join event
     fn staged_case(base: System, node: Node, epoch: Epoch, expected_epoch: Epoch) {
         let authority = Pubkey::from(node.authority);
         let (node_address, _) = node_pda(node.authority);

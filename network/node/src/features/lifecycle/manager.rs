@@ -66,22 +66,35 @@
 //   are paced by the existing lifecycle interval instead of a raw
 //   completion-driven spin loop.
 //
-// ── Refused joins ───────────────────────────────────────────────────
+// ── Failed joins and pool advances ──────────────────────────────────
 //
-//   The program refuses a join from a node that is suspended, has no
-//   stake, or has a stale pool. The manager remembers the last refusal:
-//   its epoch, its phase and its reason. From then on the join goes
-//   behind everything else that is due, so a holder syncs its spools
-//   whether or not it can join. The epoch advance clears the refusal.
+//   The join and the pool advance go out ahead of the spool sync, so
+//   neither may hold the one task slot while it fails. Each task makes
+//   one attempt and returns. The manager remembers the last attempt that
+//   did not land, with its epoch and its reason, and the epoch advance
+//   clears it. The planner orders the work from those facts:
 //
-//   The join is sent again whenever nothing else is due, on the heartbeat
-//   or a state change, until it lands or the commit closes the joins. A
-//   node that sat out one epoch would move its spools away and back.
-//     - Stale pool: AdvancePool runs again ahead of each attempt.
+//     1. AdvancePool, first attempt, or the rerun a stale join asks for
+//     2. JoinCommittee, first attempt
+//     3. WaitSpoolReady, SyncSpools
+//     4. a join that failed and can pass now, with AdvancePool ahead of
+//        it when the join was refused as stale
+//     5. CommitEpoch and the Closing work
+//     6. an AdvancePool that failed, when no join waits on it
+//
+//   So a holder syncs its spools whatever happens to its join, and a
+//   node never sends the commit that would close the joins on its own
+//   pending join. A node that sat out one epoch would move its spools
+//   away and back, so a failed join is sent again on the heartbeat or a
+//   state change until it lands or the commit closes the joins.
+//     - Stale pool: AdvancePool runs again ahead of each attempt. When
+//       the pool advance ended on a terminal error nothing clears the
+//       refusal, and no join goes out for the rest of the epoch.
 //     - No stake: the attempt waits until the peer directory shows stake
 //       for this node, which its own PoolAdvanced event brings.
 //     - Suspended: no attempt this epoch, since nothing lifts it before
 //       the advance.
+//     - Any other send that did not land: sent again.
 //
 // ── Manager architecture ────────────────────────────────────────────
 //
@@ -101,8 +114,10 @@
 //        - Cancelled → rely on the state-change path that caused the
 //          cancellation.
 //
-//   Individual tasks loop internally with retry and backoff.
-//   They only return on: success, cancel, or permanent rejection.
+//   Individual tasks loop internally with retry and backoff, and only
+//   return on: success, cancel, or permanent rejection. The join and
+//   the pool advance are the exception: one attempt each, then back to
+//   the planner.
 //
 // ── Relationship to StateManager ────────────────────────────────────
 //
@@ -128,7 +143,9 @@ use tracing::{debug, info, warn, Instrument};
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::lifecycle::types::{Action, JoinRefusal, RefusedJoin, TaskDone};
+use crate::features::lifecycle::types::{
+    Action, FailedJoin, FailedPool, Failures, JoinFailure, PoolFailure, TaskDone,
+};
 use crate::features::lifecycle::{
     advance_epoch, advance_pool, commit_epoch, join_committee, prepare_next_epoch, sync_spools,
     wait_spool_ready,
@@ -161,7 +178,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
         let mut tasks: JoinSet<TaskDone> = JoinSet::new();
 
         let mut running: Option<Action> = None;
-        let mut refused: Option<RefusedJoin> = None;
+        let mut failures = Failures::default();
 
         loop {
             tokio::select! {
@@ -177,7 +194,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                 Some(completion) = tasks.join_next() => {
                     let replan_immediately = match completion {
                         Ok(result) => {
-                            self.handle_task_completion(result, &mut done, &mut running, &mut refused)
+                            self.handle_task_completion(result, &mut done, &mut running, &mut failures)
                         }
                         Err(e) => {
                             if e.is_cancelled() {
@@ -197,7 +214,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                     };
 
                     if replan_immediately {
-                        self.try_spawn_next(&mut tasks, &mut running, &mut done, refused, observed_epoch);
+                        self.try_spawn_next(&mut tasks, &mut running, &mut done, failures, observed_epoch);
                     }
                 }
 
@@ -222,17 +239,17 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                         done.clear();
                         tasks.abort_all();
                         running = None;
-                        refused = None;
+                        failures = Failures::default();
 
                         observed_epoch = state.epoch();
                     }
 
-                    self.try_spawn_next(&mut tasks, &mut running, &mut done, refused, observed_epoch);
+                    self.try_spawn_next(&mut tasks, &mut running, &mut done, failures, observed_epoch);
                 }
 
                 // Periodic heartbeat
                 _ = tokio::time::sleep(LIFECYCLE_HEARTBEAT) => {
-                    self.try_spawn_next(&mut tasks, &mut running, &mut done, refused, observed_epoch);
+                    self.try_spawn_next(&mut tasks, &mut running, &mut done, failures, observed_epoch);
                 }
             }
         }
@@ -244,7 +261,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
         tasks: &mut JoinSet<TaskDone>,
         running: &mut Option<Action>,
         done: &mut HashSet<Action>,
-        refused: Option<RefusedJoin>,
+        failures: Failures,
         epoch: EpochNumber,
     ) {
 
@@ -266,7 +283,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
         let profile = self.context.params().profile;
         let stake = self.context.peer_manager.get(node).map(|peer| peer.stake);
 
-        let Some(action) = next_action(&state, node, done, refused, stake, now, profile) else {
+        let Some(action) = next_action(&state, node, done, failures, stake, now, profile) else {
             return;
         };
 
@@ -298,7 +315,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
         result: TaskDone,
         done: &mut HashSet<Action>,
         running: &mut Option<Action>,
-        refused: &mut Option<RefusedJoin>,
+        failures: &mut Failures,
     ) -> bool {
         let replan_immediately = matches!(result, TaskDone::Done(..));
         let action = result.action();
@@ -313,6 +330,11 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                 info!(?action, epoch = epoch.0, "lifecycle: task completed");
 
                 done.insert(action);
+
+                // A pool advance that landed leaves no failure behind it.
+                if action == Action::AdvancePool {
+                    failures.pool = None;
+                }
             }
             TaskDone::Rejected(action, epoch) => {
                 debug!(?action, epoch = epoch.0, "lifecycle: task rejected");
@@ -324,22 +346,42 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
             TaskDone::Cancelled(action, epoch) => {
                 debug!(?action, epoch = epoch.0, "lifecycle: task cancelled");
             }
-            TaskDone::JoinRefused(epoch, phase, reason) => {
+            TaskDone::JoinFailed(epoch, phase, reason) => {
                 // Only the pool advance clears a stale refusal, so it runs
-                // again ahead of the next attempt.
-                if reason == JoinRefusal::StalePool {
+                // again ahead of the next attempt. A pool advance that ended
+                // on a terminal error stays done, since no rerun changes it.
+                let is_pool_stuck = match failures.pool {
+                    Some(failed) => failed.epoch == epoch && failed.reason == PoolFailure::Terminal,
+                    None => false,
+                };
+                if reason == JoinFailure::StalePool && !is_pool_stuck {
                     done.remove(&Action::AdvancePool);
                 }
 
                 // The next attempt waits for the heartbeat or a state change,
                 // as a rejected task's does, and is logged when it differs.
-                let latest = RefusedJoin { epoch, phase, reason };
-                if *refused == Some(latest) {
-                    debug!(epoch = epoch.0, ?phase, ?reason, "lifecycle: join refused again");
+                let latest = FailedJoin { epoch, phase, reason };
+                if failures.join == Some(latest) {
+                    debug!(epoch = epoch.0, ?phase, ?reason, "lifecycle: join failed again");
                 } else {
-                    warn!(epoch = epoch.0, ?phase, ?reason, "lifecycle: join refused");
+                    warn!(epoch = epoch.0, ?phase, ?reason, "lifecycle: join failed");
                 }
-                *refused = Some(latest);
+                failures.join = Some(latest);
+            }
+            TaskDone::PoolFailed(epoch, reason) => {
+                // A terminal error leaves nothing to send again this epoch,
+                // so the pool advance counts as done.
+                if reason == PoolFailure::Terminal {
+                    done.insert(Action::AdvancePool);
+                }
+
+                let latest = FailedPool { epoch, reason };
+                if failures.pool == Some(latest) {
+                    debug!(epoch = epoch.0, ?reason, "lifecycle: pool advance failed again");
+                } else {
+                    warn!(epoch = epoch.0, ?reason, "lifecycle: pool advance failed");
+                }
+                failures.pool = Some(latest);
             }
         }
 
@@ -350,15 +392,15 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
 /// Determine the next epoch action based on current state.
 ///
 /// The now argument is chain unix seconds, used to gate CommitEpoch on the
-/// elapsed epoch duration. `refused` is the last join the program refused, if
-/// any, and `stake` is the node's own stake as the peer directory has it.
-/// Returns None if no action is needed (waiting for a phase change, the
-/// commit window, or the next epoch).
+/// elapsed epoch duration. `failures` holds the last join and the last pool
+/// advance that did not land, and `stake` is the node's own stake as the peer
+/// directory has it. Returns None if no action is needed (waiting for a phase
+/// change, the commit window, or the next epoch).
 pub fn next_action(
     state: &ProtocolState,
     node: Address,
     done: &HashSet<Action>,
-    refused: Option<RefusedJoin>,
+    failures: Failures,
     stake: Option<Coin<TAPE>>,
     now: i64,
     profile: ErasureCode,
@@ -369,9 +411,23 @@ pub fn next_action(
 
     let phase = state.phase();
 
-    if !done.contains(&Action::AdvancePool) 
-        && phase_allows_advance_pool(phase) 
-    {
+    // A failure from another epoch says nothing about this one.
+    let failed_join = match failures.join {
+        Some(failed) if failed.epoch == state.epoch() => Some(failed),
+        Some(_) | None => None,
+    };
+    let failed_pool = match failures.pool {
+        Some(failed) if failed.epoch == state.epoch() => Some(failed),
+        Some(_) | None => None,
+    };
+
+    // AdvancePool goes first: the program wants it from a node seated in
+    // the current epoch before that node joins. That holds for its first
+    // attempt and for the rerun a stale join asks for. An attempt that
+    // failed goes behind the other work, further down.
+    let is_pool_due = !done.contains(&Action::AdvancePool)
+        && phase_allows_advance_pool(phase);
+    if is_pool_due && failed_pool.is_none() {
         return Some(Action::AdvancePool);
     }
 
@@ -391,30 +447,40 @@ pub fn next_action(
         && !in_next
         && !done.contains(&Action::JoinCommittee);
 
-    // A refusal from another epoch says nothing about this one.
-    let refused = match refused {
-        Some(refused) if refused.epoch == state.epoch() => Some(refused),
-        Some(_) | None => None,
-    };
-
-    if is_join_due && refused.is_none() {
+    if is_join_due && failed_join.is_none() {
         return Some(Action::JoinCommittee);
     }
 
-    if let Some(action) = next_phase_action(state, in_current, done, now, profile) {
-        return Some(action);
+    // The spool sync is this epoch's own work, and nothing that failed once
+    // goes ahead of it.
+    let due = next_phase_action(state, in_current, done, now, profile);
+    if phase == EpochPhase::Sync && due.is_some() {
+        return due;
     }
 
-    // A join the program refused goes behind everything else that is due, so
-    // it never stands in front of the node's work for the current epoch. It
-    // is sent again for as long as the program takes joins, since a node
-    // that sits one epoch out moves its spools away and back again.
-    match refused {
-        Some(refused) if is_join_due && can_retry_join(refused.reason, stake) => {
-            Some(Action::JoinCommittee)
-        }
+    // A join that failed is sent again for as long as the program takes
+    // joins, since a node that sits one epoch out moves its spools away and
+    // back again. It goes ahead of the commit: a node that sent the commit
+    // first would close the joins on its own join.
+    let retry = match failed_join {
+        Some(failed) if is_join_due => retry_join(failed.reason, stake, is_pool_due, failed_pool),
         Some(_) | None => None,
+    };
+    if retry.is_some() {
+        return retry;
     }
+
+    if due.is_some() {
+        return due;
+    }
+
+    // A pool advance that failed, with no join waiting on it, is sent again
+    // when nothing else is due.
+    if is_pool_due {
+        return Some(Action::AdvancePool);
+    }
+
+    None
 }
 
 /// Pick the work the current phase has due, apart from the pool advance and the join
@@ -500,25 +566,48 @@ pub fn commit_at(state: &ProtocolState) -> i64 {
         .saturating_add(epoch.preferences.epoch_duration.0 as i64)
 }
 
-/// True when a join refused for `reason` earlier this epoch can pass now
+/// Pick the action that moves a failed join forward, or nothing when no
+/// attempt can pass now
 ///
-/// `stake` is the node's own stake as the peer directory has it.
-fn can_retry_join(reason: JoinRefusal, stake: Option<Coin<TAPE>>) -> bool {
+/// `stake` is the node's own stake as the peer directory has it, and
+/// `is_pool_due` says the pool advance has yet to land this epoch.
+fn retry_join(
+    reason: JoinFailure,
+    stake: Option<Coin<TAPE>>,
+    is_pool_due: bool,
+    failed_pool: Option<FailedPool>,
+) -> Option<Action> {
     match reason {
         // A suspended node is barred through the next epoch, and nothing
-        // lifts that before the advance. Every other refusal can clear
+        // lifts that before the advance. Every other failure can clear
         // while the join window is open.
-        JoinRefusal::Suspended => false,
+        JoinFailure::Suspended => None,
 
         // A pool's stake changes only when the pool advances, and the node's
         // own PoolAdvanced event updates its entry in the directory. While
         // the directory shows no stake, another join would be refused too.
         // With no entry the stake is unknown, and the join is sent.
-        JoinRefusal::NotStaked => stake != Some(TAPE(0)),
+        JoinFailure::NotStaked if stake == Some(TAPE(0)) => None,
+        JoinFailure::NotStaked => Some(Action::JoinCommittee),
 
-        // The manager took AdvancePool out of the done set at the refusal,
-        // and the planner puts it first, so it has run again by now.
-        JoinRefusal::StalePool => true,
+        // Only the pool advance clears a stale refusal. One that ended on a
+        // terminal error cannot land this epoch, so no later join can pass
+        // and none is sent. Otherwise the pool advance goes first.
+        JoinFailure::StalePool => {
+            let is_pool_stuck = match failed_pool {
+                Some(failed) => failed.reason == PoolFailure::Terminal,
+                None => false,
+            };
+            if is_pool_stuck {
+                return None;
+            }
+            if is_pool_due {
+                return Some(Action::AdvancePool);
+            }
+            Some(Action::JoinCommittee)
+        }
+
+        JoinFailure::NotLanded => Some(Action::JoinCommittee),
     }
 }
 
@@ -572,7 +661,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{commit_at, next_action, LifecycleManager};
-    use crate::features::lifecycle::types::{Action, JoinRefusal, RefusedJoin, TaskDone};
+    use crate::features::lifecycle::types::{
+        Action, FailedJoin, FailedPool, Failures, JoinFailure, PoolFailure, TaskDone,
+    };
     use crate::harness::NodeHarness;
 
     // A wall-clock instant well past any zeroed epoch's commit window.
@@ -649,7 +740,7 @@ mod tests {
         let state = state_with_previous_spool(node, EpochPhase::Snapshot);
         let done = HashSet::new();
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::AdvancePool));
     }
@@ -661,7 +752,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -673,7 +764,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -692,7 +783,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::CommitEpoch));
     }
@@ -704,7 +795,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -716,7 +807,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, None);
     }
@@ -728,7 +819,7 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::PrepareNextEpoch);
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::AdvanceEpoch));
     }
@@ -739,7 +830,7 @@ mod tests {
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::from([7; 32]), 8, 8);
         let done = HashSet::new();
 
-        let action = next_action(&state, node, &done, None, None, NOW, PROFILE);
+        let action = next_action(&state, node, &done, NONE, None, NOW, PROFILE);
 
         assert_eq!(action, Some(Action::PrepareNextEpoch));
     }
@@ -777,7 +868,7 @@ mod tests {
         done.insert(Action::AdvancePool);
 
         assert_eq!(commit_at(&state), 600);
-        assert_eq!(next_action(&state, node, &done, None, None, 599, PROFILE), None);
+        assert_eq!(next_action(&state, node, &done, NONE, None, 599, PROFILE), None);
     }
 
     // CommitEpoch is planned the moment the window opens with n joins on
@@ -791,7 +882,7 @@ mod tests {
 
         assert!((state.next_joined.len() as u64) < state.next_joined.cap());
         assert_eq!(
-            next_action(&state, node, &done, None, None, 600, PROFILE),
+            next_action(&state, node, &done, NONE, None, 600, PROFILE),
             Some(Action::CommitEpoch)
         );
     }
@@ -806,12 +897,12 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
 
-        assert_eq!(next_action(&state, node, &done, None, None, 600, PROFILE), None);
-        assert_eq!(next_action(&state, node, &done, None, None, NOW, PROFILE), None);
+        assert_eq!(next_action(&state, node, &done, NONE, None, 600, PROFILE), None);
+        assert_eq!(next_action(&state, node, &done, NONE, None, NOW, PROFILE), None);
 
         join_others(&state, 1);
         assert_eq!(
-            next_action(&state, node, &done, None, None, 600, PROFILE),
+            next_action(&state, node, &done, NONE, None, 600, PROFILE),
             Some(Action::CommitEpoch)
         );
     }
@@ -830,7 +921,7 @@ mod tests {
             state.current.epoch.state.phase = phase as u64;
             for now in [500, 540, 580, 599, 600] {
                 assert_eq!(
-                    next_action(&state, node, &done, None, None, now, PROFILE),
+                    next_action(&state, node, &done, NONE, None, now, PROFILE),
                     Some(Action::JoinCommittee),
                     "{phase:?}, epoch start 500, now {now}"
                 );
@@ -839,7 +930,7 @@ mod tests {
 
         state.current.epoch.state.phase = EpochPhase::Closing as u64;
         done.insert(Action::PrepareNextEpoch);
-        assert_eq!(next_action(&state, node, &done, None, None, 600, PROFILE), None);
+        assert_eq!(next_action(&state, node, &done, NONE, None, 600, PROFILE), None);
     }
 
     // A Sync-phase state where `node` holds a spool and the next epoch's
@@ -877,13 +968,13 @@ mod tests {
         done.insert(Action::AdvancePool);
 
         assert_eq!(
-            next_action(&state, node, &done, None, None, NOW, PROFILE),
+            next_action(&state, node, &done, NONE, None, NOW, PROFILE),
             Some(Action::JoinCommittee)
         );
 
         join(&state, node);
         assert_eq!(
-            next_action(&state, node, &done, None, None, NOW, PROFILE),
+            next_action(&state, node, &done, NONE, None, NOW, PROFILE),
             Some(Action::WaitSpoolReady)
         );
     }
@@ -897,13 +988,13 @@ mod tests {
         let mut done = HashSet::new();
 
         assert_eq!(
-            next_action(&state, node, &done, None, None, NOW, PROFILE),
+            next_action(&state, node, &done, NONE, None, NOW, PROFILE),
             Some(Action::AdvancePool)
         );
 
         done.insert(Action::AdvancePool);
         assert_eq!(
-            next_action(&state, node, &done, None, None, NOW, PROFILE),
+            next_action(&state, node, &done, NONE, None, NOW, PROFILE),
             Some(Action::JoinCommittee)
         );
     }
@@ -911,12 +1002,21 @@ mod tests {
     const STAKED: Option<Coin<TAPE>> = Some(TAPE(100));
     const UNSTAKED: Option<Coin<TAPE>> = Some(TAPE(0));
 
-    fn refused_in(state: &ProtocolState, reason: JoinRefusal) -> Option<RefusedJoin> {
-        Some(RefusedJoin {
+    const NONE: Failures = Failures { join: None, pool: None };
+
+    /// A join that failed for `reason` in the state's epoch and phase
+    fn failed_join(state: &ProtocolState, reason: JoinFailure) -> Failures {
+        let join = FailedJoin {
             epoch: state.epoch(),
             phase: state.phase(),
             reason,
-        })
+        };
+        Failures { join: Some(join), pool: None }
+    }
+
+    /// A pool advance that failed for `reason` in the state's epoch
+    fn failed_pool(state: &ProtocolState, reason: PoolFailure) -> Option<FailedPool> {
+        Some(FailedPool { epoch: state.epoch(), reason })
     }
 
     // a node refused for want of stake in Sync syncs its spools first and
@@ -928,7 +1028,7 @@ mod tests {
         let mut state = sync_state(node);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
-        let refused = refused_in(&state, JoinRefusal::NotStaked);
+        let refused = failed_join(&state, JoinFailure::NotStaked);
 
         for stake in [UNSTAKED, STAKED] {
             assert_eq!(
@@ -973,7 +1073,7 @@ mod tests {
         let mut state = sync_state(node);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
-        let refused = refused_in(&state, JoinRefusal::Suspended);
+        let refused = failed_join(&state, JoinFailure::Suspended);
 
         assert_eq!(
             next_action(&state, node, &done, refused, STAKED, NOW, PROFILE),
@@ -996,29 +1096,155 @@ mod tests {
         }
     }
 
-    // a refused node sends the commit ahead of its join when the commit is
-    // due, and its join whenever the commit is not
+    // a node refused as stale whose pool advance has landed sends its join
+    // ahead of the commit in Active, so its own commit never closes the joins
+    // on it
     #[test]
-    fn refused_join_behind_commit() {
+    fn stale_join_before_commit() {
         let node = Address::new_unique();
         let state = active_state(500, 100, GROUP_SIZE);
         let mut done = HashSet::new();
-        done.insert(Action::AdvancePool);
-        let refused = refused_in(&state, JoinRefusal::NotStaked);
+        let refused = failed_join(&state, JoinFailure::StalePool);
 
+        // The commit is due, and the pool advance the join waits on goes first.
         assert_eq!(
-            next_action(&state, node, &done, refused, STAKED, 599, PROFILE),
+            next_action(&state, node, &done, refused, STAKED, 600, PROFILE),
+            Some(Action::AdvancePool)
+        );
+        done.insert(Action::AdvancePool);
+        assert_eq!(
+            next_action(&state, node, &done, refused, STAKED, 600, PROFILE),
             Some(Action::JoinCommittee)
         );
+
+        join(&state, node);
         assert_eq!(
             next_action(&state, node, &done, refused, STAKED, 600, PROFILE),
             Some(Action::CommitEpoch)
         );
+    }
 
-        done.insert(Action::CommitEpoch);
+    // a node with no join pending sends the commit when it is due: one that
+    // never failed, one that is suspended, and one the directory shows as
+    // unstaked
+    #[test]
+    fn commit_with_nothing_pending() {
+        let node = Address::new_unique();
+        let state = active_state(500, 100, GROUP_SIZE);
+        let mut done = HashSet::new();
+        done.insert(Action::AdvancePool);
+        let suspended = failed_join(&state, JoinFailure::Suspended);
+        let unstaked = failed_join(&state, JoinFailure::NotStaked);
+
         assert_eq!(
-            next_action(&state, node, &done, refused, STAKED, 600, PROFILE),
+            next_action(&state, node, &done, suspended, STAKED, 600, PROFILE),
+            Some(Action::CommitEpoch)
+        );
+        assert_eq!(
+            next_action(&state, node, &done, unstaked, UNSTAKED, 600, PROFILE),
+            Some(Action::CommitEpoch)
+        );
+
+        join(&state, node);
+        assert_eq!(
+            next_action(&state, node, &done, NONE, STAKED, 600, PROFILE),
+            Some(Action::CommitEpoch)
+        );
+    }
+
+    // a join whose send did not land goes behind the spool sync and is sent
+    // again once the sync is done, in Sync and in the later phases
+    #[test]
+    fn failed_join_behind_sync() {
+        let node = Address::new_unique();
+        let mut state = sync_state(node);
+        let mut done = HashSet::new();
+        done.insert(Action::AdvancePool);
+        let failed = failed_join(&state, JoinFailure::NotLanded);
+
+        assert_eq!(
+            next_action(&state, node, &done, failed, STAKED, NOW, PROFILE),
+            Some(Action::WaitSpoolReady)
+        );
+        done.insert(Action::WaitSpoolReady);
+        assert_eq!(
+            next_action(&state, node, &done, failed, STAKED, NOW, PROFILE),
+            Some(Action::SyncSpools)
+        );
+        done.insert(Action::SyncSpools);
+
+        for phase in [EpochPhase::Sync, EpochPhase::Snapshot, EpochPhase::Active] {
+            state.current.epoch.state.phase = phase as u64;
+            assert_eq!(
+                next_action(&state, node, &done, failed, STAKED, NOW, PROFILE),
+                Some(Action::JoinCommittee),
+                "{phase:?}"
+            );
+        }
+    }
+
+    // a pool advance whose send did not land goes behind the first join and
+    // the spool sync, and is sent again when nothing else is due
+    #[test]
+    fn failed_pool_behind_sync() {
+        let node = Address::new_unique();
+        let state = sync_state(node);
+        let mut done = HashSet::new();
+        let mut failures = NONE;
+        failures.pool = failed_pool(&state, PoolFailure::NotLanded);
+
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
             Some(Action::JoinCommittee)
+        );
+        join(&state, node);
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+            Some(Action::WaitSpoolReady)
+        );
+        done.insert(Action::WaitSpoolReady);
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+            Some(Action::SyncSpools)
+        );
+        done.insert(Action::SyncSpools);
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+            Some(Action::AdvancePool)
+        );
+    }
+
+    // a stale refusal after a pool advance that ended on a terminal error
+    // sends no further join this epoch, and the node still syncs and commits
+    #[test]
+    fn terminal_pool_ends_join() {
+        let node = Address::new_unique();
+        let mut state = sync_state(node);
+        let mut done = HashSet::new();
+        done.insert(Action::AdvancePool);
+        let mut failures = failed_join(&state, JoinFailure::StalePool);
+        failures.pool = failed_pool(&state, PoolFailure::Terminal);
+
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+            Some(Action::WaitSpoolReady)
+        );
+        done.insert(Action::WaitSpoolReady);
+        done.insert(Action::SyncSpools);
+
+        for phase in [EpochPhase::Sync, EpochPhase::Snapshot, EpochPhase::Active] {
+            state.current.epoch.state.phase = phase as u64;
+            assert_eq!(
+                next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+                None,
+                "{phase:?}"
+            );
+        }
+
+        join_others(&state, GROUP_SIZE);
+        assert_eq!(
+            next_action(&state, node, &done, failures, STAKED, NOW, PROFILE),
+            Some(Action::CommitEpoch)
         );
     }
 
@@ -1029,7 +1255,7 @@ mod tests {
         let node = Address::new_unique();
         let state = sync_state(node);
         let mut done = HashSet::new();
-        let refused = refused_in(&state, JoinRefusal::StalePool);
+        let refused = failed_join(&state, JoinFailure::StalePool);
 
         assert_eq!(
             next_action(&state, node, &done, refused, STAKED, NOW, PROFILE),
@@ -1060,7 +1286,7 @@ mod tests {
         let mut state = sync_state(node);
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
-        let refused = refused_in(&state, JoinRefusal::Suspended);
+        let refused = failed_join(&state, JoinFailure::Suspended);
         assert_eq!(
             next_action(&state, node, &done, refused, STAKED, NOW, PROFILE),
             Some(Action::WaitSpoolReady)
@@ -1079,10 +1305,11 @@ mod tests {
         );
     }
 
-    // the manager remembers a refused join and leaves the next attempt to the
-    // heartbeat, and every stale refusal sends the pool advance round again
+    // the manager remembers a failed join and a failed pool advance, and
+    // leaves the next attempt of each to the heartbeat. A stale join sends
+    // the pool advance round again, unless it ended on a terminal error
     #[tokio::test]
-    async fn remembers_refusal() {
+    async fn remembers_failures() {
         let harness = NodeHarness::builder()
             .nodes(25)
             .build()
@@ -1093,26 +1320,50 @@ mod tests {
         let mut done = HashSet::new();
         done.insert(Action::AdvancePool);
         let mut running = Some(Action::JoinCommittee);
-        let mut refused = None;
+        let mut failures = NONE;
 
-        let suspended = TaskDone::JoinRefused(epoch, EpochPhase::Sync, JoinRefusal::Suspended);
-        let replan = manager.handle_task_completion(suspended, &mut done, &mut running, &mut refused);
-        let remembered = refused.expect("a remembered refusal");
+        let suspended = TaskDone::JoinFailed(epoch, EpochPhase::Sync, JoinFailure::Suspended);
+        let replan = manager.handle_task_completion(suspended, &mut done, &mut running, &mut failures);
+        let remembered = failures.join.expect("a remembered join");
         assert!(!replan);
         assert_eq!(running, None);
         assert_eq!(remembered.epoch, epoch);
         assert_eq!(remembered.phase, EpochPhase::Sync);
-        assert_eq!(remembered.reason, JoinRefusal::Suspended);
+        assert_eq!(remembered.reason, JoinFailure::Suspended);
         assert!(done.contains(&Action::AdvancePool));
 
-        let stale = TaskDone::JoinRefused(epoch, EpochPhase::Snapshot, JoinRefusal::StalePool);
+        let stale = TaskDone::JoinFailed(epoch, EpochPhase::Snapshot, JoinFailure::StalePool);
         for _ in 0..2 {
-            manager.handle_task_completion(stale, &mut done, &mut running, &mut refused);
-            let remembered = refused.expect("a remembered refusal");
+            manager.handle_task_completion(stale, &mut done, &mut running, &mut failures);
+            let remembered = failures.join.expect("a remembered join");
             assert_eq!(remembered.phase, EpochPhase::Snapshot);
-            assert_eq!(remembered.reason, JoinRefusal::StalePool);
+            assert_eq!(remembered.reason, JoinFailure::StalePool);
             assert!(!done.contains(&Action::AdvancePool));
             done.insert(Action::AdvancePool);
         }
+
+        // A pool advance that did not land stays due.
+        done.remove(&Action::AdvancePool);
+        let unlanded = TaskDone::PoolFailed(epoch, PoolFailure::NotLanded);
+        let replan = manager.handle_task_completion(unlanded, &mut done, &mut running, &mut failures);
+        assert!(!replan);
+        assert_eq!(failures.pool, Some(FailedPool { epoch, reason: PoolFailure::NotLanded }));
+        assert!(!done.contains(&Action::AdvancePool));
+
+        // One that landed leaves no failure behind.
+        let landed = TaskDone::Done(Action::AdvancePool, epoch);
+        manager.handle_task_completion(landed, &mut done, &mut running, &mut failures);
+        assert_eq!(failures.pool, None);
+        assert!(done.contains(&Action::AdvancePool));
+
+        // One that ended on a terminal error counts as done, and a stale
+        // join after it sends no rerun.
+        done.remove(&Action::AdvancePool);
+        let terminal = TaskDone::PoolFailed(epoch, PoolFailure::Terminal);
+        manager.handle_task_completion(terminal, &mut done, &mut running, &mut failures);
+        assert_eq!(failures.pool, Some(FailedPool { epoch, reason: PoolFailure::Terminal }));
+        assert!(done.contains(&Action::AdvancePool));
+        manager.handle_task_completion(stale, &mut done, &mut running, &mut failures);
+        assert!(done.contains(&Action::AdvancePool));
     }
 }

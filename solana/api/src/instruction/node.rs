@@ -159,6 +159,7 @@ pub fn build_register_node_ix(
     let (node_address, _) = node_pda(authority);
     let (history_address, _) = history_pda(node_address);
     let (blacklist_address, _) = blacklist_pda(node_address);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -173,6 +174,9 @@ pub fn build_register_node_ix(
 
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(sysvar::rent::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: RegisterNode {
             kind: kind.into(),
@@ -198,6 +202,7 @@ pub fn build_join_committee_ix(
     let next_epoch = current_epoch.next();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (next_epoch_address, _) = epoch_pda(next_epoch);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -208,6 +213,8 @@ pub fn build_join_committee_ix(
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new(next_epoch_address.into(), false),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: JoinCommittee {}.to_bytes(),
     }
@@ -225,6 +232,7 @@ pub fn build_sync_spool_ix(
     let (system_address, _) = system_pda();
     let (epoch_address, _) = epoch_pda(epoch);
     let (group_address, _) = group_pda(epoch, group);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -235,6 +243,8 @@ pub fn build_sync_spool_ix(
             AccountMeta::new(epoch_address.into(), false),
             AccountMeta::new(group_address.into(), false),
             AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: SyncSpool {
             spool,
@@ -374,6 +384,7 @@ pub fn build_claim_commission_ix(
     let authority_ata        = ata(&authority);
     let (archive_address, _) = archive_pda();
     let (archive_ata, _)     = archive_ata();
+    let (event_address, _)   = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -388,6 +399,9 @@ pub fn build_claim_commission_ix(
             AccountMeta::new(node_address.into(), false),
 
             AccountMeta::new_readonly(spl_token::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: ClaimCommission {}.to_bytes(),
     }

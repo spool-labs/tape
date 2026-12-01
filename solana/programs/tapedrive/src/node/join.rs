@@ -11,6 +11,8 @@ pub fn process_join_committee(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         curr_epoch_info,
         next_epoch_info,
         node_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -20,6 +22,11 @@ pub fn process_join_committee(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -103,7 +110,7 @@ pub fn process_join_committee(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         key: node.metadata.bls_pubkey,
         preferences: node.preferences,
         activation_epoch: next,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }
@@ -165,7 +172,7 @@ mod tests {
     }
 
     // sends one join in the given phase, runs the checks on the outcome and
-    // returns the join events it logged
+    // returns the join events it emitted
     fn join_case(
         authority: Pubkey,
         node: Node,

@@ -19,6 +19,9 @@ pub fn process_stake_with_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         system_program_info,
         stakeing_program_info,
         rent_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -41,6 +44,10 @@ pub fn process_stake_with_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         .is_program(&staking::ID)?;
     rent_info
         .is_sysvar(&sysvar::rent::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -136,7 +143,7 @@ pub fn process_stake_with_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         pool: (*node_info.key).into(),
         amount,
         activation_epoch: staked_tape.activation_epoch,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

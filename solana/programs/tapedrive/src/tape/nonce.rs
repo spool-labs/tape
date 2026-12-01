@@ -14,6 +14,8 @@ pub fn process_advance_tape_nonce(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         signer_info,
         tape_info,
         slot_hashes_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -24,6 +26,11 @@ pub fn process_advance_tape_nonce(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
 
     signer_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let tape = tape_info
         .is_writable()?
@@ -42,7 +49,7 @@ pub fn process_advance_tape_nonce(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         tape: (*tape_info.key).into(),
         nonce: tape.nonce,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     Ok(())
 }

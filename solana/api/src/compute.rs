@@ -17,6 +17,8 @@ pub const MEASURED_CU_HEADROOM_PERCENT: u64 = 25;
 // that works on seats. Their budgets leave room above it for two costs its
 // bounds leave out: 1,500 CU for each missed bump when the program derives an
 // address, and about 3,300 CU for each failed hash-to-curve try in a BLS vote.
+// Each event an instruction emits is one call to the program itself, about
+// 2,800 CU, and the measured figures include it.
 
 // BLS aggregate verify is the load. ~250k CU observed in SBF tests.
 pub const CERTIFY_TRACK_CU:    u32 = 400_000;
@@ -24,13 +26,13 @@ pub const INVALIDATE_TRACK_CU: u32 = 400_000;
 pub const FINALIZE_SNAPSHOT_CU: u32 = 400_000;
 pub const VOTE_SNAPSHOT_CU:    u32    = 400_000;
 
-// The same load with every spool of the widest group signing: ~311k CU
-// measured for an assignment vote and ~327k for an eviction vote.
+// The same load with every spool of the widest group signing: ~314k CU
+// measured for an assignment vote and ~332k for an eviction vote.
 pub const VOTE_ASSIGNMENT_CU:  u32    = 500_000;
 pub const VOTE_EVICTION_CU:    u32    = 500_000;
 
 // CPI-bearing: AdvanceEpoch moves the subsidy release through SPL Token, and
-// FinalizeGroup creates the Group account. ~20k and ~27k CU measured.
+// FinalizeGroup creates the Group account. ~23k and ~30k CU measured.
 pub const ADVANCE_EPOCH_CU:    u32    = 100_000;
 pub const FINALIZE_GROUP_CU:   u32    = 100_000;
 

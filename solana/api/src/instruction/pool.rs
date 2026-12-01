@@ -50,6 +50,7 @@ pub fn build_advance_pool_ix(
     let (archive_address, _) = archive_pda();
     let (prev_epoch_address, _) = epoch_pda(prev);
     let (history_address, _) = history_pda(pool);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -62,6 +63,9 @@ pub fn build_advance_pool_ix(
             AccountMeta::new(pool.into(), false),
             AccountMeta::new(history_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: AdvancePool {}.to_bytes(),
     }
@@ -78,6 +82,7 @@ pub fn build_stake_with_pool_ix(
     let (stake_address, _)  = stake_pda(authority);
     let (vault_address, _)  = vault_pda(stake_address);
     let authority_ata       = ata(&authority);
+    let (event_address, _)  = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -96,6 +101,9 @@ pub fn build_stake_with_pool_ix(
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(staking::ID, false),
             AccountMeta::new_readonly(sysvar::rent::ID, false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: StakeWithPool { amount }.to_bytes(),
     }
@@ -110,6 +118,7 @@ pub fn build_request_stake_unlock_ix(
     let (system_address, _) = system_pda();
     let (stake_address, _) = stake_pda(authority);
     let (history_address, _) = history_pda(pool);
+    let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -121,6 +130,9 @@ pub fn build_request_stake_unlock_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new(pool.into(), false),
             AccountMeta::new_readonly(history_address.into(), false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: RequestStakeUnlock { rate: pool_rate }.to_bytes(),
     }
@@ -141,6 +153,7 @@ pub fn build_unstake_from_pool_ix(
     let (vault_address, _)   = vault_pda(stake_address);
     let (history_address, _) = history_pda(pool);
     let (stake_authority_address, _) = stake_authority_pda();
+    let (event_address, _)   = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
@@ -161,6 +174,9 @@ pub fn build_unstake_from_pool_ix(
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(staking::ID, false),
             AccountMeta::new_readonly(stake_authority_address.into(), false),
+
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: UnstakeFromPool { rate: pool_rate }.to_bytes(),
     }

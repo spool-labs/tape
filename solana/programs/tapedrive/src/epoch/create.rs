@@ -9,6 +9,8 @@ pub fn process_create_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         epoch_info,
         system_program_info,
         rent_sysvar_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -21,6 +23,10 @@ pub fn process_create_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         .is_program(&system_program::ID)?;
     rent_sysvar_info
         .is_sysvar(&sysvar::rent::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let epoch_id = args.epoch;
     let (epoch_address, _) = epoch_pda(epoch_id);
@@ -48,7 +54,7 @@ pub fn process_create_epoch(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
     }
     epoch.state.phase = EpochPhase::Unknown as u64;
 
-    EpochCreated { epoch: epoch_id }.log();
+    EpochCreated { epoch: epoch_id }.emit(event_info, program_info)?;
 
     Ok(())
 }

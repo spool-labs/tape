@@ -17,6 +17,8 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         pool_info,
         history_info,
         slot_hashes_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -24,6 +26,11 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
     fee_payer_info
         .is_signer()?
         .is_writable()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -97,6 +104,8 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         system,
         history_tape,
         slot_hashes_info,
+        event_info,
+        program_info,
         history_address,
         KeyKind::System,
         closing_span.key(),
@@ -115,7 +124,7 @@ pub fn process_advance_pool(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         epoch: prev,
         span: closing_span,
         stake: node.pool.stake,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

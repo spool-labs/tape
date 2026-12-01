@@ -20,6 +20,9 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 
         system_program_info,
         rent_sysvar_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -29,6 +32,11 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         .is_writable()?;
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let (node_address, _) = node_pda((*authority_info.key).into());
     let (history_address, _) = history_pda(node_address);
@@ -139,7 +147,7 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         id: node.id,
         authority: (*authority_info.key).into(),
         epoch: current,
-    }.log();
+    }.emit(event_info, program_info)?;
 
     Ok(())
 }

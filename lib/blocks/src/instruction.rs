@@ -25,12 +25,13 @@ use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
 use crate::error::ParseError;
+use crate::event::TapedriveEvent;
 
 /// Raw instruction before event matching.
 ///
 /// This is an intermediate representation used during parsing.
 /// It contains all instruction data but no associated events.
-/// Use `merge()` to combine with events.
+/// Use `merge()` to combine it with the events it emitted.
 #[derive(Debug, Clone)]
 pub enum RawInstruction {
     CreateEpoch {
@@ -177,6 +178,13 @@ pub enum RawInstruction {
         node: Address,
         track: CompressedTrackProof,
     },
+}
+
+/// Pairs a raw instruction with its own events, in emit order
+#[derive(Debug, Clone)]
+pub struct EmittedInstruction {
+    pub instruction: RawInstruction,
+    pub events: Vec<TapedriveEvent>,
 }
 
 /// Parsed tapedrive instruction with associated event data.
@@ -743,7 +751,9 @@ pub fn parse_raw_instruction(
         | TapeInstruction::SetMaxReservationEpochs
         | TapeInstruction::SetChallengeCadence
         | TapeInstruction::SplitPoolStake
-        | TapeInstruction::MergePoolStake => Ok(None),
+        | TapeInstruction::MergePoolStake
+        // The block walk hands an event to the instruction that emitted it.
+        | TapeInstruction::Event => Ok(None),
     }
 }
 
@@ -764,15 +774,25 @@ fn to_replay_object(key_input: KeyInputSlice<'_>) -> Option<ReplayTrackObject> {
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
-    use crate::event::TapedriveEvent;
     use crate::merge::merge;
     use solana_instruction::Instruction;
     use tape_api::instruction::{
-        build_advance_pool_ix, build_finalize_group_ix, build_join_committee_ix,
-        build_register_node_ix, build_set_bls_pubkey_ix, build_set_name_ix,
-        build_set_network_address_ix, build_set_network_tls_ix, build_stage_genesis_node_ix,
-        build_track_write_ix, build_vote_assignment_ix, build_vote_snapshot_ix,
+        build_add_to_blacklist_ix, build_advance_pool_ix, build_advance_tape_nonce_ix,
+        build_claim_commission_ix, build_close_tape_ix, build_delete_track_ix,
+        build_extend_tape_capacity_ix, build_extend_tape_expiry_ix, build_finalize_group_ix,
+        build_join_committee_ix, build_propose_assignment_ix, build_propose_eviction_ix,
+        build_propose_snapshot_ix, build_register_node_ix, build_remove_from_blacklist_ix,
+        build_renew_tape_ix, build_request_stake_unlock_ix, build_reserve_tape_ix,
+        build_revoke_tape_delegate_ix, build_rewind_tape_ix, build_set_bls_pubkey_ix,
+        build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
+        build_set_tape_delegate_ix, build_stage_genesis_node_ix, build_stake_with_pool_ix,
+        build_sync_spool_ix, build_track_write_ix, build_unstake_from_pool_ix,
+        build_vote_assignment_ix, build_vote_snapshot_ix,
     };
+    use tape_api::program::tapedrive::{stake_pda, tape_pda};
+    use tape_core::staking::PoolRate;
+    use tape_core::tape::TapeFlags;
+    use tape_core::types::SpoolIndex;
     use tape_core::bls::BlsPubkey;
     use tape_core::system::{NodeKind, NodePreferences};
     use tape_core::track::data::{BlobInfo, KeyInput, TrackObjectInfo};
@@ -811,6 +831,7 @@ mod tests {
                 program_id_index: 0,
                 accounts,
                 data: instruction.data.clone(),
+                stack_height: None,
             },
             account_keys,
         )
@@ -1028,6 +1049,190 @@ mod tests {
         }
     }
 
+    fn parse_built(instruction: &Instruction) -> RawInstruction {
+        let (ix, keys) = compiled_instruction(instruction);
+
+        parse_raw_instruction(&ix, &keys, TAPENET_PROFILE)
+            .expect("parse")
+            .expect("a parsed instruction")
+    }
+
+    // a tape instruction's accounts sit where the builders put them, ahead of the event accounts
+    #[test]
+    fn tape_positions() {
+        let fee_payer = Address::new_unique();
+        let authority = Address::new_unique();
+        let tape = Address::new_unique();
+        let delegate = Address::new_unique();
+        let units = StorageUnits::mb(1);
+        let expiry = EpochNumber(9);
+
+        let reserve = build_reserve_tape_ix(fee_payer, authority, units, expiry, TapeFlags::NONE);
+        let RawInstruction::ReserveTape { owner, tape: reserved } = parse_built(&reserve) else {
+            panic!("expected ReserveTape");
+        };
+        assert_eq!(owner, fee_payer);
+        assert_eq!(reserved, tape_pda(authority).0);
+
+        let extends = [
+            build_extend_tape_capacity_ix(fee_payer, authority, tape, units),
+            build_extend_tape_expiry_ix(fee_payer, authority, tape, expiry),
+        ];
+        for extend in &extends {
+            let RawInstruction::ExtendTape { payer, tape: extended } = parse_built(extend) else {
+                panic!("expected ExtendTape");
+            };
+            assert_eq!(payer, authority);
+            assert_eq!(extended, tape);
+        }
+
+        let set = build_set_tape_delegate_ix(fee_payer, authority, tape, delegate);
+        let revoke = build_revoke_tape_delegate_ix(fee_payer, authority, tape);
+        for (delegation, expected) in [(set, delegate), (revoke, Address::default())] {
+            let RawInstruction::SetTapeDelegate { tape: delegated, delegate } =
+                parse_built(&delegation)
+            else {
+                panic!("expected SetTapeDelegate");
+            };
+            assert_eq!(delegated, tape);
+            assert_eq!(delegate, expected);
+        }
+
+        let nonce = build_advance_tape_nonce_ix(fee_payer, authority, tape);
+        let RawInstruction::AdvanceTapeNonce { tape: advanced } = parse_built(&nonce) else {
+            panic!("expected AdvanceTapeNonce");
+        };
+        assert_eq!(advanced, tape);
+
+        let close = parse_built(&build_close_tape_ix(fee_payer, authority, tape));
+        let rewind = parse_built(&build_rewind_tape_ix(fee_payer, authority, tape));
+        let renew = parse_built(&build_renew_tape_ix(fee_payer, authority, tape, units, expiry));
+        for removal in [close, rewind, renew] {
+            let (by, removed) = match removal {
+                RawInstruction::CloseTape { authority, tape }
+                | RawInstruction::RewindTape { authority, tape }
+                | RawInstruction::RenewTape { authority, tape } => (authority, tape),
+                other => panic!("expected a close, a rewind or a renew, got {other:?}"),
+            };
+            assert_eq!(by, authority);
+            assert_eq!(removed, tape);
+        }
+    }
+
+    // track, blacklist and sync accounts sit where the builders put them
+    #[test]
+    fn track_and_node_positions() {
+        let fee_payer = Address::new_unique();
+        let authority = Address::new_unique();
+        let node = Address::new_unique();
+        let track = CompressedTrackProof::zeroed();
+        let blob = BlobInfo {
+            key_input: KeyInput::Value(None),
+            data: BlobData::Inline(PAYLOAD.to_vec()),
+        };
+
+        let write =
+            build_track_write_ix(fee_payer, authority, Address::new_unique(), blob, TrackFlags::NONE)
+                .expect("track write instruction");
+        let RawInstruction::TrackWrite { authority: writer, .. } = parse_built(&write) else {
+            panic!("expected TrackWrite");
+        };
+        assert_eq!(writer, authority);
+
+        let delete = build_delete_track_ix(fee_payer, authority, track);
+        let RawInstruction::DeleteTrack { owner, .. } = parse_built(&delete) else {
+            panic!("expected DeleteTrack");
+        };
+        assert_eq!(owner, authority);
+
+        let entry = BlacklistEntry::track(Address::new_unique());
+        let add = build_add_to_blacklist_ix(fee_payer, authority, node, entry);
+        let RawInstruction::AddToBlacklist { node: listed, .. } = parse_built(&add) else {
+            panic!("expected AddToBlacklist");
+        };
+        assert_eq!(listed, node);
+
+        let remove = build_remove_from_blacklist_ix(fee_payer, authority, node, track);
+        let RawInstruction::RemoveFromBlacklist { node: unlisted, .. } = parse_built(&remove) else {
+            panic!("expected RemoveFromBlacklist");
+        };
+        assert_eq!(unlisted, node);
+
+        let sync = build_sync_spool_ix(
+            fee_payer,
+            authority,
+            node,
+            EpochNumber(7),
+            GroupIndex(1),
+            SpoolIndex(3),
+        );
+        let RawInstruction::SyncSpool { node: synced, spool } = parse_built(&sync) else {
+            panic!("expected SyncSpool");
+        };
+        assert_eq!(synced, node);
+        assert_eq!(spool, 3);
+
+        let claim = build_claim_commission_ix(fee_payer, authority, node);
+        let RawInstruction::ClaimCommission { authority: claimer, node: claimed } =
+            parse_built(&claim)
+        else {
+            panic!("expected ClaimCommission");
+        };
+        assert_eq!(claimer, authority);
+        assert_eq!(claimed, node);
+    }
+
+    // stake accounts sit where the builders put them
+    #[test]
+    fn stake_positions() {
+        let fee_payer = Address::new_unique();
+        let authority = Address::new_unique();
+        let pool = Address::new_unique();
+        let rate = PoolRate::zeroed();
+        let instructions = [
+            build_stake_with_pool_ix(fee_payer, authority, pool, TAPE(5)),
+            build_request_stake_unlock_ix(fee_payer, authority, pool, rate),
+            build_unstake_from_pool_ix(fee_payer, authority, pool, rate),
+        ];
+
+        for instruction in &instructions {
+            let (staker, staked_pool, stake) = match parse_built(instruction) {
+                RawInstruction::StakeWithPool { authority, pool, stake, .. }
+                | RawInstruction::RequestStakeUnlock { authority, pool, stake }
+                | RawInstruction::UnstakeFromPool { authority, pool, stake } => {
+                    (authority, pool, stake)
+                }
+                other => panic!("expected a stake instruction, got {other:?}"),
+            };
+            assert_eq!(staker, authority);
+            assert_eq!(staked_pool, pool);
+            assert_eq!(stake, stake_pda(authority).0);
+        }
+    }
+
+    // a proposal's fee payer parses as its proposer
+    #[test]
+    fn proposer_positions() {
+        let fee_payer = Address::new_unique();
+        let epoch = EpochNumber(7);
+        let hash = Hash::from([0x55; 32]);
+        let instructions = [
+            build_propose_snapshot_ix(fee_payer, epoch, hash),
+            build_propose_assignment_ix(fee_payer, epoch, hash),
+            build_propose_eviction_ix(fee_payer, epoch, Address::new_unique()),
+        ];
+
+        for instruction in &instructions {
+            let proposer = match parse_built(instruction) {
+                RawInstruction::ProposeSnapshot { proposer, .. }
+                | RawInstruction::ProposeAssignment { proposer, .. }
+                | RawInstruction::ProposeEviction { proposer, .. } => proposer,
+                other => panic!("expected a proposal, got {other:?}"),
+            };
+            assert_eq!(proposer, fee_payer);
+        }
+    }
+
     // the vote hash, the root and the settings parse from the vote's data
     #[test]
     fn parses_vote_assignment() {
@@ -1102,16 +1307,16 @@ mod tests {
             bitmap: SpoolBitmap::from_indices(&[0, 1, 2]),
         };
 
-        let instructions = vec![
-            RawInstruction::VoteSnapshot {
+        let instructions = vec![EmittedInstruction {
+            instruction: RawInstruction::VoteSnapshot {
                 hash: Hash::from([0x55; 32]),
                 group: GroupIndex(4),
                 submitter: Address::new_unique(),
             },
-        ];
-        let events = vec![TapedriveEvent::VoteRecorded(voted)];
+            events: vec![TapedriveEvent::VoteRecorded(voted)],
+        }];
 
-        let merged = merge(instructions, events).expect("merge snapshot instructions");
+        let merged = merge(instructions).expect("merge snapshot instructions");
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {

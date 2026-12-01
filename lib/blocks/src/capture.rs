@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(captured.raw_tracks[0].data, vec![0xAB; 4 * 1024]);
     }
 
-    // a track on a private, immutable tape is captured with the flags the chain logged
+    // a track on a private, immutable tape is captured with the flags the chain emitted
     #[test]
     fn captures_event_flags() {
         let tape = Address::new_unique();

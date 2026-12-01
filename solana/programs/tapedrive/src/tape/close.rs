@@ -13,6 +13,8 @@ pub fn process_close_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
         authority_info,
         tape_info,
         system_info,
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -23,6 +25,11 @@ pub fn process_close_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
 
     authority_info
         .is_signer()?;
+
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -50,7 +57,7 @@ pub fn process_close_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
         id: tape.id,
         epoch,
     }
-    .log();
+    .emit(event_info, program_info)?;
 
     // A tape does not record who paid its rent, so the rent goes to the fee payer.
     // The capacity the tape reserved stays scheduled through its expiry.

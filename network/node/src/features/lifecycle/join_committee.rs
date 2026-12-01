@@ -6,14 +6,13 @@ use tape_api::errors::TapeError;
 use tape_core::system::EpochPhase;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_protocol::Api;
-use tape_retry::{Backoff, RetryConfig};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::chain::submit_join_committee;
-use crate::core::chain_tx::{submit_if_at_tip, wait_by_pace, TxOutcome, TxRejectionKind};
+use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::context::NodeContext;
-use crate::features::lifecycle::types::{Action, JoinRefusal, TaskDone};
+use crate::features::lifecycle::types::{Action, JoinFailure, TaskDone};
 
 /// Ingest has read the block that holds a join once it is this many slots
 /// past the tip known when the send returned
@@ -24,10 +23,15 @@ const JOIN_VISIBLE_SLOTS: u64 = NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64;
 //          settings. Whether the node is in the active set is worked out
 //          from every join once the commit closes them.
 //
+//          The task makes one send and returns. The join runs ahead of the
+//          spool sync, so a send that keeps failing must hand the manager's
+//          one task slot back. The manager remembers the failure, and the
+//          planner sends the next attempt behind the node's other work.
+//
 //          A seat the RPC reports can sit in a block the chain drops, after
-//          a confirmed send or a send refused as already joined. Once ingest
-//          has read past that block with no join event for this node, the
-//          join is sent again.
+//          a confirmed send or a send refused as already joined. The task
+//          waits for its own join event until ingest has read past that
+//          block, and with no event by then the attempt did not land.
 
 pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -37,7 +41,6 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     let mut state_rx = ctx.subscribe_state();
     let mut ingest_rx = ctx.subscribe_ingest();
-    let mut backoff = Backoff::new(RetryConfig::infinite());
     let mut landed_by: Option<SlotNumber> = None;
 
     loop {
@@ -93,15 +96,15 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
             info!(
                 epoch = epoch.0,
                 landed_by = slot.0,
-                "join_committee: ingest passed the join with no event, sending again"
+                "join_committee: ingest passed the join with no event"
             );
+            return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
         }
 
         info!(epoch = epoch.0, "join_committee: submitting");
 
         let outcome =
             submit_if_at_tip(&ctx.ingest, "join_committee", submit_join_committee(&ctx)).await;
-        let pace = outcome.retry_pace();
 
         let progress = ctx.ingest.progress();
         let tip = progress
@@ -143,60 +146,63 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 ..
             } => {
                 debug!(epoch = epoch.0, ?phase, "join_committee: refused, node is suspended");
-                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::Suspended);
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::Suspended);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::Program(TapeError::NotStaked),
                 ..
             } => {
                 debug!(epoch = epoch.0, ?phase, "join_committee: refused, node has no stake");
-                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::NotStaked);
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotStaked);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::Program(TapeError::NodeStale),
                 ..
             } => {
                 debug!(epoch = epoch.0, ?phase, "join_committee: refused, pool is stale");
-                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::StalePool);
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::StalePool);
             }
+            // Every other send that did not land goes back to the planner the
+            // same way, so no failing send holds the task slot.
             TxOutcome::Rejected {
                 kind: TxRejectionKind::Program(err),
                 ..
             } => {
                 warn!(epoch = epoch.0, ?err, "join_committee: program error");
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::KnownStaleState,
                 err,
             } => {
                 debug!(epoch = epoch.0, %err, "join_committee: stale submission ignored");
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::KnownContention,
                 err,
             } => {
                 debug!(epoch = epoch.0, %err, "join_committee: concurrent submission already applied");
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::UnknownExecution,
                 err,
             } => {
                 debug!(epoch = epoch.0, %err, "join_committee: transaction rejected");
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::Transport,
                 err,
             } => {
                 debug!(epoch = epoch.0, %err, "join_committee: transport error");
+                return TaskDone::JoinFailed(epoch, phase, JoinFailure::NotLanded);
             }
             TxOutcome::SkippedStale => {
                 debug!(epoch = epoch.0, "join_committee: ingest stale, deferring");
                 return TaskDone::Rejected(Action::JoinCommittee, epoch);
             }
-        }
-
-        if wait_by_pace(pace, &mut backoff, &mut state_rx, &cancel).await {
-            break;
         }
     }
 
@@ -210,6 +216,7 @@ mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::NodeJoinedCommittee;
     use tape_api::program::tapedrive;
+    use tape_api::state::AccountType;
     use tape_core::system::EpochPhase;
     use tape_core::types::coin::TAPE;
     use tape_core::types::EpochNumber;
@@ -221,7 +228,7 @@ mod tests {
     use super::{run, JOIN_VISIBLE_SLOTS};
     use crate::chain::submit_join_committee;
     use crate::core::ingest::IngestState;
-    use crate::features::lifecycle::types::{Action, JoinRefusal, TaskDone};
+    use crate::features::lifecycle::types::{Action, JoinFailure, TaskDone};
     use crate::features::state::handlers::ProtocolStateHandlers;
     use crate::harness::{NodeHarness, TestContext};
 
@@ -342,7 +349,8 @@ mod tests {
     }
 
     // a confirmed join the chain dropped is sent again once ingest has read
-    // past its block, and no sooner
+    // past its block, and no sooner: the attempt returns as not landed, and
+    // the next attempt sends
     #[tokio::test]
     async fn resends_dropped_join() {
         let (harness, ctx) = active_epoch(LATE).await;
@@ -357,6 +365,14 @@ mod tests {
 
         pass_join(&ctx);
         ctx.ingest.publish(IngestState::AtTip);
+        let failed = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the task returned")
+            .expect("join task");
+        assert_eq!(failed, TaskDone::JoinFailed(EPOCH, EpochPhase::Active, JoinFailure::NotLanded));
+        assert!(!has_seat(&ctx).await, "the attempt sent a second join");
+
+        let mut task = tokio::spawn(run(ctx.clone(), EPOCH, CancellationToken::new()));
         assert!(timeout(Duration::from_secs(2), &mut task).await.is_err(), "waiting on the event");
         assert!(has_seat(&ctx).await, "the join was sent again");
 
@@ -442,9 +458,64 @@ mod tests {
             .await
             .expect("the task returned");
 
-        let refused = TaskDone::JoinRefused(EPOCH, EpochPhase::Sync, JoinRefusal::NotStaked);
+        let refused = TaskDone::JoinFailed(EPOCH, EpochPhase::Sync, JoinFailure::NotStaked);
         assert_eq!(done, refused);
         assert!(!has_seat(&ctx).await, "a refused join left a seat");
+    }
+
+    // a join whose send fails returns to the planner after the one attempt,
+    // and holds the task slot no longer
+    #[tokio::test]
+    async fn failed_send_returns() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Sync)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(LATE);
+        ctx.ingest.publish(IngestState::AtTip);
+
+        // A next epoch account the program cannot read fails every send.
+        let (next_epoch, _) = tapedrive::epoch_pda(EPOCH.next());
+        harness
+            .rpc()
+            .set_account_data(next_epoch, tapedrive::ID, &[AccountType::Node as u8])
+            .expect("break the next epoch account");
+
+        let done = timeout(Duration::from_secs(10), run(ctx.clone(), EPOCH, CancellationToken::new()))
+            .await
+            .expect("the task returned");
+
+        let failed = TaskDone::JoinFailed(EPOCH, EpochPhase::Sync, JoinFailure::NotLanded);
+        assert_eq!(done, failed);
+        assert!(!has_seat(&ctx).await, "a failed join left a seat");
+    }
+
+    // a seat on chain with no join event in the node's state does not hold
+    // the task slot: each attempt is refused as already joined, waits for
+    // ingest to read past its block, and returns
+    #[tokio::test]
+    async fn joined_without_event_returns() {
+        let (_harness, ctx) = active_epoch(LATE).await;
+        submit_join_committee(&ctx).await.expect("join ahead of the task");
+
+        for _ in 0..2 {
+            let mut task = tokio::spawn(run(ctx.clone(), EPOCH, CancellationToken::new()));
+            let waiting = timeout(Duration::from_secs(2), &mut task).await;
+            assert!(waiting.is_err(), "waiting on the event");
+
+            pass_join(&ctx);
+            ctx.ingest.publish(IngestState::AtTip);
+            let failed = timeout(Duration::from_secs(10), task)
+                .await
+                .expect("the task returned")
+                .expect("join task");
+
+            assert_eq!(failed, TaskDone::JoinFailed(EPOCH, EpochPhase::Active, JoinFailure::NotLanded));
+        }
     }
 
     // once the commit closes the joins a dropped join is sent no more
@@ -472,11 +543,8 @@ mod tests {
     #[tokio::test]
     async fn refused_resend() {
         let (harness, ctx) = active_epoch(LATE).await;
+        submit_join_committee(&ctx).await.expect("join ahead of the task");
         let mut task = tokio::spawn(run(ctx.clone(), EPOCH, CancellationToken::new()));
-        assert!(timeout(Duration::from_secs(2), &mut task).await.is_err(), "waiting on the event");
-
-        pass_join(&ctx);
-        ctx.ingest.publish(IngestState::AtTip);
         assert!(timeout(Duration::from_secs(2), &mut task).await.is_err(), "waiting on the event");
 
         // the refused send saw a seat the chain then dropped
@@ -487,6 +555,13 @@ mod tests {
 
         pass_join(&ctx);
         ctx.ingest.publish(IngestState::AtTip);
+        let failed = timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the task returned")
+            .expect("join task");
+        assert_eq!(failed, TaskDone::JoinFailed(EPOCH, EpochPhase::Active, JoinFailure::NotLanded));
+
+        let mut task = tokio::spawn(run(ctx.clone(), EPOCH, CancellationToken::new()));
         assert!(timeout(Duration::from_secs(2), &mut task).await.is_err(), "waiting on the event");
         assert!(has_seat(&ctx).await, "the join was sent again");
 

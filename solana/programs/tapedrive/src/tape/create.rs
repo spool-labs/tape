@@ -26,6 +26,9 @@ pub fn process_reserve_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         system_program_info,
         rent_info,
         slot_hashes_info,
+
+        event_info,
+        program_info,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -49,6 +52,10 @@ pub fn process_reserve_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         .is_program(&system_program::ID)?;
     rent_info
         .is_sysvar(&sysvar::rent::ID)?;
+    event_info
+        .is_event()?;
+    program_info
+        .is_program(&tapedrive::ID)?;
 
     let system = system_info
         .is_system()?
@@ -99,6 +106,8 @@ pub fn process_reserve_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progra
         tape_info,
         system_program_info,
         fee_payer_info,
+        event_info,
+        program_info,
         &seeds,
         reservation,
         slot_hash_seed(slot_hashes_info)?,
