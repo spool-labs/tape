@@ -351,6 +351,41 @@ mod tests {
         assert_eq!(sync, track.size);
     }
 
+    // sixteen full transfers to one holder fill the whole pool, so no other
+    // spool's fetch can start while they run
+    #[test]
+    fn one_peer_fills_pool() {
+        let limits = SpoolLimits::default();
+        let scores = PeerScores::default();
+        let holder = Address::new([1; 32]);
+        let peer = PositionPeer { position: 0, peer: holder };
+        let mut pool: FetchPool<usize> = FetchPool::default();
+        let mut started = 0;
+
+        for number in 0..limits.max_fetches {
+            let spool = SpoolIndex(0);
+            let address = Address::new([number as u8; 32]);
+            let missing_track =
+                MissingTrack::new_handover(spool, address, WallTime(1));
+            let track = FetchTrack {
+                missing_track,
+                track: coded_track(),
+                encoding: None,
+                holder_epoch: EpochNumber(1),
+            };
+            let mut req = FetchReq::new(Method::Transfer, spool, 1, vec![peer]);
+            req.add_track(track, limits.fetch_bytes);
+            if !pool.can_start(&req, &scores, WallTime(1), &limits) {
+                break;
+            }
+            pool.add(number, req);
+            started += 1;
+        }
+
+        assert_eq!(started, 16);
+        assert!(pool.is_full(&limits));
+    }
+
     // a fetch gets 10 s, plus 8 s per MiB it asked for
     #[test]
     fn limit_grows() {

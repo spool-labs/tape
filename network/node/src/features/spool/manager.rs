@@ -200,7 +200,9 @@ where
             Ok(()) => return Ok(store.delete_missing_track(&missing)?),
             Err(failure) => failure,
         };
-        missing.record_failure(method, failure, track.holder_epoch, now);
+        let gone_after = self.peer_scores.get_limits().gone_after;
+        let epoch = track.holder_epoch;
+        missing.record_failure(method, failure, epoch, gone_after, now);
         Ok(store.put_missing_track(&missing)?)
     }
 
@@ -393,7 +395,7 @@ mod tests {
         let attempt = last_attempt(&lacking);
         assert_eq!(attempt.method, Method::Repair);
         assert_eq!(attempt.failure, AttemptFailure::NotHeld);
-        assert!(missing.repair_failing_since.is_some());
+        assert!(missing.failing_since.is_some());
         assert!(!is_ready(&lacking));
     }
 
@@ -416,6 +418,52 @@ mod tests {
         manager.wake();
         assert!(manager.tasks.is_empty());
         assert_eq!(last_attempt(&lacking).method, Method::Transfer);
+    }
+
+    // a holder that answers with nothing doesn't have the track, so the
+    // track moves past it at once and the next turn repairs it
+    #[tokio::test]
+    async fn empty_answer() {
+        let lacking = lacking(Peers::Empty).await;
+        let mut manager = manager(&lacking);
+        manager.wake();
+        hold_before(&lacking, HOLDER);
+        at_tip(&lacking.ctx);
+
+        manager.wake();
+        settle(&mut manager).await;
+        let missing = missing_of(&lacking).expect("a missing track");
+        assert_eq!(missing.owner_epoch_tried, epoch_before(&lacking));
+        assert_eq!(last_attempt(&lacking).failure, AttemptFailure::NotHeld);
+        assert!(!lacking.has_slice());
+
+        manager.wake();
+        settle(&mut manager).await;
+        assert!(lacking.has_slice());
+        assert!(missing_of(&lacking).is_none());
+    }
+
+    // a holder that sends another position's slice passes the track on at
+    // once, and the next turn repairs it
+    #[tokio::test]
+    async fn holder_wrong_data() {
+        let lacking = lacking(Peers::Wrong).await;
+        let mut manager = manager(&lacking);
+        manager.wake();
+        hold_before(&lacking, HOLDER);
+        at_tip(&lacking.ctx);
+
+        manager.wake();
+        settle(&mut manager).await;
+        let missing = missing_of(&lacking).expect("a missing track");
+        assert_eq!(missing.owner_epoch_tried, epoch_before(&lacking));
+        assert_eq!(last_attempt(&lacking).failure, AttemptFailure::WrongData);
+        assert!(!lacking.has_slice());
+
+        manager.wake();
+        settle(&mut manager).await;
+        assert!(lacking.has_slice());
+        assert!(missing_of(&lacking).is_none());
     }
 
     // with no holder the track is repaired from the spool_group's helpers

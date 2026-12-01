@@ -8,6 +8,7 @@ use tape_api::genesis::GenesisConfig;
 use tape_core::thresholds::{NetworkParams, ThresholdError};
 use tape_core::types::BasisPoints;
 use tape_crypto::ed25519::Keypair;
+use tape_protocol::api::SYNC_MAX_BYTES;
 use tape_sdk::keys::helpers::{ensure_ed25519_keypair, load_bls_keypair, load_ed25519_keypair};
 
 use crate::core::error::NodeError;
@@ -174,6 +175,15 @@ impl NodeConfig {
             return Err(ConfigError::Invalid(format!(
                 "node.commission must be <= {}",
                 BasisPoints::MAX
+            )));
+        }
+
+        // A server answers at most this many bytes, and a track the answer
+        // leaves out counts as not held
+        if self.recovery.fetch_bytes > SYNC_MAX_BYTES {
+            return Err(ConfigError::Invalid(format!(
+                "recovery.fetch_bytes must be at most {} bytes",
+                SYNC_MAX_BYTES.as_u64()
             )));
         }
 
@@ -789,6 +799,23 @@ recovery:
         assert_eq!(config.recovery.max_fetches, 42);
         assert_eq!(config.recovery.turn_tracks, 12);
         assert_eq!(config.recovery.scan_page, 2_048);
+    }
+
+    // a fetch asks for no more bytes than a server answers
+    #[test]
+    fn fetch_bytes_capped() {
+        let result = NodeConfig::from_yaml_str(
+            r#"
+node:
+  name: "test"
+network:
+  host: "test"
+recovery:
+  fetch_bytes: 8388609
+"#,
+        );
+
+        assert!(result.is_err());
     }
 
     // challenge rounds are off unless the yaml turns them on

@@ -66,6 +66,11 @@ impl PeerScores {
         }
     }
 
+    /// The limits the table follows
+    pub fn get_limits(&self) -> PeerLimits {
+        self.limits
+    }
+
     /// A peer's status now; a peer we know nothing of is free
     pub fn get_peer_status(&self, peer: Address, now: WallTime) -> PeerStatus {
         match self.scores.get(&peer) {

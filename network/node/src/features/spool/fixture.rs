@@ -5,6 +5,9 @@
 //! ```text
 //! a node at the tip that is missing its slice of one coded track
 //! fake peers that serve the slice, don't have it, or are down
+//! fake peers that answer a transfer with nothing and serve repairs
+//! fake peers that answer a transfer with another position's slice and
+//!   serve repairs
 //! ```
 
 use std::sync::Arc;
@@ -41,6 +44,8 @@ pub enum Peers {
     Serve,
     Lack,
     Down,
+    Empty,
+    Wrong,
 }
 
 /// A harness node with one live spool, and the track it lacks a slice of
@@ -156,6 +161,13 @@ fn slices(
     match peers {
         Peers::Down => return Err(ApiError::ConnectionFailed("down".into())),
         Peers::Lack => response.missing.push(address),
+        Peers::Empty => {}
+        Peers::Wrong => {
+            let other = (position + 1) % track.slices.len();
+            let slice_data = track.slices[other].clone();
+            let track_address = address.to_bytes();
+            response.entries.push(SyncSliceEntry { track_address, slice_data });
+        }
         Peers::Serve => {
             let slice_data = track.slices[position].clone();
             let track_address = address.to_bytes();
@@ -173,7 +185,7 @@ fn repair(
     match peers {
         Peers::Down => return Err(ApiError::ConnectionFailed("down".into())),
         Peers::Lack => return Err(ApiError::NotFound),
-        Peers::Serve => {}
+        Peers::Serve | Peers::Empty | Peers::Wrong => {}
     }
     let position = leaf_position(req.helper_spool).as_usize();
     let helper = &track.slices[position];

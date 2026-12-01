@@ -75,7 +75,8 @@ fn build_transfer_request(req: &FetchReq) -> SyncSlicesReq {
     }
 }
 
-/// A slice passes when it matches our position's leaf in the encoding
+/// A slice passes when it matches our position's leaf in the encoding. The
+/// holder doesn't have an asked track that the answer leaves out.
 fn check_slices(req: &FetchReq, response: SyncSlicesRes) -> ReceivedSlices {
     let position = leaf_position(req.spool);
     let mut slices = ReceivedSlices::default();
@@ -94,6 +95,11 @@ fn check_slices(req: &FetchReq, response: SyncSlicesRes) -> ReceivedSlices {
     }
     for address in response.missing {
         if req.get_track(address).is_some() {
+            slices.not_held.push(address);
+        }
+    }
+    for address in req.get_addresses() {
+        if !slices.has_answer(address) {
             slices.not_held.push(address);
         }
     }
@@ -150,4 +156,105 @@ struct ReceivedSlices {
     wrong: Vec<Address>,
     not_held: Vec<Address>,
     bytes: StorageUnits,
+}
+
+impl ReceivedSlices {
+    /// Whether the answer sent the track's slice or listed it as missing
+    fn has_answer(&self, address: Address) -> bool {
+        let bytes = address.to_bytes();
+        for entry in &self.good {
+            if entry.track_address == bytes {
+                return true;
+            }
+        }
+        self.wrong.contains(&address) || self.not_held.contains(&address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_api::program::tapedrive::TrackAddress;
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::spooler::{GroupIndex, VirtualGroup};
+    use tape_core::types::{EpochNumber, WallTime};
+    use tape_recover::attempt::Method;
+    use tape_recover::fetch::FetchTrack;
+    use tape_recover::track::MissingTrack;
+
+    use super::*;
+    use crate::features::challenge::fixture::{coded, payload, Coded};
+
+    /// Our position in the spool group
+    const OURS: usize = 3;
+
+    fn track(number: u64) -> Coded {
+        let data = payload(5, number, 20_000);
+        coded(TAPENET_PROFILE, 5, number, VirtualGroup(0), &data)
+    }
+
+    fn fetch_track(coded: &Coded) -> FetchTrack {
+        let spool = VirtualGroup(0).spool_at(OURS);
+        let address = coded.track.address();
+        let missing_track =
+            MissingTrack::new_handover(spool, address, WallTime(1));
+        FetchTrack {
+            missing_track,
+            track: coded.track,
+            encoding: Some(coded.blob),
+            holder_epoch: EpochNumber(9),
+        }
+    }
+
+    fn request(tracks: &[&Coded]) -> FetchReq {
+        let spool = GroupIndex(0).spool_at(OURS);
+        let mut req = FetchReq::new(Method::Transfer, spool, 1, Vec::new());
+        for coded in tracks {
+            req.add_track(fetch_track(coded), StorageUnits(1));
+        }
+        req
+    }
+
+    fn entry(coded: &Coded, position: usize) -> SyncSliceEntry {
+        let track_address = coded.track.address().to_bytes();
+        let slice_data = coded.slices[position].clone();
+        SyncSliceEntry { track_address, slice_data }
+    }
+
+    // the holder doesn't have an asked track that the answer leaves out, and
+    // the check skips entries for tracks nobody asked for
+    #[test]
+    fn partial_answer() {
+        let (asked, left_out, unasked) = (track(1), track(2), track(3));
+        let req = request(&[&asked, &left_out]);
+        let entries = vec![entry(&asked, OURS), entry(&unasked, OURS)];
+        let missing = vec![unasked.track.address()];
+        let response = SyncSlicesRes { entries, missing };
+
+        let slices = check_slices(&req, response);
+
+        assert_eq!(slices.good.len(), 1);
+        assert!(slices.wrong.is_empty());
+        assert_eq!(slices.not_held, vec![left_out.track.address()]);
+        let size = asked.slices[OURS].len() as u64;
+        assert_eq!(slices.bytes, StorageUnits(size));
+    }
+
+    // a track sent twice, once right and once with another position's slice,
+    // is both good and wrong, and both entries count toward the bytes
+    #[test]
+    fn duplicate_entry() {
+        let asked = track(1);
+        let req = request(&[&asked]);
+        let entries = vec![entry(&asked, OURS), entry(&asked, OURS + 1)];
+        let missing = Vec::new();
+        let response = SyncSlicesRes { entries, missing };
+
+        let slices = check_slices(&req, response);
+
+        let address = asked.track.address();
+        assert_eq!(slices.good.len(), 1);
+        assert_eq!(slices.wrong, vec![address]);
+        let size = asked.slices[OURS].len() + asked.slices[OURS + 1].len();
+        assert_eq!(slices.bytes, StorageUnits(size as u64));
+    }
 }

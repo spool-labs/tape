@@ -138,8 +138,9 @@ pub fn choose_attempt(
 }
 
 /// Ask the holders newest first, only those older than the last that said
-/// no. One down or slow keeps the track waiting, and only gone ones are
-/// passed over. Nothing means repair may start.
+/// no. A holder that is down, slow or refusing keeps the track until the
+/// track has failed for `gone_after`, and a gone holder is passed over.
+/// Nothing means repair may start.
 pub fn can_transfer(
     missing: &MissingTrack,
     holders: &[Holder],
@@ -325,7 +326,7 @@ fn has_repairs_failed(
     now: WallTime,
     limits: &SpoolLimits,
 ) -> bool {
-    let Some(since) = missing.repair_failing_since else {
+    let Some(since) = missing.failing_since else {
         return false;
     };
     now.get_time_since(since) >= limits.repair_failing
@@ -440,6 +441,10 @@ mod tests {
 
     fn limits() -> SpoolLimits {
         SpoolLimits::default()
+    }
+
+    fn gone_after() -> Duration {
+        PeerLimits::default().gone_after
     }
 
     fn fresh() -> MissingTrack {
@@ -667,7 +672,7 @@ mod tests {
         let group = group(19);
         let scores = PeerScores::default();
         let mut failing = fresh();
-        failing.repair_failing_since = Some(secs(0));
+        failing.failing_since = Some(secs(0));
         let wrong = tried(Method::Repair, AttemptFailure::WrongData, secs(0));
 
         let early = can_repair_now(&failing, &group, &scores, 299);
@@ -799,6 +804,113 @@ mod tests {
         assert_eq!(pick(0), NextAttempt::Sync { peer: fast });
         assert_eq!(pick(1), NextAttempt::Sync { peer: slow });
         assert_eq!(pick(2), NextAttempt::Sync { peer: fast });
+    }
+
+    // a holder that keeps refusing a track keeps it for 2 min, then the
+    // track moves past it and repair may start
+    #[test]
+    fn transfer_refusals_age() {
+        let holders = [holder(1, 9)];
+        let scores = PeerScores::default();
+        let (transfer, gone) = (Method::Transfer, gone_after());
+        let (refused, epoch) = (AttemptFailure::Refused, EpochNumber(9));
+        let mut missing = fresh();
+
+        missing.record_failure(transfer, refused, epoch, gone, secs(0));
+        missing.record_failure(transfer, refused, epoch, gone, secs(119));
+        let early = can_transfer(&missing, &holders, &scores, secs(119));
+        missing.record_failure(transfer, refused, epoch, gone, secs(120));
+        let late = can_transfer(&missing, &holders, &scores, secs(120));
+
+        assert_eq!(early, Some(NextAttempt::Transfer { holder: holders[0] }));
+        assert_eq!(late, None);
+        assert_eq!(missing.owner_epoch_tried, epoch);
+        assert!(missing.failing_since.is_none());
+    }
+
+    // a track that moves past a holder gets a fresh 2 min for the next one
+    #[test]
+    fn next_holder_fresh_clock() {
+        let holders = [holder(1, 9), holder(2, 8)];
+        let scores = PeerScores::default();
+        let (transfer, gone) = (Method::Transfer, gone_after());
+        let refused = AttemptFailure::Refused;
+        let (newest, older) = (EpochNumber(9), EpochNumber(8));
+        let mut missing = fresh();
+
+        missing.record_failure(transfer, refused, newest, gone, secs(0));
+        missing.record_failure(transfer, refused, newest, gone, secs(120));
+        missing.record_failure(transfer, refused, older, gone, secs(121));
+        let attempt = can_transfer(&missing, &holders, &scores, secs(121));
+
+        assert_eq!(missing.owner_epoch_tried, newest);
+        assert_eq!(missing.failing_since, Some(secs(121)));
+        assert_eq!(attempt, Some(NextAttempt::Transfer { holder: holders[1] }));
+    }
+
+    // repairs that helpers refuse or let run out start the clock, so the
+    // track gives way to recovery after 5 min
+    #[test]
+    fn repair_refusals_age() {
+        let group = group(19);
+        let scores = PeerScores::default();
+        let (repair, gone) = (Method::Repair, gone_after());
+        let none = EpochNumber(0);
+        let mut missing = fresh();
+        for failure in [AttemptFailure::Refused, AttemptFailure::TooSlow] {
+            missing.record_failure(repair, failure, none, gone, secs(0));
+        }
+
+        let early = can_repair_now(&missing, &group, &scores, 299);
+        let late = can_repair_now(&missing, &group, &scores, 300);
+
+        assert_eq!(missing.failing_since, Some(secs(0)));
+        assert!(matches!(early, Some(NextAttempt::Repair { .. })));
+        assert_eq!(late, None);
+    }
+
+    // a sync_peer that keeps refusing a track keeps it for 2 min, then the
+    // track moves on to the next peer
+    #[test]
+    fn sync_refusals_age() {
+        let scores = PeerScores::default();
+        let (sync, gone) = (Method::Sync, gone_after());
+        let (refused, none) = (AttemptFailure::Refused, EpochNumber(0));
+        let peers = [address(1), address(2)];
+        let mut missing = fresh();
+
+        missing.record_failure(sync, refused, none, gone, secs(0));
+        let early = pick_sync_peer(&missing, &peers, &scores, secs(NOW));
+        missing.record_failure(sync, refused, none, gone, secs(120));
+        let late = pick_sync_peer(&missing, &peers, &scores, secs(NOW));
+
+        assert_eq!(missing.failures, 1);
+        assert_ne!(early, late);
+    }
+
+    // a sync_peer that answers with nothing ranks first, since it was never
+    // measured, but the track moves on to the next peer
+    #[test]
+    fn empty_sync_peer_passed() {
+        let mut scores = PeerScores::default();
+        let now = secs(NOW);
+        let (served, empty) = (address(1), address(2));
+        measure(&mut scores, served, 900);
+        let nothing = PeerOutcome::Worked {
+            bytes: StorageUnits(0),
+            elapsed: Duration::from_secs(9),
+        };
+        scores.record_peer_outcome(empty, nothing, now);
+        let mut missing = fresh();
+        let not_held = AttemptFailure::NotHeld;
+        let none = EpochNumber(0);
+
+        let first = pick_sync_peer(&missing, &[served, empty], &scores, now);
+        missing.record_failure(Method::Sync, not_held, none, gone_after(), now);
+        let next = pick_sync_peer(&missing, &[served, empty], &scores, now);
+
+        assert_eq!(first, NextAttempt::Sync { peer: empty });
+        assert_eq!(next, NextAttempt::Sync { peer: served });
     }
 
     // each failure of a track moves its recovery on through the free peers

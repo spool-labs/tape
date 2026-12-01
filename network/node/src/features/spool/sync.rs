@@ -73,7 +73,8 @@ fn build_sync_request(req: &FetchReq) -> SyncTrackDataReq {
     }
 }
 
-/// A payload passes when it hashes to the track's value hash
+/// A payload passes when it hashes to the track's value hash. The peer
+/// doesn't have an asked track that the answer leaves out.
 fn check_payloads(
     req: &FetchReq,
     response: SyncTrackDataRes,
@@ -93,6 +94,11 @@ fn check_payloads(
     }
     for address in response.missing {
         if req.get_track(address).is_some() {
+            payloads.not_held.push(address);
+        }
+    }
+    for address in req.get_addresses() {
+        if !payloads.has_answer(address) {
             payloads.not_held.push(address);
         }
     }
@@ -155,6 +161,18 @@ struct ReceivedPayloads {
     bytes: StorageUnits,
 }
 
+impl ReceivedPayloads {
+    /// Whether the answer sent the track's payload or listed it as missing
+    fn has_answer(&self, address: Address) -> bool {
+        for entry in &self.good {
+            if entry.track == address {
+                return true;
+            }
+        }
+        self.wrong.contains(&address) || self.not_held.contains(&address)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tape_core::spooler::VirtualGroup;
@@ -215,5 +233,21 @@ mod tests {
         assert_eq!(payloads.wrong, vec![Address::new([2; 32])]);
         assert_eq!(payloads.not_held, vec![Address::new([3; 32])]);
         assert_eq!(payloads.bytes, StorageUnits(8));
+    }
+
+    // an empty answer means the peer has none of the asked tracks
+    #[test]
+    fn empty_sync_answer() {
+        let spool = VirtualGroup(0).spool_at(0);
+        let mut req = FetchReq::new(Method::Sync, spool, 1, Vec::new());
+        req.add_track(inline(1, b"good"), StorageUnits(4));
+        let (entries, missing) = (Vec::new(), Vec::new());
+
+        let response = SyncTrackDataRes { entries, missing };
+        let payloads = check_payloads(&req, response);
+
+        assert!(payloads.good.is_empty());
+        assert!(payloads.wrong.is_empty());
+        assert_eq!(payloads.not_held, vec![Address::new([1; 32])]);
     }
 }

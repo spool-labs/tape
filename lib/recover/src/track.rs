@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
 use tape_crypto::address::Address;
 
@@ -18,8 +20,9 @@ pub struct MissingTrack {
     pub last_attempt: Option<Attempt>,
     /// Failures of the track's own; stops at its largest value
     pub failures: u16,
-    /// When a repair first failed for the track
-    pub repair_failing_since: Option<WallTime>,
+    /// When the track's current run of failures began. A transfer clears it
+    /// when the track moves past a holder.
+    pub failing_since: Option<WallTime>,
     /// The epoch of the last holder that said it doesn't have our slice
     pub owner_epoch_tried: EpochNumber,
 }
@@ -50,7 +53,7 @@ impl MissingTrack {
             added_at: now,
             last_attempt: None,
             failures: 0,
-            repair_failing_since: None,
+            failing_since: None,
             owner_epoch_tried: EpochNumber(0),
         }
     }
@@ -65,18 +68,21 @@ impl MissingTrack {
         Self { origin, ..Self::new_handover(spool, track, now) }
     }
 
-    /// Record a failed attempt: a holder that said no moves the holders on,
-    /// a repair that failed starts the repair clock, and a failure of the
-    /// track's own counts
+    /// Record a failed attempt. Any failure starts the track's clock. A
+    /// failure of the track's own moves the track on to the next holder or
+    /// peer, and so does any failure once the clock has run `gone_after`.
     pub fn record_failure(
         &mut self,
         method: Method,
         failure: AttemptFailure,
         holder_epoch: EpochNumber,
+        gone_after: Duration,
         now: WallTime,
     ) {
-        if failure.is_track_failure() {
-            self.record_track_failure(method, holder_epoch, now);
+        let since = *self.failing_since.get_or_insert(now);
+        let has_failed_long = now.get_time_since(since) >= gone_after;
+        if failure.is_track_failure() || has_failed_long {
+            self.record_track_failure(method, holder_epoch);
         }
         self.last_attempt = Some(Attempt { at: now, method, failure });
     }
@@ -101,7 +107,7 @@ impl MissingTrack {
             bytes[17] = attempt.failure.to_byte();
         }
         bytes[18..20].copy_from_slice(&self.failures.to_le_bytes());
-        let since = self.repair_failing_since.unwrap_or_default();
+        let since = self.failing_since.unwrap_or_default();
         bytes[20..28].copy_from_slice(&since.0.to_le_bytes());
         let tried = self.owner_epoch_tried.0.to_le_bytes();
         bytes[28..36].copy_from_slice(&tried);
@@ -123,25 +129,24 @@ impl MissingTrack {
             added_at: WallTime(read_u64(&bytes[0..8])),
             last_attempt: unpack_attempt(&bytes),
             failures: u16::from_le_bytes([bytes[18], bytes[19]]),
-            repair_failing_since: (since.0 != 0).then_some(since),
+            failing_since: (since.0 != 0).then_some(since),
             owner_epoch_tried: EpochNumber(read_u64(&bytes[28..36])),
         }
     }
 
-    /// A failure of the track's own, by the method that met it
+    /// Move the track on, by the method that failed it. A transfer moves to
+    /// an older holder, and the track's clock starts again for that holder.
     fn record_track_failure(
         &mut self,
         method: Method,
         holder_epoch: EpochNumber,
-        now: WallTime,
     ) {
         match method {
-            Method::Transfer => self.owner_epoch_tried = holder_epoch,
-            Method::Repair => {
-                self.repair_failing_since.get_or_insert(now);
-                self.failures = self.failures.saturating_add(1);
+            Method::Transfer => {
+                self.owner_epoch_tried = holder_epoch;
+                self.failing_since = None;
             }
-            Method::Sync | Method::Recover => {
+            Method::Sync | Method::Repair | Method::Recover => {
                 self.failures = self.failures.saturating_add(1);
             }
         }
@@ -185,10 +190,16 @@ fn read_u64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use tape_peer::limits::PeerLimits;
+
     use super::*;
 
     fn address(byte: u8) -> Address {
         Address::new([byte; 32])
+    }
+
+    fn gone_after() -> Duration {
+        PeerLimits::default().gone_after
     }
 
     // a missing track's facts come back from their bytes as they went in
@@ -205,7 +216,7 @@ mod tests {
         let tried = MissingTrack {
             last_attempt: Some(attempt),
             failures: u16::MAX,
-            repair_failing_since: Some(WallTime(9)),
+            failing_since: Some(WallTime(9)),
             owner_epoch_tried: EpochNumber(99),
             ..MissingTrack::new_handover(spool, track, added)
         };
@@ -229,19 +240,21 @@ mod tests {
         let fresh = MissingTrack::new_handover(SpoolIndex(0), address(1), at);
         let not_held = AttemptFailure::NotHeld;
         let none = EpochNumber(0);
+        let gone = gone_after();
 
         let mut repaired = fresh;
-        repaired.record_failure(Method::Repair, not_held, none, at);
+        repaired.record_failure(Method::Repair, not_held, none, gone, at);
         let mut recovered = repaired;
-        recovered.record_failure(Method::Recover, not_held, none, at);
+        recovered.record_failure(Method::Recover, not_held, none, gone, at);
 
         assert!(!fresh.is_after_repair());
         assert!(repaired.is_after_repair());
         assert!(!recovered.is_after_repair());
     }
 
-    // a holder that said no moves the holders on, a failed repair starts the
-    // repair clock, and only a failure of the track's own counts
+    // a holder that said no moves the track past it and stops the clock,
+    // every other failure starts the clock, and a fresh peer failure leaves
+    // the track where it is
     #[test]
     fn records_failures() {
         let at = WallTime(1_000);
@@ -251,19 +264,22 @@ mod tests {
         let not_held = AttemptFailure::NotHeld;
         let wrong = AttemptFailure::WrongData;
         let down = AttemptFailure::Down;
+        let gone = gone_after();
 
         let mut transfer = fresh;
-        transfer.record_failure(Method::Transfer, not_held, epoch, now);
+        transfer.record_failure(Method::Transfer, not_held, epoch, gone, now);
         let mut repair = fresh;
-        repair.record_failure(Method::Repair, wrong, none, now);
-        repair.record_failure(Method::Repair, wrong, none, later);
+        repair.record_failure(Method::Repair, wrong, none, gone, now);
+        repair.record_failure(Method::Repair, wrong, none, gone, later);
         let mut sync = fresh;
-        sync.record_failure(Method::Sync, down, none, now);
+        sync.record_failure(Method::Sync, down, none, gone, now);
 
         assert_eq!(transfer.owner_epoch_tried, epoch);
         assert_eq!(transfer.failures, 0);
-        assert_eq!(repair.repair_failing_since, Some(now));
+        assert!(transfer.failing_since.is_none());
+        assert_eq!(repair.failing_since, Some(now));
         assert_eq!(repair.failures, 2);
+        assert_eq!(sync.failing_since, Some(now));
         assert_eq!(sync.failures, 0);
         let attempt = Attempt { at: now, method: Method::Sync, failure: down };
         assert_eq!(sync.last_attempt, Some(attempt));
