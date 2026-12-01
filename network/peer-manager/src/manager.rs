@@ -18,10 +18,10 @@ pub enum PeerManagerError {
 
 /// The peer directory: how to reach each node
 ///
-/// It plays no part in deciding who is a member. A storage node fills it from
-/// the Group entries of its state and then from the Node accounts, which
-/// replace an entry, and patches it from parsed instructions. A reader that
-/// loads no Node accounts fills it from the Group entries alone.
+/// It plays no part in deciding who is a member. A storage node loads the
+/// Node accounts, patches the entries from parsed instructions, and takes a
+/// Group entry only for a holder it does not know. A reader that loads no
+/// Node accounts fills it from the Group entries alone.
 pub struct PeerManager {
     directory: Mutex<Directory>,
 }
@@ -53,6 +53,20 @@ impl PeerManager {
         directory.upsert_holders(&state.current);
     }
 
+    /// Add the holders of the current and the previous epoch that the
+    /// directory does not know.
+    ///
+    /// A storage node calls this in place of `resolve_peers`. A Group entry
+    /// is as old as its group, and the node's own entry may carry an address
+    /// or key from a later instruction, so a known peer stays as it is.
+    pub fn add_unknown_holders(&self, state: &ProtocolState) {
+        let mut directory = self.lock();
+        directory.add_unknown_holders(&state.current);
+        if let Some(previous) = &state.previous {
+            directory.add_unknown_holders(previous);
+        }
+    }
+
     /// Fetch current protocol state and fill the directory from its groups.
     pub async fn bootstrap<R: Rpc>(
         &self,
@@ -75,18 +89,24 @@ impl PeerManager {
         self.lock().peers.get(&node).cloned()
     }
 
-    /// Reverse lookup: find the node account whose on-chain `network_tls`
-    /// matches the given Ed25519 pubkey. Used by peer-auth middleware to map an
-    /// mTLS client cert's SPKI back to a known node.
-    pub fn node_for_tls_pubkey(&self, tls_pubkey: NetworkTlsPubkey) -> Option<Address> {
-        self.lock().find_node_by_tls(tls_pubkey)
-    }
-
-    /// Reverse lookup: return the full cached peer for an mTLS client cert.
-    pub fn peer_for_tls_pubkey(&self, tls_pubkey: NetworkTlsPubkey) -> Option<PeerNode> {
+    /// Reverse lookup: list every peer whose on-chain `network_tls` is the
+    /// given key, in address order.
+    ///
+    /// Nothing on chain keeps a key to one node, so the caller picks among
+    /// them by what its check needs. An unset key lists no peer.
+    pub fn peers_for_tls_pubkey(&self, tls_pubkey: NetworkTlsPubkey) -> Vec<PeerNode> {
         let directory = self.lock();
-        let node = directory.find_node_by_tls(tls_pubkey)?;
-        directory.peers.get(&node).cloned()
+        let Some(nodes) = directory.by_tls.get(tls_pubkey.as_bytes()) else {
+            return Vec::new();
+        };
+
+        let mut peers = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if let Some(peer) = directory.peers.get(node) {
+                peers.push(peer.clone());
+            }
+        }
+        peers
     }
 
     /// Check if a node is in the trusted set.
@@ -110,8 +130,8 @@ impl PeerManager {
     }
 
     /// Insert a newly registered peer, or refresh an existing entry's
-    /// metadata. Stake on an existing entry is preserved: it is stamped from
-    /// protocol state and pool advances, never from registration.
+    /// metadata. An existing entry keeps its stake, which comes from the Node
+    /// account load and from pool advances. A registration carries none.
     pub fn upsert_registered(&self, mut peer: PeerNode) {
         if let Some(existing) = self.get(peer.node) {
             peer.stake = existing.stake;
@@ -186,6 +206,14 @@ impl Directory {
         }
     }
 
+    fn add_unknown_holders(&mut self, bundle: &EpochBundle) {
+        for holder in bundle.holders() {
+            if !self.peers.contains_key(&holder.node) {
+                self.insert(PeerNode::from_holder(holder));
+            }
+        }
+    }
+
     fn insert(&mut self, peer: PeerNode) {
         let node = peer.node;
         let tls_pubkey = peer.tls_pubkey;
@@ -212,12 +240,6 @@ impl Directory {
         if nodes.is_empty() {
             self.by_tls.remove(&key);
         }
-    }
-
-    // Nodes that share a key resolve to the lowest address, the same one on
-    // every call.
-    fn find_node_by_tls(&self, tls_pubkey: NetworkTlsPubkey) -> Option<Address> {
-        self.by_tls.get(tls_pubkey.as_bytes())?.first().copied()
     }
 }
 
@@ -293,6 +315,15 @@ mod tests {
         NetworkTlsPubkey::new([byte; NETWORK_TLS_PUBKEY_LEN])
     }
 
+    /// The nodes the directory lists under a TLS key
+    fn nodes_for(pm: &PeerManager, tls_pubkey: NetworkTlsPubkey) -> Vec<Address> {
+        let mut nodes = Vec::new();
+        for peer in pm.peers_for_tls_pubkey(tls_pubkey) {
+            nodes.push(peer.node);
+        }
+        nodes
+    }
+
     /// One epoch whose single group is held by `owner`, reached at `port`
     /// under `tls_pubkey`
     fn bundle(
@@ -355,14 +386,14 @@ mod tests {
     }
 
     #[test]
-    fn node_for_tls_pubkey_returns_address() {
+    fn peers_for_tls_pubkey_returns_peer() {
         let pm = PeerManager::new();
         let node = address(8);
         let peer = make_peer(node, 8008);
         let tls = peer.tls_pubkey;
         pm.add_peer(peer);
 
-        assert_eq!(pm.node_for_tls_pubkey(tls), Some(node));
+        assert_eq!(nodes_for(&pm, tls), vec![node]);
     }
 
     // a reader with no Node accounts reaches a holder at its group entry
@@ -379,7 +410,7 @@ mod tests {
         assert_eq!(peer.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 8001));
         assert_eq!(peer.tls_pubkey, tls_key(1));
         assert_eq!(peer.stake, TAPE(0));
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(1)), Some(node));
+        assert_eq!(nodes_for(&pm, tls_key(1)), vec![node]);
     }
 
     // the current epoch's entry wins, and last epoch's holders stay reachable
@@ -397,7 +428,40 @@ mod tests {
 
         assert_eq!(pm.resolve(stayed), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 9001)));
         assert_eq!(pm.resolve(left), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 8002)));
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(2)), Some(left));
+        assert_eq!(nodes_for(&pm, tls_key(2)), vec![left]);
+    }
+
+    // a node keeps the entry it holds for a known peer, and takes the Group
+    // entry of a holder it does not know, the current epoch's first
+    #[test]
+    fn unknown_holders() {
+        let pm = PeerManager::new();
+        let known = address(1);
+        let unknown = address(2);
+        let mut state = ProtocolState::new(
+            Zeroable::zeroed(),
+            bundle(EpochNumber(3), known, 9001, tls_key(3)),
+        );
+        state.previous = Some(bundle(EpochNumber(2), unknown, 8002, tls_key(2)));
+        let mut patched = make_peer(known, 8001).with_stake(TAPE(500));
+        patched.tls_pubkey = tls_key(1);
+        pm.add_peer(patched);
+
+        pm.add_unknown_holders(&state);
+
+        let peer = pm.get(known).expect("known peer");
+        assert_eq!(peer.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 8001));
+        assert_eq!(peer.tls_pubkey, tls_key(1));
+        assert_eq!(peer.stake, TAPE(500));
+        assert!(nodes_for(&pm, tls_key(3)).is_empty());
+        assert_eq!(pm.resolve(unknown), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 8002)));
+        assert_eq!(nodes_for(&pm, tls_key(2)), vec![unknown]);
+
+        // A holder of both epochs is added at its current entry.
+        let both = PeerManager::new();
+        state.previous = Some(bundle(EpochNumber(2), known, 8002, tls_key(2)));
+        both.add_unknown_holders(&state);
+        assert_eq!(both.resolve(known), Some(NetworkAddress::new_ipv4([127, 0, 0, 1], 9001)));
     }
 
     // a group entry changes how a known peer is reached and nothing else
@@ -429,11 +493,12 @@ mod tests {
 
         pm.patch_peer(node, |peer| peer.tls_pubkey = tls_key(2));
 
-        assert!(pm.peer_for_tls_pubkey(tls_key(1)).is_none());
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(2)), Some(node));
+        assert!(nodes_for(&pm, tls_key(1)).is_empty());
+        assert_eq!(nodes_for(&pm, tls_key(2)), vec![node]);
     }
 
-    // nodes that share a TLS key resolve to the lowest address until it moves off the key
+    // a TLS key lists every node that carries it, in address order, until a
+    // node moves off the key
     #[test]
     fn shared_tls_key() {
         let pm = PeerManager::new();
@@ -442,12 +507,12 @@ mod tests {
             peer.tls_pubkey = tls_key(7);
             pm.add_peer(peer);
         }
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(7)), Some(address(1)));
+        assert_eq!(nodes_for(&pm, tls_key(7)), vec![address(1), address(2)]);
 
         pm.patch_peer(address(1), |peer| peer.tls_pubkey = tls_key(8));
 
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(7)), Some(address(2)));
-        assert_eq!(pm.node_for_tls_pubkey(tls_key(8)), Some(address(1)));
+        assert_eq!(nodes_for(&pm, tls_key(7)), vec![address(2)]);
+        assert_eq!(nodes_for(&pm, tls_key(8)), vec![address(1)]);
     }
 
     // an unset TLS key maps back to no node
@@ -459,6 +524,6 @@ mod tests {
         pm.add_peer(peer);
 
         assert!(pm.contains(address(1)));
-        assert!(pm.peer_for_tls_pubkey(NetworkTlsPubkey::default()).is_none());
+        assert!(pm.peers_for_tls_pubkey(NetworkTlsPubkey::default()).is_empty());
     }
 }

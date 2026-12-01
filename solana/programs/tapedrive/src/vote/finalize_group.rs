@@ -127,7 +127,7 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         target_epoch.holder_count = target_epoch
             .holder_count
             .checked_add(u64::from(is_new_holder))
-            .ok_or(TapeError::RewardsOverflow)?;
+            .ok_or(ProgramError::ArithmeticOverflow)?;
 
         if target_epoch.holder_count > system.committee_size {
             return Err(TapeError::CommitteeFull.into());
@@ -227,6 +227,9 @@ mod tests {
         addresses: Vec<Address>,
         nodes: Vec<Node>,
         epoch: Epoch,
+        voted_root: Option<Hash>,
+        node_owner: Pubkey,
+        finalized: bool,
     }
 
     impl Fixture {
@@ -244,7 +247,12 @@ mod tests {
             }
 
             Self {
-                base: System { committee_size: width as u64, ..base },
+                base: System {
+                    current_epoch: CURRENT_EPOCH,
+                    target_group_count: TARGET_GROUPS,
+                    committee_size: width as u64,
+                    ..base
+                },
                 fee_payer: Pubkey::new_unique(),
                 payload: AssignmentGroupPayload::new(
                     GROUP_ID,
@@ -255,6 +263,9 @@ mod tests {
                 addresses,
                 nodes,
                 epoch: Epoch { id: TARGET_EPOCH, ..Epoch::zeroed() },
+                voted_root: None,
+                node_owner: tapedrive::ID,
+                finalized: false,
             }
         }
 
@@ -267,8 +278,11 @@ mod tests {
         }
 
         // The target epoch before the finalize, with the voted root in place.
+        // The root is the payload's unless a test sets another.
         fn target_epoch(&self) -> Epoch {
-            Epoch { assignment_hash: self.root(), ..self.epoch }
+            let assignment_hash = self.voted_root.unwrap_or(self.root());
+
+            Epoch { assignment_hash, ..self.epoch }
         }
 
         // The group account the finalize creates from the Node accounts.
@@ -314,40 +328,42 @@ mod tests {
             .try_into()
             .expect("proof length");
 
-            let system = System {
-                current_epoch: CURRENT_EPOCH,
-                target_group_count: TARGET_GROUPS,
-                ..self.base
-            };
-
             let mut instruction = build_finalize_group_ix(
                 self.fee_payer.into(),
                 TARGET_EPOCH,
                 self.payload,
                 proof,
-                system.code().expect("profile"),
+                self.base.code().expect("profile"),
             );
 
             let (target_epoch_address, _) = epoch_pda(TARGET_EPOCH);
-            let (group_address, _) = group_pda(TARGET_EPOCH, GROUP_ID);
+            let (group_address, _) = group_pda(TARGET_EPOCH, self.payload.group());
+
+            // A second finalize finds the group account the first one made.
+            let group_account = if self.finalized {
+                pda(group_address, self.expected_group().pack(), tapedrive::ID)
+            } else {
+                empty(group_address)
+            };
 
             let mut accounts = vec![
                 sol(self.fee_payer, 1_000_000_000),
-                pda(system_pda().0, system.pack(), tapedrive::ID),
+                pda(system_pda().0, self.base.pack(), tapedrive::ID),
                 pda(target_epoch_address, self.target_epoch().pack(), tapedrive::ID),
-                empty(group_address),
+                group_account,
                 system_program(),
             ];
 
             // The accounts sent are the fixture's, which a test can point
-            // away from the payload's members.
+            // away from the payload's members or cut short.
+            instruction.accounts.truncate(FIXED_ACCOUNTS + self.width());
             let mut sent = Vec::with_capacity(self.width());
             for position in 0..self.width() {
                 let key = Pubkey::from(self.addresses[position]);
                 instruction.accounts[FIXED_ACCOUNTS + position].pubkey = key;
                 if !sent.contains(&key) {
                     sent.push(key);
-                    accounts.push(pda(key, self.nodes[position].pack(), tapedrive::ID));
+                    accounts.push(pda(key, self.nodes[position].pack(), self.node_owner));
                 }
             }
 
@@ -531,6 +547,89 @@ mod tests {
     fn assigned_overflow() {
         let mut fixture = Fixture::new(permissionless_system());
         fixture.payload.size = StorageUnits((u64::MAX / MAX_GROUP_SIZE as u64) + 1);
+
+        fixture.fails(TapeError::RewardsOverflow);
+    }
+
+    // a holder count at the counter's limit takes no new holder
+    #[test]
+    fn holder_overflow() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.epoch.holder_count = u64::MAX;
+
+        fixture.run(&[Check::err(ProgramError::ArithmeticOverflow)]);
+    }
+
+    // a finalize for an epoch other than the next one is refused
+    #[test]
+    fn wrong_epoch() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.base.current_epoch = TARGET_EPOCH;
+
+        fixture.fails(TapeError::BadEpochId);
+    }
+
+    // a finalize is refused until the assignment vote writes the root
+    #[test]
+    fn no_root() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.voted_root = Some(Hash::zeroed());
+
+        fixture.fails(TapeError::UnexpectedState);
+    }
+
+    // a group id at the target group count is refused
+    #[test]
+    fn past_groups() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.payload.group = GroupIndex(TARGET_GROUPS);
+
+        fixture.fails(TapeError::BadMember);
+    }
+
+    // a payload the voted root doesn't cover is refused
+    #[test]
+    fn bad_proof() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.voted_root = Some(Hash::new_unique());
+
+        fixture.fails(TapeError::BadProof);
+    }
+
+    // one Node account short of n is refused
+    #[test]
+    fn short_accounts() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.addresses.pop();
+        fixture.nodes.pop();
+
+        fixture.run(&[Check::err(ProgramError::NotEnoughAccountKeys)]);
+    }
+
+    // a second finalize for the same group is refused
+    #[test]
+    fn second_finalize() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.epoch.total_groups = 1;
+        fixture.finalized = true;
+
+        fixture.run(&[Check::err(ProgramError::AccountAlreadyInitialized)]);
+    }
+
+    // a member whose account another program owns is refused
+    #[test]
+    fn foreign_node() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.node_owner = Pubkey::new_unique();
+
+        fixture.run(&[Check::err(ProgramError::InvalidAccountOwner)]);
+    }
+
+    // a blacklisted amount above the group's spool size is refused
+    #[test]
+    fn over_blacklisted() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.payload.blacklisted[1] = StorageUnits(fixture.payload.size.0 + 1);
 
         fixture.fails(TapeError::RewardsOverflow);
     }

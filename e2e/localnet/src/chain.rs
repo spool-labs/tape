@@ -454,7 +454,7 @@ fn is_join_done(error: &tape_rpc::RpcError) -> bool {
     matches!(
         program_error(error),
         Some(ProgramError::Tape(
-            TapeError::AlreadyJoined | TapeError::UnexpectedState | TapeError::NodeStale
+            TapeError::AlreadyJoined | TapeError::NodeStale
         ))
     )
 }

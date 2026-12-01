@@ -40,8 +40,8 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         .is_epoch(voting_epoch_id)?
         .as_account::<Epoch>(&tapedrive::ID)?;
 
-    // Same window as join: the next committee must still be mutable when the
-    // vote lands, so voting closes at Closing (unlike the assignment vote).
+    // Same window as join: an eviction takes a node out of the next epoch's
+    // joined set, which the commit fixes, so proposals close at Closing.
     if voting_epoch.state.phase >= EpochPhase::Closing as u64 {
         return Err(TapeError::BadEpochState.into());
     }

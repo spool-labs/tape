@@ -45,6 +45,11 @@ pub fn process_vote_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
     if hash_assignment_vote(&args.root, &args.settings) != args.hash {
         return Err(TapeError::BadVoteHash.into());
     }
+    // A zero root on the epoch reads as no root, so a second proposal could
+    // land over it.
+    if args.root == Hash::zeroed() {
+        return Err(TapeError::BadVoteHash.into());
+    }
     if !args.settings.is_within(&system.get_preference_bounds()?) {
         return Err(TapeError::BadSettings.into());
     }
@@ -166,6 +171,7 @@ mod tests {
         group: Group,
         group_id: GroupIndex,
         total_groups: u64,
+        phase: u64,
         vote_hash: Hash,
         root: Hash,
         settings: NodePreferences,
@@ -206,6 +212,7 @@ mod tests {
                 group,
                 group_id,
                 total_groups,
+                phase: EpochPhase::Closing as u64,
                 vote_hash: hash_assignment_vote(&root, &settings),
                 root,
                 settings,
@@ -260,7 +267,7 @@ mod tests {
             let voting_epoch = Epoch {
                 id: VOTING_EPOCH,
                 state: EpochState {
-                    phase: EpochPhase::Closing as u64,
+                    phase: self.phase,
                     ..EpochState::zeroed()
                 },
                 total_groups: self.total_groups,
@@ -377,6 +384,17 @@ mod tests {
         fixture.run(&[Check::err(TapeError::BadVoteHash.into())]);
     }
 
+    // a zero root is refused at the first vote, with the vote hash made from
+    // it and other groups still to sign
+    #[test]
+    fn zero_root() {
+        let mut fixture = Fixture::with_groups(permissionless_system(), GroupIndex(0), 2);
+        fixture.root = Hash::zeroed();
+        fixture.vote_hash = hash_assignment_vote(&fixture.root, &fixture.settings);
+
+        fixture.run(&[Check::err(TapeError::BadVoteHash.into())]);
+    }
+
     // settings other than the ones in the vote hash are refused
     #[test]
     fn bad_settings() {
@@ -458,5 +476,23 @@ mod tests {
         fixture.vote_bitmap = vec![0b0000_0001];
 
         fixture.run(&[Check::err(TapeError::AlreadySigned.into())]);
+    }
+
+    // a vote is refused until the commit moves the epoch to Closing
+    #[test]
+    fn wrong_phase() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.phase = EpochPhase::Active as u64;
+
+        fixture.run(&[Check::err(TapeError::BadEpochState.into())]);
+    }
+
+    // an aggregate signed with a key outside the bitmap is refused
+    #[test]
+    fn bad_signature() {
+        let mut fixture = Fixture::new(permissionless_system());
+        fixture.signers[0] = fixture.sks.len() - 1;
+
+        fixture.run(&[Check::err(TapeError::BadSignature.into())]);
     }
 }

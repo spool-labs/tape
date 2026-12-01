@@ -80,7 +80,7 @@ impl SimnetHarness {
     ) -> Result<()> {
         let tls_pubkey = gateway.tls_pubkey();
         self.wait_peers(timeout, "gateway peer known", move |peers| {
-            peers.peer_for_tls_pubkey(tls_pubkey).is_some()
+            !peers.peers_for_tls_pubkey(tls_pubkey).is_empty()
         })
         .await
     }

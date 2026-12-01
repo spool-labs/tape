@@ -180,12 +180,14 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         })
     }
 
-    /// Fill the peer directory from the Group entries, then from the Node accounts
+    /// Add the holders the peer directory does not know, then load the Node accounts
     ///
-    /// A Node account that loads replaces its holder's Group entry. When the
-    /// load fails the holders stay reachable at their Group entries.
+    /// A Node account that loads replaces the entry. A peer the directory
+    /// knows keeps its entry until then, since an address or key patched from
+    /// an instruction is newer than the Group entry. When the load fails, a
+    /// holder the directory did not know stays reachable at its Group entry.
     pub async fn refresh_peers(&self) -> Result<(), PeerManagerError> {
-        self.peer_manager.resolve_peers(&self.state());
+        self.peer_manager.add_unknown_holders(&self.state());
         self.peer_manager.refresh_registered_nodes(&self.rpc).await
     }
 
@@ -382,7 +384,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use tape_peer_manager::PeerManager;
+    use tape_peer_manager::{PeerManager, PeerNode};
     use peer_memory::MemoryApi;
     use tape_rpc_client::RpcClient;
     use tape_store_memory::MemoryStore;
@@ -478,6 +480,39 @@ mod tests {
         for holder in state.current.holders() {
             assert!(ctx.peer_manager.contains(holder.node), "holder {}", holder.node);
         }
+    }
+
+    // an address patched from an instruction outlives a refresh whose Node
+    // account load fails, and a holder the directory did not know is added
+    #[tokio::test]
+    async fn keeps_patched_peer() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EpochNumber(3))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(7);
+        let state = ctx.state();
+        let patched: Address = harness.node(0).node_address.into();
+        let unknown: Address = harness.node(1).node_address.into();
+        let moved = NetworkAddress::new_ipv4([127, 0, 0, 1], 9001);
+        let entry = state.find_holder(patched).expect("holder");
+        assert_ne!(entry.network_address, moved);
+        assert!(state.find_holder(unknown).is_some());
+
+        let mut peer = PeerNode::from_holder(entry);
+        peer.network_address = moved;
+        ctx.peer_manager.add_peer(peer);
+        harness
+            .rpc()
+            .set_account_data(Address::new_unique(), tapedrive::ID, &[AccountType::Node as u8])
+            .expect("write a short node account");
+
+        assert!(ctx.refresh_peers().await.is_err());
+
+        assert_eq!(ctx.peer_manager.resolve(patched), Some(moved));
+        assert!(ctx.peer_manager.contains(unknown));
     }
 
     // a Node account that loads replaces what the Group entry said

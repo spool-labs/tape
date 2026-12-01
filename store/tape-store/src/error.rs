@@ -1,6 +1,6 @@
 //! Error types for tape-store operations
 
-use tape_core::types::{EpochNumber, SpoolIndex};
+use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use thiserror::Error;
 
@@ -26,10 +26,6 @@ pub enum TapeStoreError {
     /// Spool not found
     #[error("Spool not found: spool={0}")]
     SpoolNotFound(u16),
-
-    /// Committee not found for epoch
-    #[error("Committee not found for epoch {0}")]
-    CommitteeNotFound(EpochNumber),
 
     /// Invalid data length
     #[error("Invalid data length: expected {expected}, got {actual}")]

@@ -9,7 +9,7 @@ use tape_api::instruction::{
 };
 use tape_chain_harness::ChainHarness;
 use tape_core::system::EpochPhase;
-use tape_core::types::EpochNumber;
+use tape_core::types::{EpochNumber, SpoolCount};
 use tape_crypto::ed25519::Keypair;
 use tape_crypto::Address;
 use tape_protocol::fetch::{fetch_state, fetch_state_speculative, EpochGuess};
@@ -56,7 +56,7 @@ async fn fetched_state() {
     assert_eq!(state.current.holder_count(), 20);
     assert_eq!(
         state.find_holder(address(&harness, 0)).map(|holder| holder.spools),
-        Some(1),
+        Some(SpoolCount(1)),
     );
     assert!(state.find_holder(address(&harness, 20)).is_none());
 

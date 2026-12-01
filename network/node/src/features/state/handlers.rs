@@ -8,6 +8,7 @@ use tape_api::event::{
     PoolAdvanced, SnapshotFinalized, SpoolSynced, VoteRecorded,
 };
 use tape_api::state::Epoch;
+use tape_blocks::ParsedInstruction;
 use tape_peer_manager::PeerNode;
 use tape_core::bls::BlsPubkey;
 use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
@@ -27,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
+use crate::features::block::ingestor::ParsedBlock;
 use crate::features::vote::all_vote_groups_signed;
 
 pub struct ProtocolStateHandlers<Db: Store, Cluster: Api, Blockchain: Rpc> {
@@ -45,6 +47,84 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             context,
             cancel,
         }
+    }
+
+    /// Apply one block's instructions to the protocol state, in order
+    pub async fn handle_block(&self, block: &ParsedBlock) -> Result<(), NodeError> {
+        for instruction in &block.instructions {
+            match instruction {
+                ParsedInstruction::CreateEpoch { event, .. } => {
+                    self.handle_create_epoch(*event).await?;
+                }
+                ParsedInstruction::CommitEpoch { event } => {
+                    self.handle_commit_epoch(event.epoch, event.next_nonce).await?;
+                }
+                ParsedInstruction::AdvanceEpoch { event } => {
+                    self.handle_advance_epoch(event.new_epoch, block.slot).await?;
+                }
+                ParsedInstruction::StartNetwork => {
+                    self.handle_start_network(block.slot).await?;
+                }
+                ParsedInstruction::SyncSpool { event, .. } => {
+                    self.handle_sync_spool(*event).await?;
+                }
+                ParsedInstruction::AdvancePool { event, .. } => {
+                    self.handle_advance_pool(*event).await?;
+                }
+                ParsedInstruction::RegisterNode {
+                    name,
+                    network_address,
+                    network_tls,
+                    bls_pubkey,
+                    preferences,
+                    event,
+                    ..
+                } => {
+                    self.handle_register_node(
+                        *event,
+                        *name,
+                        *network_address,
+                        *network_tls,
+                        *bls_pubkey,
+                        *preferences,
+                    )
+                    .await?;
+                }
+                ParsedInstruction::SetName { node, name } => {
+                    self.handle_set_name(*node, *name).await?;
+                }
+                ParsedInstruction::SetNetworkAddress { node, network_address } => {
+                    self.handle_set_network_address(*node, *network_address).await?;
+                }
+                ParsedInstruction::SetNetworkTls { node, network_tls } => {
+                    self.handle_set_network_tls(*node, *network_tls).await?;
+                }
+                ParsedInstruction::SetBlsPubkey { node, bls_pubkey } => {
+                    self.handle_set_bls_pubkey(*node, *bls_pubkey).await?;
+                }
+                ParsedInstruction::JoinCommittee { event, .. } => {
+                    self.handle_join_committee(*event).await?;
+                }
+                ParsedInstruction::NodeEvicted { event } => {
+                    self.handle_evict(*event).await?;
+                }
+                ParsedInstruction::VoteSnapshot { event, .. } => {
+                    self.handle_snapshot_vote(*event).await?;
+                }
+                ParsedInstruction::FinalizeSnapshot { event, .. } => {
+                    self.handle_snapshot_finalized(*event).await?;
+                }
+                ParsedInstruction::VoteAssignment { event, root, settings, .. } => {
+                    self.handle_assignment_vote(*event, *root, *settings).await?;
+                }
+                ParsedInstruction::FinalizeGroup { event, .. } => {
+                    self.handle_finalize_group(*event).await?;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
     }
 
     pub async fn handle_advance_epoch(
@@ -87,9 +167,15 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         // ahead: its joins are replayed here and handled again later, and the
         // set is keyed by node, so each counts once. A fetch that lands on
         // the epoch already held keeps the set this manager built.
+        //
+        // The fetch can be ahead of this block and read the epoch as Closing
+        // while the joins before the commit are still to be handled. So the
+        // joins of a new epoch start open whatever phase was read, and only
+        // the commit's block closes them.
         let outgoing = self.context.state();
         if outgoing.epoch() == state.epoch() {
             state.next_joined = outgoing.next_joined.clone();
+            state.has_closed_joins = outgoing.has_closed_joins;
         } else {
             let entries = self
                 .context
@@ -151,7 +237,10 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             return Ok(());
         }
 
+        // Blocks are handled in order, so every join the program accepted
+        // before this commit is already in the set.
         state.current.epoch.state.phase = EpochPhase::Closing as u64;
+        state.has_closed_joins = true;
 
         let next_epoch = epoch.next();
         let Some(next) = state.next_epoch.as_mut() else {
@@ -259,8 +348,8 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
 
     /// Upsert the peer from the parsed registration; the event's node address
     /// is authoritative. No chain fetch: the ix data carries the metadata, and
-    /// registration carries no stake, which is stamped only from pool advances
-    /// and protocol state.
+    /// registration carries no stake, which comes from the Node account load
+    /// and from pool advances.
     pub async fn handle_register_node(
         &self,
         event: NodeRegistered,

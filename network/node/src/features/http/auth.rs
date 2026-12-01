@@ -4,9 +4,14 @@
 //! client cert's SPKI as a [`PeerIdentity`] and attaches it to every request
 //! on that connection. This module turns that raw identity into request-scoped
 //! peer capabilities:
-//! - [`ActivePeer`]: the cert maps to a node in the current committee.
+//! - [`ActivePeer`]: the cert maps to a node that holds a spool in the current
+//!   or the previous epoch, or is in the next epoch's active set.
 //! - [`StakedPeer`]: the cert maps to a registered node whose stake satisfies
 //!   the local node's access threshold.
+//!
+//! Nothing on chain keeps a TLS key to one node. Each capability goes to the
+//! node that earns it among those that carry the key, so a node registered
+//! under another node's key takes nothing from it.
 //!
 //! Committee-only handlers declare `_active_peer: ActivePeer`; hard-gated read
 //! handlers declare `_staked_peer: StakedPeer`; threshold-conditioned routes
@@ -27,12 +32,13 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 
+use tape_peer_manager::PeerNode;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::Address;
-use tape_protocol::Api;
+use tape_protocol::{Api, ProtocolState};
 use tracing::trace;
 
 use crate::core::atlas::AtlasBuffer;
@@ -40,10 +46,11 @@ use crate::core::atlas::AtlasBuffer;
 use super::peer_identity::PeerIdentity;
 use super::state::AppState;
 
-/// A request caller authenticated as a current committee peer via mTLS.
+/// A request caller authenticated as a committee peer via mTLS.
 ///
 /// Present in request extensions only when the handshake yielded a client cert
-/// whose SPKI maps to a known node account in the local current committee.
+/// whose SPKI maps to a known node account that holds a spool in the current
+/// or the previous epoch, or is in the next epoch's active set.
 #[derive(Clone, Copy, Debug)]
 pub struct ActivePeer {
     pub node: Address,
@@ -189,30 +196,34 @@ where
         req.extensions_mut().insert(observer);
     }
     if let Some(tls_pubkey) = identity.pubkey() {
-        if let Some(peer) = state.context.peer_manager.peer_for_tls_pubkey(tls_pubkey) {
-            let node = peer.node;
-            let threshold = local_access_threshold(&state);
-            if state.context.state().is_committee_peer(node) {
-                req.extensions_mut().insert(ActivePeer { node, tls_pubkey });
-            }
+        let peers = state.context.peer_manager.peers_for_tls_pubkey(tls_pubkey);
+        let threshold = local_access_threshold(&state);
+        let active = find_committee_peer(&peers, &state.context.state());
+        let staked = find_most_staked(&peers);
+
+        if let Some(node) = active {
+            req.extensions_mut().insert(ActivePeer { node, tls_pubkey });
+        }
+        if let Some(peer) = staked {
             if peer.stake >= threshold {
                 req.extensions_mut().insert(StakedPeer {
-                    node,
+                    node: peer.node,
                     tls_pubkey,
                     stake: peer.stake,
                 });
             }
+        }
+
+        if peers.is_empty() {
+            trace!(tls_pubkey = %tls_pubkey, "peer auth rejected unknown tls pubkey");
+        } else {
             trace!(
-                node = %node,
                 tls_pubkey = %tls_pubkey,
-                stake = peer.stake.0,
+                nodes = peers.len(),
+                active = ?active,
                 access_threshold = threshold.0,
-                active = state.context.state().is_committee_peer(node),
-                staked = peer.stake >= threshold,
                 "peer auth resolved"
             );
-        } else {
-            trace!(tls_pubkey = %tls_pubkey, "peer auth rejected unknown tls pubkey");
         }
     } else {
         trace!("peer auth anonymous request");
@@ -235,4 +246,113 @@ where
         .get(state.context.node_address())
         .map(|peer| peer.preferences.access_threshold)
         .unwrap_or(TAPE(0))
+}
+
+/// Find the committee peer among the nodes that carry one TLS key, the lowest
+/// address when several are.
+fn find_committee_peer(peers: &[PeerNode], state: &ProtocolState) -> Option<Address> {
+    for peer in peers {
+        if state.is_committee_peer(peer.node) {
+            return Some(peer.node);
+        }
+    }
+    None
+}
+
+/// Find the node with the most stake among the nodes that carry one TLS key,
+/// the lowest address on a tie.
+fn find_most_staked(peers: &[PeerNode]) -> Option<&PeerNode> {
+    let mut most: Option<&PeerNode> = None;
+    for peer in peers {
+        match most {
+            Some(staked) if staked.stake >= peer.stake => {}
+            Some(_) | None => most = Some(peer),
+        }
+    }
+    most
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_core::types::coin::TAPE;
+    use tape_core::types::tls::NetworkTlsPubkey;
+    use tape_core::types::EpochNumber;
+    use tape_crypto::Address;
+    use tape_peer_manager::PeerNode;
+
+    use super::{find_committee_peer, find_most_staked};
+    use crate::harness::NodeHarness;
+
+    // a node with no spool and no stake, registered under a holder's TLS key
+    // at a lower address, takes neither check from the holder
+    #[tokio::test]
+    async fn squatter_on_tls_key() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EpochNumber(3))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(7);
+        ctx.refresh_peers().await.expect("refresh peers");
+        let state = ctx.state();
+        let holder = Address::from(harness.node(0).node_address);
+        let mut low = [0u8; 32];
+        low[31] = 1;
+        let squatter = Address::new(low);
+        let key = NetworkTlsPubkey::new_unique();
+        assert!(state.find_holder(holder).is_some());
+        assert!(squatter < holder);
+
+        let mut entry = ctx.peer_manager.get(holder).expect("holder entry");
+        assert!(entry.stake > TAPE(0));
+        entry.tls_pubkey = key;
+        ctx.peer_manager.add_peer(entry.clone());
+        ctx.peer_manager.add_peer(PeerNode {
+            node: squatter,
+            stake: TAPE(0),
+            ..entry
+        });
+
+        let peers = ctx.peer_manager.peers_for_tls_pubkey(key);
+        let staked = find_most_staked(&peers).expect("a staked peer");
+
+        assert_eq!(peers[0].node, squatter);
+        assert_eq!(find_committee_peer(&peers, &state), Some(holder));
+        assert_eq!(staked.node, holder);
+    }
+
+    // a key no node carries, or only nodes outside the committee carry,
+    // passes neither check
+    #[tokio::test]
+    async fn unknown_tls_key() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EpochNumber(3))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(7);
+        ctx.refresh_peers().await.expect("refresh peers");
+        let state = ctx.state();
+        let key = NetworkTlsPubkey::new_unique();
+
+        let unset = ctx.peer_manager.peers_for_tls_pubkey(NetworkTlsPubkey::default());
+        assert!(unset.is_empty());
+        assert!(find_committee_peer(&unset, &state).is_none());
+        assert!(find_most_staked(&unset).is_none());
+
+        let holder = Address::from(harness.node(0).node_address);
+        let entry = ctx.peer_manager.get(holder).expect("holder entry");
+        ctx.peer_manager.add_peer(PeerNode {
+            node: Address::new_unique(),
+            tls_pubkey: key,
+            stake: TAPE(0),
+            ..entry
+        });
+
+        let outside = ctx.peer_manager.peers_for_tls_pubkey(key);
+        assert_eq!(outside.len(), 1);
+        assert!(find_committee_peer(&outside, &state).is_none());
+    }
 }

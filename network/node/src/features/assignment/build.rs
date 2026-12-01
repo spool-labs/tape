@@ -74,9 +74,10 @@ where
     }
 }
 
-// Assemble the candidate once the commit has closed the next epoch's joins.
-// From then on the joined set, its active set and every vote in the tally
-// are fixed, so every node builds the same candidate.
+// Assemble the candidate from a state whose joined set holds every join the
+// commit closed. The assignment manager calls this only once
+// `has_closed_joins` is set. From then on the joined set, its active set and
+// every vote in the tally are fixed, so every node builds the same candidate.
 //
 // The spooler works on a packed layout: n holders per group with no gaps. The
 // chain's arrays are MAX_GROUP_SIZE wide, with positions at or past n left

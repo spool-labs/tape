@@ -455,6 +455,12 @@ async fn assert_resumed_upload(
         ),
         "the upload should die where its source ends"
     );
+    // one node listed the chunk, and the next listing may go to another
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the dead upload's chunk");
     let landed = chunk_tracks(owner, &tape, &stored_name).await;
     assert_eq!(landed.len(), 1, "the dead upload should leave its first chunk");
     assert!(!landed[0].is_certified(), "the dead upload should leave its chunk with no certificate");

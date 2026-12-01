@@ -12,15 +12,21 @@ use tape_e2e_simnet::{
 const TARGET_GROUPS: u64 = 10;
 const NODE_COUNT: usize = 25;
 const GENESIS_STAKE: u64 = 1_000;
-// Below the genesis nodes' stake, so the cap cuts the late nodes first.
+// Half the genesis nodes' stake, so the cap cuts the late nodes first, and
+// with ten groups the stake split alone would give each of them spools.
 const LATE_STAKE: u64 = 500;
-// The vote for the wider cap is counted in epoch 1, reaches System at the
-// advance into epoch 2, and cuts the active set built during epoch 2.
+// The group count is voted before genesis, so epoch 1's tally counts it and
+// epoch 3 is the first with ten groups. The wider cap is voted in epoch 1
+// after its joins, so epoch 2's tally counts it, it reaches System at the
+// advance into epoch 3, and it cuts the active set built during epoch 3.
+const GENESIS_EPOCH: EpochNumber = EpochNumber(1);
 const CAPPED_EPOCH: EpochNumber = EpochNumber(2);
-const WIDE_EPOCH: EpochNumber = EpochNumber(3);
+const CUT_EPOCH: EpochNumber = EpochNumber(3);
+const WIDE_EPOCH: EpochNumber = EpochNumber(4);
 
 // more nodes join than the cap allows: the highest-stake nodes hold every
-// spool, and the rest take spools in the first epoch built under a wider cap
+// spool, also where the stake split would give the rest some, and the rest
+// take spools in the first epoch built under a wider cap
 #[test]
 fn committee_increase() {
     run_simnet_test(committee_increase_inner);
@@ -58,10 +64,6 @@ async fn committee_increase_inner() {
             .set_spool_groups_many(&all, TARGET_GROUPS)
             .await
             .expect("set spool group preferences");
-        scenario
-            .set_committee_size_many(&all, NODE_COUNT as u64)
-            .await
-            .expect("set committee size preferences");
         scenario.start_network().await.expect("start network");
     }
 
@@ -99,6 +101,22 @@ async fn committee_increase_inner() {
             .iter()
             .all(|node| !genesis_owners.contains(node)),
         "late nodes should not own genesis spools"
+    );
+
+    // Every join for epoch 2 is on chain, so none of them carries the wider
+    // cap, and it lands one epoch behind the group count.
+    scenario
+        .wait_next_joined(NODE_COUNT, active_timeout)
+        .await
+        .expect("every node joined epoch 2");
+    scenario
+        .set_committee_size_many(&all, NODE_COUNT as u64)
+        .await
+        .expect("set committee size preferences");
+    assert_eq!(
+        scenario.current_epoch_number().await.expect("current epoch"),
+        GENESIS_EPOCH.0,
+        "the committee size votes should land in epoch 1"
     );
 
     // Every node joined epoch 2, and its assignment was built under the
@@ -142,8 +160,8 @@ async fn committee_increase_inner() {
     }
     let system = scenario.read_system().await.expect("read system");
     assert_eq!(
-        system.committee_size, NODE_COUNT as u64,
-        "epoch 2 should carry the new committee-size preference"
+        system.committee_size, TAPENET_GROUP_SIZE as u64,
+        "the cap should stay at the genesis size through epoch 2"
     );
     assert_eq!(
         scenario.committee_size().await.expect("committee size"),
@@ -158,18 +176,82 @@ async fn committee_increase_inner() {
         "late nodes should not own spools under the cap"
     );
 
-    // Epoch 3's assignment was built during epoch 2, under the voted cap.
+    // Epoch 3's assignment is built during epoch 2: ten groups, under the
+    // genesis cap. Ten groups are 200 spools and a node holds at most one
+    // per group. The stake split over all 25 nodes would give each genesis
+    // node nine and each late node four: the 200 largest quotients end at
+    // 1,000 / 17, above a late node's fifth, 500 / 9. The cut at the cap
+    // leaves the late nodes out, so each genesis node holds ten.
+    scenario
+        .wait_next_joined(NODE_COUNT, active_timeout)
+        .await
+        .expect("every node joined epoch 3");
     let epoch3 = scenario
         .self_advance_epoch(epoch_timeout)
         .await
         .expect("advance to epoch 3");
-    assert_eq!(epoch3, WIDE_EPOCH.0, "expected epoch 3");
+    assert_eq!(epoch3, CUT_EPOCH.0, "expected epoch 3");
+    scenario
+        .wait_nodes_active(&genesis_committee, active_timeout)
+        .await
+        .expect("genesis committee active at epoch 3");
+    let cut = scenario.read_epoch().await.expect("read epoch 3");
+    assert_eq!(
+        cut.joined_count, NODE_COUNT as u64,
+        "every node should hold a seat for epoch 3"
+    );
+    assert_eq!(
+        cut.holder_count, TAPENET_GROUP_SIZE as u64,
+        "the nodes with spools should stay within the cap across ten groups"
+    );
+    for &node in &genesis_committee {
+        let seat = scenario.read_seat(node, CUT_EPOCH).await.expect("read seat");
+        assert!(
+            seat.is_some_and(|seat| seat.spools == TARGET_GROUPS),
+            "genesis node {node} should hold one spool in every group"
+        );
+    }
+    for &node in &late_nodes {
+        let seat = scenario.read_seat(node, CUT_EPOCH).await.expect("read seat");
+        assert!(
+            seat.is_some_and(|seat| seat.spools == 0),
+            "late node {node} should hold a seat with no spools past the cap"
+        );
+    }
+    let system = scenario.read_system().await.expect("read system");
+    assert_eq!(
+        system.committee_size, NODE_COUNT as u64,
+        "epoch 3 should carry the new committee-size preference"
+    );
+    assert_eq!(
+        scenario.committee_size().await.expect("committee size"),
+        genesis_committee.len(),
+        "unexpected epoch 3 committee size"
+    );
+    let cut_owners = assert_group_owners(&scenario, TARGET_GROUPS, TARGET_GROUPS).await;
+    assert!(
+        late_node_addresses
+            .iter()
+            .all(|node| !cut_owners.contains(node)),
+        "late nodes should not own spools past the cap"
+    );
+
+    // Epoch 4's assignment was built during epoch 3, under the voted cap.
+    scenario
+        .wait_next_joined(NODE_COUNT, active_timeout)
+        .await
+        .expect("every node joined epoch 4");
+    let epoch4 = scenario
+        .self_advance_epoch(epoch_timeout)
+        .await
+        .expect("advance to epoch 4");
+    assert_eq!(epoch4, WIDE_EPOCH.0, "expected epoch 4");
     assert_eq!(
         scenario.committee_size().await.expect("committee size"),
         NODE_COUNT,
-        "the wider active set should appear in epoch 3"
+        "the wider active set should appear in epoch 4"
     );
-    let wide = scenario.read_epoch().await.expect("read epoch 3");
+    let wide = scenario.read_epoch().await.expect("read epoch 4");
     assert_eq!(
         wide.holder_count, NODE_COUNT as u64,
         "every node should hold a spool under the wider cap"

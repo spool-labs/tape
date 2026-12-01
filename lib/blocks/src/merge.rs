@@ -167,8 +167,8 @@ pub fn merge(
             }
 
             // A vote reaching supermajority logs the removal before the vote
-            // record. Emit the removal so the committee drop replays, then drain
-            // the vote record.
+            // record. Emit the removal so a replay takes the node out of the
+            // joined set, then drain the vote record.
             RawInstruction::VoteEviction => {
                 if let Some(TapedriveEvent::NodeEvicted(evicted)) = events.front() {
                     result.push(ParsedInstruction::NodeEvicted { event: *evicted });

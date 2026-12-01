@@ -356,7 +356,7 @@ fn seat_of(
 
     let mut seat = Seat::new(bundle.epoch.id, node_spec.stake);
     if let Some(holder) = bundle.find_holder(identity.node_address.into()) {
-        seat.spools = holder.spools;
+        seat.spools = holder.spools.0;
     }
     Some(seat)
 }

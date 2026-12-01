@@ -279,10 +279,11 @@ async fn previous_group_peers<Blockchain: Rpc, Cluster: Api>(
         .ok()?;
 
     // A node that left the groups is in no current entry, so the directory
-    // learns how to reach it from last epoch's entry. A current entry wins.
+    // learns how to reach it from last epoch's entry. A current holder's
+    // entry wins.
     let entries = EpochBundle::new(Epoch::zeroed(), vec![account]);
     for holder in entries.holders() {
-        if !client.peer_manager.contains(holder.node) {
+        if state.find_holder(holder.node).is_none() {
             client.peer_manager.add_peer(PeerNode::from_holder(holder));
         }
     }
@@ -348,5 +349,86 @@ pub(crate) async fn fetch_track_data<Blockchain: Rpc, Cluster: Api>(
         Err(TapedriveError::Peer(ApiError::Other(
             "no responsible peer returned track data".into(),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rpc_litesvm::LiteSvmRpc;
+    use tape_api::program::tapedrive::{self, group_pda};
+    use tape_api::state::{Group, System};
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::spooler::GroupIndex;
+    use tape_core::system::Spool;
+    use tape_core::thresholds::TrustModel;
+    use tape_core::types::EpochNumber;
+    use tape_core::types::network::NetworkAddress;
+
+    use super::*;
+
+    const EPOCH: EpochNumber = EpochNumber(3);
+    const GROUP: GroupIndex = GroupIndex(0);
+
+    fn to_local(port: u16) -> NetworkAddress {
+        NetworkAddress::new_ipv4([127, 0, 0, 1], port)
+    }
+
+    /// The only group of an epoch, held by these nodes at these ports
+    fn held_group(epoch: EpochNumber, holders: &[(Address, u16)]) -> Group {
+        let mut group = Group {
+            id: GROUP,
+            epoch,
+            ..Group::zeroed()
+        };
+        for (position, (node, port)) in holders.iter().enumerate() {
+            group.spools[position] = Spool {
+                node: *node,
+                network_address: to_local(*port),
+                ..Spool::zeroed()
+            };
+        }
+
+        group
+    }
+
+    // a node that left the groups is reached at last epoch's entry, and a current holder keeps its own
+    #[tokio::test]
+    async fn left_node_entry() {
+        let stayed = Address::new_unique();
+        let left = Address::new_unique();
+        let older = held_group(EPOCH.prev().prev(), &[(left, 1)]);
+        let previous = held_group(EPOCH.prev(), &[(stayed, 2), (left, 3)]);
+        let current = held_group(EPOCH, &[(stayed, 4)]);
+
+        let system = System {
+            profile: TAPENET_PROFILE.into(),
+            trust_model: TrustModel::Permissionless.into(),
+            previous_group_count: 1,
+            ..System::zeroed()
+        };
+        let epoch = Epoch {
+            id: EPOCH,
+            total_groups: 1,
+            ..Epoch::zeroed()
+        };
+        let state = ProtocolState::new(system, EpochBundle::new(epoch, vec![current]));
+
+        let rpc = LiteSvmRpc::new();
+        let (address, _) = group_pda(EPOCH.prev(), GROUP);
+        rpc.set_account_data(address, tapedrive::ID, &previous.pack())
+            .expect("put last epoch's group on chain");
+        let client = Tapedrive::new_read_only(rpc);
+        // the directory keeps what it learned in an older epoch
+        let learned = EpochBundle::new(Epoch::zeroed(), vec![older]);
+        for holder in learned.holders() {
+            client.peer_manager.add_peer(PeerNode::from_holder(holder));
+        }
+        client.peer_manager.resolve_peers(&state);
+
+        let peers = previous_group_peers(&client, &state, VirtualGroup(0)).await;
+
+        assert_eq!(peers.expect("last epoch's holders").len(), 2);
+        assert_eq!(client.peer_manager.resolve(left), Some(to_local(3)));
+        assert_eq!(client.peer_manager.resolve(stayed), Some(to_local(4)));
     }
 }

@@ -1,7 +1,7 @@
 //! `SetCommitteeSize` handler.
 //!
-//! Updates a node's preferred committee capacity. The aggregated network
-//! value is recomputed at the next epoch boundary.
+//! Updates a node's preferred committee size. The node's next join carries
+//! it into the settings tally, and the result takes effect two advances on.
 
 use tape_api::program::prelude::*;
 

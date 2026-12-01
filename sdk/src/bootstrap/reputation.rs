@@ -33,7 +33,7 @@ const FNV_PRIME: u64 = 0x100_0000_01b3;
 /// Only a transport problem counts. A peer that answers "not found", "not
 /// responsible" or "blacklisted" is working correctly and simply does not have
 /// what was asked for, and a rate limit is backpressure with its own retry
-/// window. Counting any of those would quarantine a healthy committee on the
+/// window. Counting any of those would quarantine healthy peers on the
 /// first miss, which is the failure mode this whole mechanism exists to avoid.
 pub fn counts_against_peer(error: &ApiError) -> bool {
     match error {
@@ -216,7 +216,7 @@ impl Reputation {
     /// Order peers best first. Nothing is ever removed, only demoted.
     ///
     /// The lock is taken once for the whole list. Ranking each peer separately
-    /// would lock and rescan per element, which on a full committee is hundreds
+    /// would lock and rescan per element, which on a full peer list is hundreds
     /// of acquisitions for one query.
     pub fn order(&self, peers: &[Address]) -> Vec<Address> {
         let now = now_secs();

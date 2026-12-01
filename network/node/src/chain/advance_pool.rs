@@ -56,4 +56,24 @@ mod tests {
         assert_eq!(node.latest_advance_epoch, prev_epoch);
         assert_eq!(history_tape.tracks.num_tracks(), 1);
     }
+
+    // the program takes a pool advance in Sync, ahead of the node's join
+    #[tokio::test]
+    async fn sync_phase() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Sync)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+
+        submit_advance_pool(&ctx).await.expect("submit advance pool");
+
+        let authority = ctx.pubkey().address();
+        let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
+
+        assert_eq!(node.latest_advance_epoch, EPOCH.prev());
+    }
 }

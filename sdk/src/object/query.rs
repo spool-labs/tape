@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use tape_rpc::Rpc;
 use tape_core::types::StorageUnits;
 use tape_crypto::prelude::Address;
@@ -7,6 +9,7 @@ use tape_protocol::Api;
 use tape_protocol::api::{ApiError, ListObjectsReq, ListObjectsRes};
 
 use super::types::{ListObjectsQuery, ListedObject, ObjectListPage, ObjectMeta};
+use crate::bootstrap::counts_against_peer;
 use crate::error::TapedriveError;
 use crate::tapedrive::Tapedrive;
 use crate::track::queryable_peers;
@@ -96,10 +99,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         limit: u32,
     ) -> Result<ListObjectsRes, TapedriveError> {
         let peers = queryable_peers(self).await?;
+        // The best peer is asked first, and each outcome feeds the order of the next listing
+        let ordered = self.reputation.order(&peers);
         let mut last_error = None;
         let mut saw_not_found = false;
 
-        for node in peers {
+        for node in ordered {
             let req = ListObjectsReq {
                 bucket: *bucket,
                 prefix: prefix.to_vec(),
@@ -107,10 +112,23 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 cursor: cursor.clone(),
                 limit,
             };
-            match self.api.list_objects(node, &req).await {
-                Ok(res) => return Ok(res),
-                Err(ApiError::NotFound) => saw_not_found = true,
-                Err(error) => last_error = Some(error),
+            let started = Instant::now();
+            let error = match self.api.list_objects(node, &req).await {
+                Ok(res) => {
+                    self.reputation.record_success(node, started.elapsed());
+                    return Ok(res);
+                }
+                Err(error) => error,
+            };
+
+            // A peer that answers "no" is healthy, as in the track ladder
+            match counts_against_peer(&error) {
+                true => self.reputation.record_failure(node),
+                false => self.reputation.record_success(node, started.elapsed()),
+            }
+            match error {
+                ApiError::NotFound => saw_not_found = true,
+                error => last_error = Some(error),
             }
         }
 
@@ -135,6 +153,7 @@ mod tests {
     use tape_privacy::object::errors::ObjectError;
     use tape_privacy::object::header::get_encrypted_size;
 
+    use crate::bootstrap::QUARANTINE_THRESHOLD;
     use crate::keys::operator::TapeOperator;
     use crate::keys::tape_key::TapeKey;
     use crate::testing::{Cluster, GET_TRACK_DATA, LIST_OBJECTS};
@@ -200,5 +219,57 @@ mod tests {
             refused,
             Err(TapedriveError::Privacy(PrivacyError::Object(ObjectError::BudgetTooSmall { .. })))
         ));
+    }
+
+    // a listing asks the peer the reputation table ranks first: a timed peer leads, a quarantined one trails
+    #[tokio::test]
+    async fn reputation_order() {
+        let bucket = Address::new_unique();
+
+        let timed = Cluster::with_liar();
+        timed
+            .client
+            .list_objects(&bucket, ListObjectsQuery::new(NAME))
+            .await
+            .expect("the timed peer answers");
+
+        assert_eq!(timed.count_lies(LIST_OBJECTS), 1);
+        assert_eq!(timed.count(LIST_OBJECTS), 0);
+
+        let quarantined = Cluster::with_liar();
+        let liar = quarantined.liar_node.expect("liar");
+        for _ in 0..QUARANTINE_THRESHOLD {
+            quarantined.client.reputation.record_failure(liar);
+        }
+        quarantined
+            .client
+            .list_objects(&bucket, ListObjectsQuery::new(NAME))
+            .await
+            .expect("the other peer answers");
+
+        assert_eq!(quarantined.count_lies(LIST_OBJECTS), 0);
+        assert_eq!(quarantined.count(LIST_OBJECTS), 1);
+    }
+
+    // a listing passes over a peer that times out, and records the outcome of both peers
+    #[tokio::test]
+    async fn dead_peer() {
+        let cluster = Cluster::with_liar();
+        let liar = cluster.liar_node.expect("liar");
+        cluster.liar.lock().expect("liar").is_down = true;
+        cluster.list(NAME, StorageUnits::from_bytes(PLAIN_BYTES));
+
+        let page = cluster
+            .client
+            .list_objects(&Address::new_unique(), ListObjectsQuery::new(NAME))
+            .await
+            .expect("the live peer answers");
+
+        let state = cluster.client.reputation.snapshot().expect("reputation");
+        assert_eq!(page.objects.len(), 1);
+        assert_eq!(cluster.count_lies(LIST_OBJECTS), 1);
+        assert_eq!(cluster.count(LIST_OBJECTS), 1);
+        assert_eq!(state.peers[&liar].consecutive_failures, 1);
+        assert_eq!(state.peers.len(), 2);
     }
 }

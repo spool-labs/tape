@@ -478,7 +478,7 @@ where
             index,
             address: holder.node.to_string(),
             name: name_of(holder.node),
-            spools: holder.spools,
+            spools: holder.spools.0,
             status,
             source,
             non_committee: false,

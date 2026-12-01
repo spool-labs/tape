@@ -7,8 +7,10 @@ use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::encoding::{ErasureCode, RSParams};
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::thresholds::TrustModel;
+use tape_core::types::coin::TAPE;
 use tape_core::types::{BasisPoints, EpochNumber};
 use tape_crypto::address::Address;
+use tape_e2e_simnet::fixtures::err::is_already_joined;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, SimnetHarness, run_simnet_test};
 
 const THREE_OF_FOUR: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
@@ -103,25 +105,26 @@ async fn evict_and_join_inner(order: Order) {
         Order::EvictFirst => {
             let suspended = wait_eviction(&harness, target).await;
             assert_eq!(suspended, TARGET_EPOCH, "the eviction should land in epoch 2");
-            assert_eq!(read_joined(&harness).await, GROUP_SIZE as u64 - 1);
+            assert_joined(&harness, GROUP_SIZE - 1).await;
 
             join_standby(&harness).await;
-            assert_eq!(read_joined(&harness).await, GROUP_SIZE as u64);
+            assert_joined(&harness, GROUP_SIZE).await;
         }
         Order::JoinFirst => {
             join_standby(&harness).await;
-            assert_eq!(read_joined(&harness).await, GROUP_SIZE as u64 + 1);
+            assert_joined(&harness, GROUP_SIZE + 1).await;
 
             let suspended = wait_eviction(&harness, target).await;
             assert_eq!(suspended, TARGET_EPOCH, "the eviction should land in epoch 2");
-            assert_eq!(read_joined(&harness).await, GROUP_SIZE as u64);
+            assert_joined(&harness, GROUP_SIZE).await;
         }
     }
 
     // The program refuses a second join, and counts the standby once.
     let repeat = harness.scenario().join_committee(STANDBY_NODE).await;
-    assert!(repeat.is_err(), "a second join for epoch 3 landed");
-    assert_eq!(read_joined(&harness).await, GROUP_SIZE as u64);
+    let refused = repeat.expect_err("a second join for epoch 3 landed");
+    assert!(is_already_joined(&refused), "the second join failed with {refused:#}");
+    assert_joined(&harness, GROUP_SIZE).await;
 
     harness
         .start_nodes_with_retry(&[STANDBY_NODE], 3, Duration::from_millis(200))
@@ -187,14 +190,26 @@ async fn join_standby(harness: &SimnetHarness) {
     assert!(seat.is_some(), "the standby's join should land in epoch 2");
 }
 
-/// Count the nodes that hold a seat for epoch 3
-async fn read_joined(harness: &SimnetHarness) -> u64 {
-    harness
-        .scenario()
+/// Check epoch 3's joined count, and its joined stake against the seats the
+/// nodes hold for it
+async fn assert_joined(harness: &SimnetHarness, count: usize) {
+    let scenario = harness.scenario();
+    let epoch = scenario
         .read_epoch_at(TARGET_EPOCH)
         .await
-        .expect("read epoch 3")
-        .joined_count
+        .expect("read epoch 3");
+    let seats = scenario
+        .read_seats(TARGET_EPOCH)
+        .await
+        .expect("read the seats for epoch 3");
+    let mut stake = TAPE(0);
+    for seat in &seats {
+        stake = stake.saturating_add(seat.stake);
+    }
+
+    assert_eq!(epoch.joined_count, count as u64, "joined count");
+    assert_eq!(seats.len(), count, "seats for epoch 3");
+    assert_eq!(epoch.joined_stake, stake, "joined stake");
 }
 
 /// The nodes that hold the group's spools this epoch, in spool order

@@ -91,15 +91,17 @@ async fn restart_vote_inner() {
         .stop_nodes(&[STOPPED_NODE])
         .await
         .expect("stop the other node");
-    let open = harness.scenario().read_epoch().await.expect("read epoch 2");
-    assert!(
-        open.id == RESTART_EPOCH && open.state.phase() == Some(EpochPhase::Active),
-        "the other node should be down before the vote opens"
-    );
     harness
         .stop_nodes(&[RESTARTED_NODE])
         .await
         .expect("stop the node");
+    // The epoch has no vote hash before its commit, so the node signed
+    // nothing for this vote before it went down.
+    let open = harness.scenario().read_epoch().await.expect("read epoch 2");
+    assert!(
+        open.id == RESTART_EPOCH && open.state.phase() == Some(EpochPhase::Active),
+        "both nodes should be down before the vote opens"
+    );
     harness
         .start_nodes_with_retry(&[RESTARTED_NODE], 3, Duration::from_millis(200))
         .await
@@ -109,6 +111,15 @@ async fn restart_vote_inner() {
         .wait_node_healthy(RESTARTED_NODE, HEALTH_TIMEOUT)
         .await
         .expect("restarted node healthy");
+    let next = harness
+        .scenario()
+        .read_epoch_at(RESTART_EPOCH.next())
+        .await
+        .expect("read epoch 3");
+    assert!(
+        !next.has_assignment_hash(),
+        "the assignment vote landed before the restarted node was back"
+    );
 
     let turned = harness
         .scenario()

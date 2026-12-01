@@ -268,6 +268,12 @@ where
         let Some(target_epoch) = state.next_epoch.as_ref().map(|next| next.id) else {
             return Ok(None);
         };
+        // The phase can come from a fetch that ran ahead of the blocks the
+        // state manager has handled, with joins still to come. The joined
+        // set is whole once the state manager has handled the commit's block.
+        if !state.has_closed_joins {
+            return Ok(None);
+        }
         if let Some(cached) = self.cache.get(state.epoch(), target_epoch) {
             return Ok(Some(cached.clone()));
         }
@@ -506,12 +512,13 @@ fn store_error(label: &'static str) -> impl FnOnce(tape_store::error::TapeStoreE
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use tape_api::event::{EpochCommitted, VoteProposed};
+    use tape_api::event::{EpochCommitted, NodeJoinedCommittee, VoteProposed};
     use tape_api::program::tapedrive::assignment_vote_pda;
     use tape_core::types::SlotNumber;
 
     use super::*;
     use crate::core::ingest::IngestState;
+    use crate::features::state::handlers::ProtocolStateHandlers;
     use crate::harness::NodeHarness;
 
     fn candidate(voting_epoch: EpochNumber, target_epoch: EpochNumber) -> AssignmentCandidate {
@@ -575,6 +582,64 @@ mod tests {
         let second = manager.build_candidate(ctx.state()).await.expect("build").expect("a candidate");
 
         assert_eq!(first.hash, second.hash);
+    }
+
+    // an advance fetch that reads the epoch as Closing while its joins are
+    // still queued builds nothing, and the commit's block opens the build
+    #[tokio::test]
+    async fn waits_for_commit_block() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(20)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(0);
+        ctx.ingest.publish(IngestState::AtTip);
+        let cancel = CancellationToken::new();
+        let seeded = ctx.state();
+        let epoch = seeded.epoch();
+        let nonce = seeded.next_epoch.expect("next epoch").nonce;
+        let expected = build_assignment(&ctx, seeded.clone(), &cancel)
+            .await
+            .expect("build")
+            .expect("a candidate");
+
+        // The node handles the advance from an older epoch, and its fetch
+        // reads the chain past the commit.
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), cancel.clone());
+        ctx.set_state(ProtocolState::default()).expect("publish an older state");
+        handlers
+            .handle_advance_epoch(epoch, SlotNumber(1))
+            .await
+            .expect("handle advance epoch");
+        let (_block_tx, block_rx) = mpsc::channel(1);
+        let mut manager = AssignmentManager::new(ctx.clone(), block_rx, cancel);
+
+        let fetched = ctx.state();
+        assert_eq!(fetched.phase(), EpochPhase::Closing);
+        assert!(fetched.next_joined.is_empty());
+        assert!(manager.build_candidate(fetched).await.expect("build").is_none());
+
+        // Every join is in, and the commit's block is still to come.
+        for joined in seeded.next_joined.get_active() {
+            let event = NodeJoinedCommittee {
+                node: joined.node,
+                stake: joined.stake,
+                preferences: joined.preferences,
+                activation_epoch: epoch.next(),
+                ..Zeroable::zeroed()
+            };
+            handlers.handle_join_committee(event).await.expect("handle join");
+        }
+        assert!(manager.build_candidate(ctx.state()).await.expect("build").is_none());
+        assert!(manager.cache.candidate.is_none());
+
+        handlers.handle_commit_epoch(epoch, nonce).await.expect("handle commit epoch");
+        let built = manager.build_candidate(ctx.state()).await.expect("build").expect("a candidate");
+
+        assert_eq!(built.hash, expected.hash);
     }
 
     // a node behind the tip builds nothing, and builds once it reaches the tip

@@ -12,7 +12,7 @@ use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, VIRTUAL_GROUP_COUN
 use tape_core::system::{EpochPhase, Spool};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_core::types::{BitmapRead, BitmapWrite, EpochNumber, SpoolIndex};
+use tape_core::types::{BitmapRead, BitmapWrite, EpochNumber, SpoolCount, SpoolIndex};
 use tape_crypto::Address;
 
 use crate::state::joined::{Joined, JoinedSet};
@@ -45,7 +45,7 @@ pub struct Holder {
 
     /// The node holds this many live spools in the epoch, which is its weight
     /// in the settings tally
-    pub spools: u64,
+    pub spools: SpoolCount,
 }
 
 /// Snapshot of on-chain protocol state.
@@ -57,6 +57,11 @@ pub struct Holder {
 /// A node is a member of the current or the previous epoch when it holds a
 /// spool in that epoch's Group accounts. The next epoch has no groups yet, so
 /// its members are the active set of `next_joined`.
+///
+/// `has_closed_joins` is true once `next_joined` holds every join the commit
+/// closed. A node sets it when it handles the commit's block. A fetched
+/// state starts without it in any phase, since its joins are still to come
+/// from the node's events.
 #[derive(Debug, Clone)]
 pub struct ProtocolState {
     pub system: System,
@@ -64,6 +69,7 @@ pub struct ProtocolState {
     pub previous: Option<EpochBundle>,
     pub next_epoch: Option<Epoch>,
     pub next_joined: Arc<JoinedSet>,
+    pub has_closed_joins: bool,
     pub candidate_epoch: Option<Epoch>,
     pub verified_at: Freshness,
 }
@@ -106,6 +112,7 @@ impl ProtocolState {
             previous: None,
             next_epoch: None,
             next_joined: Arc::new(JoinedSet::new(system.committee_size)),
+            has_closed_joins: false,
             candidate_epoch: None,
             verified_at: Freshness::default(),
         }
@@ -591,9 +598,9 @@ fn index_holders(groups: &[Group]) -> BTreeMap<Address, Holder> {
                 bls_pubkey: spool.bls_pubkey,
                 network_address: spool.network_address,
                 network_tls: spool.network_tls,
-                spools: 0,
+                spools: SpoolCount(0),
             });
-            holder.spools += 1;
+            holder.spools.0 += 1;
         }
     }
     holders
@@ -882,8 +889,8 @@ mod tests {
 
         assert_eq!(nodes, vec![address(1), address(2), address(3)]);
         assert_eq!(bundle.holder_count(), 3);
-        assert_eq!(bundle.find_holder(address(1)).map(|holder| holder.spools), Some(7));
-        assert_eq!(second.spools, 6);
+        assert_eq!(bundle.find_holder(address(1)).map(|holder| holder.spools), Some(SpoolCount(7)));
+        assert_eq!(second.spools, SpoolCount(6));
         assert_eq!(second.network_address, NetworkAddress::new_ipv4([127, 0, 0, 1], 9002));
         assert_eq!(second.network_tls, NetworkTlsPubkey::new([2; 32]));
         assert!(bundle.find_holder(Address::default()).is_none());
@@ -1163,7 +1170,7 @@ mod tests {
         assert_eq!(state.group_member_count_prev(VirtualGroup(0)), 1);
         assert_eq!(
             state.find_holder_prev(prev_owner).map(|holder| holder.spools),
-            Some(MAX_GROUP_SIZE as u64),
+            Some(SpoolCount(MAX_GROUP_SIZE as u64)),
         );
         assert!(state.find_holder(prev_owner).is_none());
     }

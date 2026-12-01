@@ -79,7 +79,11 @@ impl NodeHarness {
             .build()
             .await?;
 
-            ctx.set_state(chain.protocol_state())?;
+            // A chain seeded in Closing stands after the commit, with every
+            // join in the seeded set.
+            let mut state = chain.protocol_state();
+            state.has_closed_joins = state.phase() == EpochPhase::Closing;
+            ctx.set_state(state)?;
             contexts.push(ctx);
         }
 

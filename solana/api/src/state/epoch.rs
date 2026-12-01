@@ -21,7 +21,7 @@ pub struct Epoch {
     /// The state of the current epoch.
     pub state: EpochState,
 
-    /// Seed captured from the slot hash when this epoch was created.
+    /// Seed from the slot hash, written when the epoch before is committed.
     pub nonce: Hash,
 
     /// Voted on snapshot hash for the previous epoch.

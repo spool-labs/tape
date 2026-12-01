@@ -9,7 +9,7 @@
 
 use tape_core::bft::is_supermajority;
 use tape_core::system::NodePreferences;
-use tape_core::types::{BasisPoints, EpochDuration, StorageUnits, TAPE};
+use tape_core::types::{BasisPoints, EpochDuration, SpoolCount, StorageUnits, TAPE};
 use tape_protocol::ProtocolState;
 
 /// One node's preferences and the weight they count with.
@@ -19,7 +19,7 @@ pub struct PreferenceVote {
     pub preferences: NodePreferences,
 
     /// The node holds this many spools in the current epoch.
-    pub weight: u64,
+    pub weight: SpoolCount,
 }
 
 /// Errors from the settings tally.
@@ -76,7 +76,7 @@ pub fn tally_preferences(
 
     for vote in votes {
         let preferences = vote.preferences;
-        let weight = vote.weight;
+        let weight = vote.weight.0;
 
         committee_sizes.push((preferences.committee_size, weight));
         spool_group_counts.push((preferences.spool_groups, weight));
@@ -253,9 +253,9 @@ mod tests {
 
         assert_eq!(votes.len(), 2);
         assert_eq!(votes[0].preferences.spool_size, StorageUnits(1_000));
-        assert_eq!(votes[0].weight, 2);
+        assert_eq!(votes[0].weight, SpoolCount(2));
         assert_eq!(votes[1].preferences.spool_size, StorageUnits(500));
-        assert_eq!(votes[1].weight, 1);
+        assert_eq!(votes[1].weight, SpoolCount(1));
     }
 
     // a holder with no join for the next epoch has no vote, and its spool
@@ -271,7 +271,7 @@ mod tests {
         let result = tally(&votes, bounds, 1);
 
         assert_eq!(votes.len(), 1);
-        assert_eq!(votes[0].weight, 2);
+        assert_eq!(votes[0].weight, SpoolCount(2));
         // Two spools of three would fall short of a supermajority.
         assert_eq!(result.spool_size, StorageUnits(1_000));
     }
@@ -299,7 +299,7 @@ mod tests {
         for (count, weight) in pairs {
             votes.push(PreferenceVote {
                 preferences: NodePreferences { spool_groups: *count, ..NodePreferences::zeroed() },
-                weight: *weight,
+                weight: SpoolCount(*weight),
             });
         }
 
@@ -349,7 +349,7 @@ mod tests {
                     spool_size: StorageUnits(*size),
                     ..NodePreferences::zeroed()
                 },
-                weight: *weight,
+                weight: SpoolCount(*weight),
             });
         }
 
@@ -385,7 +385,7 @@ mod tests {
                     max_reservation_epochs: *epochs,
                     ..NodePreferences::zeroed()
                 },
-                weight: *weight,
+                weight: SpoolCount(*weight),
             });
         }
 
@@ -424,7 +424,7 @@ mod tests {
                     challenge_cadence: *slots,
                     ..NodePreferences::zeroed()
                 },
-                weight: *weight,
+                weight: SpoolCount(*weight),
             });
         }
 
@@ -595,6 +595,7 @@ mod tests {
         }
 
         fn build_camp(count: usize, weight: u64, row: Row) -> Vec<PreferenceVote> {
+            let weight = SpoolCount(weight);
             vec![PreferenceVote { preferences: build_settings(row), weight }; count]
         }
 
@@ -613,7 +614,7 @@ mod tests {
                 for index in 0..SETTING_COUNT {
                     row[index] = sequence.below(STEPS[index]) * UNITS[index];
                 }
-                let weight = sequence.below(weights);
+                let weight = SpoolCount(sequence.below(weights));
                 votes.push(PreferenceVote { preferences: build_settings(row), weight });
             }
 

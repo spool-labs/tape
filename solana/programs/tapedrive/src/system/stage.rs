@@ -59,6 +59,10 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         return Err(ProgramError::InvalidAccountData);
     }
 
+    if node.kind() != Some(NodeKind::Storage) {
+        return Err(TapeError::NotStorageNode.into());
+    }
+
     let stake = node.pool.stake;
     if stake.is_zero() {
         return Err(TapeError::NotStaked.into());
@@ -166,18 +170,13 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let (node_address, _) = node_pda(authority.into());
 
-        let system = System {
-            current_epoch: EpochNumber(0),
-            ..base
-        };
-
         let instruction =
             build_stage_genesis_node_ix(fee_payer.into(), authority.into(), node_address);
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(system_pda().0, base.pack(), tapedrive::ID),
             pda(epoch_pda(TARGET).0, epoch.pack(), tapedrive::ID),
             pda(node_address, node.pack(), tapedrive::ID),
         ];
@@ -314,6 +313,42 @@ mod tests {
             staked_node(authority, TAPE::zero()),
             genesis_epoch(0, TAPE::zero()),
             &[Check::err(TapeError::NotStaked.into())],
+        );
+    }
+
+    // a staked gateway can't be staged
+    #[test]
+    fn gateway() {
+        let authority = Pubkey::new_unique();
+        let node = Node {
+            kind: NodeKind::Gateway.into(),
+            ..staked_node(authority, TAPE(1_000))
+        };
+
+        stage_case(
+            permissionless_system(),
+            authority,
+            node,
+            genesis_epoch(0, TAPE::zero()),
+            &[Check::err(TapeError::NotStorageNode.into())],
+        );
+    }
+
+    // a node can't be staged once the network has started
+    #[test]
+    fn started() {
+        let authority = Pubkey::new_unique();
+        let base = System {
+            current_epoch: TARGET,
+            ..permissionless_system()
+        };
+
+        stage_case(
+            base,
+            authority,
+            staked_node(authority, TAPE(1_000)),
+            genesis_epoch(0, TAPE::zero()),
+            &[Check::err(TapeError::BadEpochState.into())],
         );
     }
 

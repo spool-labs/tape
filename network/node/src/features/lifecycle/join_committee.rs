@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use crate::chain::submit_join_committee;
 use crate::core::chain_tx::{submit_if_at_tip, wait_by_pace, TxOutcome, TxRejectionKind};
 use crate::context::NodeContext;
-use crate::features::lifecycle::types::{Action, TaskDone};
+use crate::features::lifecycle::types::{Action, JoinRefusal, TaskDone};
 
 /// Ingest has read the block that holds a join once it is this many slots
 /// past the tip known when the send returned
@@ -55,10 +55,15 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
             return TaskDone::Done(Action::JoinCommittee, epoch);
         }
 
-        // Join is only accepted while the epoch is Active; once it closes the
-        // program rejects it as BadEpochState, so stop rather than resubmit.
-        if !matches!(ctx.phase(), EpochPhase::Active) {
-            info!(epoch = epoch.0, phase = ?ctx.phase(), "join_committee: window closed");
+        // The program takes a join from Sync until the commit. Once the epoch
+        // closes it refuses the join as BadEpochState, so the task stops.
+        let phase = ctx.phase();
+        let is_join_open = matches!(
+            phase,
+            EpochPhase::Sync | EpochPhase::Snapshot | EpochPhase::Active
+        );
+        if !is_join_open {
+            info!(epoch = epoch.0, ?phase, "join_committee: window closed");
             return TaskDone::Rejected(Action::JoinCommittee, epoch);
         }
 
@@ -130,14 +135,29 @@ pub async fn run<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 landed_by = Some(visible_by);
                 continue;
             }
+            // The program refused the join for this node's own standing. The
+            // manager remembers the refusal and logs it, and the planner
+            // sends the next attempt behind the node's other work.
             TxOutcome::Rejected {
-                kind: TxRejectionKind::Program(
-                    err @ (TapeError::NodeStale | TapeError::NotStaked | TapeError::NodeSuspended),
-                ),
+                kind: TxRejectionKind::Program(TapeError::NodeSuspended),
                 ..
             } => {
-                warn!(epoch = epoch.0, ?err, "join_committee: rejected, node prerequisites not met");
-                return TaskDone::Rejected(Action::JoinCommittee, epoch);
+                debug!(epoch = epoch.0, ?phase, "join_committee: refused, node is suspended");
+                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::Suspended);
+            }
+            TxOutcome::Rejected {
+                kind: TxRejectionKind::Program(TapeError::NotStaked),
+                ..
+            } => {
+                debug!(epoch = epoch.0, ?phase, "join_committee: refused, node has no stake");
+                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::NotStaked);
+            }
+            TxOutcome::Rejected {
+                kind: TxRejectionKind::Program(TapeError::NodeStale),
+                ..
+            } => {
+                debug!(epoch = epoch.0, ?phase, "join_committee: refused, pool is stale");
+                return TaskDone::JoinRefused(epoch, phase, JoinRefusal::StalePool);
             }
             TxOutcome::Rejected {
                 kind: TxRejectionKind::Program(err),
@@ -201,7 +221,7 @@ mod tests {
     use super::{run, JOIN_VISIBLE_SLOTS};
     use crate::chain::submit_join_committee;
     use crate::core::ingest::IngestState;
-    use crate::features::lifecycle::types::{Action, TaskDone};
+    use crate::features::lifecycle::types::{Action, JoinRefusal, TaskDone};
     use crate::features::state::handlers::ProtocolStateHandlers;
     use crate::harness::{NodeHarness, TestContext};
 
@@ -371,7 +391,63 @@ mod tests {
         assert!(!has_seat(&ctx).await, "a second join was sent");
     }
 
-    // once the phase leaves Active a dropped join is sent no more
+    // a node sends its join in Sync and in Snapshot, ahead of the Active phase
+    #[tokio::test]
+    async fn joins_before_active() {
+        for phase in [EpochPhase::Sync, EpochPhase::Snapshot] {
+            let harness = NodeHarness::builder()
+                .nodes(25)
+                .epoch(EPOCH)
+                .phase(phase)
+                .next_committee_size(JOINED)
+                .build()
+                .await
+                .expect("build harness");
+            let ctx = harness.ctx_for(LATE);
+            ctx.ingest.publish(IngestState::AtTip);
+            let mut task = tokio::spawn(run(ctx.clone(), EPOCH, CancellationToken::new()));
+
+            let waiting = timeout(Duration::from_secs(2), &mut task).await;
+            assert!(waiting.is_err(), "{phase:?}: waiting on the event");
+            assert!(has_seat(&ctx).await, "{phase:?}: the join landed");
+
+            handle_own_join(&ctx).await;
+
+            let done = timeout(Duration::from_secs(10), task)
+                .await
+                .expect("the task returned")
+                .expect("join task");
+
+            assert!(matches!(done, TaskDone::Done(Action::JoinCommittee, EPOCH)), "{phase:?}: {done:?}");
+        }
+    }
+
+    // a join the program refuses for want of stake returns the refusal with
+    // the phase it happened in
+    #[tokio::test]
+    async fn refused_unstaked() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Sync)
+            .next_committee_size(JOINED)
+            .node(LATE, |node| node.stake = TAPE(0))
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(LATE);
+        ctx.ingest.publish(IngestState::AtTip);
+
+        let done = timeout(Duration::from_secs(10), run(ctx.clone(), EPOCH, CancellationToken::new()))
+            .await
+            .expect("the task returned");
+
+        let refused = TaskDone::JoinRefused(EPOCH, EpochPhase::Sync, JoinRefusal::NotStaked);
+        assert_eq!(done, refused);
+        assert!(!has_seat(&ctx).await, "a refused join left a seat");
+    }
+
+    // once the commit closes the joins a dropped join is sent no more
     #[tokio::test]
     async fn closed_no_resend() {
         let (harness, ctx) = active_epoch(LATE).await;

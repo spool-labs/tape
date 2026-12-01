@@ -121,11 +121,10 @@ where
 
 /// Ask peers in a widening ladder rather than all at once.
 ///
-/// The old behaviour sent one request per committee member, so a full
-/// committee meant up to MEMBER_COUNT requests for every metadata lookup, and
-/// every lookup rediscovered the dead ones. Here the best few peers are asked
-/// first and the circle widens only while nobody has answered, which keeps the
-/// latency of a race without its cost.
+/// The old behaviour sent one request per peer, so every metadata lookup
+/// asked every node that holds a spool and rediscovered the dead ones. Here
+/// the best few peers are asked first and the circle widens only while nobody
+/// has answered, which keeps the latency of a race without its cost.
 ///
 /// Outcomes feed reputation, so the ordering improves as the client runs.
 pub(crate) async fn query_ladder<Blockchain, Cluster, PeerFuture, AcceptFuture, T>(

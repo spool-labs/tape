@@ -67,6 +67,8 @@ pub struct Shelf {
     pub data: HashMap<Address, BlobData>,
     pub names: HashMap<Address, Vec<u8>>,
     pub requests: Vec<&'static str>,
+    /// A peer that is down times out on every listing
+    pub is_down: bool,
 }
 
 /// A client that talks to one peer, or to a liar and then to that peer
@@ -74,6 +76,7 @@ pub struct Cluster {
     pub client: Client,
     pub shelf: Arc<Mutex<Shelf>>,
     pub liar: Arc<Mutex<Shelf>>,
+    pub liar_node: Option<Address>,
 }
 
 impl Cluster {
@@ -117,7 +120,7 @@ impl Cluster {
             None,
         );
 
-        Self { client, shelf, liar }
+        Self { client, shelf, liar, liar_node }
     }
 
     /// List an object under a stored name, at a stored size
@@ -301,6 +304,9 @@ fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
     let mut shelf = shelf.lock().expect("shelf");
     shelf.requests.push(get_kind(&request));
     match request {
+        PeerReq::ListObjects(_) if shelf.is_down => {
+            PeerRes::ListObjects(Err(ApiError::Timeout))
+        }
         PeerReq::ListObjects(request) => {
             let page = list_objects(&shelf.objects, &request);
             PeerRes::ListObjects(Ok(page))

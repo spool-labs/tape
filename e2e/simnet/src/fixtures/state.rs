@@ -135,6 +135,24 @@ impl SimnetScenario<'_> {
         }
     }
 
+    /// Wait until `count` nodes have joined the next epoch. The joined count
+    /// has no cut at the cap, so this waits for joins past it too.
+    pub async fn wait_next_joined(&self, count: usize, timeout: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let system = self.read_system().await?;
+            let next = self.read_epoch_at(system.current_epoch.next()).await?;
+            let joined = next.joined_count;
+            if joined >= count as u64 {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                bail!("timed out waiting for {count} joins for the next epoch, got {joined}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub async fn wait_next_quorum(&self, min_size: usize, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         loop {

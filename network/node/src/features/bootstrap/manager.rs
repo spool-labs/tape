@@ -1,27 +1,36 @@
 //! Bootstrap catch-up runs before supervisor startup. It may fetch current
 //! protocol state for peer discovery and planning, but historical blocks are
-//! applied only through the replay/store path. The HTTP status listener is
+//! applied only through the replay/store path. The blocks after the slot the
+//! state was read at also go through the state handlers, so the state reaches
+//! the block live ingest starts after. The HTTP status listener is
 //! already serving while this runs; other live services start after the
 //! store has caught up to the checkpoint boundary. Progress is published to
 //! `context.bootstrap` for the health/stats handlers.
 
 use std::sync::Arc;
+use std::time::Instant;
+
+use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use tape_rpc::{CommitmentLevel, Rpc};
 use tape_store_api::Store;
+use tape_core::system::EpochPhase;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::Hash;
-use tape_protocol::{fetch::fetch_state_with_commitment, Api, ProtocolState, ReaderScores};
+use tape_protocol::fetch::{fetch_state_scoped, FetchScope};
+use tape_protocol::{Api, ProtocolState, ReaderScores};
 use tape_retry::{retry_if, RetryConfig};
 use tape_store::ops::{EventLogOps, MetaOps};
 
 use crate::config::node::NodeConfig;
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
+use crate::features::block::fetch::fetch_blocks_ordered;
 use crate::features::bootstrap::{block, discovery, fetch, validate};
 use crate::features::replay::engine::{ReplayEngine, ReplayPersistFn};
+use crate::features::state::handlers::ProtocolStateHandlers;
 use crate::features::store::manager::persist_batch;
 
 const BOOTSTRAP_EPOCH: EpochNumber = EpochNumber(0);
@@ -49,9 +58,12 @@ pub enum BootstrapReplayPhase {
     },
 }
 
+/// A state read at Finalized between two readings of the finalized slot: it
+/// is no older than `floor`, and `slot` is no older than it
 #[derive(Debug, Clone)]
 struct ProtocolCheckpoint {
     state: ProtocolState,
+    floor: SlotNumber,
     slot: SlotNumber,
 }
 
@@ -85,35 +97,61 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let began = std::time::Instant::now();
+    let began = Instant::now();
     let checkpoint = fetch_protocol_checkpoint(context, cancel).await?;
-    publish_protocol_checkpoint(context, &checkpoint).await?;
+    run_from_checkpoint(context, config, &checkpoint, began, cancel, persist).await
+}
+
+/// Bring the store and the published state to the slot live ingest starts after
+async fn run_from_checkpoint<Db, Cluster, Blockchain>(
+    context: &Arc<NodeContext<Db, Cluster, Blockchain>>,
+    config: &NodeConfig,
+    checkpoint: &ProtocolCheckpoint,
+    began: Instant,
+    cancel: &CancellationToken,
+    persist: ReplayPersistFn<Db>,
+) -> Result<LiveStart, NodeError>
+where
+    Db: Store + 'static,
+    Cluster: Api + 'static,
+    Blockchain: Rpc + 'static,
+{
+    publish_protocol_checkpoint(context, checkpoint).await?;
     let checkpoint_ms = began.elapsed().as_millis();
     debug!(node_id = context.node_id().0, checkpoint_ms, "bootstrap: checkpoint fetched");
 
-    let replay_began = std::time::Instant::now();
-    let start = run_replay_phases(context, config, &checkpoint, cancel, persist).await?;
+    let replay_began = Instant::now();
+    let start = run_replay_phases(context, config, checkpoint, cancel, persist).await?;
     let replay_ms = replay_began.elapsed().as_millis();
     debug!(node_id = context.node_id().0, replay_ms, "bootstrap: replay done");
-
-    // The replay brought the store to the checkpoint the state was read at, so
-    // the store has reached that state's epoch. A start slot set by hand skips
-    // the replay, and the store's epoch stays unknown until it applies an advance.
-    if config.solana.start_slot.is_none() {
-        context.store_epoch.reach(checkpoint.state.epoch());
-    }
 
     // The checkpoint state was fetched with no joins. The replay left every
     // join and eviction of the epoch in the store's log, and live ingest
     // starts on the block after it, so the two cover the epoch between them.
-    let state = context.state();
+    //
+    // A state read as Closing was read after the commit, and the store's log
+    // runs past the slot it was read at, so the log holds every join the
+    // commit closed.
+    let mut state = (*context.state()).clone();
     let entries = context
         .store
         .get_epoch_events(state.epoch())
         .map_err(|error| NodeError::Store(format!("get_epoch_events: {error}")))?;
     state.replay_events(&entries);
+    state.has_closed_joins = state.phase() == EpochPhase::Closing;
+    context.set_state(state)?;
 
-    let validate_began = std::time::Instant::now();
+    // The store has every block before the start slot, and the state manager
+    // is handed only the blocks from it on. The state handlers take the
+    // blocks in between here, so the store has reached the epoch they leave
+    // the state in. A start slot set by hand skips the replay, and the
+    // store's epoch stays unknown until it applies an advance.
+    if config.solana.start_slot.is_none() {
+        replay_state_blocks(context, checkpoint.floor, start.slot, cancel).await?;
+        context.store_epoch.reach(context.state().epoch());
+    }
+
+    let validate_began = Instant::now();
     validate::validate_bootstrap_store(context.store.as_ref())?;
     let validate_ms = validate_began.elapsed().as_millis();
     context.bootstrap.mark_ready();
@@ -559,17 +597,55 @@ where
     Cluster: Api,
     Blockchain: Rpc,
 {
+    // Every block after the floor goes through the state handlers before
+    // live ingest starts, so the state must have seen the floor's block.
+    let floor = SlotNumber(context.rpc.get_finalized_slot().await?);
     let state = retry_if(
         RetryConfig::infinite(),
         Some(cancel),
-        || fetch_state_with_commitment(&context.rpc, CommitmentLevel::Finalized),
+        || fetch_state_scoped(&context.rpc, CommitmentLevel::Finalized, Some(floor), FetchScope::Full),
         |error| error.is_retriable() && !error.is_skipped_slot(),
     )
     .await
     .map_err(NodeError::from)?;
 
     let slot = SlotNumber(context.rpc.get_finalized_slot().await?);
-    Ok(ProtocolCheckpoint { state, slot })
+    Ok(ProtocolCheckpoint { state, floor, slot })
+}
+
+/// Hand the state handlers every block after `floor` and before `start`
+///
+/// The published state is no older than `floor`, and the state manager is
+/// handed only the blocks from `start` on. A block in between is in the
+/// store, from this replay or from before a restart, and reaches no live
+/// consumer, so an advance or a commit in it would never reach the state. A
+/// block the state already reflects changes nothing.
+async fn replay_state_blocks<Db, Cluster, Blockchain>(
+    context: &Arc<NodeContext<Db, Cluster, Blockchain>>,
+    floor: SlotNumber,
+    start: SlotNumber,
+    cancel: &CancellationToken,
+) -> Result<(), NodeError>
+where
+    Db: Store,
+    Cluster: Api,
+    Blockchain: Rpc,
+{
+    let handlers = ProtocolStateHandlers::new(Arc::clone(context), cancel.clone());
+    let slots = floor.next().0..start.0;
+    let mut blocks = fetch_blocks_ordered(Arc::clone(context), cancel.clone(), slots);
+
+    while let Some((_, fetched)) = blocks.next().await {
+        if cancel.is_cancelled() {
+            return Err(NodeError::Store("bootstrap state replay: cancelled".into()));
+        }
+
+        if let Some(block) = fetched? {
+            handlers.handle_block(&block).await?;
+        }
+    }
+
+    Ok(())
 }
 
 async fn publish_protocol_checkpoint<Db, Cluster, Blockchain>(
@@ -655,9 +731,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use tape_core::system::EpochPhase;
     use tape_core::types::{EpochNumber, SlotNumber};
+    use tape_protocol::fetch::fetch_state;
     use tape_store::ops::MetaOps;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
@@ -665,13 +743,21 @@ mod tests {
     use crate::config::node::NodeConfig;
     use crate::harness::{NodeHarness, TestContext};
 
-    use super::{advance_cursors, get_resumable_snapshot, run, FIRST_LIVE_EPOCH, LiveStart};
-    use crate::chain::{submit_join_committee, submit_set_network_tls};
+    use super::{
+        advance_cursors, get_resumable_snapshot, run, run_from_checkpoint, FIRST_LIVE_EPOCH,
+        LiveStart, ProtocolCheckpoint,
+    };
+    use crate::chain::{submit_advance_epoch, submit_join_committee, submit_set_network_tls};
     use crate::core::error::NodeError;
+    use crate::features::block::fetch::fetch_and_parse_block;
+    use crate::features::replay::engine::ReplayEngine;
+    use crate::features::store::manager::persist_batch;
     use tape_crypto::Hash;
 
     /// A node outside the seeded committees
     const LATE_NODE: usize = 24;
+
+    const EPOCH: EpochNumber = EpochNumber(3);
 
     async fn test_context_at(epoch: EpochNumber) -> TestContext {
         NodeHarness::builder()
@@ -711,6 +797,8 @@ mod tests {
         let config = NodeConfig::default();
         let cancel = CancellationToken::new();
 
+        // A cursor is a slot the node ingested, so the chain has reached it.
+        context.rpc.rpc().warp_to_slot(999).expect("move the chain on");
         context.store.set_sync_cursor(SlotNumber(999), None).unwrap();
 
         let start = timeout(Duration::from_secs(1), run(&context, &config, &cancel))
@@ -810,6 +898,105 @@ mod tests {
         let state = context.state();
         assert_eq!(state.next_joined.len(), 1);
         assert!(state.next_joined.get(context.node_address()).is_some());
+    }
+
+    // a node that restarts with its cursor past the finalized checkpoint,
+    // across an advance it had ingested, comes up in the new epoch with the
+    // joins for the one after
+    #[tokio::test]
+    async fn cursor_past_advance() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(20)
+            .advance_ready()
+            .no_prev_snapshot_tape()
+            .build()
+            .await
+            .expect("build harness");
+        let context = harness.ctx_for(LATE_NODE);
+        let config = NodeConfig::default();
+        let cancel = CancellationToken::new();
+        let entered = EPOCH.next();
+
+        // The finalized state is read before the advance.
+        let finalized = context.rpc.get_slot().await.expect("tip");
+        harness.rpc().set_finalized_tip(finalized).expect("finalize");
+        let checkpoint = ProtocolCheckpoint {
+            state: fetch_state(&context.rpc).await.expect("fetch state"),
+            floor: SlotNumber(finalized),
+            slot: SlotNumber(finalized),
+        };
+        assert_eq!(checkpoint.state.epoch(), EPOCH);
+
+        submit_advance_epoch(&context).await.expect("advance");
+        harness.rpc().warp_to_slot(finalized + 1).expect("close the advance block");
+        let advanced = SlotNumber(context.rpc.get_slot().await.expect("tip"));
+        // The node joined from the new epoch, which its join is built on.
+        let live = fetch_state(&context.rpc).await.expect("fetch state");
+        context.set_state(live).expect("publish the new epoch");
+        submit_join_committee(&context).await.expect("join");
+        harness.rpc().warp_to_slot(advanced.0 + 1).expect("close the join block");
+        let joined = SlotNumber(context.rpc.get_slot().await.expect("tip"));
+
+        // Before the restart the node ingested both blocks.
+        let mut replay = ReplayEngine::new(context.store.as_ref(), EPOCH, context.params().profile);
+        let mut parent = None;
+        for slot in [advanced, joined] {
+            let block = fetch_and_parse_block(context.clone(), cancel.clone(), slot)
+                .await
+                .expect("fetch block")
+                .expect("a block");
+            replay.apply_block(&block).expect("apply block");
+            parent = Some(block.blockhash);
+        }
+        assert_eq!(replay.current_epoch(), entered);
+        context.store.set_sync_cursor(joined, parent).unwrap();
+
+        let boot = run_from_checkpoint(
+            &context,
+            &config,
+            &checkpoint,
+            Instant::now(),
+            &cancel,
+            persist_batch,
+        );
+        let start = timeout(Duration::from_secs(1), boot)
+            .await
+            .expect("bootstrap completed in time")
+            .expect("bootstrap returned ok");
+
+        let state = context.state();
+        assert_eq!(start, LiveStart { slot: joined.next(), parent });
+        assert_eq!(state.epoch(), entered);
+        assert_eq!(state.next_joined.len(), 1);
+        assert!(state.next_joined.get(context.node_address()).is_some());
+        assert!(!state.has_closed_joins);
+        assert_eq!(context.store_epoch.current(), Some(entered));
+    }
+
+    // a node that comes up in Closing has every join the commit closed, and
+    // one that comes up before the commit leaves the joins open
+    #[tokio::test]
+    async fn closed_joins_at_boot() {
+        for (phase, has_closed_joins) in [(EpochPhase::Closing, true), (EpochPhase::Active, false)] {
+            let context = NodeHarness::builder()
+                .nodes(25)
+                .epoch(EPOCH)
+                .phase(phase)
+                .no_prev_snapshot_tape()
+                .build()
+                .await
+                .expect("build harness")
+                .ctx_for(0);
+            let mut config = NodeConfig::default();
+            config.solana.start_slot = Some(SlotNumber(1));
+
+            run(&context, &config, &CancellationToken::new()).await.expect("bootstrap");
+
+            assert_eq!(context.state().has_closed_joins, has_closed_joins, "{phase:?}");
+        }
     }
 
     // a cursor whose parent is not the chain's block refuses to boot

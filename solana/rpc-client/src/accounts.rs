@@ -13,7 +13,7 @@ use tape_api::program::tapedrive::{
 };
 
 use tape_core::spooler::GroupIndex;
-use tape_core::types::{EpochNumber, NodeId, SlotNumber, TapeNumber};
+use tape_core::types::{EpochNumber, SlotNumber, TapeNumber};
 use tape_crypto::address::Address;
 
 /// Fixed accounts read before the per-group ones in an epoch batch.
@@ -510,69 +510,6 @@ impl<R: Rpc> RpcClient<R> {
     // ID-based Lookups
     // ========================================================================
 
-    /// Find a Node account by its NodeId.
-    ///
-    /// Uses getProgramAccounts with a memcmp filter on the id field.
-    /// This is necessary when you only have the NodeId (e.g., from CommitteeMember)
-    /// and need to look up the Node's network address or other metadata.
-    ///
-    /// # Arguments
-    /// * `node_id` - The unique NodeId assigned when the node registered
-    ///
-    /// # Returns
-    /// The Node account address and data, or an error if not found.
-    ///
-    /// This call is costly: it sends one `getProgramAccounts` request. The
-    /// RPC scans every account the program owns to find the one that matches,
-    /// so the work grows with the registered nodes and the tapes, and the
-    /// payload is one account. RPC is slow and expensive. A storage node
-    /// keeps its view from the block stream and fetches accounts around an
-    /// epoch transition only. Call this only where the block stream cannot
-    /// give the answer, and say why at the call site.
-    pub async fn get_node_by_id(&self, node_id: NodeId) -> Result<(Address, Node), RpcError> {
-        // Account layout: [discriminator (8 bytes)][id (8 bytes)]...
-        // Filter on both discriminator and id field
-        let id_bytes = node_id.as_u64().to_le_bytes();
-
-        let config = RpcProgramAccountsConfig {
-            filters: Some(vec![
-                // Filter by discriminator at offset 0
-                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                    0,
-                    vec![AccountType::Node as u8],
-                )),
-                // Filter by NodeId at offset 8 (after 8-byte discriminator)
-                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                    8,
-                    id_bytes.to_vec(),
-                )),
-            ]),
-            account_config: solana_client::rpc_config::RpcAccountInfoConfig {
-                encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
-                commitment: Some(CommitmentConfig {
-                    commitment: self.rpc().commitment(),
-                }),
-                data_slice: None,
-                min_context_slot: None,
-            },
-            with_context: None,
-            sort_results: None,
-        };
-
-        let program_id: Address = tapedrive::ID.into();
-        let accounts = self.rpc().get_program_accounts(&program_id, config).await?;
-
-        accounts
-            .into_iter()
-            .next()
-            .map(|(pubkey, account)| {
-                let node = Node::unpack_with_discriminator(&account.data).copied()
-                    .map_err(|e| RpcError::Deserialization(e.to_string()))?;
-                Ok((pubkey, node))
-            })
-            .unwrap_or(Err(RpcError::Internal(format!("Node not found with id {}", node_id))))
-    }
-
     /// Find a Tape account by its TapeNumber.
     ///
     /// Uses getProgramAccounts with a memcmp filter on the id field.
@@ -773,7 +710,7 @@ mod tests {
     use rpc_litesvm::LiteSvmRpc;
     use tape_api::program::tapedrive;
     use tape_core::bls::BlsPrivateKey;
-    use tape_core::types::StorageUnits;
+    use tape_core::types::{NodeId, StorageUnits};
 
     fn client() -> RpcClient<LiteSvmRpc> {
         RpcClient::from_rpc(LiteSvmRpc::new())

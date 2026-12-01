@@ -17,3 +17,11 @@ pub fn adv_done(error: &Error) -> bool {
         Some(ProgramError::Tape(TapeError::AlreadyAdvanced))
     )
 }
+
+/// True when the program refused a second join for the same epoch.
+pub fn is_already_joined(error: &Error) -> bool {
+    matches!(
+        program_error(error),
+        Some(ProgramError::Tape(TapeError::AlreadyJoined))
+    )
+}

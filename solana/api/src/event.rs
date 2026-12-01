@@ -321,7 +321,7 @@ pub struct NodeRegistered {
 
 tape_solana::event!(EventType, NodeRegistered);
 
-/// Emitted when a node joins the next epoch's committee.
+/// Emitted when a join puts a node in the next epoch's joined set.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct NodeJoinedCommittee {
@@ -331,10 +331,10 @@ pub struct NodeJoinedCommittee {
     /// Stake in TAPE flux units
     pub stake: Coin<TAPE>,
 
-    /// Current BLS public key used once this node rotates into the active committee
+    /// The node's BLS public key at the join
     pub key: BlsPubkey,
 
-    /// Storage preferences used when the joined committee rotates into active service
+    /// The node's preferences at the join, which the settings tally reads
     pub preferences: NodePreferences,
 
     /// When node becomes active
