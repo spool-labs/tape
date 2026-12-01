@@ -7,16 +7,16 @@ use crate::types::EpochNumber;
 pub const EVICT_DOMAIN_TAG: &[u8; 8] = b"EVICT\0\0\0";
 
 /// Size of the eviction message in bytes.
-/// 8 (domain) + 8 (target epoch) + 32 (nonce) + 32 (node) = 80 bytes
+/// 8 (domain) + 8 (voting epoch) + 32 (nonce) + 32 (node) = 80 bytes
 pub const EVICT_MESSAGE_SIZE: usize = 80;
 
 /// Message format for node eviction BLS signatures.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct NodeEvictMessage {
-    /// Epoch being protected (the committee the node is evicted from).
-    pub target_epoch: EpochNumber,
-    /// Target epoch nonce, binding the signature to one specific epoch.
+    /// Epoch the vote is cast in.
+    pub voting_epoch: EpochNumber,
+    /// Voting epoch's nonce, binding the signature to one specific epoch.
     pub nonce: Hash,
     /// Node being evicted.
     pub node: Address,
@@ -33,9 +33,9 @@ pub fn eviction_vote_node(hash: Hash) -> Address {
 }
 
 impl NodeEvictMessage {
-    pub const fn new(target_epoch: EpochNumber, nonce: Hash, node: Address) -> Self {
+    pub const fn new(voting_epoch: EpochNumber, nonce: Hash, node: Address) -> Self {
         Self {
-            target_epoch,
+            voting_epoch,
             nonce,
             node,
         }
@@ -88,7 +88,7 @@ mod tests {
         assert_eq!(bytes.len(), EVICT_MESSAGE_SIZE);
 
         let recovered = NodeEvictMessage::from_bytes(&bytes).expect("should parse");
-        assert_eq!(recovered.target_epoch, target_epoch);
+        assert_eq!(recovered.voting_epoch, target_epoch);
         assert_eq!(recovered.nonce, nonce);
         assert_eq!(recovered.node, node);
     }

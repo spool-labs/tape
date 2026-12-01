@@ -74,7 +74,7 @@ pub fn process_vote_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     let decompressed_sig = G1Point::try_from(&args.signature.0)
         .map_err(|_| TapeError::BadSignature)?;
 
-    let message = NodeEvictMessage::new(target_epoch_id, target_epoch.nonce, args.node)
+    let message = NodeEvictMessage::new(voting_epoch_id, voting_epoch.nonce, args.node)
         .to_bytes();
 
     verify_aggregate(message, &pubkeys, &decompressed_sig)
@@ -198,6 +198,7 @@ mod tests {
         total_groups: u64,
         phase: u64,
         signers: usize,
+        sign_epoch: EpochNumber,
         sign_nonce: Hash,
         vote_bitmap: Vec<u8>,
         has_seat: bool,
@@ -225,6 +226,7 @@ mod tests {
                 total_groups,
                 phase: 0,
                 signers: SUPERMAJORITY,
+                sign_epoch: VOTING_EPOCH,
                 sign_nonce: nonce,
                 vote_bitmap: vec![0u8; bytes_for_members(total_groups as usize)],
                 has_seat: true,
@@ -291,7 +293,6 @@ mod tests {
         fn target_epoch(&self) -> Epoch {
             Epoch {
                 id: TARGET_EPOCH,
-                nonce: self.nonce,
                 joined_count: JOINED_COUNT,
                 joined_stake: JOINED_STAKE,
                 ..Epoch::zeroed()
@@ -314,6 +315,7 @@ mod tests {
             };
             let voting_epoch = Epoch {
                 id: VOTING_EPOCH,
+                nonce: self.nonce,
                 total_groups: self.total_groups,
                 state: EpochState {
                     phase: self.phase,
@@ -326,7 +328,8 @@ mod tests {
 
             let signed_indices: Vec<usize> = (0..self.signers).collect();
             let bitmap = SpoolBitmap::from_indices(&signed_indices);
-            let message = NodeEvictMessage::new(TARGET_EPOCH, self.sign_nonce, self.node).to_bytes();
+            let message = NodeEvictMessage::new(self.sign_epoch, self.sign_nonce, self.node)
+                .to_bytes();
             let partials: Vec<BlsSignature> = signed_indices
                 .iter()
                 .map(|&i| self.sks[i].sign(message).unwrap())
@@ -410,6 +413,15 @@ mod tests {
     fn vote_eviction_bad_signature() {
         let mut fixture = Fixture::new();
         fixture.sign_nonce = Hash::new_unique();
+
+        fixture.run(&[Check::err(TapeError::BadSignature.into())]);
+    }
+
+    // an aggregate signed over the target epoch fails the check
+    #[test]
+    fn target_epoch_refused() {
+        let mut fixture = Fixture::new();
+        fixture.sign_epoch = TARGET_EPOCH;
 
         fixture.run(&[Check::err(TapeError::BadSignature.into())]);
     }

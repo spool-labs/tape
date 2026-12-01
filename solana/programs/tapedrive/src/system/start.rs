@@ -1,6 +1,7 @@
 use tape_solana::*;
 use tape_api::program::prelude::*;
 
+use crate::track::helpers::slot_hash_seed;
 
 pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let args = StartNetwork::try_from_bytes(data)?;
@@ -18,6 +19,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         token_program_info,
         system_program_info,
         rent_sysvar_info,
+        slot_hashes_info,
         node_infos @ ..,
     ] = accounts
     else {
@@ -225,6 +227,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     let clock = Clock::get()?;
     epoch.start_slot = SlotNumber(clock.slot);
     epoch.start_time = clock.unix_timestamp;
+    epoch.nonce = slot_hash_seed(slot_hashes_info)?;
 
     // Epoch 1 starts by finalizing the epoch-0 snapshot. Epoch 0 contains the
     // bootstrap control-plane events that late joiners need after RPC history
@@ -240,6 +243,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_account::Account;
     use tape_core::encoding::RSParams;
     use tape_core::types::network::NetworkAddress;
     use tape_core::types::tls::NetworkTlsPubkey;
@@ -250,6 +254,7 @@ mod tests {
     const GROUP_ID: GroupIndex = GroupIndex(0);
     const STAKE_STEP: u64 = 100;
     const NARROW: ErasureCode = ErasureCode::ReedSolomon(RSParams::new(3, 1));
+    const SLOT_HASH: Hash = Hash([0x5A; 32]);
 
     // A network start. The defaults stage one node per spool of the first
     // group and send their accounts in group order, each with less stake than
@@ -351,6 +356,7 @@ mod tests {
                 token_program(),
                 system_program(),
                 rent_sysvar(),
+                slot_hashes_account(),
             ];
 
             let mut sent = Vec::with_capacity(self.addresses.len());
@@ -393,6 +399,7 @@ mod tests {
                 preferences: NodePreferences::from(&self.config),
                 start_slot: SlotNumber(env.slot()),
                 start_time: env.now(),
+                nonce: SLOT_HASH,
                 state: EpochState {
                     phase: EpochPhase::Snapshot as u64,
                     ..EpochState::zeroed()
@@ -476,6 +483,20 @@ mod tests {
         node.set_seat(Seat::new(TARGET, stake));
 
         node
+    }
+
+    // the slot hashes sysvar with one entry, whose hash is SLOT_HASH
+    fn slot_hashes_account() -> (Pubkey, Account) {
+        let mut data = vec![0u8; 48];
+        data[0] = 1;
+        data[16..48].copy_from_slice(&SLOT_HASH.to_bytes());
+        (sysvar::slot_hashes::ID, Account {
+            lamports: 1,
+            data,
+            owner: sysvar::ID,
+            executable: false,
+            rent_epoch: 0,
+        })
     }
 
     fn simnet() -> GenesisConfig {

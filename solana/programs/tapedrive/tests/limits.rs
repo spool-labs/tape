@@ -518,7 +518,7 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
     let (keys, group) = make_signing_group(&mut rng);
 
     let vote_address = eviction_vote_pda(CURR, NEXT, node_address).0;
-    let message = NodeEvictMessage::new(NEXT, NONCE, node_address).to_bytes();
+    let message = NodeEvictMessage::new(CURR, NONCE, node_address).to_bytes();
 
     let system = System {
         current_epoch: CURR,
@@ -526,11 +526,11 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
         ..make_system()
     };
     let voting_epoch = Epoch {
+        nonce: NONCE,
         total_groups: MAX_LIVE_GROUPS,
         ..make_epoch(CURR, EpochPhase::Active)
     };
     let target_epoch = Epoch {
-        nonce: NONCE,
         joined_count: joined.count,
         joined_stake: joined.stake,
         ..make_epoch(NEXT, EpochPhase::Unknown)
@@ -851,6 +851,7 @@ fn start_network() -> Case {
         token_program(),
         system_program(),
         rent_sysvar(),
+        make_slot_hashes(),
     ];
     for address in nodes {
         accounts.push(make_account(address, node.pack()));

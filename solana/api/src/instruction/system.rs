@@ -186,6 +186,7 @@ pub fn build_start_network_ix(
         AccountMeta::new_readonly(spl_token::ID, false),
         AccountMeta::new_readonly(system_program::ID, false),
         AccountMeta::new_readonly(sysvar::rent::ID, false),
+        AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
     ];
 
     for node in nodes {

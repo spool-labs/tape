@@ -95,10 +95,15 @@ where
         }
     }
 
-    /// Wake when a fetch finishes or the wake time passes, until cancelled
+    /// Wake at start, then when a fetch finishes or the wake time passes,
+    /// until cancelled
     pub async fn run(mut self) -> Result<(), NodeError> {
         let wake = self.limits.wake;
         loop {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            self.wake();
             tokio::select! {
                 // Safe: cancelled holds no state
                 _ = self.cancel.cancelled() => break,
@@ -111,7 +116,6 @@ where
                 // Safe: a sleep dropped early loses nothing
                 _ = sleep(wake) => {}
             }
-            self.wake();
         }
         self.tasks.shutdown().await;
         Ok(())
@@ -498,5 +502,35 @@ mod tests {
         let missing = missing_of(&lacking).expect("a missing track");
         assert!(missing.last_attempt.is_none());
         assert!(!lacking.has_slice());
+    }
+
+    // run wakes before its first sleep, so owned spools get their rows at boot
+    #[tokio::test]
+    async fn wakes_at_start() {
+        let lacking = lacking(Peers::Serve).await;
+        let ctx = Arc::clone(&lacking.ctx);
+        let mut config = RecoveryConfig::default();
+        config.wake_secs = 60;
+        let cancel = CancellationToken::new();
+        let manager = SpoolManager::new(ctx, config, cancel.clone());
+        let handle = tokio::spawn(manager.run());
+
+        let wait = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = lacking
+                    .ctx
+                    .store
+                    .get_spool_state(lacking.stored())
+                    .expect("read spool state");
+                if state.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        wait.await.expect("spool rows written before first wake sleep");
+
+        cancel.cancel();
+        handle.await.expect("join").expect("run");
     }
 }

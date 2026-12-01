@@ -203,10 +203,10 @@ impl SimnetScenario<'_> {
         let payer = self.harness.admin();
         let system = self.read_system().await?;
         let voting_epoch = system.current_epoch;
-        let target_epoch = self.read_epoch_at(voting_epoch.next()).await?;
+        let voting = self.read_epoch_at(voting_epoch).await?;
         let holders = self.read_group(voting_epoch, group).await?;
         let target: Address = self.node_address(node_index).into();
-        let message = NodeEvictMessage::new(target_epoch.id, target_epoch.nonce, target).to_bytes();
+        let message = NodeEvictMessage::new(voting.id, voting.nonce, target).to_bytes();
 
         let mut indices = Vec::new();
         let mut partials = Vec::new();
