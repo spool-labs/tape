@@ -1,5 +1,6 @@
 //! HTTP implementation of the `Api` trait for production node-to-node communication.
 
+mod body;
 mod builder;
 mod client;
 mod gateway;

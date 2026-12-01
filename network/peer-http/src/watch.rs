@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::stream;
 use tape_core::types::StorageUnits;
 use tape_protocol::ApiError;
@@ -13,9 +13,6 @@ use tokio::time::Instant;
 
 /// Bytes handed to the connection per poll, small enough that a push on a slow, shared link still moves within its idle limit
 const PIECE_BYTES: usize = 64 * 1024;
-
-/// Most bytes a body read reserves before any arrive
-const MAX_RESERVE_BYTES: usize = 8 * 1024 * 1024;
 
 tokio::task_local! {
     static SLICE_WATCH: SliceWatch;
@@ -118,70 +115,9 @@ pub(crate) fn paced_body(body: Bytes, watch: Arc<Watch>, slice_watch: Option<Sli
     reqwest::Body::wrap_stream(pieces)
 }
 
-/// Read a response's body piece by piece, touching `watch` as each piece arrives
-pub(crate) async fn touched_body(mut resp: reqwest::Response, watch: &Watch) -> Result<Bytes, reqwest::Error> {
-    let mut body = BytesMut::with_capacity(get_reserve(&resp));
-    while let Some(piece) = resp.chunk().await? {
-        watch.touch();
-        body.extend_from_slice(&piece);
-    }
-    Ok(body.freeze())
-}
-
-/// Read a response's body piece by piece, telling `watch` how much has arrived after each
-pub(crate) async fn watched_body(mut resp: reqwest::Response, watch: &SliceWatch) -> Result<Bytes, reqwest::Error> {
-    let size = resp.content_length().unwrap_or_default();
-    let mut body = BytesMut::with_capacity(get_reserve(&resp));
-    while let Some(piece) = resp.chunk().await? {
-        body.extend_from_slice(&piece);
-        watch(StorageUnits::from_bytes(body.len() as u64), StorageUnits::from_bytes(size));
-    }
-    Ok(body.freeze())
-}
-
-/// The bytes to reserve for a body up front: its Content-Length, up to
-/// `MAX_RESERVE_BYTES`. A peer can claim any length, and a longer body grows
-/// as its bytes arrive.
-fn get_reserve(resp: &reqwest::Response) -> usize {
-    let claimed = resp.content_length().unwrap_or_default();
-    let claimed = usize::try_from(claimed).unwrap_or(usize::MAX);
-    claimed.min(MAX_RESERVE_BYTES)
-}
-
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::*;
-
-    /// An answer that claims a body near `u64::MAX` bytes and sends three
-    const HUGE_ANSWER: &[u8] =
-        b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551613\r\n\r\nabc";
-
-    // a body that claims a huge length reserves at most the cap, and the
-    // read fails once the peer closes early
-    #[tokio::test]
-    async fn huge_content_length() {
-        tape_peer_tls::install_default_provider();
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("http://{}/", listener.local_addr().expect("addr"));
-        let serve = async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut request = [0u8; 1024];
-            let _ = socket.read(&mut request).await;
-            socket.write_all(HUGE_ANSWER).await.expect("answer");
-        };
-        tokio::spawn(serve);
-
-        let client = reqwest::Client::new();
-        let resp = client.get(&url).send().await.expect("headers");
-        let reserve = get_reserve(&resp);
-        let body = touched_body(resp, &Watch::new()).await;
-
-        assert_eq!(reserve, MAX_RESERVE_BYTES);
-        assert!(body.is_err(), "{body:?}");
-    }
 
     // a watch that was touched reads quiet from the touch on
     #[tokio::test]

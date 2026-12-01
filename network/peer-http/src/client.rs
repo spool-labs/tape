@@ -15,7 +15,11 @@ use tape_crypto::ed25519::Keypair;
 
 use crate::builder::HttpApiBuilder;
 use crate::metrics::ApiMetrics;
-use crate::watch::{Watch, current_slice_watch, paced_body, silence, touched_body, watched_body};
+use crate::body::{
+    get_object_list_limit, get_track_list_limit, read_body, read_error_text, touched_body,
+    watched_body, SLICE_ANSWER_LIMIT, SMALL_ANSWER_LIMIT, SYNC_ANSWER_LIMIT,
+};
+use crate::watch::{Watch, current_slice_watch, paced_body, silence};
 
 /// Per-request timeout for vote calls.
 const VOTE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -282,7 +286,7 @@ impl Api for HttpApi {
             watch.touch();
             self.record(node, "put_slice", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
-            let bytes = resp.bytes().await.map_err(map_reqwest)?;
+            let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
             self.accepted_bytes.fetch_add(bytes_sent, Ordering::Relaxed);
             Ok::<_, ApiError>(bytes)
         };
@@ -318,8 +322,8 @@ impl Api for HttpApi {
         self.record(node, "get_slice", &resp, start, 0);
         let resp = check_status(resp).await?;
         let bytes = match current_slice_watch() {
-            Some(watch) => watched_body(resp, &watch).await.map_err(map_reqwest)?,
-            None => resp.bytes().await.map_err(map_reqwest)?,
+            Some(watch) => watched_body(resp, SLICE_ANSWER_LIMIT, &watch).await?,
+            None => read_body(resp, SLICE_ANSWER_LIMIT).await?,
         };
         self.record_rx(node, "get_slice", bytes.len() as u64);
         Ok(GetSliceRes { data: bytes })
@@ -342,7 +346,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_slice_window", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SLICE_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_slice_window", bytes.len() as u64);
         let (sidecar, data) = decode_slice_window(bytes)?;
         Ok(GetSliceWindowRes { sidecar, data })
@@ -362,7 +366,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_track", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_track", bytes.len() as u64);
         let wire: TrackResponse =
             wincode::deserialize(&bytes)
@@ -390,7 +394,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_track_by_number", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_track_by_number", bytes.len() as u64);
         let wire: TrackResponse =
             wincode::deserialize(&bytes)
@@ -425,7 +429,7 @@ impl Api for HttpApi {
 
         self.record(node, "find_track", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "find_track", bytes.len() as u64);
         let wire: TrackResponse =
             wincode::deserialize(&bytes)
@@ -462,7 +466,7 @@ impl Api for HttpApi {
 
         self.record(node, "find_track_by_name", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "find_track_by_name", bytes.len() as u64);
         let wire: TrackResponse =
             wincode::deserialize(&bytes)
@@ -500,7 +504,7 @@ impl Api for HttpApi {
 
         self.record(node, "list_tracks_by_tape", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, get_track_list_limit(req.limit)).await?;
         self.record_rx(node, "list_tracks_by_tape", bytes.len() as u64);
         let wire: ListTracksByTapeResponse =
             wincode::deserialize(&bytes)
@@ -545,7 +549,7 @@ impl Api for HttpApi {
 
         self.record(node, "list_objects", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, get_object_list_limit(req.limit)).await?;
         self.record_rx(node, "list_objects", bytes.len() as u64);
         let wire: ListObjectsResponse =
             wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
@@ -575,7 +579,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_track_data", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_track_data", bytes.len() as u64);
         let wire: TrackDataResponse =
             wincode::deserialize(&bytes)
@@ -602,7 +606,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_track_proof", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_track_proof", bytes.len() as u64);
         let wire: TrackProofResponse =
             wincode::deserialize(&bytes)
@@ -631,7 +635,7 @@ impl Api for HttpApi {
 
         self.record(node, "get_track_name", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "get_track_name", bytes.len() as u64);
         let wire: TrackNameResponse =
             wincode::deserialize(&bytes)
@@ -676,7 +680,7 @@ impl Api for HttpApi {
             watch.touch();
             self.record(node, "sync_slices", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
-            touched_body(resp, &watch).await.map_err(map_reqwest)
+            touched_body(resp, SYNC_ANSWER_LIMIT, &watch).await
         };
         let bytes = tokio::select! {
             bytes = exchange => bytes?,
@@ -724,7 +728,7 @@ impl Api for HttpApi {
             watch.touch();
             self.record(node, "sync_track_data", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
-            touched_body(resp, &watch).await.map_err(map_reqwest)
+            touched_body(resp, SYNC_ANSWER_LIMIT, &watch).await
         };
         let bytes = tokio::select! {
             bytes = exchange => bytes?,
@@ -766,7 +770,7 @@ impl Api for HttpApi {
 
         self.record(node, "repair", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SLICE_ANSWER_LIMIT).await?;
         self.record_rx(node, "repair", bytes.len() as u64);
         Ok(RepairRes {
             data: bytes.to_vec(),
@@ -787,7 +791,7 @@ impl Api for HttpApi {
 
         self.record(node, "certify", &resp, start, 0);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "certify", bytes.len() as u64);
         let wire: BlsSignResponse =
             wincode::deserialize(&bytes)
@@ -882,7 +886,7 @@ impl Api for HttpApi {
 
         self.record(node, "invalidate", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
         self.record_rx(node, "invalidate", bytes.len() as u64);
         let wire: BlsInconsistencyResponse =
             wincode::deserialize(&bytes)
@@ -938,7 +942,7 @@ fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuil
     }
 }
 
-fn map_reqwest(e: reqwest::Error) -> ApiError {
+pub(crate) fn map_reqwest(e: reqwest::Error) -> ApiError {
     let msg = error_chain(&e);
     if e.is_timeout() {
         ApiError::Timeout
@@ -969,7 +973,7 @@ async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, ApiE
         404 => Err(ApiError::NotFound),
         429 => Err(crate::rate_limited_error(&resp)),
         403 => {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_text(resp).await;
             if body.contains("not responsible") {
                 Err(ApiError::NotResponsible)
             } else if body.contains("blacklisted object") {
@@ -984,7 +988,7 @@ async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, ApiE
             }
         }
         s => {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_text(resp).await;
             Err(ApiError::ServerError {
                 status: s,
                 message: body,
