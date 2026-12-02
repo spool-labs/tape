@@ -24,7 +24,7 @@ use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
 
 /// Wire-format version for the framed snapshot binary.
-pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION: u8 = 3;
 
 #[cfg(feature = "wincode")]
 const SNAPSHOT_FRAME_LIMIT: usize = 4 * 1024 * 1024;
@@ -239,6 +239,13 @@ pub enum ReplayableEvent {
         scheduled: Coin<TAPE>,
         tree_start: TrackNumber,
         nonce: Hash,
+    },
+
+    /// Standby node was voted for a live spool in the voting epoch
+    StandbyVoted {
+        standby: Address,
+        spool: SpoolIndex,
+        epoch: EpochNumber,
     },
 }
 
@@ -717,5 +724,21 @@ mod tests {
         let recovered = SnapshotLog::from_bytes(&bytes).expect("from_bytes");
 
         assert_eq!(recovered, log);
+    }
+
+    // standby vote event roundtrips through wincode
+    #[cfg(feature = "wincode")]
+    #[test]
+    fn standby_roundtrip() {
+        let event = ReplayableEvent::StandbyVoted {
+            standby: Address::from([0x77; 32]),
+            spool: SpoolIndex(19),
+            epoch: EpochNumber(12),
+        };
+
+        let bytes = wincode::serialize(&event).expect("serialize");
+        let recovered: ReplayableEvent = wincode::deserialize(&bytes).expect("deserialize");
+
+        assert_eq!(recovered, event);
     }
 }

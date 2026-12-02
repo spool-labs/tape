@@ -103,8 +103,10 @@ fn validate_candidate(
             .to_bytes()
             .to_vec())
         }
-        // Nodes take no part in an eviction. Its vote is signed and submitted by hand.
+        // Nodes take no part in an eviction or a standby vote. Both are signed
+        // and submitted by hand.
         VoteKind::Eviction => Err(RouteError::BadRequest("nodes take no eviction votes".into())),
+        VoteKind::Standby => Err(RouteError::BadRequest("nodes take no standby votes".into())),
     }
 }
 

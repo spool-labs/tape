@@ -1,20 +1,24 @@
 use anyhow::{Context, Result};
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
-use tape_api::compute::{MAX_COMPUTE_UNIT_LIMIT, VOTE_EVICTION_CU};
+use tape_api::compute::{
+    MAX_COMPUTE_UNIT_LIMIT, PROPOSE_STANDBY_CU, VOTE_EVICTION_CU, VOTE_STANDBY_CU,
+};
 use tape_api::helpers::{build_authority_with_tokens_ix, build_close_ata_ix};
 use tape_api::instruction::{
     build_add_to_blacklist_ix, build_advance_pool_ix, build_join_committee_ix,
-    build_propose_eviction_ix, build_set_committee_size_ix, build_set_access_threshold_ix,
-    build_set_spool_groups_ix, build_stake_with_pool_ix, build_vote_eviction_ix,
+    build_propose_eviction_ix, build_propose_standby_ix, build_set_access_threshold_ix,
+    build_set_committee_size_ix, build_set_spool_groups_ix, build_stake_with_pool_ix,
+    build_vote_eviction_ix, build_vote_standby_ix,
 };
 use tape_api::program::tapedrive::{node_pda, stake_pda};
+use tape_core::bft::is_supermajority;
 use tape_core::bls::BlsSignature;
-use tape_core::cert::NodeEvictMessage;
+use tape_core::cert::{NodeEvictMessage, StandbyVoteMessage};
 use tape_core::spooler::GroupIndex;
 use tape_core::system::{BlacklistEntry, NodeStatus};
 use tape_core::types::coin::TAPE;
-use tape_core::types::SpoolBitmap;
+use tape_core::types::{EpochNumber, SpoolBitmap, SpoolIndex};
 use tape_crypto::Address;
 use tracing::trace;
 
@@ -278,6 +282,117 @@ impl SimnetScenario<'_> {
 
         trace!(node_index, "propose_eviction completed");
         Ok(())
+    }
+
+    /// Open a standby vote for one node on one live spool of the current epoch
+    pub async fn propose_standby(&self, standby_index: usize, spool: SpoolIndex) -> Result<()> {
+        trace!(standby_index, %spool, "submitting propose_standby instruction");
+        let payer = self.harness.admin();
+        let current_epoch = self.read_system().await?.current_epoch;
+        let standby = self.node_address(standby_index).into();
+        let ix = build_propose_standby_ix(payer.pubkey().into(), current_epoch, standby, spool);
+
+        self.harness
+            .chain()
+            .send_capped_and_advance(
+                payer,
+                PROPOSE_STANDBY_CU,
+                vec![ix],
+                self.harness.config().slot_advance_per_tx,
+            )
+            .await
+            .with_context(|| format!("propose standby node {standby_index} for {spool}"))?;
+
+        trace!(standby_index, %spool, "propose_standby completed");
+        Ok(())
+    }
+
+    /// Sign and submit one group's standby vote for a node on a live spool
+    ///
+    /// Each holder of the group signs with its own BLS key, and the aggregate
+    /// is submitted on chain just as operators do by hand.
+    pub async fn vote_standby(
+        &self,
+        standby_index: usize,
+        spool: SpoolIndex,
+        group: GroupIndex,
+    ) -> Result<()> {
+        let payer = self.harness.admin();
+        let system = self.read_system().await?;
+        let voting_epoch = system.current_epoch;
+        let voting = self.read_epoch_at(voting_epoch).await?;
+        let holders = self.read_group(voting_epoch, group).await?;
+        let standby: Address = self.node_address(standby_index).into();
+        let message = StandbyVoteMessage::new(voting.id, voting.nonce, standby, spool).to_bytes();
+
+        let width = usize::from(self.harness.config().profile.n());
+        let mut indices = Vec::new();
+        let mut partials = Vec::new();
+        for (position, slot) in holders.spools[..width].iter().enumerate() {
+            for (index, node) in self.harness.nodes().iter().enumerate() {
+                if Address::from(self.node_address(index)) == slot.node {
+                    let signature = node
+                        .bls_keypair()
+                        .sign(&message)
+                        .map_err(|error| anyhow::anyhow!("sign standby vote: {error:?}"))?;
+                    indices.push(position);
+                    partials.push(signature);
+                    break;
+                }
+            }
+        }
+        let aggregate = BlsSignature::aggregate(&partials)
+            .map_err(|error| anyhow::anyhow!("aggregate standby votes: {error:?}"))?;
+
+        let ix = build_vote_standby_ix(
+            payer.pubkey().into(),
+            voting_epoch,
+            standby,
+            spool,
+            group,
+            SpoolBitmap::from_indices(&indices),
+            aggregate,
+        );
+
+        self.harness
+            .chain()
+            .send_capped_and_advance(
+                payer,
+                VOTE_STANDBY_CU,
+                vec![ix],
+                self.harness.config().slot_advance_per_tx,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "vote standby node {standby_index} for {spool} in group {}",
+                    group.0
+                )
+            })?;
+
+        Ok(())
+    }
+
+    /// Propose a standby vote and submit group votes until a supermajority lands
+    pub async fn land_standby_vote(
+        &self,
+        standby_index: usize,
+        spool: SpoolIndex,
+    ) -> Result<EpochNumber> {
+        let voting = self.read_epoch().await?;
+        self.propose_standby(standby_index, spool).await?;
+
+        let mut voted = 0u64;
+        for group in 0..voting.total_groups {
+            self.vote_standby(standby_index, spool, GroupIndex(group))
+                .await?;
+            voted += 1;
+            if is_supermajority(voted, voting.total_groups) {
+                break;
+            }
+        }
+
+        Ok(voting.id)
     }
 
     pub async fn advance_pool_ok(&self, node_index: usize) -> Result<()> {

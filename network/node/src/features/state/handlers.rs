@@ -5,7 +5,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::event::{
     AssignmentFinalized, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
-    PoolAdvanced, SnapshotFinalized, SpoolSynced, VoteRecorded,
+    PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, VoteRecorded,
 };
 use tape_api::state::Epoch;
 use tape_blocks::ParsedInstruction;
@@ -108,6 +108,9 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                 ParsedInstruction::NodeEvicted { event } => {
                     self.handle_evict(*event).await?;
                 }
+                ParsedInstruction::StandbyVoted { event } => {
+                    self.handle_standby(*event).await?;
+                }
                 ParsedInstruction::VoteSnapshot { event, .. } => {
                     self.handle_snapshot_vote(*event).await?;
                 }
@@ -175,6 +178,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         let outgoing = self.context.state();
         if outgoing.epoch() == state.epoch() {
             state.next_joined = outgoing.next_joined.clone();
+            state.standbys = outgoing.standbys.clone();
             state.has_closed_joins = outgoing.has_closed_joins;
         } else {
             let entries = self
@@ -450,7 +454,32 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                 node = %event.node,
                 current_epoch = state.epoch().0,
                 target_epoch = event.target_epoch.0,
-                "ignoring eviction of a node outside the next epoch's joined set"
+                "ignoring duplicate or stale eviction"
+            );
+            return Ok(());
+        }
+
+        self.context.set_state((*state).clone())?;
+
+        Ok(())
+    }
+
+    pub async fn handle_standby(&self, event: StandbyVoted) -> Result<(), NodeError> {
+        debug!(
+            standby = %event.standby,
+            spool = event.spool.0,
+            epoch = event.epoch.0,
+            "received standby vote"
+        );
+
+        let state = self.context.state();
+        if !state.apply_standby(event.epoch, event.standby, event.spool) {
+            debug!(
+                standby = %event.standby,
+                spool = event.spool.0,
+                current_epoch = state.epoch().0,
+                event_epoch = event.epoch.0,
+                "ignoring duplicate or stale standby vote"
             );
             return Ok(());
         }
@@ -579,13 +608,13 @@ fn apply_event_phase(state: &mut tape_protocol::ProtocolState, phase: u64) {
 mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{
-        NodeEvicted, NodeJoinedCommittee, PoolAdvanced, SpoolSynced, VoteRecorded,
+        NodeEvicted, NodeJoinedCommittee, PoolAdvanced, SpoolSynced, StandbyVoted, VoteRecorded,
     };
     use tape_core::cert::hash_assignment_vote;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
     use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{BitmapRead, EpochNumber, SlotNumber};
+    use tape_core::types::{BitmapRead, EpochNumber, SlotNumber, SpoolIndex};
     use tape_crypto::address::Address;
     use tape_crypto::hash::Hash;
     use tape_crypto::tx::Txid;
@@ -950,6 +979,7 @@ mod tests {
             .expect("handle evict");
 
         assert!(ctx.state().next_joined.get(target).is_none());
+        assert!(ctx.state().is_evicted(target));
     }
 
     #[tokio::test]
@@ -977,6 +1007,166 @@ mod tests {
             .expect("handle evict");
 
         assert!(ctx.state().next_joined.get(target).is_some());
+        assert!(!ctx.state().is_evicted(target));
+    }
+
+    // a new standby vote updates the pool and wakes state subscribers; a duplicate or stale vote does not
+    #[tokio::test]
+    async fn standby_publishes() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let standby = ctx.state().next_joined.get_active()[0].node;
+        let spool = SpoolIndex(2);
+        let mut rx = ctx.subscribe_state();
+
+        handlers
+            .handle_standby(StandbyVoted { standby, spool, epoch: EPOCH })
+            .await
+            .expect("handle standby");
+
+        assert!(rx.has_changed().expect("watch open"));
+        rx.borrow_and_update();
+        assert_eq!(ctx.state().get_standby_spools(standby), vec![spool]);
+
+        // Duplicate and stale votes do not republish.
+        handlers
+            .handle_standby(StandbyVoted { standby, spool, epoch: EPOCH })
+            .await
+            .expect("handle duplicate standby");
+        assert!(!rx.has_changed().expect("watch open"));
+
+        handlers
+            .handle_standby(StandbyVoted { standby, spool: SpoolIndex(3), epoch: EPOCH.next() })
+            .await
+            .expect("handle stale standby");
+        assert!(!rx.has_changed().expect("watch open"));
+        assert_eq!(ctx.state().get_standby_spools(standby), vec![spool]);
+    }
+
+    // evicting a node that never joined records the eviction and publishes a state update
+    #[tokio::test]
+    async fn evict_unjoined_publishes() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let unjoined = Address::new_unique();
+        let mut rx = ctx.subscribe_state();
+
+        assert!(ctx.state().next_joined.get(unjoined).is_none());
+
+        handlers
+            .handle_evict(NodeEvicted {
+                node: unjoined,
+                target_epoch: EPOCH.next(),
+            })
+            .await
+            .expect("handle evict");
+
+        assert!(rx.has_changed().expect("watch open"));
+        rx.borrow_and_update();
+        assert!(ctx.state().is_evicted(unjoined));
+
+        // A repeat eviction does not publish again.
+        handlers
+            .handle_evict(NodeEvicted {
+                node: unjoined,
+                target_epoch: EPOCH.next(),
+            })
+            .await
+            .expect("handle repeat evict");
+        assert!(!rx.has_changed().expect("watch open"));
+    }
+
+    // a same-epoch refetch keeps the standby pool and evicted set built live
+    #[tokio::test]
+    async fn refetch_keeps_pool() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Active)
+            .next_committee_size(JOINED)
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let standby = ctx.state().next_joined.get_active()[0].node;
+        let evicted = Address::new_unique();
+        let spool = SpoolIndex(4);
+
+        handlers
+            .handle_standby(StandbyVoted { standby, spool, epoch: EPOCH })
+            .await
+            .expect("handle standby");
+        handlers
+            .handle_evict(NodeEvicted { node: evicted, target_epoch: EPOCH.next() })
+            .await
+            .expect("handle evict");
+        handlers
+            .handle_advance_epoch(EPOCH, SLOT)
+            .await
+            .expect("handle same-epoch refetch");
+
+        let state = ctx.state();
+        assert_eq!(state.epoch(), EPOCH);
+        assert_eq!(state.get_standby_spools(standby), vec![spool]);
+        assert!(state.is_evicted(evicted));
+    }
+
+    // advancing to the next epoch drops the prior epoch's standby pool and evicted set
+    #[tokio::test]
+    async fn advance_drops_pool() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Closing)
+            .next_committee_size(JOINED)
+            .advance_ready()
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(NODE);
+        let handlers = ProtocolStateHandlers::new(ctx.clone(), CancellationToken::new());
+        let standby = ctx.state().next_joined.get_active()[0].node;
+        let evicted = Address::new_unique();
+        let spool = SpoolIndex(4);
+
+        handlers
+            .handle_standby(StandbyVoted { standby, spool, epoch: EPOCH })
+            .await
+            .expect("handle standby");
+        handlers
+            .handle_evict(NodeEvicted { node: evicted, target_epoch: EPOCH.next() })
+            .await
+            .expect("handle evict");
+
+        submit_advance_epoch(&ctx)
+            .await
+            .expect("submit advance epoch");
+        handlers
+            .handle_advance_epoch(EPOCH.next(), SLOT)
+            .await
+            .expect("handle advance epoch");
+
+        let state = ctx.state();
+        assert_eq!(state.epoch(), EPOCH.next());
+        assert!(state.standbys.is_empty());
+        assert!(!state.is_evicted(evicted));
     }
 
     #[tokio::test]

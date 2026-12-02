@@ -4,7 +4,7 @@ use tape_api::event::{
     AssignmentFinalized, EpochAdvanced, EpochCommitted,
     EpochCreated, EventType, CommissionClaimed, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
     PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
-    StakeUnlockRequested, StakeWithdrawn, TapeClosed, TapeExtended, TapeNonceAdvanced,
+    StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeNonceAdvanced,
     TapeRenewed, TapeReserved, TapeRewound, TrackCertified, TrackDeleted, TrackInvalidated,
     TrackWritten, VoteProposed, VoteRecorded,
 };
@@ -41,6 +41,7 @@ pub enum TapedriveEvent {
     NodeRegistered(NodeRegistered),
     NodeJoinedCommittee(NodeJoinedCommittee),
     NodeEvicted(NodeEvicted),
+    StandbyVoted(StandbyVoted),
     SpoolSynced(SpoolSynced),
     PoolAdvanced(PoolAdvanced),
     StakeDeposited(StakeDeposited),
@@ -149,6 +150,11 @@ pub fn parse_event_data(data: &[u8]) -> Result<TapedriveEvent, ParseError> {
             let event = bytemuck::try_pod_read_unaligned::<NodeEvicted>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
             Ok(TapedriveEvent::NodeEvicted(event))
+        }
+        EventType::StandbyVoted => {
+            let event = bytemuck::try_pod_read_unaligned::<StandbyVoted>(event_data)
+                .map_err(|_| ParseError::InvalidEvent)?;
+            Ok(TapedriveEvent::StandbyVoted(event))
         }
         EventType::SpoolSynced => {
             let event = bytemuck::try_pod_read_unaligned::<SpoolSynced>(event_data)
@@ -602,5 +608,28 @@ mod tests {
         let parsed = parse_event_data(&data[1..]).expect("event decodes");
 
         assert!(matches!(parsed, TapedriveEvent::EpochCommitted(e) if e.epoch == EpochNumber(7)));
+    }
+
+    // a standby voted event decodes with its standby, spool and epoch intact
+    #[test]
+    fn standby_roundtrip() {
+        let standby = Address::new_unique();
+        let event = StandbyVoted {
+            standby,
+            spool: SpoolIndex(17),
+            epoch: EpochNumber(11),
+        };
+
+        let data = encode_event(EventType::StandbyVoted, &event);
+        let parsed = parse_event_data(&data).expect("standby event decodes");
+
+        match parsed {
+            TapedriveEvent::StandbyVoted(decoded) => {
+                assert_eq!(decoded.standby, standby);
+                assert_eq!(decoded.spool, SpoolIndex(17));
+                assert_eq!(decoded.epoch, EpochNumber(11));
+            }
+            other => panic!("expected StandbyVoted, got {other:?}"),
+        }
     }
 }

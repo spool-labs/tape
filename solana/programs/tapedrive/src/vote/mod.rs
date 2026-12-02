@@ -6,6 +6,8 @@ pub mod vote_assignment;
 pub mod finalize_group;
 pub mod propose_eviction;
 pub mod vote_eviction;
+pub mod propose_standby;
+pub mod vote_standby;
 
 pub use propose_snapshot::*;
 pub use vote_snapshot::*;
@@ -15,3 +17,5 @@ pub use vote_assignment::*;
 pub use finalize_group::*;
 pub use propose_eviction::*;
 pub use vote_eviction::*;
+pub use propose_standby::*;
+pub use vote_standby::*;

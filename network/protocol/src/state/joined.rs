@@ -1,7 +1,7 @@
 //! The joined set of one epoch, with its active set kept in the order
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tape_core::system::NodePreferences;
@@ -65,9 +65,15 @@ impl JoinedSet {
         self.lock().insert(JoinedNode { joined, is_holder }, self.cap);
     }
 
-    /// Take a node out, as an eviction does. True when the node had joined.
+    /// Record a node's eviction and take it out of the joined set. True when
+    /// the eviction is new.
     pub fn remove(&self, node: Address) -> bool {
         self.lock().remove(node)
+    }
+
+    /// True when the node was evicted from this epoch
+    pub fn is_evicted(&self, node: Address) -> bool {
+        self.lock().evicted.contains(&node)
     }
 
     /// Find a node's join
@@ -131,7 +137,7 @@ impl Clone for JoinedSet {
     }
 }
 
-/// The joined nodes, split at the cap
+/// The joined nodes, split at the cap, and every node evicted from the epoch
 #[derive(Clone, Debug, Default)]
 struct Nodes {
     /// Every joined node, by its address
@@ -140,6 +146,8 @@ struct Nodes {
     active: BTreeSet<Place>,
     /// Every joined node past the cap, in the order
     past_cap: BTreeSet<Place>,
+    /// Every node evicted from this epoch, whether or not it had joined
+    evicted: HashSet<Address>,
 }
 
 impl Nodes {
@@ -157,13 +165,10 @@ impl Nodes {
     }
 
     fn remove(&mut self, node: Address) -> bool {
-        match self.by_address.remove(&node) {
-            Some(removed) => {
-                self.remove_place(removed.get_place());
-                true
-            }
-            None => false,
+        if let Some(removed) = self.by_address.remove(&node) {
+            self.remove_place(removed.get_place());
         }
+        self.evicted.insert(node)
     }
 
     // A node that leaves the active set makes room for the first one past
@@ -398,6 +403,7 @@ mod tests {
     fn copy() {
         let set = JoinedSet::new(2);
         set.insert(joined(1, 10), false);
+        assert!(set.remove(address(9)));
 
         let copy = set.clone();
         set.insert(joined(2, 20), false);
@@ -405,7 +411,46 @@ mod tests {
 
         assert_eq!(nodes_of(&copy.get_active()), vec![address(1)]);
         assert_eq!(copy.cap(), 2);
+        assert!(copy.is_evicted(address(9)));
+        assert!(!copy.is_evicted(address(1)));
         assert_eq!(nodes_of(&set.get_active()), vec![address(2)]);
+        assert!(set.is_evicted(address(1)));
+    }
+
+    // evicting a node that never joined records it and returns true
+    #[test]
+    fn evict_unjoined() {
+        let set = JoinedSet::new(2);
+
+        assert!(set.remove(address(5)));
+
+        assert!(set.is_evicted(address(5)));
+        assert!(set.is_empty());
+        assert!(!set.is_evicted(address(6)));
+    }
+
+    // evicting a node a second time returns false
+    #[test]
+    fn evict_twice() {
+        let set = JoinedSet::new(2);
+
+        assert!(set.remove(address(5)));
+        assert!(!set.remove(address(5)));
+
+        assert!(set.is_evicted(address(5)));
+    }
+
+    // evicting a joined node removes it and marks it evicted
+    #[test]
+    fn removed_is_evicted() {
+        let set = JoinedSet::new(2);
+        set.insert(joined(1, 10), false);
+
+        assert!(set.remove(address(1)));
+
+        assert!(set.get(address(1)).is_none());
+        assert!(!set.is_active(address(1)));
+        assert!(set.is_evicted(address(1)));
     }
 
     // a set with no room has no active node
@@ -427,6 +472,7 @@ mod tests {
         let cap = 7;
         let set = JoinedSet::new(cap);
         let mut all: HashMap<Address, Joined> = HashMap::new();
+        let mut evicted: HashSet<Address> = HashSet::new();
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
 
         for _ in 0..STEPS {
@@ -444,8 +490,9 @@ mod tests {
                     all.insert(join.node, join);
                 }
                 false => {
-                    let had = all.remove(&address(node)).is_some();
-                    assert_eq!(set.remove(address(node)), had);
+                    all.remove(&address(node));
+                    let is_new = evicted.insert(address(node));
+                    assert_eq!(set.remove(address(node)), is_new);
                 }
             }
 

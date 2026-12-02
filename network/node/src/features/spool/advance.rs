@@ -50,11 +50,8 @@ pub fn start_new_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let oldest = epoch.saturating_sub(EpochNumber(limits.keep_epochs));
     store.delete_owners_before(oldest)?;
 
-    let owned = get_owned_spools(state, context.node_address());
-    let states = store.get_spool_states(None, STORED_SPOOL_COUNT)?;
-    let keep = limits.keep_epochs;
-    let changes = get_spool_changes(&owned, &states, epoch, keep);
-    write_spool_changes(store, &changes, limits)?;
+    let owned_and_warm = get_owned_and_warm_spools(state, context.node_address());
+    let changes = sync_spool_states(store, &owned_and_warm, epoch, limits)?;
 
     let kept = get_kept_peers(store, state, limits)?;
     peer_scores.forget_peers_except(&kept);
@@ -63,6 +60,33 @@ pub fn start_new_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let purged = changes.purged.len();
     info!(%epoch, written, purged, "spool: new epoch");
     Ok(())
+}
+
+/// Update spool_states against the stored spools owned or warmed this epoch,
+/// and purge spools lost the kept epochs ago
+pub fn sync_spool_states<Db: Store>(
+    store: &TapeStore<Db>,
+    owned_and_warm: &HashSet<SpoolIndex>,
+    epoch: EpochNumber,
+    limits: &SpoolLimits,
+) -> Result<SpoolChanges, SpoolError> {
+    let states = store.get_spool_states(None, STORED_SPOOL_COUNT)?;
+    let changes = get_spool_changes(owned_and_warm, &states, epoch, limits.keep_epochs);
+    write_spool_changes(store, &changes, limits)?;
+    Ok(changes)
+}
+
+/// The live spools a node works this epoch: its owned spools and its warm
+/// spools, sorted and deduplicated
+pub fn get_worked_live_spools(
+    state: &ProtocolState,
+    me: Address,
+) -> Vec<SpoolIndex> {
+    let mut spools = get_owned_live_spools(state, me);
+    spools.extend(get_warm_spools(state, me));
+    spools.sort_unstable();
+    spools.dedup();
+    spools
 }
 
 /// The live spools a node owns this epoch
@@ -75,6 +99,24 @@ pub fn get_owned_live_spools(
     }
     let mut spools = state.member_live_spools(me);
     spools.sort_unstable();
+    spools
+}
+
+/// The live spools a node warms this epoch from its landed standby votes
+pub fn get_warm_spools(state: &ProtocolState, me: Address) -> Vec<SpoolIndex> {
+    state.get_standby_spools(me)
+}
+
+/// The stored spools a node keeps active states for: its owned stored spools
+/// plus every stored spool carried by its warm live spools
+pub fn get_owned_and_warm_spools(
+    state: &ProtocolState,
+    me: Address,
+) -> HashSet<SpoolIndex> {
+    let mut spools = get_owned_spools(state, me);
+    for live in get_warm_spools(state, me) {
+        spools.extend(state.carried_spools(live));
+    }
     spools
 }
 

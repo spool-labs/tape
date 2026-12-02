@@ -3,7 +3,7 @@ use tape_api::event::{
     AssignmentFinalized, CommissionClaimed,
     EpochAdvanced, EpochCommitted, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
     PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
-    StakeUnlockRequested, StakeWithdrawn, TapeClosed, TapeExtended, TapeNonceAdvanced,
+    StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeNonceAdvanced,
     TapeRenewed, TapeReserved, TapeRewound,
     TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
 };
@@ -20,7 +20,7 @@ use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_core::types::EpochNumber;
+use tape_core::types::{EpochNumber, SpoolIndex};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
@@ -76,6 +76,12 @@ pub enum RawInstruction {
         proposer: Address,
     },
     VoteEviction,
+    ProposeStandby {
+        standby: Address,
+        spool: SpoolIndex,
+        proposer: Address,
+    },
+    VoteStandby,
     AdvancePool {
         node: Address,
     },
@@ -368,6 +374,15 @@ pub enum ParsedInstruction {
     NodeEvicted {
         event: NodeEvicted,
     },
+    ProposeStandby {
+        standby: Address,
+        spool: SpoolIndex,
+        proposer: Address,
+        event: VoteProposed,
+    },
+    StandbyVoted {
+        event: StandbyVoted,
+    },
     AddToBlacklist {
         node: Address,
         entry: BlacklistEntry,
@@ -450,6 +465,22 @@ pub fn parse_raw_instruction(
         // pairing events to instructions, where a landing vote also signals a
         // removal.
         TapeInstruction::VoteEviction => Ok(Some(RawInstruction::VoteEviction)),
+
+        TapeInstruction::ProposeStandby => {
+            let args = ix::ProposeStandby::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("propose_standby: {e:?}")))?;
+            // Account layout from build_propose_standby_ix: [fee_payer, ...].
+            let proposer = get_account(0)?;
+            Ok(Some(RawInstruction::ProposeStandby {
+                standby: args.standby,
+                spool: args.spool,
+                proposer,
+            }))
+        }
+
+        // Standby votes are surfaced so their events get paired and drained,
+        // emitting StandbyVoted when the vote crosses the group threshold.
+        TapeInstruction::VoteStandby => Ok(Some(RawInstruction::VoteStandby)),
 
         TapeInstruction::StartNetwork => Ok(Some(RawInstruction::StartNetwork)),
 
@@ -781,7 +812,7 @@ mod tests {
         build_claim_commission_ix, build_close_tape_ix, build_delete_track_ix,
         build_extend_tape_capacity_ix, build_extend_tape_expiry_ix, build_finalize_group_ix,
         build_join_committee_ix, build_propose_assignment_ix, build_propose_eviction_ix,
-        build_propose_snapshot_ix, build_register_node_ix, build_remove_from_blacklist_ix,
+        build_propose_snapshot_ix, build_propose_standby_ix, build_register_node_ix, build_remove_from_blacklist_ix,
         build_renew_tape_ix, build_request_stake_unlock_ix, build_reserve_tape_ix,
         build_revoke_tape_delegate_ix, build_rewind_tape_ix, build_set_bls_pubkey_ix,
         build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
@@ -1220,13 +1251,15 @@ mod tests {
             build_propose_snapshot_ix(fee_payer, epoch, hash),
             build_propose_assignment_ix(fee_payer, epoch, hash),
             build_propose_eviction_ix(fee_payer, epoch, Address::new_unique()),
+            build_propose_standby_ix(fee_payer, epoch, Address::new_unique(), SpoolIndex(3)),
         ];
 
         for instruction in &instructions {
             let proposer = match parse_built(instruction) {
                 RawInstruction::ProposeSnapshot { proposer, .. }
                 | RawInstruction::ProposeAssignment { proposer, .. }
-                | RawInstruction::ProposeEviction { proposer, .. } => proposer,
+                | RawInstruction::ProposeEviction { proposer, .. }
+                | RawInstruction::ProposeStandby { proposer, .. } => proposer,
                 other => panic!("expected a proposal, got {other:?}"),
             };
             assert_eq!(proposer, fee_payer);

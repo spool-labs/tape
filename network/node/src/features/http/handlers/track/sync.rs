@@ -288,13 +288,18 @@ fn store_error(error: impl Display) -> RouteError {
 mod tests {
     use std::collections::HashSet;
 
+    use bytemuck::Zeroable;
+
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::VirtualGroup;
+    use tape_core::system::NodePreferences;
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
+    use tape_core::types::coin::TAPE;
     use tape_core::types::{EpochNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber};
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::Hash;
+    use tape_protocol::state::Joined;
     use tape_recover::state::SpoolState;
 
     use super::*;
@@ -311,6 +316,34 @@ mod tests {
             .await
             .expect("build harness")
             .ctx_for(SPOOL.as_usize())
+    }
+
+    async fn two_group_context() -> TestContext {
+        NodeHarness::builder()
+            .nodes(25)
+            .current_group_count(2)
+            .no_prev_snapshot_tape()
+            .build()
+            .await
+            .expect("build harness")
+            .ctx_for(SPOOL.as_usize())
+    }
+
+    fn join_next(ctx: &TestContext, node: Address) {
+        let state = ctx.state();
+        let joined = Joined {
+            node,
+            stake: TAPE(100),
+            preferences: NodePreferences::zeroed(),
+        };
+        assert!(state.apply_join(state.epoch().next(), joined));
+    }
+
+    fn peer(node: Address) -> ActivePeer {
+        ActivePeer {
+            node,
+            tls_pubkey: NetworkTlsPubkey::new_unique(),
+        }
     }
 
     fn addr(n: u8) -> Address {
@@ -536,6 +569,82 @@ mod tests {
         assert_eq!(served(&to_holder), [addr(1)]);
     }
 
+    // a voted active standby gets private slices in its spool's group and misses another group's
+    #[tokio::test]
+    async fn private_for_standby() {
+        let ctx = two_group_context().await;
+        let state = ctx.state();
+        let group_zero = state.virtual_group(GroupIndex(0)).expect("group 0");
+        let group_one = state.virtual_group(GroupIndex(1)).expect("group 1");
+        let position = SPOOL.as_usize();
+        hold(&ctx, group_zero.spool_at(position));
+        hold(&ctx, group_one.spool_at(position));
+        seed(&ctx, addr(1), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(group_zero)
+        });
+        seed(&ctx, addr(2), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(group_one)
+        });
+        seed(&ctx, addr(3), track(group_one));
+
+        let standby = addr(201);
+        join_next(&ctx, standby);
+        assert!(state.apply_standby(state.epoch(), standby, GroupIndex(0).spool_at(0)));
+
+        let group_zero_request = SyncSlicesRequest {
+            spool_index: GroupIndex(0).spool_at(position),
+            live_groups: 2,
+            tracks: vec![addr(1)],
+            max_bytes: StorageUnits::from_bytes(1 << 20),
+        };
+        let group_one_request = SyncSlicesRequest {
+            spool_index: GroupIndex(1).spool_at(position),
+            live_groups: 2,
+            tracks: vec![addr(2), addr(3)],
+            max_bytes: StorageUnits::from_bytes(1 << 20),
+        };
+
+        let in_group = answer(&ctx, &group_zero_request, peer(standby)).expect("answer");
+        let other_group = answer(&ctx, &group_one_request, peer(standby)).expect("answer");
+
+        assert_eq!(served(&in_group), [addr(1)]);
+        assert!(in_group.missing.is_empty());
+        assert_eq!(served(&other_group), [addr(3)]);
+        assert_eq!(missing(&other_group), HashSet::from([addr(2)]));
+    }
+
+    // a voted standby outside the next epoch's active set gets private slices in missing
+    #[tokio::test]
+    async fn standby_outside_active() {
+        let ctx = test_context().await;
+        let state = ctx.state();
+        hold(&ctx, SPOOL);
+        seed(&ctx, addr(1), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(own_group())
+        });
+        seed(&ctx, addr(2), track(own_group()));
+
+        let unjoined = addr(201);
+        let evicted = addr(202);
+        let spool = GroupIndex(0).spool_at(0);
+        assert!(state.apply_standby(state.epoch(), unjoined, spool));
+        join_next(&ctx, evicted);
+        assert!(state.apply_standby(state.epoch(), evicted, spool));
+        assert!(state.apply_eviction(state.epoch().next(), evicted));
+
+        let tracks = vec![addr(1), addr(2)];
+        let to_unjoined = answer(&ctx, &request(tracks.clone(), 1 << 20), peer(unjoined)).expect("answer");
+        let to_evicted = answer(&ctx, &request(tracks, 1 << 20), peer(evicted)).expect("answer");
+
+        assert_eq!(served(&to_unjoined), [addr(2)]);
+        assert_eq!(missing(&to_unjoined), HashSet::from([addr(1)]));
+        assert_eq!(served(&to_evicted), [addr(2)]);
+        assert_eq!(missing(&to_evicted), HashSet::from([addr(1)]));
+    }
+
     // a node with no row for any stored spool the request touches refuses it
     #[tokio::test]
     async fn refuses_without_rows() {
@@ -622,6 +731,67 @@ mod tests {
         assert!(to_outsider.entries.is_empty());
         assert_eq!(inline_missing(&to_outsider), HashSet::from([addr(1), addr(2)]));
         assert_eq!(inline_served(&to_holder), [(addr(2), vec![2; 4])]);
+    }
+
+    // a voted active standby gets private inline payloads in its spool's group and misses another group's
+    #[tokio::test]
+    async fn inline_for_standby() {
+        let ctx = two_group_context().await;
+        let state = ctx.state();
+        let group_zero = state.virtual_group(GroupIndex(0)).expect("group 0");
+        let group_one = state.virtual_group(GroupIndex(1)).expect("group 1");
+        let position = SPOOL.as_usize();
+        hold(&ctx, group_zero.spool_at(position));
+        hold(&ctx, group_one.spool_at(position));
+        seed_inline(&ctx, addr(1), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(group_zero)
+        }, &[1; 4]);
+        seed_inline(&ctx, addr(2), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(group_one)
+        }, &[2; 4]);
+        seed_inline(&ctx, addr(3), track(group_one), &[3; 4]);
+
+        let standby = addr(201);
+        join_next(&ctx, standby);
+        assert!(state.apply_standby(state.epoch(), standby, GroupIndex(0).spool_at(0)));
+
+        let tracks = vec![addr(1), addr(2), addr(3)];
+        let response = answer_track_data(&ctx, &inline_request(tracks), peer(standby)).expect("answer");
+
+        assert_eq!(inline_served(&response), [(addr(1), vec![1; 4]), (addr(3), vec![3; 4])]);
+        assert_eq!(inline_missing(&response), HashSet::from([addr(2)]));
+    }
+
+    // a voted standby outside the next epoch's active set gets private inline payloads in missing
+    #[tokio::test]
+    async fn inline_standby_inactive() {
+        let ctx = test_context().await;
+        let state = ctx.state();
+        hold(&ctx, SPOOL);
+        seed_inline(&ctx, addr(1), CompressedTrack {
+            flags: TrackFlags::PRIVATE as u8,
+            ..track(own_group())
+        }, &[1; 4]);
+        seed_inline(&ctx, addr(2), track(own_group()), &[2; 4]);
+
+        let unjoined = addr(201);
+        let evicted = addr(202);
+        let spool = GroupIndex(0).spool_at(0);
+        assert!(state.apply_standby(state.epoch(), unjoined, spool));
+        join_next(&ctx, evicted);
+        assert!(state.apply_standby(state.epoch(), evicted, spool));
+        assert!(state.apply_eviction(state.epoch().next(), evicted));
+
+        let tracks = vec![addr(1), addr(2)];
+        let to_unjoined = answer_track_data(&ctx, &inline_request(tracks.clone()), peer(unjoined)).expect("answer");
+        let to_evicted = answer_track_data(&ctx, &inline_request(tracks), peer(evicted)).expect("answer");
+
+        assert_eq!(inline_served(&to_unjoined), [(addr(2), vec![2; 4])]);
+        assert_eq!(inline_missing(&to_unjoined), HashSet::from([addr(1)]));
+        assert_eq!(inline_served(&to_evicted), [(addr(2), vec![2; 4])]);
+        assert_eq!(inline_missing(&to_evicted), HashSet::from([addr(1)]));
     }
 
     // a node that holds no spool of the asked-for groups refuses the request

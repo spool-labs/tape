@@ -27,9 +27,11 @@ pub const FINALIZE_SNAPSHOT_CU: u32 = 400_000;
 pub const VOTE_SNAPSHOT_CU:    u32    = 400_000;
 
 // The same load with every spool of the widest group signing: ~314k CU
-// measured for an assignment vote and ~332k for an eviction vote.
+// measured for an assignment vote, ~316k for an eviction vote and ~314k
+// for a standby vote.
 pub const VOTE_ASSIGNMENT_CU:  u32    = 500_000;
 pub const VOTE_EVICTION_CU:    u32    = 500_000;
+pub const VOTE_STANDBY_CU:     u32    = 500_000;
 
 // CPI-bearing: AdvanceEpoch moves the subsidy release through SPL Token, and
 // FinalizeGroup creates the Group account. ~23k and ~30k CU measured.
@@ -48,9 +50,12 @@ pub const SETTLE_SPOOL_CU:        u32 =  50_000;
 pub const SYNC_SPOOL_CU:          u32 =  30_000;
 pub const JOIN_COMMITTEE_CU:      u32 =  50_000;
 pub const CREATE_EPOCH_CU:        u32 =  50_000;
+// Proposing allocates a Vote account for every live group: ~15k CU measured
+// for an assignment proposal and ~13k for a standby proposal.
 pub const PROPOSE_SNAPSHOT_CU:    u32 = 100_000;
 pub const PROPOSE_ASSIGNMENT_CU:  u32 = 100_000;
 pub const PROPOSE_EVICTION_CU:    u32 = 100_000;
+pub const PROPOSE_STANDBY_CU:     u32 = 100_000;
 pub const RESIZE_ARCHIVE_CU:      u32 =  30_000;
 
 // Lightweight: small mutations + scheduled-state writes.

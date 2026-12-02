@@ -102,6 +102,15 @@ pub trait SpoolOps {
     /// Delete every epoch before `epoch`
     fn delete_owners_before(&self, epoch: EpochNumber) -> Result<()>;
 
+    /// Write zero over every record for `node` in epochs `from` through `to`,
+    /// keeping the keys in place
+    fn clear_owner(
+        &self,
+        node: Address,
+        from: EpochNumber,
+        to: EpochNumber,
+    ) -> Result<()>;
+
     /// Every node the owner_history records, reading up to `limit` records
     fn get_recorded_owners(&self, limit: usize) -> Result<Vec<Address>>;
 }
@@ -320,6 +329,39 @@ impl<S: Store> SpoolOps for TapeStore<S> {
     fn delete_owners_before(&self, epoch: EpochNumber) -> Result<()> {
         let end = OwnerKey::new(epoch, SpoolIndex(0)).pack()?;
         self.inner().inner().delete_range(SpoolOwnerHistoryCol::CF_NAME, &[], &end)?;
+        Ok(())
+    }
+
+    fn clear_owner(
+        &self,
+        node: Address,
+        from: EpochNumber,
+        to: EpochNumber,
+    ) -> Result<()> {
+        if from > to || node == Address::default() {
+            return Ok(());
+        }
+        let start = OwnerKey::new(from, SpoolIndex(0)).pack()?;
+        let end = match to.0.checked_add(1) {
+            Some(next) => OwnerKey::new(EpochNumber(next), SpoolIndex(0)).pack()?.to_vec(),
+            None => vec![u8::MAX; OwnerKey::SIZE + 1],
+        };
+        let cf = SpoolOwnerHistoryCol::CF_NAME;
+        let raw = self.inner().inner();
+        let zero = Address::default().to_bytes();
+        let mut batch = WriteBatch::new();
+        let mut has_writes = false;
+        {
+            for (key, value) in raw.iter_range(cf, &start, &end)? {
+                if decode_owner(Some(&value))? == node {
+                    batch.put_owned(cf, key, zero.to_vec());
+                    has_writes = true;
+                }
+            }
+        }
+        if has_writes {
+            raw.write_batch(batch)?;
+        }
         Ok(())
     }
 
@@ -597,6 +639,47 @@ mod tests {
         let gone = store.get_owners(EpochNumber(8), VirtualGroup(0), TAPENET_PROFILE);
         assert!(gone.expect("read").is_none());
         assert_eq!(store.get_recorded_owners(100).expect("owners").len(), 8);
+    }
+
+    // clearing an owner zeroes only that node inside the epoch range and keeps the keys
+    #[test]
+    fn clear_owner_range() {
+        let store = test_store();
+        let evicted = address(1);
+        let honest = address(2);
+        let group = GroupIndex(0);
+        let row = [
+            (group.spool_at(0), evicted),
+            (group.spool_at(1), honest),
+            (group.spool_at(2), evicted),
+            (group.spool_at(3), honest),
+        ];
+        for epoch in 5..=9 {
+            store.put_owners(EpochNumber(epoch), &row).expect("put owners");
+        }
+
+        store.clear_owner(evicted, EpochNumber(6), EpochNumber(8)).expect("clear");
+        store.clear_owner(evicted, EpochNumber(9), EpochNumber(5)).expect("empty range");
+
+        let before = store
+            .get_owners(EpochNumber(5), VirtualGroup(0), FOUR_WIDE)
+            .expect("read")
+            .expect("epoch 5");
+        assert_eq!(before, vec![evicted, honest, evicted, honest]);
+
+        for epoch in 6..=8 {
+            let cleared = store
+                .get_owners(EpochNumber(epoch), VirtualGroup(0), FOUR_WIDE)
+                .expect("read")
+                .expect("keys stay");
+            assert_eq!(cleared, vec![Address::default(), honest, Address::default(), honest]);
+        }
+
+        let after = store
+            .get_owners(EpochNumber(9), VirtualGroup(0), FOUR_WIDE)
+            .expect("read")
+            .expect("epoch 9");
+        assert_eq!(after, vec![evicted, honest, evicted, honest]);
     }
 
     /// A memory store that counts the rows its walks hand out

@@ -3,18 +3,18 @@ use solana_program::instruction::{AccountMeta, Instruction};
 use tape_solana::system_program;
 
 use tape_core::bls::BlsSignature;
-use tape_core::cert::{AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT};
+use tape_core::cert::{standby_vote_hash, AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT};
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::system::NodePreferences;
-use tape_core::types::{EpochNumber, SpoolBitmap};
+use tape_core::types::{EpochNumber, SpoolBitmap, SpoolIndex};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
     assignment_vote_pda, epoch_pda, event_pda, eviction_vote_pda, group_pda,
-    snapshot_tape_pda, snapshot_vote_pda, system_pda,
+    snapshot_tape_pda, snapshot_vote_pda, standby_vote_pda, system_pda,
 };
 use crate::state::Tape;
 
@@ -89,6 +89,37 @@ pub struct VoteEviction {
     pub node: Address,
     pub group: GroupIndex,
     pub bitmap: SpoolBitmap,
+    pub signature: BlsSignature,
+}
+
+/// Propose a standby vote for a live spool in the current epoch
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ProposeStandby {
+    /// Standby node address
+    pub standby: Address,
+
+    /// Live spool the standby stands by for
+    pub spool: SpoolIndex,
+}
+
+/// Record one group's aggregate signature for a standby vote
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct VoteStandby {
+    /// Standby node address
+    pub standby: Address,
+
+    /// Live spool the standby stands by for
+    pub spool: SpoolIndex,
+
+    /// Group of the current epoch that signed
+    pub group: GroupIndex,
+
+    /// Holders in the group that signed
+    pub bitmap: SpoolBitmap,
+
+    /// Aggregate BLS signature over the standby vote message
     pub signature: BlsSignature,
 }
 
@@ -371,6 +402,75 @@ pub fn build_vote_eviction_ix(
     }
 }
 
+/// Build the instruction that opens a Vote account for a standby vote
+pub fn build_propose_standby_ix(
+    fee_payer: Address,
+    current_epoch: EpochNumber,
+    standby: Address,
+    spool: SpoolIndex,
+) -> Instruction {
+    let target_epoch = current_epoch.next();
+    let vote_hash = standby_vote_hash(standby, spool);
+    let (system_address, _) = system_pda();
+    let (curr_epoch_address, _) = epoch_pda(current_epoch);
+    let (vote_address, _) = standby_vote_pda(current_epoch, target_epoch, vote_hash);
+    let (event_address, _) = event_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
+            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
+        ],
+        data: ProposeStandby { standby, spool }.to_bytes(),
+    }
+}
+
+/// Build the instruction that records a group's signature on a standby vote
+pub fn build_vote_standby_ix(
+    fee_payer: Address,
+    current_epoch: EpochNumber,
+    standby: Address,
+    spool: SpoolIndex,
+    group: GroupIndex,
+    bitmap: SpoolBitmap,
+    signature: BlsSignature,
+) -> Instruction {
+    let target_epoch = current_epoch.next();
+    let vote_hash = standby_vote_hash(standby, spool);
+    let (system_address, _) = system_pda();
+    let (curr_epoch_address, _) = epoch_pda(current_epoch);
+    let (curr_group_address, _) = group_pda(current_epoch, group);
+    let (vote_address, _) = standby_vote_pda(current_epoch, target_epoch, vote_hash);
+    let (event_address, _) = event_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
+            AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
+        ],
+        data: VoteStandby {
+            standby,
+            spool,
+            group,
+            bitmap,
+            signature,
+        }
+        .to_bytes(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
@@ -493,5 +593,62 @@ mod tests {
         assert_eq!(Address::from(ix.accounts[3].pubkey), target_epoch_address);
         assert!(ix.accounts[3].is_writable);
         assert_eq!(Address::from(ix.accounts[6].pubkey), node);
+    }
+
+    // propose standby passes only fee payer, system, current epoch, vote, system program, event and program
+    #[test]
+    fn propose_standby_accounts() {
+        let fee_payer = Address::new_unique();
+        let standby = Address::new_unique();
+        let spool = SpoolIndex(7);
+        let vote_hash = standby_vote_hash(standby, spool);
+        let (vote_address, _) = standby_vote_pda(EpochNumber(9), EpochNumber(10), vote_hash);
+
+        let ix = build_propose_standby_ix(fee_payer, EpochNumber(9), standby, spool);
+
+        assert_eq!(ix.accounts.len(), 7);
+        assert_eq!(Address::from(ix.accounts[0].pubkey), fee_payer);
+        assert_eq!(Address::from(ix.accounts[2].pubkey), epoch_pda(EpochNumber(9)).0);
+        assert!(!ix.accounts[2].is_writable);
+        assert_eq!(Address::from(ix.accounts[3].pubkey), vote_address);
+        assert!(ix.accounts[3].is_writable);
+
+        let decoded = ProposeStandby::try_from_bytes(&ix.data[1..]).expect("decode");
+        assert_eq!(decoded.standby, standby);
+        assert_eq!(decoded.spool, spool);
+    }
+
+    // vote standby passes current epoch, group and vote with no target epoch or node account
+    #[test]
+    fn vote_standby_accounts() {
+        let fee_payer = Address::new_unique();
+        let standby = Address::new_unique();
+        let spool = SpoolIndex(21);
+        let group = GroupIndex(1);
+        let vote_hash = standby_vote_hash(standby, spool);
+        let (vote_address, _) = standby_vote_pda(EpochNumber(9), EpochNumber(10), vote_hash);
+
+        let ix = build_vote_standby_ix(
+            fee_payer,
+            EpochNumber(9),
+            standby,
+            spool,
+            group,
+            SpoolBitmap::from_indices(&[0, 1]),
+            BlsSignature::zeroed(),
+        );
+
+        assert_eq!(ix.accounts.len(), 7);
+        assert_eq!(Address::from(ix.accounts[2].pubkey), epoch_pda(EpochNumber(9)).0);
+        assert!(!ix.accounts[2].is_writable);
+        assert_eq!(Address::from(ix.accounts[3].pubkey), group_pda(EpochNumber(9), group).0);
+        assert!(!ix.accounts[3].is_writable);
+        assert_eq!(Address::from(ix.accounts[4].pubkey), vote_address);
+        assert!(ix.accounts[4].is_writable);
+
+        let decoded = VoteStandby::try_from_bytes(&ix.data[1..]).expect("decode");
+        assert_eq!(decoded.standby, standby);
+        assert_eq!(decoded.spool, spool);
+        assert_eq!(decoded.group, group);
     }
 }

@@ -28,13 +28,14 @@ use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::{EpochNumber, SpoolIndex, StorageUnits, WallTime};
 use tape_crypto::address::Address;
-use tape_protocol::Api;
+use tape_protocol::{Api, ProtocolState};
 use tape_recover::attempt::{
     can_try_now, choose_attempt, pick_sync_peer, Method, NextAttempt,
 };
 use tape_recover::fetch::{get_track_bytes, FetchReq, FetchTrack};
 use tape_recover::history::{
-    get_group_peers, get_holders, get_sync_peers, OwnerHistory, PositionPeer,
+    get_group_peers, get_holders, get_sync_peers, Holder, OwnerHistory,
+    PositionPeer,
 };
 use tape_recover::limits::SpoolLimits;
 use tape_recover::track::MissingTrack;
@@ -68,7 +69,8 @@ where
         fold: GroupFold,
         spool: SpoolIndex,
     ) -> Result<bool, SpoolError> {
-        let mut turn = Turn::new(spool, fold, epoch);
+        let state = self.context.state();
+        let mut turn = Turn::new(spool, fold, epoch, state);
         let is_idle = self.visit_missing_list(&mut turn);
         self.start_turn_fetches(&mut turn);
         is_idle
@@ -199,17 +201,24 @@ where
         let now = turn.now;
         let limits = &self.limits;
         let store = &self.context.store;
+        let state = Arc::clone(&turn.state);
         let history =
             turn.get_owner_history(store, missing.spool, profile, limits)?;
         let scores = &self.peer_scores;
 
         if live.track.is_inline() {
-            let peers = get_sync_peers(history, position, me);
+            let peers = filter_sync_peers(
+                get_sync_peers(history, position, me),
+                &state,
+            );
             let peer = pick_sync_peer(missing, &peers, scores, now);
             return Ok(peer);
         }
 
-        let holders = get_holders(history, position, me);
+        let holders = filter_holders(
+            get_holders(history, position, me),
+            &state,
+        );
         let peers = get_group_peers(history, position, me);
         let attempt = choose_attempt(
             missing, &holders, &peers, scores, profile, now, limits,
@@ -374,12 +383,38 @@ fn get_coded_encoding<Db: Store>(
     }
 }
 
+/// Drop evicted nodes from transfer holders
+fn filter_holders(holders: Vec<Holder>, state: &ProtocolState) -> Vec<Holder> {
+    let mut kept = Vec::with_capacity(holders.len());
+    for holder in holders {
+        if !state.is_evicted(holder.node) {
+            kept.push(holder);
+        }
+    }
+    kept
+}
+
+/// Drop evicted nodes from inline sync peers
+fn filter_sync_peers(
+    peers: Vec<Address>,
+    state: &ProtocolState,
+) -> Vec<Address> {
+    let mut kept = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if !state.is_evicted(peer) {
+            kept.push(peer);
+        }
+    }
+    kept
+}
+
 /// One turn's spool, its clock, the owner histories it read, and the
 /// fetch_reqs it builds
 struct Turn {
     spool: SpoolIndex,
     fold: GroupFold,
     epoch: EpochNumber,
+    state: Arc<ProtocolState>,
     now: WallTime,
     histories: HashMap<VirtualGroup, OwnerHistory>,
     fetches: Vec<FetchReq>,
@@ -387,11 +422,17 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(spool: SpoolIndex, fold: GroupFold, epoch: EpochNumber) -> Self {
+    fn new(
+        spool: SpoolIndex,
+        fold: GroupFold,
+        epoch: EpochNumber,
+        state: Arc<ProtocolState>,
+    ) -> Self {
         Self {
             spool,
             fold,
             epoch,
+            state,
             now: WallTime::now(),
             histories: HashMap::new(),
             fetches: Vec::new(),
@@ -450,4 +491,79 @@ enum TurnStep {
 struct LiveTrack {
     track: CompressedTrack,
     encoding: Option<BlobEncoding>,
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::track::types::ValueKind;
+    use tape_peer::score::PeerOutcome;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::config::recovery::RecoveryConfig;
+    use crate::features::spool::fixture::{hold_before, lacking, Peers};
+    use crate::features::spool::history::record_epoch_owners;
+
+    // evicted nodes are skipped for transfer and sync while remaining repair helpers
+    #[tokio::test]
+    async fn evicted_never_asked() {
+        let lacking = lacking(Peers::Serve).await;
+        let state = lacking.ctx.state();
+        record_epoch_owners(&lacking.ctx.store, &state.current, TAPENET_PROFILE)
+            .expect("record current");
+        let evicted = lacking.harness.ctx_for(1).node_address();
+        hold_before(&lacking, evicted);
+        state.apply_eviction(state.epoch().next(), evicted);
+
+        let mut manager = SpoolManager::new(
+            Arc::clone(&lacking.ctx),
+            RecoveryConfig::default(),
+            CancellationToken::new(),
+        );
+        let now = WallTime::now();
+        for index in 2..5 {
+            let down = lacking.harness.ctx_for(index).node_address();
+            manager.peer_scores.record_peer_outcome(down, PeerOutcome::Down, now);
+        }
+
+        let missing = MissingTrack::new_handover(lacking.stored(), lacking.address, now);
+        let live_coded = LiveTrack {
+            track: lacking.track.track,
+            encoding: Some(lacking.track.blob.clone()),
+        };
+        let mut turn = Turn::new(lacking.spool, lacking.fold, state.epoch(), Arc::clone(&state));
+        turn.now = now;
+
+        let coded_attempt = manager
+            .choose_next_attempt(&mut turn, &missing, &live_coded)
+            .expect("coded attempt");
+        let NextAttempt::Repair { helpers } = coded_attempt else {
+            assert!(matches!(coded_attempt, NextAttempt::Repair { .. }));
+            return;
+        };
+        assert!(helpers.iter().any(|helper| helper.peer == evicted));
+
+        let honest = lacking.harness.ctx_for(19).node_address();
+        for index in 1..19 {
+            let peer = lacking.harness.ctx_for(index).node_address();
+            state.apply_eviction(state.epoch().next(), peer);
+        }
+        let inline = CompressedTrack {
+            value_kind: ValueKind::Inline as u8,
+            ..lacking.track.track
+        };
+        let live_inline = LiveTrack { track: inline, encoding: None };
+
+        let sync_attempt = manager
+            .choose_next_attempt(&mut turn, &missing, &live_inline)
+            .expect("sync attempt");
+        assert_eq!(sync_attempt, NextAttempt::Sync { peer: honest });
+
+        state.apply_eviction(state.epoch().next(), honest);
+        let none_left = manager
+            .choose_next_attempt(&mut turn, &missing, &live_inline)
+            .expect("no sync peer");
+        assert_eq!(none_left, NextAttempt::NotNow);
+    }
 }

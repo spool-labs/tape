@@ -40,6 +40,7 @@ pub enum EventType {
     SpoolSynced = 0x32,
     PoolAdvanced = 0x33,
     NodeEvicted = 0x34,
+    StandbyVoted = 0x35,
 
     // Epoch
     EpochCommitted = 0x40,
@@ -377,6 +378,22 @@ pub struct NodeEvicted {
 
 tape_solana::event!(EventType, NodeEvicted);
 
+/// Emitted when a standby vote lands for a live spool in the voting epoch
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct StandbyVoted {
+    /// Standby node address
+    pub standby: Address,
+
+    /// Live spool the standby stands by for
+    pub spool: SpoolIndex,
+
+    /// Epoch the vote landed in
+    pub epoch: EpochNumber,
+}
+
+tape_solana::event!(EventType, StandbyVoted);
+
 /// Emitted when a single spool's owner attests data sync.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -679,6 +696,8 @@ mod tests {
         assert_eq!(EventType::TapeRenewed as u8, 0x24);
         assert_eq!(EventType::TapeNonceAdvanced as u8, 0x25);
         assert_eq!(EventType::NodeRegistered as u8, 0x30);
+        assert_eq!(EventType::NodeEvicted as u8, 0x34);
+        assert_eq!(EventType::StandbyVoted as u8, 0x35);
         assert_eq!(EventType::EpochCommitted as u8, 0x40);
         assert_eq!(EventType::EpochAdvanced as u8, 0x41);
         assert_eq!(EventType::StakeDeposited as u8, 0x50);
@@ -709,5 +728,6 @@ mod tests {
         assert!(VoteRecorded::size_of() < 1024);
         assert!(SnapshotFinalized::size_of() < 1024);
         assert!(AssignmentFinalized::size_of() < 1024);
+        assert!(StandbyVoted::size_of() < 1024);
     }
 }

@@ -1,6 +1,6 @@
 //! Build the canonical next-epoch assignment candidate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use tape_rpc::Rpc;
@@ -13,11 +13,11 @@ use tape_core::encoding::ErasureCode;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::{BlacklistEntry, NodePreferences};
-use tape_core::types::{EpochNumber, StorageUnits};
+use tape_core::types::{EpochNumber, SpoolCount, StorageUnits};
 use tape_crypto::merkle::MerkleLeafTree;
 use tape_crypto::{Address, Hash};
 use tape_protocol::{Api, ProtocolState};
-use tape_spooler::{migrate_sainte_lague, StakedNode};
+use tape_spooler::{migrate_spools, sainte_lague_allocate, StakedNode};
 use tape_store::TapeStore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -139,10 +139,27 @@ pub fn build_assignment_blocking<Db: Store>(
         }
     };
 
-    let owners = current_owners(state, &weights.sizes, profile);
-    let assignment =
-        migrate_sainte_lague(target_groups, &owners, &members, &next_epoch.nonce, profile)
-            .map_err(|e| NodeError::Store(format!("assignment spooler: {e:?}")))?;
+    let mut addresses = Vec::with_capacity(members.len());
+    let mut stakes = Vec::with_capacity(members.len());
+    for member in &members {
+        addresses.push(member.node);
+        stakes.push(member.stake);
+    }
+    let total_spools = SpoolCount((target_groups * usize::from(profile.n())) as u64);
+    let counts = sainte_lague_allocate(&stakes, total_spools, profile)
+        .map_err(|e| NodeError::Store(format!("assignment spooler: {e:?}")))?;
+
+    let mut owners = current_owners(state, &weights.sizes, profile);
+    place_standbys(state, &members, &counts, &mut owners, profile);
+    let assignment = migrate_spools(
+        target_groups,
+        &owners,
+        &addresses,
+        &counts,
+        &next_epoch.nonce,
+        profile,
+    )
+    .map_err(|e| NodeError::Store(format!("assignment spooler: {e:?}")))?;
 
     let Some(blacklisted) = blacklist_weights(
         store,
@@ -221,6 +238,84 @@ fn current_owners(
     }
 
     owners
+}
+
+// Hand each position freed by an eviction to the first voted standby with
+// room under its stake target and no other spool in that target group.
+//
+// Counting a standby's own target groups keeps its total at or below its
+// target, so the spooler's seeded retention keeps every position it takes.
+// Positions with no eligible standby keep the evicted owner, which the
+// spooler drops since evicted nodes leave the active set.
+fn place_standbys(
+    state: &ProtocolState,
+    members: &[StakedNode],
+    counts: &[SpoolCount],
+    owners: &mut [Option<Address>],
+    profile: ErasureCode,
+) {
+    let Some(fold_now) = state.fold() else {
+        return;
+    };
+    let width = usize::from(profile.n());
+    if width == 0 {
+        return;
+    }
+    let target_groups = owners.len() / width;
+
+    let mut member_index = BTreeMap::new();
+    for (index, member) in members.iter().enumerate() {
+        member_index.insert(member.node, index);
+    }
+
+    let mut held = vec![SpoolCount(0); members.len()];
+    for target in 0..target_groups {
+        let start = target * width;
+        let group_owners = &owners[start..start + width];
+        for (position, slot) in group_owners.iter().enumerate() {
+            let Some(owner) = *slot else {
+                continue;
+            };
+            if group_owners[..position].contains(&Some(owner)) {
+                continue;
+            }
+            if let Some(&index) = member_index.get(&owner) {
+                held[index].0 += 1;
+            }
+        }
+    }
+
+    for target in 0..target_groups {
+        let start = target * width;
+        for position in 0..width {
+            let Some(owner) = owners[start + position] else {
+                continue;
+            };
+            if !state.is_evicted(owner) {
+                continue;
+            }
+
+            let live_spool = fold_now.live_spool(VirtualGroup(target as u64).spool_at(position));
+            for standby in state.get_standbys(live_spool) {
+                let Some(&index) = member_index.get(&standby.node) else {
+                    continue;
+                };
+                let Some(&count) = counts.get(index) else {
+                    continue;
+                };
+                if held[index] >= count {
+                    continue;
+                }
+                if owners[start..start + width].contains(&Some(standby.node)) {
+                    continue;
+                }
+
+                owners[start + position] = Some(standby.node);
+                held[index].0 += 1;
+                break;
+            }
+        }
+    }
 }
 
 // Convert spooler output into payloads the program can verify. The packed
@@ -392,6 +487,7 @@ mod tests {
     use tape_core::cert::verify_assignment_group_payload;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
     use tape_core::thresholds::TrustModel;
+    use tape_spooler::migrate_sainte_lague;
 
     /// Spools in a tapenet group.
     const WIDTH: usize = TAPENET_PROFILE.n() as usize;
@@ -1305,5 +1401,277 @@ mod tests {
         .unwrap();
 
         assert_eq!(blacklisted[0][0], StorageUnits::zero());
+    }
+
+    fn join_node(state: &ProtocolState, node: Address, stake: u64, target: u64) {
+        let joined = Joined {
+            node,
+            stake: TAPE(stake),
+            preferences: vote(target),
+        };
+        state.apply_join(EpochNumber(11), joined);
+    }
+
+    // two standbys split three freed positions by stake and the spooler keeps all three
+    #[test]
+    fn pool_slack() {
+        let store = test_store();
+        let (state, holders) = narrow_state(3);
+        let state = with_next_epoch(state, &holders, 3);
+        let larger = Address::new_unique();
+        let smaller = Address::new_unique();
+        join_node(&state, larger, 2 * TOP_STAKE, 3);
+        join_node(&state, smaller, TOP_STAKE, 3);
+
+        let freed = [
+            (holders[0][0], GroupIndex(0).spool_at(0)),
+            (holders[1][1], GroupIndex(1).spool_at(1)),
+            (holders[2][2], GroupIndex(2).spool_at(2)),
+        ];
+        for (evicted, spool) in freed {
+            state.apply_eviction(EpochNumber(11), evicted);
+            state.apply_standby(EpochNumber(10), smaller, spool);
+            state.apply_standby(EpochNumber(10), larger, spool);
+        }
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(seated(&candidate, 0)[0], larger);
+        assert_eq!(seated(&candidate, 1)[1], larger);
+        assert_eq!(seated(&candidate, 2)[2], smaller);
+        assert_eq!(seated(&candidate, 0)[1..], holders[0][1..]);
+        assert_eq!(seated(&candidate, 1)[0], holders[1][0]);
+        assert_eq!(seated(&candidate, 1)[2..], holders[1][2..]);
+        assert_eq!(seated(&candidate, 2)[..2], holders[2][..2]);
+        assert_eq!(seated(&candidate, 2)[3], holders[2][3]);
+    }
+
+    // a standby whose own groups meet its target leaves the freed position to the fill
+    #[test]
+    fn pool_no_room() {
+        let store = test_store();
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &holders, 2);
+        let standby = holders[1][0];
+        let filler = Address::new_unique();
+        join_node(&state, filler, TOP_STAKE, 2);
+        state.apply_eviction(EpochNumber(11), holders[0][0]);
+        state.apply_standby(EpochNumber(10), standby, GroupIndex(0).spool_at(0));
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(seated(&candidate, 0)[0], filler);
+        assert_eq!(seated(&candidate, 1)[0], standby);
+        assert!(!seated(&candidate, 0).contains(&standby));
+    }
+
+    // a standby that already holds a spool in the freed group is passed over
+    #[test]
+    fn pool_one_group() {
+        let store = test_store();
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &holders, 2);
+        let in_group = holders[0][1];
+        let backup = Address::new_unique();
+        join_node(&state, in_group, 4 * TOP_STAKE, 2);
+        join_node(&state, backup, TOP_STAKE, 2);
+        state.apply_eviction(EpochNumber(11), holders[0][0]);
+        state.apply_eviction(EpochNumber(11), holders[1][0]);
+        state.apply_standby(EpochNumber(10), in_group, GroupIndex(0).spool_at(0));
+        state.apply_standby(EpochNumber(10), backup, GroupIndex(0).spool_at(0));
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(seated(&candidate, 0)[0], backup);
+        assert_eq!(seated(&candidate, 0)[1], in_group);
+        assert_eq!(seated(&candidate, 1)[0], in_group);
+    }
+
+    // a standby past the committee cap is skipped for the next active standby
+    #[test]
+    fn pool_outside_active() {
+        let store = test_store();
+        let (state, holders) = narrow_state_capped(2, 8);
+        let state = with_next_epoch(state, &holders, 2);
+        let filler = Address::new_unique();
+        let active_standby = Address::new_unique();
+        let outside_standby = Address::new_unique();
+        state.apply_eviction(EpochNumber(11), holders[0][0]);
+        state.apply_eviction(EpochNumber(11), holders[1][0]);
+        join_node(&state, filler, 800_000, 2);
+        join_node(&state, active_standby, 700_000, 2);
+        join_node(&state, outside_standby, 600_000, 2);
+        state.apply_standby(EpochNumber(10), outside_standby, GroupIndex(0).spool_at(0));
+        state.apply_standby(EpochNumber(10), active_standby, GroupIndex(0).spool_at(0));
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert!(!state.next_joined.is_active(outside_standby));
+        assert_eq!(seated(&candidate, 0)[0], active_standby);
+        assert_eq!(seated(&candidate, 1)[0], filler);
+    }
+
+    // a holder that simply missed joining frees nothing for a standby
+    #[test]
+    fn pool_not_evicted() {
+        let store = test_store();
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &[], 2);
+        for (group_index, group) in holders.iter().enumerate() {
+            for (position, node) in group.iter().enumerate() {
+                if position == 0 {
+                    continue;
+                }
+                let stake = TOP_STAKE - (group_index * NARROW_WIDTH + position) as u64;
+                join_node(&state, *node, stake, 2);
+            }
+        }
+        let other = Address::from([1u8; 32]);
+        let standby = Address::from([255u8; 32]);
+        join_node(&state, other, TOP_STAKE, 2);
+        join_node(&state, standby, TOP_STAKE, 2);
+
+        let without_vote = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        state.apply_standby(EpochNumber(10), standby, GroupIndex(0).spool_at(0));
+        let before_evict = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(before_evict.root, without_vote.root);
+        assert_eq!(seated(&before_evict, 0)[0], other);
+        assert_eq!(seated(&before_evict, 1)[0], standby);
+
+        state.apply_eviction(EpochNumber(11), holders[0][0]);
+        let after_evict = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(seated(&after_evict, 0)[0], standby);
+    }
+
+    // a group split frees both halves of an evicted position and one standby takes both
+    #[test]
+    fn pool_split() {
+        let store = test_store();
+        let tape = user_tape(&store);
+        put_counted_track(&store, tape, 0, 10);
+        put_counted_track(&store, tape, 1, 100);
+        put_counted_track(&store, tape, 2, 7);
+        put_counted_track(&store, tape, 3, 40);
+
+        let (state, holders) = narrow_state(2);
+        let state = with_next_epoch(state, &holders, 4);
+        let other = Address::from([1u8; 32]);
+        let standby = Address::from([255u8; 32]);
+        join_node(&state, other, TOP_STAKE, 4);
+        join_node(&state, standby, TOP_STAKE, 4);
+        state.apply_eviction(EpochNumber(11), holders[0][0]);
+        state.apply_eviction(EpochNumber(11), holders[1][0]);
+        state.apply_standby(EpochNumber(10), standby, GroupIndex(0).spool_at(0));
+
+        let candidate = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(seated(&candidate, 0)[0], standby);
+        assert_eq!(seated(&candidate, 2)[0], standby);
+        assert_eq!(seated(&candidate, 1)[0], other);
+        assert_eq!(seated(&candidate, 3)[0], other);
+    }
+
+    // a freed position in a retiring group frees nothing when the group count drops
+    #[test]
+    fn pool_halving() {
+        let store = test_store();
+        let tape = user_tape(&store);
+        put_counted_track(&store, tape, 0, 10);
+        put_counted_track(&store, tape, 1, 100);
+        put_counted_track(&store, tape, 2, 7);
+        put_counted_track(&store, tape, 3, 40);
+
+        let (state, holders) = narrow_state(4);
+        let state = with_next_epoch(state, &holders, 2);
+        let standby = Address::new_unique();
+        join_node(&state, standby, TOP_STAKE + 100, 2);
+        state.apply_eviction(EpochNumber(11), holders[2][0]);
+
+        let without_vote = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        state.apply_standby(EpochNumber(10), standby, GroupIndex(2).spool_at(0));
+        let with_vote = build_assignment_blocking(&store, &state, NARROW)
+            .expect("build")
+            .expect("a candidate");
+
+        assert_eq!(with_vote.root, without_vote.root);
+        assert_eq!(seated(&with_vote, 0), holders[0]);
+        assert_eq!(seated(&with_vote, 1)[3], standby);
+    }
+
+    // the same standby votes and evictions in opposite arrival orders build the same root
+    #[test]
+    fn pool_order_free() {
+        let store = test_store();
+        let (base, holders) = narrow_state(3);
+        let state_a = with_next_epoch(base, &holders, 3);
+        let mut state_b = ProtocolState::new(state_a.system, state_a.current.clone());
+        state_b = with_next_epoch(state_b, &holders, 3);
+
+        let first = Address::new_unique();
+        let second = Address::new_unique();
+        let third = Address::new_unique();
+        for state in [&state_a, &state_b] {
+            join_node(state, first, 2 * TOP_STAKE, 3);
+            join_node(state, second, TOP_STAKE, 3);
+            join_node(state, third, TOP_STAKE, 3);
+        }
+
+        let evictions = [holders[0][0], holders[1][1], holders[2][2]];
+        let standby_votes = [
+            (first, GroupIndex(0).spool_at(0)),
+            (second, GroupIndex(0).spool_at(0)),
+            (third, GroupIndex(0).spool_at(0)),
+            (first, GroupIndex(1).spool_at(1)),
+            (second, GroupIndex(1).spool_at(1)),
+            (third, GroupIndex(2).spool_at(2)),
+            (second, GroupIndex(2).spool_at(2)),
+        ];
+
+        for node in evictions {
+            state_a.apply_eviction(EpochNumber(11), node);
+        }
+        for (standby, spool) in standby_votes {
+            state_a.apply_standby(EpochNumber(10), standby, spool);
+        }
+
+        for (standby, spool) in standby_votes.into_iter().rev() {
+            state_b.apply_standby(EpochNumber(10), standby, spool);
+        }
+        for node in evictions.into_iter().rev() {
+            state_b.apply_eviction(EpochNumber(11), node);
+        }
+
+        let candidate_a = build_assignment_blocking(&store, &state_a, NARROW)
+            .expect("build a")
+            .expect("candidate a");
+        let candidate_b = build_assignment_blocking(&store, &state_b, NARROW)
+            .expect("build b")
+            .expect("candidate b");
+
+        assert_eq!(candidate_a.root, candidate_b.root);
+        assert_eq!(candidate_a.hash, candidate_b.hash);
+        assert_eq!(seated(&candidate_a, 0)[0], first);
     }
 }

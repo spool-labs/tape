@@ -41,10 +41,11 @@ use crate::context::NodeContext;
 use crate::core::error::NodeError;
 use crate::core::ingest::SLOT_MS;
 use crate::features::spool::advance::{
-    get_owned_live_spools, start_new_epoch,
+    get_owned_and_warm_spools, get_warm_spools, get_worked_live_spools,
+    start_new_epoch, sync_spool_states,
 };
 use crate::features::spool::error::SpoolError;
-use crate::features::spool::history::record_epoch_owners;
+use crate::features::spool::history::{hand_off_evicted, record_epoch_owners};
 use crate::features::store::apply::REPAIR_GRACE_SLOTS;
 
 /// The spool manager's one task
@@ -58,6 +59,8 @@ pub struct SpoolManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     pub tasks: JoinSet<FetchRes>,
     pub cursors: HashMap<SpoolIndex, MissingTrack>,
     pub epoch: Option<EpochNumber>,
+    pub warm_spools: Vec<SpoolIndex>,
+    pub last_state: Option<Arc<ProtocolState>>,
     pub next_spool: usize,
 }
 
@@ -91,6 +94,8 @@ where
             tasks,
             cursors,
             epoch: None,
+            warm_spools: Vec::new(),
+            last_state: None,
             next_spool: 0,
         }
     }
@@ -122,7 +127,8 @@ where
     }
 
     /// Record the finished fetches, start the new epoch when the epoch
-    /// changed, and take turns while our node is at the tip
+    /// changed, sync warm spools when the warm set changed mid-epoch, and
+    /// take turns while our node is at the tip
     fn wake(&mut self) {
         self.record_finished_fetches();
         let state = self.context.state();
@@ -134,7 +140,16 @@ where
                 warn!(%error, "spool: epoch turn failed");
                 return;
             }
+        } else {
+            let warm = get_warm_spools(&state, self.context.node_address());
+            if warm != self.warm_spools {
+                if let Err(error) = self.update_warm_spools(&state, warm) {
+                    warn!(%error, "spool: warm spool update failed");
+                    return;
+                }
+            }
         }
+        self.last_state = Some(Arc::clone(&state));
         if self.context.is_at_tip() {
             self.take_turns(&state, fold);
         }
@@ -210,37 +225,78 @@ where
         Ok(store.put_missing_track(&missing)?)
     }
 
-    /// At start, record last epoch's owners; then start the new epoch, and
-    /// forget the cursors of spools no longer owned
+    /// At a turn, hand off evicted holders from the closed epoch; at start,
+    /// record last epoch's owners; then start the new epoch and keep cursors
+    /// only for spools still owned or warmed
     fn start_epoch(&mut self, state: &ProtocolState) -> Result<(), SpoolError> {
         let context = &self.context;
         let profile = context.params().profile;
-        if self.epoch.is_none() {
-            if let Some(previous) = &state.previous {
-                record_epoch_owners(&context.store, previous, profile)?;
+        match self.epoch {
+            Some(previous_epoch) => {
+                if let Some(closed) = &self.last_state {
+                    if closed.epoch() == previous_epoch {
+                        hand_off_evicted(
+                            &context.store,
+                            closed,
+                            profile,
+                            &self.limits,
+                        )?;
+                    }
+                }
+            }
+            None => {
+                if let Some(previous) = &state.previous {
+                    record_epoch_owners(&context.store, previous, profile)?;
+                }
             }
         }
         let scores = &mut self.peer_scores;
         start_new_epoch(context, state, scores, &self.limits)?;
 
-        let me = context.node_address();
-        let owned = get_owned_live_spools(state, me);
-        let owned: HashSet<SpoolIndex> = owned.into_iter().collect();
-        let is_owned = |spool: &SpoolIndex, _: &mut MissingTrack| {
-            owned.contains(spool)
-        };
-        self.cursors.retain(is_owned);
+        self.retain_worked_cursors(state);
+        self.warm_spools = get_warm_spools(state, self.context.node_address());
         self.epoch = Some(state.epoch());
         Ok(())
     }
 
-    /// Up to the most turns, round robin over the spools we own; none once
-    /// the fetch_pool is full. A spool with nothing to do sits out the rest
-    /// of the wake.
+    /// Update spool_states and cursors for a mid-epoch change to the warm set
+    fn update_warm_spools(
+        &mut self,
+        state: &ProtocolState,
+        warm: Vec<SpoolIndex>,
+    ) -> Result<(), SpoolError> {
+        let me = self.context.node_address();
+        let owned_and_warm = get_owned_and_warm_spools(state, me);
+        sync_spool_states(
+            &self.context.store,
+            &owned_and_warm,
+            state.epoch(),
+            &self.limits,
+        )?;
+        self.retain_worked_cursors(state);
+        self.warm_spools = warm;
+        Ok(())
+    }
+
+    /// Drop cursors for spools neither owned nor warmed
+    fn retain_worked_cursors(&mut self, state: &ProtocolState) {
+        let me = self.context.node_address();
+        let worked: HashSet<SpoolIndex> = get_worked_live_spools(state, me)
+            .into_iter()
+            .collect();
+        let is_worked = |spool: &SpoolIndex, _: &mut MissingTrack| {
+            worked.contains(spool)
+        };
+        self.cursors.retain(is_worked);
+    }
+
+    /// Up to the most turns, round robin over the spools we own or warm;
+    /// none once the fetch_pool is full. A spool with nothing to do sits out
+    /// the rest of the wake.
     pub fn take_turns(&mut self, state: &ProtocolState, fold: GroupFold) {
         self.upload_wait = get_upload_wait(&self.context);
         let me = self.context.node_address();
-        let spools = get_owned_live_spools(state, me);
+        let spools = get_worked_live_spools(state, me);
         let mut idle = HashSet::new();
         for _ in 0..self.limits.turns_per_wake {
             let is_full = self.fetch_pool.is_full(&self.limits);
@@ -279,23 +335,73 @@ fn get_grace_wait(slot_ms: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
     use peer_memory::MemoryApi;
     use rpc_litesvm::LiteSvmRpc;
-    use tape_core::spooler::GroupIndex;
+    use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::erasure::leaf_position;
+    use tape_core::spooler::{GroupIndex, VirtualGroup};
+    use tape_core::system::NodePreferences;
+    use tape_core::types::coin::TAPE;
     use tape_crypto::address::Address;
+    use tape_peer::score::{PeerOutcome, PeerStatus};
+    use tape_protocol::state::Joined;
+    use tape_protocol::EpochBundle;
     use tape_recover::attempt::Attempt;
+    use tape_recover::history::{get_holders, Holder};
     use tape_recover::state::is_ready_to_attest;
-    use tape_store::ops::TrackDataOps;
+    use tape_store::ops::{SliceOps, TrackDataOps};
     use tape_store_memory::MemoryStore;
 
     use super::*;
     use crate::features::spool::fixture::{
         at_tip, hold_before, lacking, Lacking, Peers,
     };
+    use crate::features::spool::history::load_owner_history;
 
     type TestManager = SpoolManager<MemoryStore, MemoryApi, LiteSvmRpc>;
 
     const HOLDER: Address = Address::new([0xA1; 32]);
+    const STANDBY: Address = Address::new([0xB2; 32]);
+    const OUTSIDER: Address = Address::new([0xC3; 32]);
+
+    fn joined(node: Address, stake: u64) -> Joined {
+        Joined {
+            node,
+            stake: TAPE(stake),
+            preferences: NodePreferences::zeroed(),
+        }
+    }
+
+    /// Another live spool in group 0 that node 0 does not own, with its
+    /// stored spool for `lacking.track`
+    fn other_spool(lacking: &Lacking) -> (SpoolIndex, SpoolIndex) {
+        let ours = leaf_position(lacking.spool).as_usize();
+        let width = usize::from(TAPENET_PROFILE.n());
+        let position = (ours + 1) % width;
+        let live = GroupIndex::containing(lacking.spool).spool_at(position);
+        let stored = lacking.track.track.group.spool_at(position);
+        (live, stored)
+    }
+
+    /// Advance a state by one epoch, keeping the same group holders and
+    /// dropping the standby pool and joined set
+    fn advance_state(previous: &ProtocolState) -> ProtocolState {
+        let next_epoch = previous.epoch().next();
+        let mut system = previous.system;
+        system.current_epoch = next_epoch;
+
+        let mut epoch = previous.current.epoch;
+        epoch.id = next_epoch;
+        let mut groups = previous.current.groups().to_vec();
+        for group in &mut groups {
+            group.epoch = next_epoch;
+        }
+        let current = EpochBundle::new(epoch, groups);
+        let mut next = ProtocolState::new(system, current);
+        next.previous = Some(previous.current.clone());
+        next
+    }
 
     fn manager(lacking: &Lacking) -> TestManager {
         let ctx = Arc::clone(&lacking.ctx);
@@ -532,5 +638,283 @@ mod tests {
 
         cancel.cancel();
         handle.await.expect("join").expect("run");
+    }
+
+    // a voted warm spool gets a scanning row and fetches its public track
+    #[tokio::test]
+    async fn warm_row_scans() {
+        let lacking = lacking(Peers::Serve).await;
+        let (warm_live, warm_stored) = other_spool(&lacking);
+        lacking
+            .ctx
+            .store
+            .delete_slice(warm_stored, lacking.address)
+            .expect("drop warm slice");
+        let mut manager = manager(&lacking);
+        manager.wake();
+        assert!(lacking
+            .ctx
+            .store
+            .get_spool_state(warm_stored)
+            .expect("read")
+            .is_none());
+
+        let me = lacking.ctx.node_address();
+        let state = lacking.ctx.state();
+        state.apply_join(state.epoch().next(), joined(me, 100));
+        state.apply_standby(state.epoch(), me, warm_live);
+        at_tip(&lacking.ctx);
+
+        manager.wake();
+        settle(&mut manager).await;
+        manager.wake();
+        settle(&mut manager).await;
+
+        let row = lacking
+            .ctx
+            .store
+            .get_spool_state(warm_stored)
+            .expect("read")
+            .expect("warm row");
+        assert!(!row.is_lost());
+        assert!(lacking
+            .ctx
+            .store
+            .has_slice(warm_stored, lacking.address)
+            .expect("has warm slice"));
+    }
+
+    // leaving the active set marks a warm spool lost and stops fetching it
+    #[tokio::test]
+    async fn warm_stops_outside_active() {
+        let lacking = lacking(Peers::Serve).await;
+        let (warm_live, warm_stored) = other_spool(&lacking);
+        lacking
+            .ctx
+            .store
+            .delete_slice(warm_stored, lacking.address)
+            .expect("drop warm slice");
+        let mut manager = manager(&lacking);
+        let me = lacking.ctx.node_address();
+        let state = lacking.ctx.state();
+        let next_epoch = state.epoch().next();
+        state.apply_join(next_epoch, joined(me, 100));
+        state.apply_standby(state.epoch(), me, warm_live);
+        manager.wake();
+        assert_eq!(manager.warm_spools, vec![warm_live]);
+
+        for byte in 1..=state.system.committee_size {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&byte.to_le_bytes());
+            bytes[31] = 0xEE;
+            state.apply_join(next_epoch, joined(Address::new(bytes), 1_000));
+        }
+        assert!(!state.next_joined.is_active(me));
+
+        at_tip(&lacking.ctx);
+        manager.wake();
+        settle(&mut manager).await;
+
+        assert!(manager.warm_spools.is_empty());
+        let row = lacking
+            .ctx
+            .store
+            .get_spool_state(warm_stored)
+            .expect("read")
+            .expect("warm row");
+        assert_eq!(row.lost_at, state.epoch());
+        assert!(!lacking
+            .ctx
+            .store
+            .has_slice(warm_stored, lacking.address)
+            .expect("has warm slice"));
+    }
+
+    // a warm spool left unassigned at the turn is marked lost while keeping slices
+    #[tokio::test]
+    async fn warm_row_lost_at_turn() {
+        let lacking = lacking(Peers::Serve).await;
+        let (warm_live, warm_stored) = other_spool(&lacking);
+        lacking
+            .ctx
+            .store
+            .delete_slice(warm_stored, lacking.address)
+            .expect("drop warm slice");
+        let mut manager = manager(&lacking);
+        let me = lacking.ctx.node_address();
+        let state = lacking.ctx.state();
+        state.apply_join(state.epoch().next(), joined(me, 100));
+        state.apply_standby(state.epoch(), me, warm_live);
+        at_tip(&lacking.ctx);
+        manager.wake();
+        settle(&mut manager).await;
+        manager.wake();
+        settle(&mut manager).await;
+        assert!(lacking
+            .ctx
+            .store
+            .has_slice(warm_stored, lacking.address)
+            .expect("warmed slice"));
+
+        let next = advance_state(&state);
+        let next_epoch = next.epoch();
+        lacking.ctx.set_state(next).expect("advance state");
+        manager.wake();
+
+        let warm_row = lacking
+            .ctx
+            .store
+            .get_spool_state(warm_stored)
+            .expect("read")
+            .expect("warm row");
+        let owned_row = lacking
+            .ctx
+            .store
+            .get_spool_state(lacking.stored())
+            .expect("read")
+            .expect("owned row");
+        assert_eq!(warm_row.lost_at, next_epoch);
+        assert!(!owned_row.is_lost());
+        assert!(manager.warm_spools.is_empty());
+        assert!(lacking
+            .ctx
+            .store
+            .has_slice(warm_stored, lacking.address)
+            .expect("slice kept"));
+    }
+
+    // a mid-epoch warm change syncs spool states without running handoff or peer pruning
+    #[tokio::test]
+    async fn warm_change_skips_handoff() {
+        let lacking = lacking(Peers::Serve).await;
+        let (warm_live, warm_stored) = other_spool(&lacking);
+        let mut manager = manager(&lacking);
+        manager.wake();
+
+        let state = lacking.ctx.state();
+        let evicted = lacking.harness.ctx_for(1).node_address();
+        let evicted_spool = state.member_live_spools(evicted)[0];
+        let evicted_position = leaf_position(evicted_spool).as_usize();
+        state.apply_join(state.epoch().next(), joined(STANDBY, 500));
+        state.apply_standby(state.epoch(), STANDBY, evicted_spool);
+        state.apply_eviction(state.epoch().next(), evicted);
+
+        let now = WallTime::now();
+        manager
+            .peer_scores
+            .record_peer_outcome(OUTSIDER, PeerOutcome::Down, now);
+
+        let me = lacking.ctx.node_address();
+        state.apply_join(state.epoch().next(), joined(me, 100));
+        state.apply_standby(state.epoch(), me, warm_live);
+        manager.wake();
+
+        let warm_row = lacking
+            .ctx
+            .store
+            .get_spool_state(warm_stored)
+            .expect("read")
+            .expect("warm row");
+        assert!(!warm_row.is_lost());
+
+        let owners = lacking
+            .ctx
+            .store
+            .get_owners(state.epoch(), VirtualGroup(0), TAPENET_PROFILE)
+            .expect("read")
+            .expect("recorded");
+        assert_eq!(owners[evicted_position], evicted);
+        assert_eq!(
+            manager.peer_scores.get_peer_status(OUTSIDER, now),
+            PeerStatus::Resting,
+        );
+    }
+
+    // an epoch turn clears evicted holders and points their positions at the standby
+    #[tokio::test]
+    async fn turn_hands_off() {
+        let lacking = lacking(Peers::Serve).await;
+        let mut manager = manager(&lacking);
+        manager.wake();
+
+        let state = lacking.ctx.state();
+        let closed_epoch = state.epoch();
+        let evicted = lacking.harness.ctx_for(1).node_address();
+        let evicted_spool = state.member_live_spools(evicted)[0];
+        let evicted_position = leaf_position(evicted_spool).as_usize();
+        hold_before(&lacking, evicted);
+        state.apply_join(closed_epoch.next(), joined(STANDBY, 500));
+        state.apply_standby(closed_epoch, STANDBY, evicted_spool);
+        state.apply_eviction(closed_epoch.next(), evicted);
+
+        let next = advance_state(&state);
+        let next_epoch = next.epoch();
+        lacking.ctx.set_state(next).expect("advance state");
+        manager.wake();
+
+        let closed_owners = lacking
+            .ctx
+            .store
+            .get_owners(closed_epoch, VirtualGroup(0), TAPENET_PROFILE)
+            .expect("read")
+            .expect("closed owners");
+        assert_eq!(closed_owners[evicted_position], STANDBY);
+
+        let before = closed_epoch.saturating_sub(EpochNumber(1));
+        let before_owners = lacking
+            .ctx
+            .store
+            .get_owners(before, VirtualGroup(0), TAPENET_PROFILE)
+            .expect("read")
+            .expect("before owners");
+        let ours = leaf_position(lacking.spool).as_usize();
+        assert_eq!(before_owners[ours], Address::default());
+
+        let history = load_owner_history(
+            &lacking.ctx.store,
+            next_epoch,
+            VirtualGroup(0),
+            TAPENET_PROFILE,
+            &manager.limits,
+        )
+        .expect("history");
+        let holders = get_holders(&history, evicted_position, lacking.ctx.node_address());
+        assert_eq!(holders, vec![Holder { node: STANDBY, epoch: closed_epoch }]);
+    }
+
+    // restarting after an epoch turn keeps the standby rewrite from the closed epoch
+    #[tokio::test]
+    async fn restart_keeps_hand_off() {
+        let lacking = lacking(Peers::Serve).await;
+        let mut manager = manager(&lacking);
+        manager.wake();
+
+        let state = lacking.ctx.state();
+        let closed_epoch = state.epoch();
+        let evicted = lacking.harness.ctx_for(1).node_address();
+        let evicted_spool = state.member_live_spools(evicted)[0];
+        let evicted_position = leaf_position(evicted_spool).as_usize();
+        state.apply_join(closed_epoch.next(), joined(STANDBY, 500));
+        state.apply_standby(closed_epoch, STANDBY, evicted_spool);
+        state.apply_eviction(closed_epoch.next(), evicted);
+
+        let next = advance_state(&state);
+        lacking.ctx.set_state(next).expect("advance state");
+        manager.wake();
+
+        let mut restarted = SpoolManager::new(
+            Arc::clone(&lacking.ctx),
+            RecoveryConfig::default(),
+            CancellationToken::new(),
+        );
+        restarted.wake();
+
+        let closed_owners = lacking
+            .ctx
+            .store
+            .get_owners(closed_epoch, VirtualGroup(0), TAPENET_PROFILE)
+            .expect("read")
+            .expect("closed owners");
+        assert_eq!(closed_owners[evicted_position], STANDBY);
     }
 }

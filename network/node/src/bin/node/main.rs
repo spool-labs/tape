@@ -1,4 +1,5 @@
 mod keygen;
+mod vote;
 
 use std::process::ExitCode;
 
@@ -42,6 +43,8 @@ enum Command {
     /// Generate a fresh per-node key bundle (identity, BLS, TLS) and a
     /// starter node.yaml. Used by operators and by tape-network.
     Keygen(keygen::KeygenArgs),
+    /// Propose, sign, and submit manual eviction or standby votes
+    Vote(vote::VoteArgs),
     /// Print the boot marker (Cargo version + git sha).
     Version,
 }
@@ -54,6 +57,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("keygen failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Vote(args)) => match vote::run(&cli.config, cli.rpc_url, args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("vote failed: {error}");
                 ExitCode::FAILURE
             }
         },

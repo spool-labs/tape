@@ -226,6 +226,7 @@ pub fn apply_event<Db: Store>(
         | ReplayableEvent::SyncSpool { .. }
         | ReplayableEvent::JoinCommittee { .. }
         | ReplayableEvent::NodeEvicted { .. }
+        | ReplayableEvent::StandbyVoted { .. }
         | ReplayableEvent::AssignmentFinalized { .. }
         | ReplayableEvent::StakeDeposited { .. }
         | ReplayableEvent::StakeUnlockRequested { .. }

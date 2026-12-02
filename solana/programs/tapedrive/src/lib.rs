@@ -82,9 +82,11 @@ use crate::vote::{
     process_propose_assignment,
     process_propose_eviction,
     process_propose_snapshot,
+    process_propose_standby,
     process_vote_assignment,
     process_vote_eviction,
     process_vote_snapshot,
+    process_vote_standby,
 };
 
 pub fn process_instruction(
@@ -178,6 +180,8 @@ pub fn process_instruction(
         TapeInstruction::FinalizeGroup => process_finalize_group(accounts, data)?,
         TapeInstruction::ProposeEviction => process_propose_eviction(accounts, data)?,
         TapeInstruction::VoteEviction => process_vote_eviction(accounts, data)?,
+        TapeInstruction::ProposeStandby => process_propose_standby(accounts, data)?,
+        TapeInstruction::VoteStandby => process_vote_standby(accounts, data)?,
 
         // Event
         TapeInstruction::Event => process_event(accounts, data)?,

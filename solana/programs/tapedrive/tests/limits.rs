@@ -116,6 +116,9 @@ fn limits() {
     rows.extend(measure_flat(&mut env, &finalizes));
     rows.extend(measure_flat(&mut env, &joined.map(land_eviction)));
     rows.push(measure(&mut env, &record_eviction()));
+    rows.push(measure(&mut env, &propose_standby()));
+    rows.push(measure(&mut env, &land_standby()));
+    rows.push(measure(&mut env, &record_standby()));
     rows.extend(measure_flat(&mut env, &joined.map(advance_epoch)));
     rows.extend(measure_flat(&mut env, &joined.map(advance_pool)));
     rows.push(measure(&mut env, &set_bls_pubkey()));
@@ -565,6 +568,103 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
             fee_payer.address(),
             CURR,
             node_address,
+            LAST_GROUP,
+            make_full_bitmap(),
+            sign_as_group(&keys, &message),
+        ),
+        accounts,
+        signers: vec![fee_payer],
+    }
+}
+
+// The Vote account a standby proposal creates holds one bit for every live group.
+fn propose_standby() -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let standby = Keypair::new(&mut rng).address();
+    let spool = LAST_GROUP.spool_at(MAX_GROUP_SIZE - 1);
+    let vote_hash = standby_vote_hash(standby, spool);
+
+    let system = System { current_epoch: CURR, ..make_system() };
+    let voting_epoch = Epoch {
+        total_groups: MAX_LIVE_GROUPS,
+        ..make_epoch(CURR, EpochPhase::Active)
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        make_account(system_pda().0, system.pack()),
+        pack_epoch(voting_epoch),
+        empty(standby_vote_pda(CURR, NEXT, vote_hash).0),
+        system_program(),
+    ];
+
+    Case {
+        instruction: "ProposeStandby",
+        name: format!("{MAX_LIVE_GROUPS} groups"),
+        budget: PROPOSE_STANDBY_CU,
+        ix: build_propose_standby_ix(fee_payer.address(), CURR, standby, spool),
+        accounts,
+        signers: vec![fee_payer],
+    }
+}
+
+// The vote that lands a standby among every live group.
+fn land_standby() -> Case {
+    let mut landing_groups = 1;
+    while !is_supermajority(landing_groups, MAX_LIVE_GROUPS) {
+        landing_groups += 1;
+    }
+
+    vote_standby("lands", landing_groups - 1)
+}
+
+fn record_standby() -> Case {
+    vote_standby("records", 0)
+}
+
+// Every spool of the last group signs a standby vote after `signed_groups` other groups.
+fn vote_standby(name: &str, signed_groups: u64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let standby = Keypair::new(&mut rng).address();
+    let spool = LAST_GROUP.spool_at(MAX_GROUP_SIZE - 1);
+    let (keys, group) = make_signing_group(&mut rng);
+
+    let vote_hash = standby_vote_hash(standby, spool);
+    let vote_address = standby_vote_pda(CURR, NEXT, vote_hash).0;
+    let message = StandbyVoteMessage::new(CURR, NONCE, standby, spool).to_bytes();
+
+    let system = System { current_epoch: CURR, ..make_system() };
+    let voting_epoch = Epoch {
+        nonce: NONCE,
+        total_groups: MAX_LIVE_GROUPS,
+        ..make_epoch(CURR, EpochPhase::Active)
+    };
+    let vote = Vote {
+        kind: VoteKind::Standby as u64,
+        hash: vote_hash,
+        registered_by: fee_payer.address().into(),
+        ..Vote::zeroed()
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        make_account(system_pda().0, system.pack()),
+        pack_epoch(voting_epoch),
+        make_account(group_pda(CURR, LAST_GROUP).0, group.pack()),
+        make_account(vote_address, pack_vote(vote, signed_groups)),
+    ];
+
+    Case {
+        instruction: "VoteStandby",
+        name: format!("{name}, {MAX_LIVE_GROUPS} groups"),
+        budget: VOTE_STANDBY_CU,
+        ix: build_vote_standby_ix(
+            fee_payer.address(),
+            CURR,
+            standby,
+            spool,
             LAST_GROUP,
             make_full_bitmap(),
             sign_as_group(&keys, &message),

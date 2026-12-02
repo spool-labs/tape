@@ -4,7 +4,7 @@ use crate::error::ParseError;
 use crate::event::TapedriveEvent;
 use crate::instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
 use std::collections::VecDeque;
-use tape_core::cert::eviction_vote_hash;
+use tape_core::cert::{eviction_vote_hash, standby_vote_hash};
 use tape_core::system::VoteKind;
 
 /// Merge each raw instruction with the events it emitted.
@@ -188,6 +188,47 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Eviction as u64 {
+                    return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
+                }
+                if !events.is_empty() {
+                    return Err(ParseError::EventMismatch("unmatched event"));
+                }
+                continue;
+            }
+
+            RawInstruction::ProposeStandby { standby, spool, proposer } => {
+                let event = match events.pop_front() {
+                    Some(TapedriveEvent::VoteProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteProposed")),
+                    _ => return Err(ParseError::EventMismatch("expected VoteProposed event")),
+                };
+                if event.kind != VoteKind::Standby as u64
+                    || event.hash != standby_vote_hash(standby, spool)
+                {
+                    return Err(ParseError::EventMismatch("unexpected VoteProposed event"));
+                }
+                ParsedInstruction::ProposeStandby {
+                    standby,
+                    spool,
+                    proposer,
+                    event,
+                }
+            }
+
+            // A standby vote crossing supermajority emits StandbyVoted before
+            // the vote record. Surface StandbyVoted for replay, then drain the
+            // vote record.
+            RawInstruction::VoteStandby => {
+                if let Some(TapedriveEvent::StandbyVoted(voted)) = events.front() {
+                    result.push(ParsedInstruction::StandbyVoted { event: *voted });
+                    events.pop_front();
+                }
+                let event = match events.pop_front() {
+                    Some(TapedriveEvent::VoteRecorded(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
+                    _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
+                };
+                if event.kind != VoteKind::Standby as u64 {
                     return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
                 }
                 if !events.is_empty() {
@@ -576,9 +617,9 @@ mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{
         AssignmentFinalized, EpochAdvanced, EpochCommitted, NodeEvicted, NodeJoinedCommittee,
-        NodeRegistered, PoolAdvanced, SnapshotFinalized, SpoolSynced, TapeClosed, TapeExtended,
-        TapeNonceAdvanced, TapeRenewed, TapeReserved, TapeRewound, TrackCertified, TrackDeleted,
-        TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
+        NodeRegistered, PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, TapeClosed,
+        TapeExtended, TapeNonceAdvanced, TapeRenewed, TapeReserved, TapeRewound, TrackCertified,
+        TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
     };
     use tape_core::bls::BlsPubkey;
     use tape_core::erasure::MAX_GROUP_SIZE;
@@ -857,6 +898,107 @@ mod tests {
         )]);
 
         assert!(matches!(merged, Err(ParseError::EventMismatch("unmatched event"))));
+    }
+
+    fn standby_vote_recorded(
+        standby: Address,
+        spool: SpoolIndex,
+        signed_groups: u64,
+        total_groups: u64,
+    ) -> VoteRecorded {
+        VoteRecorded {
+            kind: VoteKind::Standby as u64,
+            vote: Address::new_unique(),
+            voting_epoch: EpochNumber(8),
+            target_epoch: EpochNumber(9),
+            hash: standby_vote_hash(standby, spool),
+            group: GroupIndex(0),
+            signer_count: 14,
+            signed_groups,
+            total_groups,
+            bitmap: SpoolBitmap::from_indices(&[0, 1, 2]),
+        }
+    }
+
+    // a landing standby vote surfaces StandbyVoted and drains its VoteRecorded event
+    #[test]
+    fn standby_landing() {
+        let standby = Address::new_unique();
+        let spool = SpoolIndex(15);
+        let voted = StandbyVoted {
+            standby,
+            spool,
+            epoch: EpochNumber(8),
+        };
+
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteStandby,
+            vec![
+                TapedriveEvent::StandbyVoted(voted),
+                TapedriveEvent::VoteRecorded(standby_vote_recorded(standby, spool, 1, 1)),
+            ],
+        )])
+        .expect("standby landing merges");
+
+        assert_eq!(merged.len(), 1);
+        match &merged[0] {
+            ParsedInstruction::StandbyVoted { event } => {
+                assert_eq!(event.standby, standby);
+                assert_eq!(event.spool, spool);
+                assert_eq!(event.epoch, EpochNumber(8));
+            }
+            other => panic!("expected StandbyVoted, got {other:?}"),
+        }
+    }
+
+    // a standby proposal whose event hash mismatches the standby and spool is refused
+    #[test]
+    fn standby_hash_mismatch() {
+        let standby = Address::new_unique();
+        let spool = SpoolIndex(5);
+        let proposed = VoteProposed {
+            kind: VoteKind::Standby as u64,
+            vote: Address::new_unique(),
+            voting_epoch: EpochNumber(8),
+            target_epoch: EpochNumber(9),
+            hash: standby_vote_hash(standby, SpoolIndex(6)),
+            total_groups: 4,
+        };
+
+        let merged = merge(vec![emitted(
+            RawInstruction::ProposeStandby {
+                standby,
+                spool,
+                proposer: Address::new_unique(),
+            },
+            vec![TapedriveEvent::VoteProposed(proposed)],
+        )]);
+
+        assert!(matches!(
+            merged,
+            Err(ParseError::EventMismatch("unexpected VoteProposed event"))
+        ));
+    }
+
+    // a non-landing standby vote drains its VoteRecorded and refuses trailing events
+    #[test]
+    fn standby_vote_drains() {
+        let standby = Address::new_unique();
+        let spool = SpoolIndex(9);
+        let recorded = TapedriveEvent::VoteRecorded(standby_vote_recorded(standby, spool, 1, 4));
+
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteStandby,
+            vec![recorded.clone()],
+        )])
+        .expect("non-landing standby vote drains");
+        assert!(merged.is_empty());
+
+        let extra = merge(vec![emitted(
+            RawInstruction::VoteStandby,
+            vec![recorded.clone(), recorded],
+        )]);
+        assert!(matches!(extra, Err(ParseError::EventMismatch("unmatched event"))));
     }
 
     #[test]

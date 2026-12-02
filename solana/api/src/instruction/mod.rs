@@ -135,6 +135,8 @@ pub enum TapeInstruction {
     FinalizeGroup,
     ProposeEviction,
     VoteEviction,
+    ProposeStandby,
+    VoteStandby,
 
     // Event
     Event = 0xD0,
@@ -221,3 +223,5 @@ tape_solana::instruction!(TapeInstruction, VoteAssignment);
 tape_solana::instruction!(TapeInstruction, FinalizeGroup);
 tape_solana::instruction!(TapeInstruction, ProposeEviction);
 tape_solana::instruction!(TapeInstruction, VoteEviction);
+tape_solana::instruction!(TapeInstruction, ProposeStandby);
+tape_solana::instruction!(TapeInstruction, VoteStandby);

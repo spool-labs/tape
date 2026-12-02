@@ -16,6 +16,7 @@ use tape_core::types::{BitmapRead, BitmapWrite, EpochNumber, SpoolCount, SpoolIn
 use tape_crypto::Address;
 
 use crate::state::joined::{Joined, JoinedSet};
+use crate::state::standby::StandbyPool;
 
 /// On-chain state for one epoch, normalized for off-chain protocol use.
 ///
@@ -69,6 +70,7 @@ pub struct ProtocolState {
     pub previous: Option<EpochBundle>,
     pub next_epoch: Option<Epoch>,
     pub next_joined: Arc<JoinedSet>,
+    pub standbys: Arc<StandbyPool>,
     pub has_closed_joins: bool,
     pub candidate_epoch: Option<Epoch>,
     pub verified_at: Freshness,
@@ -112,6 +114,7 @@ impl ProtocolState {
             previous: None,
             next_epoch: None,
             next_joined: Arc::new(JoinedSet::new(system.committee_size)),
+            standbys: Arc::new(StandbyPool::new()),
             has_closed_joins: false,
             candidate_epoch: None,
             verified_at: Freshness::default(),
@@ -187,17 +190,59 @@ impl ProtocolState {
         true
     }
 
-    /// Record an eviction event. True when it took the node out of the next
-    /// epoch's joined set.
+    /// Record an eviction event. True when the eviction is new for the next
+    /// epoch.
     pub fn apply_eviction(&self, epoch: EpochNumber, node: Address) -> bool {
         epoch == self.epoch().next() && self.next_joined.remove(node)
     }
 
+    /// Record a landed standby vote. True when the vote is new for the current
+    /// epoch.
+    pub fn apply_standby(&self, epoch: EpochNumber, standby: Address, spool: SpoolIndex) -> bool {
+        epoch == self.epoch() && self.standbys.insert(standby, spool)
+    }
+
+    /// True when the node was evicted from the next epoch
+    pub fn is_evicted(&self, node: Address) -> bool {
+        self.next_joined.is_evicted(node)
+    }
+
+    /// The standbys voted for live spool `spool` that are in the next epoch's
+    /// active set, ordered by join stake descending then address ascending
+    pub fn get_standbys(&self, spool: SpoolIndex) -> Vec<Joined> {
+        let mut active = Vec::new();
+        for node in self.standbys.standbys_for_spool(spool) {
+            if !self.next_joined.is_active(node) {
+                continue;
+            }
+            if let Some(joined) = self.next_joined.get(node) {
+                active.push(joined);
+            }
+        }
+        active.sort_by(|left, right| {
+            right
+                .stake
+                .cmp(&left.stake)
+                .then(left.node.as_bytes().cmp(right.node.as_bytes()))
+        });
+        active
+    }
+
+    /// The live spools voted for `node`, sorted, or empty when `node` is
+    /// outside the next epoch's active set
+    pub fn get_standby_spools(&self, node: Address) -> Vec<SpoolIndex> {
+        if !self.next_joined.is_active(node) {
+            return Vec::new();
+        }
+        self.standbys.spools_for_standby(node)
+    }
+
     /// Replay the current epoch's stored events into the next epoch's
-    /// joined set, in block order
+    /// joined set and the current epoch's standby pool, in block order
     ///
-    /// A fetched state has no joins. A node that comes up fetches its state,
-    /// then calls this once with its event log for the current epoch.
+    /// A fetched state has no joins, evictions or standbys. A node that comes
+    /// up fetches its state, then calls this once with its event log for the
+    /// current epoch.
     pub fn replay_events(&self, entries: &[SnapshotEntry]) {
         for entry in entries {
             for record in &entry.records {
@@ -384,6 +429,9 @@ impl ProtocolState {
             }
             ReplayableEvent::NodeEvicted { node, target_epoch } => {
                 self.apply_eviction(*target_epoch, *node);
+            }
+            ReplayableEvent::StandbyVoted { standby, spool, epoch } => {
+                self.apply_standby(*epoch, *standby, *spool);
             }
             ReplayableEvent::Track(_)
             | ReplayableEvent::CertifyTrack { .. }
@@ -957,6 +1005,165 @@ mod tests {
             .collect();
         assert_eq!(active, vec![address(10), address(12)]);
         assert_eq!(state.next_joined.len(), 2);
+        assert!(state.is_evicted(address(9)));
+        assert!(!state.is_evicted(address(10)));
+    }
+
+    // a standby vote for any epoch other than the current one changes nothing
+    #[test]
+    fn standby_wrong_epoch() {
+        let state = state_with_groups();
+        let standby = address(9);
+        let spool = SpoolIndex(2);
+
+        assert!(!state.apply_standby(EpochNumber(4), standby, spool));
+        assert!(!state.apply_standby(EpochNumber(6), standby, spool));
+        assert!(state.standbys.is_empty());
+
+        assert!(state.apply_standby(EpochNumber(5), standby, spool));
+        assert!(!state.apply_standby(EpochNumber(5), standby, spool));
+        assert!(!state.standbys.is_empty());
+    }
+
+    // active standbys for a spool come back by stake descending then address ascending, and those past the cap are dropped
+    #[test]
+    fn standbys_by_stake() {
+        let epoch = EpochNumber(5);
+        let system = System {
+            current_epoch: epoch,
+            committee_size: 3,
+            ..System::zeroed()
+        };
+        let current = EpochBundle::new(
+            Epoch {
+                id: epoch,
+                nonce: Hash::from([7; 32]),
+                total_groups: 1,
+                ..Epoch::zeroed()
+            },
+            vec![group(epoch, GroupIndex(0), &[address(4)])],
+        );
+        let state = ProtocolState::new(system, current);
+        let spool = SpoolIndex(1);
+
+        // address(4) is a current holder with stake 20, address(2) is non-holder with stake 20.
+        // Active set admits 3: address(3) (30), address(4) (20, holder), address(2) (20).
+        // address(1) (10) sits past the cap.
+        // In get_standbys, order is stake descending then address ascending, so address(2) precedes address(4).
+        state.apply_join(EpochNumber(6), joined(address(1), 10));
+        state.apply_join(EpochNumber(6), joined(address(2), 20));
+        state.apply_join(EpochNumber(6), joined(address(3), 30));
+        state.apply_join(EpochNumber(6), joined(address(4), 20));
+
+        for node in [address(1), address(2), address(3), address(4), address(5)] {
+            assert!(state.apply_standby(epoch, node, spool));
+        }
+
+        let standbys: Vec<Address> = state
+            .get_standbys(spool)
+            .iter()
+            .map(|entry| entry.node)
+            .collect();
+        assert_eq!(standbys, vec![address(3), address(2), address(4)]);
+    }
+
+    // standby spools are returned sorted only for nodes in the next active set
+    #[test]
+    fn spools_need_active() {
+        let state = state_with_groups();
+        let active = address(9);
+        let past_cap = address(10);
+        let unjoined = address(11);
+
+        state.apply_join(EpochNumber(6), joined(address(8), 50));
+        state.apply_join(EpochNumber(6), joined(active, 40));
+        state.apply_join(EpochNumber(6), joined(past_cap, 10));
+
+        state.apply_standby(EpochNumber(5), active, SpoolIndex(7));
+        state.apply_standby(EpochNumber(5), active, SpoolIndex(2));
+        state.apply_standby(EpochNumber(5), past_cap, SpoolIndex(3));
+        state.apply_standby(EpochNumber(5), unjoined, SpoolIndex(4));
+
+        assert_eq!(state.get_standby_spools(active), vec![SpoolIndex(2), SpoolIndex(7)]);
+        assert!(state.get_standby_spools(past_cap).is_empty());
+        assert!(state.get_standby_spools(unjoined).is_empty());
+    }
+
+    // replaying the event log builds the same joins, evictions and standby pool as live ingest
+    #[test]
+    fn replayed_pool() {
+        let live = state_with_groups();
+        let replayed = state_with_groups();
+        let standby = address(9);
+        let evicted_unjoined = address(11);
+        let spool = SpoolIndex(3);
+
+        live.apply_join(EpochNumber(6), joined(standby, 50));
+        live.apply_eviction(EpochNumber(6), evicted_unjoined);
+        live.apply_standby(EpochNumber(5), standby, spool);
+
+        let events = [
+            ReplayableEvent::JoinCommittee {
+                node: standby,
+                stake: TAPE(50),
+                key: BlsPubkey::zeroed(),
+                preferences: NodePreferences::zeroed(),
+                activation_epoch: EpochNumber(6),
+            },
+            ReplayableEvent::NodeEvicted {
+                node: evicted_unjoined,
+                target_epoch: EpochNumber(6),
+            },
+            ReplayableEvent::StandbyVoted {
+                standby,
+                spool,
+                epoch: EpochNumber(5),
+            },
+            ReplayableEvent::StandbyVoted {
+                standby: address(12),
+                spool: SpoolIndex(4),
+                epoch: EpochNumber(4),
+            },
+        ];
+        let mut records = Vec::new();
+        for event in events {
+            records.push(ReplayRecord {
+                tx_id: Txid::new([9; Txid::LEN]),
+                actor: None,
+                event,
+            });
+        }
+        let entry = SnapshotEntry {
+            slot: SlotNumber(100),
+            block_time: None,
+            records,
+        };
+
+        replayed.replay_events(&[entry]);
+
+        assert_eq!(replayed.next_joined.get_active(), live.next_joined.get_active());
+        assert_eq!(replayed.is_evicted(evicted_unjoined), live.is_evicted(evicted_unjoined));
+        assert!(replayed.is_evicted(evicted_unjoined));
+        assert_eq!(replayed.get_standbys(spool), live.get_standbys(spool));
+        assert_eq!(replayed.get_standby_spools(standby), live.get_standby_spools(standby));
+        assert!(replayed.standbys.standbys_for_spool(SpoolIndex(4)).is_empty());
+    }
+
+    // a standby vote that lands before the join becomes visible once the node joins
+    #[test]
+    fn vote_before_join() {
+        let state = state_with_groups();
+        let standby = address(9);
+        let spool = SpoolIndex(5);
+
+        assert!(state.apply_standby(EpochNumber(5), standby, spool));
+        assert!(state.get_standbys(spool).is_empty());
+        assert!(state.get_standby_spools(standby).is_empty());
+
+        state.apply_join(EpochNumber(6), joined(standby, 50));
+
+        assert_eq!(state.get_standbys(spool), vec![joined(standby, 50)]);
+        assert_eq!(state.get_standby_spools(standby), vec![spool]);
     }
 
     // at equal stake a current holder is in the next active set ahead of a lower address

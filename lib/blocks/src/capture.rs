@@ -223,7 +223,8 @@ fn capture_instruction(
         },
         ParsedInstruction::ProposeSnapshot { event, .. }
         | ParsedInstruction::ProposeAssignment { event, .. }
-        | ParsedInstruction::ProposeEviction { event, .. } => Captured {
+        | ParsedInstruction::ProposeEviction { event, .. }
+        | ParsedInstruction::ProposeStandby { event, .. } => Captured {
             event: captured_event(
                 *current_epoch,
                 tx_id,
@@ -419,6 +420,19 @@ fn capture_instruction(
                 ReplayableEvent::NodeEvicted {
                     node: event.node,
                     target_epoch: event.target_epoch,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::StandbyVoted { event } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::StandbyVoted {
+                    standby: event.standby,
+                    spool: event.spool,
+                    epoch: event.epoch,
                 },
             ),
             raw_track: None,
@@ -638,7 +652,8 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
 
         ParsedInstruction::ProposeSnapshot { proposer, .. }
         | ParsedInstruction::ProposeAssignment { proposer, .. }
-        | ParsedInstruction::ProposeEviction { proposer, .. } => Some(*proposer),
+        | ParsedInstruction::ProposeEviction { proposer, .. }
+        | ParsedInstruction::ProposeStandby { proposer, .. } => Some(*proposer),
 
         ParsedInstruction::VoteSnapshot { submitter, .. }
         | ParsedInstruction::VoteAssignment { submitter, .. } => Some(*submitter),
@@ -647,6 +662,7 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         | ParsedInstruction::CommitEpoch { .. }
         | ParsedInstruction::AdvanceEpoch { .. }
         | ParsedInstruction::NodeEvicted { .. }
+        | ParsedInstruction::StandbyVoted { .. }
         | ParsedInstruction::FinalizeSnapshot { .. }
         | ParsedInstruction::FinalizeGroup { .. }
         | ParsedInstruction::CertifyTrack { .. }
@@ -665,15 +681,15 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
 mod tests {
     use bytemuck::{bytes_of, Zeroable};
     use tape_api::event::{
-        EpochAdvanced, SnapshotFinalized, TapeClosed, TapeExtended, TapeRenewed, TapeReserved,
-        TapeRewound, TrackCertified, TrackWritten,
+        EpochAdvanced, SnapshotFinalized, StandbyVoted, TapeClosed, TapeExtended, TapeRenewed,
+        TapeReserved, TapeRewound, TrackCertified, TrackWritten, VoteProposed,
     };
     use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress};
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::{MAX_GROUP_SIZE, SLICE_TREE_HEIGHT, slice_root};
     use tape_core::snapshot::replay::ReplayableEvent;
     use tape_core::spooler::VirtualGroup;
-    use tape_core::system::{BlacklistEntry, NodePreferences};
+    use tape_core::system::{BlacklistEntry, NodePreferences, VoteKind};
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
     use tape_core::track::types::{
@@ -681,7 +697,7 @@ mod tests {
     };
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber,
+        EpochNumber, SlotNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber, TrackNumber,
     };
     use tape_crypto::address::Address;
     use tape_crypto::merkle::root_from_leaf_hashes;
@@ -1370,5 +1386,58 @@ mod tests {
             }
             other => panic!("expected SnapshotFinalized, got {other:?}"),
         }
+    }
+
+    // standby proposal records its proposer and landing standby vote captures with no actor
+    #[test]
+    fn standby_captured() {
+        let proposer = Address::new_unique();
+        let standby = Address::new_unique();
+        let vote = Address::new_unique();
+        let spool = SpoolIndex(12);
+        let epoch = EpochNumber(7);
+
+        let captured = capture(
+            epoch,
+            SlotNumber(42),
+            vec![
+                ParsedInstruction::ProposeStandby {
+                    standby,
+                    spool,
+                    proposer,
+                    event: VoteProposed {
+                        kind: VoteKind::Standby as u64,
+                        vote,
+                        voting_epoch: epoch,
+                        target_epoch: epoch.next(),
+                        hash: Hash::new_unique(),
+                        total_groups: 4,
+                    },
+                },
+                ParsedInstruction::StandbyVoted {
+                    event: StandbyVoted {
+                        standby,
+                        spool,
+                        epoch,
+                    },
+                },
+            ],
+        );
+
+        assert_eq!(captured.events.len(), 2);
+        assert_eq!(captured.events[0].record.actor, Some(proposer));
+        assert!(matches!(
+            captured.events[0].record.event,
+            ReplayableEvent::VoteProposed { vote: captured_vote, .. } if captured_vote == vote
+        ));
+        assert_eq!(captured.events[1].record.actor, None);
+        assert_eq!(
+            captured.events[1].record.event,
+            ReplayableEvent::StandbyVoted {
+                standby,
+                spool,
+                epoch,
+            }
+        );
     }
 }
