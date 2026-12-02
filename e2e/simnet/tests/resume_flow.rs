@@ -455,14 +455,27 @@ async fn resume_flow_inner() {
         let key = TapeKey::generate();
         let tape = key.address();
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 4096);
+        let stream_size = StorageUnits::from_bytes(stream_data.len() as u64);
         // Room for what the first write lands after the rewind and for the second write.
         let capacity = StorageUnits::from_bytes(2 * stream_data.len() as u64) + StorageUnits::mb(4);
         sdk.reserve(&key, capacity, EPOCHS).await.expect("L reserve");
 
-        let write = sdk.write_named_bytes(&key, OBJECT_NAME, ContentType::Unknown, &stream_data);
+        let (mut feed, source) = duplex(FEED_BUFFER_BYTES);
+        let write = sdk.write_named_stream(
+            &key,
+            OBJECT_NAME,
+            ContentType::Unknown,
+            stream_size,
+            source,
+        );
         let rewind = async {
-            wait_first_track(&sdk, &tape, active_timeout).await;
+            feed.write_all(&stream_data[..MAX_TRACK_SIZE])
+                .await
+                .expect("L feed chunk 0");
+            wait_chain_track(&sdk, &tape, active_timeout).await;
             sdk.rewind_tape(&key).await.expect("L rewind");
+            let _ = feed.write_all(&stream_data[MAX_TRACK_SIZE..]).await;
+            let _ = feed.shutdown().await;
         };
         let (straddled, ()) =
             tokio::time::timeout(STRADDLE_TIMEOUT, async { tokio::join!(write, rewind) })
