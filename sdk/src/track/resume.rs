@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use tokio::time::sleep;
 
 use tape_api::program::tapedrive::TrackAddress;
+use tape_api::state::Tape;
 use tape_core::prelude::{CompressedTrack, StorageUnits, TrackNumber};
 use tape_core::spooler::VirtualGroup;
 use tape_core::tape::TapeFlags;
@@ -13,7 +14,7 @@ use tape_core::track::data::{get_key_hash, BlobDataSlice, KeyInputSlice, TrackMe
 use tape_core::types::{ContentType, TapeNumber};
 use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
-use tape_protocol::Api;
+use tape_protocol::{api::{ApiError, ListTracksByTapeReq}, Api};
 use tape_retry::Backoff;
 use tape_rpc::Rpc;
 
@@ -24,6 +25,7 @@ use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::tapedrive::Tapedrive;
 use crate::track::certify::{certify_with_retry, completion_poll_config};
 use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
+use crate::track::query::queryable_peers;
 use crate::track::register::{inline_write_fits, to_key_input};
 use crate::track::upload::upload_with_retry;
 use crate::track::write::{write_encoded_track, write_stored_track};
@@ -250,6 +252,73 @@ fn content_address(
     };
 
     Ok(track.content_address())
+}
+
+/// Load every track on a tape and verify that the listing reconstructs the on-chain
+/// `Tape.tracks` Merkle root, trying multiple peers so a single rogue node cannot hide tracks.
+pub(crate) async fn load_verified_tracks<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape: Address,
+) -> Result<(Tape, Vec<CompressedTrack>), TapedriveError> {
+    let mut backoff = Backoff::new(completion_poll_config());
+    loop {
+        let account = client.get_tape(&tape).await?;
+        let archive = account.tracks;
+        if archive.tree.next_index == 0 {
+            return Ok((account, Vec::new()));
+        }
+
+        let peers = queryable_peers(client).await?;
+        let ordered = client.reputation.order(&peers);
+        let mut last_error: Option<TapedriveError> = None;
+
+        for node in ordered {
+            match list_tape_from_peer(client, node, tape).await {
+                Ok(mut listed) => {
+                    listed.retain(|track| archive.position(track.track_number).is_some());
+                    if listed_root(&listed, &archive) == Some(archive.tree.root()) {
+                        return Ok((account, listed));
+                    }
+                    last_error = Some(TapedriveError::Peer(ApiError::StaleTrackProof));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        match backoff.next_delay() {
+            Some(delay) => sleep(delay).await,
+            None => {
+                return Err(last_error.unwrap_or_else(|| {
+                    TapedriveError::Peer(ApiError::Other(
+                        "no peer returned a Merkle-verified track listing for this tape".into(),
+                    ))
+                }));
+            }
+        }
+    }
+}
+
+/// Every track on a tape from one specific peer, in track-number order
+async fn list_tape_from_peer<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    node: Address,
+    tape: Address,
+) -> Result<Vec<CompressedTrack>, TapedriveError> {
+    let mut tracks = Vec::new();
+    let mut cursor = None;
+    loop {
+        let req = ListTracksByTapeReq {
+            tape,
+            cursor,
+            limit: RESUME_LIST_PAGE,
+        };
+        let res = client.api.list_tracks_by_tape(node, &req).await?;
+        tracks.extend(res.tracks);
+        match res.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(tracks),
+        }
+    }
 }
 
 /// Every track on a tape, in track-number order

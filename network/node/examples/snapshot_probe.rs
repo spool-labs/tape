@@ -57,7 +57,8 @@ use tape_protocol::api::{
     GetSliceReq, GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq,
     GetTrackByNumberRes, GetTrackDataReq, GetTrackDataRes, GetTrackNameReq,
     GetTrackNameRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
-    InvalidateReq, InvalidateRes, ListObjectsReq, ListObjectsRes, ListTracksByTapeReq,
+    InvalidateReq, InvalidateRes, ListObjectsReq, ListObjectsRes, ListSharesByReaderReq,
+    ListSharesByReaderRes, ListSharesByTapeReq, ListSharesByTapeRes, ListTracksByTapeReq,
     ListTracksByTapeRes, PutSliceReq, PutSliceRes, RepairReq, RepairRes, SyncSlicesReq,
     SyncSlicesRes, SyncTrackDataReq, SyncTrackDataRes, VoteReq, VoteRes,
 };
@@ -665,6 +666,24 @@ impl Api for TimedApi {
     ) -> Result<ListObjectsRes, ApiError> {
         let pending = self.inner.list_objects(node, req);
         self.time("list_objects", node, pending).await
+    }
+
+    async fn list_shares_by_tape(
+        &self,
+        node: Address,
+        req: &ListSharesByTapeReq,
+    ) -> Result<ListSharesByTapeRes, ApiError> {
+        let pending = self.inner.list_shares_by_tape(node, req);
+        self.time("list_shares_by_tape", node, pending).await
+    }
+
+    async fn list_shares_by_reader(
+        &self,
+        node: Address,
+        req: &ListSharesByReaderReq,
+    ) -> Result<ListSharesByReaderRes, ApiError> {
+        let pending = self.inner.list_shares_by_reader(node, req);
+        self.time("list_shares_by_reader", node, pending).await
     }
 
     async fn get_track_data(

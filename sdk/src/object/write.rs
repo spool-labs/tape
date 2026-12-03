@@ -65,7 +65,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         }
 
         let data = read_object(size, reader).await?;
-        let stored = encrypt_if_private(bucket, flags, name, content_type, data).await?;
+        let stored = encrypt_if_private(self, bucket, flags, name, content_type, data).await?;
         let key_input = to_key_input(&stored.name, stored.content_type, stored.size);
         let mode = object_write_mode(key_input.as_slice(), stored.size, profile);
         let payload = stored.payload.into_vec();
@@ -149,7 +149,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             return Ok(result?.manifest);
         }
 
-        let stored = encrypt_if_private(bucket, flags, name, content_type, data).await?;
+        let stored = encrypt_if_private(self, bucket, flags, name, content_type, data).await?;
         // a plan of the plain bytes has no use for encrypted ones
         let written = write_stored_track(
             self,
@@ -186,7 +186,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let flags = self.write_options.flags;
 
         let stored = encrypt_if_private(
-            operator, flags, name.as_bytes(), content_type, data).await?;
+            self, operator, flags, name.as_bytes(), content_type, data).await?;
         let payload = stored.payload.as_slice();
 
         // the encode gives a coded object its ETag, and the write reuses it

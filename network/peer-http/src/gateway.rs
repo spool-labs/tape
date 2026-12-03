@@ -321,6 +321,36 @@ impl Api for GatewayApi {
         })
     }
 
+    async fn list_shares_by_tape(
+        &self,
+        _node: Address,
+        req: &ListSharesByTapeReq,
+    ) -> Result<ListSharesByTapeRes, ApiError> {
+        let bytes = self
+            .get_bytes(list_shares_by_tape_url(&req.tape.to_string()))
+            .await?;
+        let wire: ListSharesResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(ListSharesByTapeRes {
+            shares: wire.shares,
+        })
+    }
+
+    async fn list_shares_by_reader(
+        &self,
+        _node: Address,
+        req: &ListSharesByReaderReq,
+    ) -> Result<ListSharesByReaderRes, ApiError> {
+        let bytes = self
+            .get_bytes(list_shares_by_reader_url(&req.reader.to_string()))
+            .await?;
+        let wire: ListSharesResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(ListSharesByReaderRes {
+            shares: wire.shares,
+        })
+    }
+
     async fn get_track_data(
         &self,
         _node: Address,
@@ -532,5 +562,53 @@ mod tests {
     fn decoded_byte_urls_are_unversioned() {
         assert_eq!(gateway_track_url("abc"), "/track/abc");
         assert_eq!(gateway_object_url("abc"), "/object/abc");
+    }
+
+    #[tokio::test]
+    async fn gateway_lists_shares() {
+        use tape_core::types::TapeNumber;
+        use tape_crypto::Hash;
+        use tape_protocol::Api;
+        use tape_protocol::api::{
+            ListSharesByReaderReq, ListSharesByTapeReq, ListSharesResponse, ShareListItem,
+            READER_SHARES_LIST_PATH, TAPE_SHARES_LIST_PATH,
+        };
+
+        let tape = Address::new_unique();
+        let reader = Address::new_unique();
+        let item = ShareListItem {
+            tape,
+            tape_number: TapeNumber(5),
+            tape_rewind_count: 1,
+            reader,
+            key_hash: Hash::from([0x22; 32]),
+            signer: Address::new_unique(),
+            rent_payer: Address::new_unique(),
+            expiry: 1_900_000_000,
+        };
+        let body = wincode::serialize(&ListSharesResponse { shares: vec![item] }).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let b1 = body.clone();
+        let b2 = body;
+        let router = Router::new()
+            .route(TAPE_SHARES_LIST_PATH, get(move || async move { b1.clone() }))
+            .route(READER_SHARES_LIST_PATH, get(move || async move { b2.clone() }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let api = GatewayApi::new(base).expect("client");
+        let by_tape = api
+            .list_shares_by_tape(Address::default(), &ListSharesByTapeReq { tape })
+            .await
+            .expect("by tape");
+        let by_reader = api
+            .list_shares_by_reader(Address::default(), &ListSharesByReaderReq { reader })
+            .await
+            .expect("by reader");
+
+        server.abort();
+        assert_eq!(by_tape.shares, vec![item]);
+        assert_eq!(by_reader.shares, vec![item]);
     }
 }

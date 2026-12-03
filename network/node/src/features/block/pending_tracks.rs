@@ -39,8 +39,10 @@ use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{ContentType, EpochNumber, SlotNumber, TapeNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
-use tape_store::ops::track_has_left;
-use tape_store::types::TapeInfo;
+use tape_store::ops::{ShareOps, TapeOps, track_has_left};
+use tape_store::types::{ShareKey, ShareRecord, TapeInfo};
+use tape_store::{error::Result as StoreResult, TapeStore};
+use tape_store_api::Store;
 
 use crate::features::block::ingestor::ParsedBlock;
 
@@ -64,7 +66,7 @@ struct Event {
 /// A change to a tape seen at confirmed commitment
 #[derive(Debug)]
 enum TapeChange {
-    /// The tape's whole row, from a reservation or from an update to a pending one
+    /// The tape's whole row, from a reservation
     Row(TapeInfo),
     Close {
         id: TapeNumber,
@@ -72,13 +74,19 @@ enum TapeChange {
     Rewind {
         id: TapeNumber,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
     },
     Renew {
         id: TapeNumber,
         end_epoch: EpochNumber,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
+    },
+    RotateKey {
+        encryption_index: u16,
+    },
+    SetDelegate {
+        delegate: Address,
     },
 }
 
@@ -86,6 +94,19 @@ enum TapeChange {
 struct TapeEvent {
     slot: SlotNumber,
     change: TapeChange,
+}
+
+/// A change to an on-chain share grant seen at confirmed commitment
+#[derive(Debug, Clone, Copy)]
+enum ShareChange {
+    Created(ShareRecord),
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShareEvent {
+    slot: SlotNumber,
+    change: ShareChange,
 }
 
 /// A certified name-addressed object visible in confirmed pending state.
@@ -127,6 +148,12 @@ struct Inner {
 
     /// Reverse index for dropping a slot's tape changes.
     tapes_by_slot: BTreeMap<SlotNumber, Vec<Address>>,
+
+    /// Per-share log of pending creates/closes, in append order.
+    share_changes: HashMap<ShareKey, Vec<ShareEvent>>,
+
+    /// Reverse index for dropping a slot's share changes.
+    shares_by_slot: BTreeMap<SlotNumber, Vec<ShareKey>>,
 }
 
 impl PendingTracks {
@@ -189,9 +216,9 @@ impl PendingTracks {
         tape: Address,
         id: TapeNumber,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
     ) {
-        self.apply_tape_change(slot, tape, TapeChange::Rewind { id, tree_start, nonce });
+        self.apply_tape_change(slot, tape, TapeChange::Rewind { id, tree_start, rewind_count });
     }
 
     /// Record an expired tape renewed at confirmed commitment.
@@ -202,10 +229,35 @@ impl PendingTracks {
         id: TapeNumber,
         end_epoch: EpochNumber,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
     ) {
-        let change = TapeChange::Renew { id, end_epoch, tree_start, nonce };
+        let change = TapeChange::Renew { id, end_epoch, tree_start, rewind_count };
         self.apply_tape_change(slot, tape, change);
+    }
+
+    /// Record a tape encryption index increment at confirmed commitment.
+    pub fn apply_advance_encryption_index(
+        &self,
+        slot: SlotNumber,
+        tape: Address,
+        encryption_index: u16,
+    ) {
+        self.apply_tape_change(slot, tape, TapeChange::RotateKey { encryption_index });
+    }
+
+    /// Record a tape delegate change at confirmed commitment.
+    pub fn apply_set_delegate(&self, slot: SlotNumber, tape: Address, delegate: Address) {
+        self.apply_tape_change(slot, tape, TapeChange::SetDelegate { delegate });
+    }
+
+    /// Record an on-chain share grant created or updated at confirmed commitment.
+    pub fn apply_share_created(&self, slot: SlotNumber, key: ShareKey, record: ShareRecord) {
+        self.apply_share_change(slot, key, ShareChange::Created(record));
+    }
+
+    /// Record an on-chain share grant closed at confirmed commitment.
+    pub fn apply_share_closed(&self, slot: SlotNumber, key: ShareKey) {
+        self.apply_share_change(slot, key, ShareChange::Closed);
     }
 
     fn apply_tape_change(&self, slot: SlotNumber, tape: Address, change: TapeChange) {
@@ -218,19 +270,17 @@ impl PendingTracks {
         inner.tapes_by_slot.entry(slot).or_default().push(tape);
     }
 
-    /// Push an updated snapshot of a pending tape so last-wins reads see the change
-    fn apply_tape_update(
-        &self,
-        slot: SlotNumber,
-        tape: Address,
-        update: impl FnOnce(&mut TapeInfo),
-    ) {
-        // Only a tape whose reservation is still pending has a row here.
-        let Some(mut info) = self.apply_to_tape(tape, None) else {
-            return;
-        };
-        update(&mut info);
-        self.apply_tape_change(slot, tape, TapeChange::Row(info));
+    fn apply_share_change(&self, slot: SlotNumber, key: ShareKey, change: ShareChange) {
+        let mut inner = self.inner.write().expect("pending-tracks lock poisoned");
+        inner
+            .share_changes
+            .entry(key)
+            .or_default()
+            .push(ShareEvent { slot, change });
+        let slotted = inner.shares_by_slot.entry(slot).or_default();
+        if !slotted.contains(&key) {
+            slotted.push(key);
+        }
     }
 
     pub fn apply_certify(&self, slot: SlotNumber, track: Address) {
@@ -305,15 +355,33 @@ impl PendingTracks {
                             tree_start: TrackNumber(0),
                             authority: event.authority,
                             delegate: Address::default(),
-                            nonce: event.nonce,
+                            rewind_count: 0,
+                            encryption_index: 0,
                         },
                     );
                 }
                 ParsedInstruction::SetTapeDelegate { tape, delegate } => {
-                    self.apply_tape_update(block.slot, *tape, |info| info.delegate = *delegate);
+                    self.apply_set_delegate(block.slot, *tape, *delegate);
                 }
-                ParsedInstruction::AdvanceTapeNonce { tape, event } => {
-                    self.apply_tape_update(block.slot, *tape, |info| info.nonce = event.nonce);
+                ParsedInstruction::RotateTapeKey { tape, event, .. } => {
+                    if let Ok(encryption_index) = u16::try_from(event.encryption_index) {
+                        self.apply_advance_encryption_index(block.slot, *tape, encryption_index);
+                    }
+                }
+                ParsedInstruction::CreateShare { event, .. } => {
+                    let key = ShareKey::new(event.tape, event.reader, event.key_hash);
+                    let record = ShareRecord {
+                        tape_number: event.tape_number,
+                        tape_rewind_count: event.tape_rewind_count,
+                        signer: event.signer,
+                        rent_payer: event.rent_payer,
+                        expiry: event.expiry,
+                    };
+                    self.apply_share_created(block.slot, key, record);
+                }
+                ParsedInstruction::CloseShare { event, .. } => {
+                    let key = ShareKey::new(event.tape, event.reader, event.key_hash);
+                    self.apply_share_closed(block.slot, key);
                 }
                 ParsedInstruction::CloseTape { tape, event, .. } => {
                     self.apply_close(block.slot, *tape, event.id);
@@ -324,7 +392,7 @@ impl PendingTracks {
                         *tape,
                         event.id,
                         event.tree_start,
-                        event.nonce,
+                        event.rewind_count,
                     );
                 }
                 ParsedInstruction::RenewTape { tape, event, .. } => {
@@ -334,7 +402,7 @@ impl PendingTracks {
                         event.id,
                         event.expiry_epoch,
                         event.tree_start,
-                        event.nonce,
+                        event.rewind_count,
                     );
                 }
                 _ => {}
@@ -379,6 +447,21 @@ impl PendingTracks {
                 };
                 if drained_empty {
                     inner.tape_changes.remove(&tape);
+                }
+            }
+        }
+
+        if let Some(shares) = inner.shares_by_slot.remove(&slot) {
+            for key in shares {
+                let drained_empty = match inner.share_changes.get_mut(&key) {
+                    Some(events) => {
+                        events.retain(|event| event.slot != slot);
+                        events.is_empty()
+                    }
+                    None => false,
+                };
+                if drained_empty {
+                    inner.share_changes.remove(&key);
                 }
             }
         }
@@ -430,25 +513,149 @@ impl PendingTracks {
                         is_stored = false;
                     }
                 }
-                TapeChange::Rewind { id, tree_start, nonce } => {
+                TapeChange::Rewind { id, tree_start, rewind_count } => {
                     if let Some(row) = row.as_mut().filter(|row| row.id == *id) {
                         row.tree_start = row.tree_start.max(*tree_start);
                         row.next_track_number = row.next_track_number.max(*tree_start);
-                        row.nonce = *nonce;
+                        row.rewind_count = *rewind_count;
+                        row.encryption_index = 0;
                     }
                 }
-                TapeChange::Renew { id, end_epoch, tree_start, nonce } => {
+                TapeChange::Renew { id, end_epoch, tree_start, rewind_count } => {
                     if let Some(row) = row.as_mut().filter(|row| row.id == *id) {
                         row.end_epoch = *end_epoch;
                         row.tree_start = row.tree_start.max(*tree_start);
                         row.next_track_number = row.next_track_number.max(*tree_start);
-                        row.nonce = *nonce;
+                        row.rewind_count = *rewind_count;
+                        row.encryption_index = 0;
+                    }
+                }
+                TapeChange::RotateKey { encryption_index } => {
+                    if let Some(row) = row.as_mut() {
+                        row.encryption_index = *encryption_index;
+                    }
+                }
+                TapeChange::SetDelegate { delegate } => {
+                    if let Some(row) = row.as_mut() {
+                        row.delegate = *delegate;
                     }
                 }
             }
         }
 
         row
+    }
+
+    /// Fold pending create/close events for `key` on top of `in_store`.
+    pub fn apply_to_share(
+        &self,
+        key: ShareKey,
+        in_store: Option<ShareRecord>,
+    ) -> Option<ShareRecord> {
+        let inner = self.inner.read().expect("pending-tracks lock poisoned");
+        let Some(events) = inner.share_changes.get(&key) else {
+            return in_store;
+        };
+
+        Self::apply_share_events(events, in_store)
+    }
+
+    /// List active, unexpired shares for `tape`, merging `store` with pending
+    /// confirmed overlays and filtering by `(tape.id, tape.rewind_count, now)`.
+    pub fn active_shares_by_tape<Db: Store>(
+        &self,
+        store: &TapeStore<Db>,
+        tape: Address,
+        now: i64,
+    ) -> StoreResult<Vec<(ShareKey, ShareRecord)>> {
+        let pending_shares = self.snapshot_share_changes(|key| key.tape == tape);
+        let in_store_tape = store.get_tape(tape)?;
+        let Some(tape_info) = self.apply_to_tape(tape, in_store_tape) else {
+            return Ok(Vec::new());
+        };
+        let stored = store.iter_shares_by_tape(tape)?;
+        let mut active = Self::merge_shares(stored, pending_shares)
+            .into_iter()
+            .filter(|(_, record)| record.is_active(&tape_info, now))
+            .collect::<Vec<_>>();
+        Self::sort_shares(&mut active);
+        Ok(active)
+    }
+
+    /// List active, unexpired shares for `(tape, reader)` using an already-resolved
+    /// effective `tape_info`, merging `store` with pending confirmed overlays.
+    pub fn active_shares_for_tape_and_reader<Db: Store>(
+        &self,
+        store: &TapeStore<Db>,
+        tape: Address,
+        tape_info: &TapeInfo,
+        reader: Address,
+        now: i64,
+    ) -> StoreResult<Vec<(ShareKey, ShareRecord)>> {
+        let pending_shares =
+            self.snapshot_share_changes(|key| key.tape == tape && key.reader == reader);
+        let stored = store.iter_shares_by_tape_and_reader(tape, reader)?;
+        let mut active = Self::merge_shares(stored, pending_shares)
+            .into_iter()
+            .filter(|(_, record)| record.is_active(tape_info, now))
+            .collect::<Vec<_>>();
+        Self::sort_shares(&mut active);
+        Ok(active)
+    }
+
+    /// List active, unexpired shares for `(tape, reader)`, resolving `tape`'s
+    /// effective metadata and merging `store` with pending confirmed overlays.
+    pub fn active_shares_by_tape_and_reader<Db: Store>(
+        &self,
+        store: &TapeStore<Db>,
+        tape: Address,
+        reader: Address,
+        now: i64,
+    ) -> StoreResult<Vec<(ShareKey, ShareRecord)>> {
+        let in_store_tape = store.get_tape(tape)?;
+        let Some(tape_info) = self.apply_to_tape(tape, in_store_tape) else {
+            return Ok(Vec::new());
+        };
+        self.active_shares_for_tape_and_reader(store, tape, &tape_info, reader, now)
+    }
+
+    /// List active, unexpired shares granted to `reader` across all tapes,
+    /// merging `store` with pending confirmed overlays.
+    pub fn active_shares_by_reader<Db: Store>(
+        &self,
+        store: &TapeStore<Db>,
+        reader: Address,
+        now: i64,
+    ) -> StoreResult<Vec<(ShareKey, ShareRecord)>> {
+        let pending_shares = self.snapshot_share_changes(|key| key.reader == reader);
+        let stored = store.iter_shares_by_reader(reader)?;
+        let merged = Self::merge_shares(stored, pending_shares);
+        if merged.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tapes: Vec<Address> = merged.keys().map(|key| key.tape).collect();
+        tapes.sort_unstable_by_key(|addr| addr.to_bytes());
+        tapes.dedup();
+
+        let stored_tapes = store.get_tapes(&tapes)?;
+        let mut effective_tapes: HashMap<Address, TapeInfo> = HashMap::with_capacity(tapes.len());
+        for (tape, in_store) in tapes.into_iter().zip(stored_tapes) {
+            if let Some(info) = self.apply_to_tape(tape, in_store) {
+                effective_tapes.insert(tape, info);
+            }
+        }
+
+        let mut active = merged
+            .into_iter()
+            .filter(|(key, record)| {
+                effective_tapes
+                    .get(&key.tape)
+                    .is_some_and(|tape_info| record.is_active(tape_info, now))
+            })
+            .collect::<Vec<_>>();
+        Self::sort_shares(&mut active);
+        Ok(active)
     }
 
     /// Fold pending events for `track` on top of `in_store` (the value
@@ -639,6 +846,56 @@ impl PendingTracks {
         if !slotted.contains(&track) {
             slotted.push(track);
         }
+    }
+
+    fn apply_share_events(
+        events: &[ShareEvent],
+        in_store: Option<ShareRecord>,
+    ) -> Option<ShareRecord> {
+        let mut state = in_store;
+        for event in events {
+            match event.change {
+                ShareChange::Created(record) => state = Some(record),
+                ShareChange::Closed => state = None,
+            }
+        }
+        state
+    }
+
+    fn snapshot_share_changes(
+        &self,
+        predicate: impl Fn(&ShareKey) -> bool,
+    ) -> Vec<(ShareKey, Vec<ShareEvent>)> {
+        let inner = self.inner.read().expect("pending-tracks lock poisoned");
+        inner
+            .share_changes
+            .iter()
+            .filter(|(key, _)| predicate(key))
+            .map(|(key, events)| (*key, events.clone()))
+            .collect()
+    }
+
+    fn merge_shares(
+        stored: Vec<(ShareKey, ShareRecord)>,
+        pending: Vec<(ShareKey, Vec<ShareEvent>)>,
+    ) -> HashMap<ShareKey, ShareRecord> {
+        let mut merged: HashMap<ShareKey, ShareRecord> = stored.into_iter().collect();
+        for (key, events) in pending {
+            let in_store = merged.get(&key).copied();
+            match Self::apply_share_events(&events, in_store) {
+                Some(record) => {
+                    merged.insert(key, record);
+                }
+                None => {
+                    merged.remove(&key);
+                }
+            }
+        }
+        merged
+    }
+
+    fn sort_shares(shares: &mut [(ShareKey, ShareRecord)]) {
+        shares.sort_by_key(|(key, _)| (key.tape.to_bytes(), key.reader.to_bytes(), key.key_hash.0));
     }
 
     fn apply_events(events: &[Event], in_store: Option<CompressedTrack>) -> Option<CompressedTrack> {
@@ -1191,26 +1448,28 @@ mod tests {
         TapeInfo::new(TapeNumber(id), 0, EpochNumber(10), TrackNumber(3))
     }
 
-    // a pending rewind moves the stored row's tree start and nonce, and
-    // dropping its slot puts the row back
+    // a pending rewind moves the stored row's tree start and rewind_count, resets
+    // encryption_index to 0, and dropping its slot puts the row back
     #[test]
     fn pending_rewind() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
-        let nonce = Hash::from([7u8; 32]);
+        let mut stored = tape_row(1);
+        stored.encryption_index = 4;
 
-        pending.apply_rewind(SlotNumber(10), tape, TapeNumber(1), TrackNumber(3), nonce);
+        pending.apply_rewind(SlotNumber(10), tape, TapeNumber(1), TrackNumber(3), 2);
 
-        let row = pending.apply_to_tape(tape, Some(tape_row(1))).expect("tape row");
+        let row = pending.apply_to_tape(tape, Some(stored.clone())).expect("tape row");
         assert_eq!(row.tree_start, TrackNumber(3));
-        assert_eq!(row.nonce, nonce);
+        assert_eq!(row.rewind_count, 2);
+        assert_eq!(row.encryption_index, 0);
 
         // A rewind of another tape number at the address leaves the row alone.
         assert_eq!(pending.apply_to_tape(tape, Some(tape_row(2))), Some(tape_row(2)));
         assert_eq!(pending.apply_to_tape(tape, None), None);
 
         pending.drop_slot(SlotNumber(10));
-        assert_eq!(pending.apply_to_tape(tape, Some(tape_row(1))), Some(tape_row(1)));
+        assert_eq!(pending.apply_to_tape(tape, Some(stored.clone())), Some(stored));
     }
 
     // a pending close hides the stored row, and a reservation pending after
@@ -1231,19 +1490,21 @@ mod tests {
         assert_eq!(pending.apply_to_tape(tape, Some(stored.clone())), Some(stored));
     }
 
-    // a pending renew gives the stored row its new expiry and tree start
+    // a pending renew gives the stored row its new expiry, tree start, rewind_count, and resets encryption_index
     #[test]
     fn pending_renew() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
-        let nonce = Hash::from([7u8; 32]);
+        let mut stored = tape_row(1);
+        stored.encryption_index = 5;
 
-        pending.apply_renew(SlotNumber(10), tape, TapeNumber(1), EpochNumber(20), TrackNumber(3), nonce);
+        pending.apply_renew(SlotNumber(10), tape, TapeNumber(1), EpochNumber(20), TrackNumber(3), 3);
 
-        let row = pending.apply_to_tape(tape, Some(tape_row(1))).expect("tape row");
+        let row = pending.apply_to_tape(tape, Some(stored)).expect("tape row");
         assert_eq!(row.end_epoch, EpochNumber(20));
         assert_eq!(row.tree_start, TrackNumber(3));
-        assert_eq!(row.nonce, nonce);
+        assert_eq!(row.rewind_count, 3);
+        assert_eq!(row.encryption_index, 0);
     }
 
     // an update to a tape whose reservation is pending keeps a rewind that is
@@ -1252,15 +1513,156 @@ mod tests {
     fn pending_update_after_rewind() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
-        let nonce = Hash::from([7u8; 32]);
         let delegate = Address::new_unique();
 
         pending.apply_reserve(SlotNumber(10), tape, tape_row(1));
-        pending.apply_rewind(SlotNumber(11), tape, TapeNumber(1), TrackNumber(5), nonce);
-        pending.apply_tape_update(SlotNumber(12), tape, |info| info.delegate = delegate);
+        pending.apply_rewind(SlotNumber(11), tape, TapeNumber(1), TrackNumber(5), 1);
+        pending.apply_set_delegate(SlotNumber(12), tape, delegate);
 
         let row = pending.apply_to_tape(tape, None).expect("tape row");
         assert_eq!(row.tree_start, TrackNumber(5));
+        assert_eq!(row.rewind_count, 1);
         assert_eq!(row.delegate, delegate);
+    }
+
+    // RotateKey and SetDelegate fold on top of already-finalized tapes and roll back on drop_slot
+    #[test]
+    fn pending_advance_encryption_index_and_set_delegate_on_finalized_tape() {
+        let pending = PendingTracks::new();
+        let tape = Address::new_unique();
+        let delegate = Address::new_unique();
+        let stored = tape_row(1);
+
+        pending.apply_set_delegate(SlotNumber(10), tape, delegate);
+        pending.apply_advance_encryption_index(SlotNumber(11), tape, 2);
+
+        let row = pending.apply_to_tape(tape, Some(stored.clone())).expect("tape row");
+        assert_eq!(row.delegate, delegate);
+        assert_eq!(row.encryption_index, 2);
+
+        // A later pending rewind resets encryption_index to 0 while keeping the delegate.
+        pending.apply_rewind(SlotNumber(12), tape, TapeNumber(1), TrackNumber(4), 1);
+        let rewound = pending.apply_to_tape(tape, Some(stored.clone())).expect("tape row");
+        assert_eq!(rewound.rewind_count, 1);
+        assert_eq!(rewound.encryption_index, 0);
+        assert_eq!(rewound.delegate, delegate);
+
+        // Dropping slot 12 restores the pre-rewind encryption_index.
+        pending.drop_slot(SlotNumber(12));
+        let restored = pending.apply_to_tape(tape, Some(stored.clone())).expect("tape row");
+        assert_eq!(restored.rewind_count, 0);
+        assert_eq!(restored.encryption_index, 2);
+        assert_eq!(restored.delegate, delegate);
+
+        // Dropping slots 10 and 11 reverts to stored.
+        pending.drop_slot(SlotNumber(11));
+        pending.drop_slot(SlotNumber(10));
+        assert_eq!(pending.apply_to_tape(tape, Some(stored.clone())), Some(stored));
+    }
+
+    // Pending share overlay merges with TapeStore, filters inactive rows, and rolls back on drop_slot
+    #[test]
+    fn pending_shares_merge_filter_and_rollback() {
+        use tape_store_memory::MemoryStore;
+
+        let store = TapeStore::new(MemoryStore::new());
+        let pending = PendingTracks::new();
+        let tape_a = Address::new_unique();
+        let tape_b = Address::new_unique();
+        let alice = Address::new_unique();
+        let bob = Address::new_unique();
+        let now = 1_800_000_000i64;
+
+        store.put_tape(tape_a, tape_row(1)).unwrap();
+        // tape_b only exists in pending (confirmed reserve)
+        pending.apply_reserve(SlotNumber(9), tape_b, tape_row(2));
+
+        let k_stored = ShareKey::new(tape_a, alice, Hash::from([1u8; 32]));
+        let r_stored = ShareRecord {
+            tape_number: TapeNumber(1),
+            tape_rewind_count: 0,
+            signer: Address::new_unique(),
+            rent_payer: Address::new_unique(),
+            expiry: now + 100,
+        };
+        let k_expired = ShareKey::new(tape_a, alice, Hash::from([2u8; 32]));
+        let r_expired = ShareRecord { expiry: now, ..r_stored };
+        let k_stale_gen = ShareKey::new(tape_a, bob, Hash::from([3u8; 32]));
+        let r_stale_gen = ShareRecord { tape_rewind_count: 99, ..r_stored };
+
+        store.put_share(k_stored, r_stored).unwrap();
+        store.put_share(k_expired, r_expired).unwrap();
+        store.put_share(k_stale_gen, r_stale_gen).unwrap();
+
+        let k_pending_a = ShareKey::new(tape_a, bob, Hash::from([4u8; 32]));
+        let r_pending_a = ShareRecord { expiry: now + 200, ..r_stored };
+        let k_pending_b = ShareKey::new(tape_b, alice, Hash::from([5u8; 32]));
+        let r_pending_b = ShareRecord {
+            tape_number: TapeNumber(2),
+            tape_rewind_count: 0,
+            expiry: now + 300,
+            ..r_stored
+        };
+
+        pending.apply_share_created(SlotNumber(10), k_pending_a, r_pending_a);
+        pending.apply_share_created(SlotNumber(10), k_pending_b, r_pending_b);
+
+        // By tape: sees stored active + pending active, hides expired & wrong rewind_count.
+        let tape_a_shares = pending.active_shares_by_tape(&store, tape_a, now).unwrap();
+        assert_eq!(tape_a_shares.len(), 2);
+        assert!(tape_a_shares.contains(&(k_stored, r_stored)));
+        assert!(tape_a_shares.contains(&(k_pending_a, r_pending_a)));
+
+        // By tape and reader: exact slice per reader.
+        assert_eq!(
+            pending.active_shares_by_tape_and_reader(&store, tape_a, alice, now).unwrap(),
+            vec![(k_stored, r_stored)]
+        );
+        assert_eq!(
+            pending.active_shares_by_tape_and_reader(&store, tape_a, bob, now).unwrap(),
+            vec![(k_pending_a, r_pending_a)]
+        );
+
+        // By reader across both finalized tape_a and pending tape_b.
+        let alice_shares = pending.active_shares_by_reader(&store, alice, now).unwrap();
+        assert_eq!(alice_shares.len(), 2);
+        assert!(alice_shares.contains(&(k_stored, r_stored)));
+        assert!(alice_shares.contains(&(k_pending_b, r_pending_b)));
+
+        // Pending close hides the stored share immediately.
+        pending.apply_share_closed(SlotNumber(11), k_stored);
+        assert!(
+            pending
+                .active_shares_by_tape_and_reader(&store, tape_a, alice, now)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Rolling back slot 11 restores k_stored.
+        pending.drop_slot(SlotNumber(11));
+        assert_eq!(
+            pending.active_shares_by_tape_and_reader(&store, tape_a, alice, now).unwrap(),
+            vec![(k_stored, r_stored)]
+        );
+
+        // Pending rewind on tape_a invalidates all gen-0 shares at confirmed latency.
+        pending.apply_rewind(SlotNumber(12), tape_a, TapeNumber(1), TrackNumber(4), 1);
+        assert!(pending.active_shares_by_tape(&store, tape_a, now).unwrap().is_empty());
+        assert_eq!(
+            pending.active_shares_by_reader(&store, alice, now).unwrap(),
+            vec![(k_pending_b, r_pending_b)]
+        );
+
+        // Rolling back slot 12 restores tape_a's shares; rolling back slot 10 drops pending creates.
+        pending.drop_slot(SlotNumber(12));
+        pending.drop_slot(SlotNumber(10));
+        assert_eq!(
+            pending.active_shares_by_tape(&store, tape_a, now).unwrap(),
+            vec![(k_stored, r_stored)]
+        );
+        assert_eq!(
+            pending.active_shares_by_reader(&store, alice, now).unwrap(),
+            vec![(k_stored, r_stored)]
+        );
     }
 }

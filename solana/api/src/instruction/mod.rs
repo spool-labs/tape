@@ -6,6 +6,7 @@ mod epoch;
 mod exchange;
 mod node;
 mod pool;
+mod share;
 mod stake;
 mod tape;
 mod token;
@@ -18,6 +19,7 @@ pub use epoch::*;
 pub use exchange::*;
 pub use node::*;
 pub use pool::*;
+pub use share::*;
 pub use stake::*;
 pub use tape::*;
 pub use token::*;
@@ -116,9 +118,9 @@ pub enum TapeInstruction {
     ExtendTapeExpiry,
     SetTapeDelegate,
     RevokeTapeDelegate,
-    AdvanceTapeNonce,
     RewindTape,
     RenewTape,
+    RotateTapeKey,
 
     // Track
     TrackWrite = 0xB0,
@@ -140,6 +142,10 @@ pub enum TapeInstruction {
 
     // Event
     Event = 0xD0,
+
+    // Share
+    CreateShare = 0xE0,
+    CloseShare,
 }
 
 
@@ -206,9 +212,12 @@ tape_solana::instruction!(TapeInstruction, ExtendTapeCapacity);
 tape_solana::instruction!(TapeInstruction, ExtendTapeExpiry);
 tape_solana::instruction!(TapeInstruction, SetTapeDelegate);
 tape_solana::instruction!(TapeInstruction, RevokeTapeDelegate);
-tape_solana::instruction!(TapeInstruction, AdvanceTapeNonce);
 tape_solana::instruction!(TapeInstruction, RewindTape);
 tape_solana::instruction!(TapeInstruction, RenewTape);
+tape_solana::instruction!(TapeInstruction, RotateTapeKey);
+
+tape_solana::instruction!(TapeInstruction, CreateShare);
+tape_solana::instruction!(TapeInstruction, CloseShare);
 
 tape_solana::instruction!(TapeInstruction, TrackWrite);
 tape_solana::instruction!(TapeInstruction, DeleteTrack);

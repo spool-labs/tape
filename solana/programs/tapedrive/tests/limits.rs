@@ -124,6 +124,10 @@ fn limits() {
     rows.push(measure(&mut env, &set_bls_pubkey()));
     rows.push(measure(&mut env, &stage_genesis_node()));
     rows.push(measure(&mut env, &start_network()));
+    rows.push(measure(&mut env, &create_share_new(now)));
+    rows.push(measure(&mut env, &close_share_active(now)));
+    rows.push(measure(&mut env, &close_share_closed_tape(now)));
+    rows.push(measure(&mut env, &rotate_tape_key()));
 
     print_table(&rows);
 
@@ -966,6 +970,191 @@ fn start_network() -> Case {
             authority.address(),
             &config,
             &nodes,
+        ),
+        accounts,
+        signers: vec![fee_payer, authority],
+    }
+}
+
+fn create_share_new(now: i64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let authority = Keypair::new(&mut rng);
+    let reader = Keypair::new(&mut rng).address();
+    let key_hash = Hash([0x42; 32]);
+    let (tape_address, _) = tape_pda(authority.address());
+    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+
+    let system = System { current_epoch: CURR, ..make_system() };
+    let tape = Tape {
+        id: TapeNumber(7),
+        authority: authority.address(),
+        capacity: StorageUnits::mb(1000),
+        active_epoch: PREV,
+        expiry_epoch: NEXT,
+        rewind_count: 1,
+        encryption_index: 2,
+        ..Tape::zeroed()
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        sol(authority.address(), 0),
+        make_account(tape_address, tape.pack()),
+        empty(share_address),
+        make_account(system_pda().0, system.pack()),
+        system_program(),
+    ];
+
+    Case {
+        instruction: "CreateShare",
+        name: "new pda".to_string(),
+        budget: CREATE_SHARE_CU,
+        ix: build_create_share_ix(
+            fee_payer.address(),
+            authority.address(),
+            tape_address,
+            reader,
+            key_hash,
+            now + 3600,
+        ),
+        accounts,
+        signers: vec![fee_payer, authority],
+    }
+}
+
+fn close_share_active(now: i64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let authority = Keypair::new(&mut rng);
+    let rent_payer = Keypair::new(&mut rng).address();
+    let reader = Keypair::new(&mut rng).address();
+    let key_hash = Hash([0x42; 32]);
+    let (tape_address, _) = tape_pda(authority.address());
+    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+
+    let tape = Tape {
+        id: TapeNumber(7),
+        authority: authority.address(),
+        capacity: StorageUnits::mb(1000),
+        active_epoch: PREV,
+        expiry_epoch: NEXT,
+        rewind_count: 1,
+        encryption_index: 2,
+        ..Tape::zeroed()
+    };
+    let share = Share {
+        tape: tape_address,
+        tape_number: tape.id,
+        tape_rewind_count: tape.rewind_count,
+        reader,
+        key_hash,
+        signer: authority.address(),
+        rent_payer,
+        expiry: now + 3600,
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        sol(authority.address(), 0),
+        make_account(tape_address, tape.pack()),
+        make_account(share_address, share.pack()),
+        sol(rent_payer, 0),
+    ];
+
+    Case {
+        instruction: "CloseShare",
+        name: "active operator".to_string(),
+        budget: CLOSE_SHARE_CU,
+        ix: build_close_share_ix(
+            fee_payer.address(),
+            authority.address(),
+            tape_address,
+            share_address,
+            rent_payer,
+        ),
+        accounts,
+        signers: vec![fee_payer, authority],
+    }
+}
+
+fn close_share_closed_tape(now: i64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let authority = Keypair::new(&mut rng);
+    let rent_payer = Keypair::new(&mut rng).address();
+    let reader = Keypair::new(&mut rng).address();
+    let key_hash = Hash([0x42; 32]);
+    let (tape_address, _) = tape_pda(authority.address());
+    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+
+    let share = Share {
+        tape: tape_address,
+        tape_number: TapeNumber(7),
+        tape_rewind_count: 1,
+        reader,
+        key_hash,
+        signer: authority.address(),
+        rent_payer,
+        expiry: now + 3600,
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        empty(tape_address),
+        make_account(share_address, share.pack()),
+        sol(rent_payer, 0),
+    ];
+
+    Case {
+        instruction: "CloseShare",
+        name: "closed tape".to_string(),
+        budget: CLOSE_SHARE_CU,
+        ix: build_close_share_ix(
+            fee_payer.address(),
+            fee_payer.address(),
+            tape_address,
+            share_address,
+            rent_payer,
+        ),
+        accounts,
+        signers: vec![fee_payer],
+    }
+}
+
+fn rotate_tape_key() -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let authority = Keypair::new(&mut rng);
+    let (tape_address, _) = tape_pda(authority.address());
+
+    let system = System { current_epoch: CURR, ..make_system() };
+    let tape = Tape {
+        id: TapeNumber(7),
+        authority: authority.address(),
+        capacity: StorageUnits::mb(1000),
+        active_epoch: PREV,
+        expiry_epoch: NEXT,
+        rewind_count: 1,
+        encryption_index: 2,
+        ..Tape::zeroed()
+    };
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        sol(authority.address(), 0),
+        make_account(tape_address, tape.pack()),
+        make_account(system_pda().0, system.pack()),
+    ];
+
+    Case {
+        instruction: "RotateTapeKey",
+        name: "operator".to_string(),
+        budget: ROTATE_TAPE_KEY_CU,
+        ix: build_rotate_tape_key_ix(
+            fee_payer.address(),
+            authority.address(),
+            tape_address,
         ),
         accounts,
         signers: vec![fee_payer, authority],

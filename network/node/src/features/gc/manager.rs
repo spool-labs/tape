@@ -183,6 +183,7 @@ async fn run_epoch_sweep<Db: Store + 'static, Cluster: Api, Blockchain: Rpc>(
         tapes_cleared = sweep_stats.tapes_cleared,
         tracks_deleted = sweep_stats.tracks_deleted,
         slices_deleted = sweep_stats.slices_deleted,
+        shares_deleted = sweep_stats.shares_deleted,
         "gc sweep complete"
     );
 
@@ -499,7 +500,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("put tape");

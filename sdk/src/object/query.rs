@@ -148,6 +148,8 @@ fn finish_object_peer_query(last_error: Option<ApiError>, saw_not_found: bool) -
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
+    use tape_api::state::Tape;
     use tape_crypto::hash::hash;
     use tape_privacy::errors::PrivacyError;
     use tape_privacy::object::errors::ObjectError;
@@ -165,7 +167,7 @@ mod tests {
 
     fn read_key() -> ReadKey {
         TapeKey::generate()
-            .derive_read_key()
+            .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
             .expect("a cassette gives a read key")
     }

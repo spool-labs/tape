@@ -17,7 +17,8 @@ use crate::builder::HttpApiBuilder;
 use crate::metrics::ApiMetrics;
 use crate::body::{
     get_object_list_limit, get_track_list_limit, read_body, read_error_text, touched_body,
-    watched_body, SLICE_ANSWER_LIMIT, SMALL_ANSWER_LIMIT, SYNC_ANSWER_LIMIT,
+    watched_body, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT, SMALL_ANSWER_LIMIT,
+    SYNC_ANSWER_LIMIT,
 };
 use crate::watch::{Watch, current_slice_watch, paced_body, silence};
 
@@ -562,6 +563,62 @@ impl Api for HttpApi {
         })
     }
 
+    async fn list_shares_by_tape(
+        &self,
+        node: Address,
+        req: &ListSharesByTapeReq,
+    ) -> Result<ListSharesByTapeRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let tape_id = req.tape.to_string();
+        let url = format!("{base}{}", list_shares_by_tape_url(&tape_id));
+
+        let start = Instant::now();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        self.record(node, "list_shares_by_tape", &resp, start, 0);
+        let resp = check_status(resp).await?;
+        let bytes = read_body(resp, SHARE_LIST_ANSWER_LIMIT).await?;
+        self.record_rx(node, "list_shares_by_tape", bytes.len() as u64);
+        let wire: ListSharesResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+
+        Ok(ListSharesByTapeRes {
+            shares: wire.shares,
+        })
+    }
+
+    async fn list_shares_by_reader(
+        &self,
+        node: Address,
+        req: &ListSharesByReaderReq,
+    ) -> Result<ListSharesByReaderRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let reader_id = req.reader.to_string();
+        let url = format!("{base}{}", list_shares_by_reader_url(&reader_id));
+
+        let start = Instant::now();
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        self.record(node, "list_shares_by_reader", &resp, start, 0);
+        let resp = check_status(resp).await?;
+        let bytes = read_body(resp, SHARE_LIST_ANSWER_LIMIT).await?;
+        self.record_rx(node, "list_shares_by_reader", bytes.len() as u64);
+        let wire: ListSharesResponse =
+            wincode::deserialize(&bytes).map_err(|e| ApiError::Serialization(e.to_string()))?;
+
+        Ok(ListSharesByReaderRes {
+            shares: wire.shares,
+        })
+    }
+
     async fn get_track_data(
         &self,
         node: Address,
@@ -922,7 +979,7 @@ impl Api for HttpApi {
 
 }
 
-/// Stamp the in-scope correlation id, share token and file name on an outbound request, so
+/// Stamp the in-scope correlation id, operator auth and file name on an outbound request, so
 /// the node's logs tie back to the originating request and a private track serves.
 /// A no-op outside a request scope (background sync, repair, votes).
 fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -931,8 +988,8 @@ fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuil
         None => request,
     };
 
-    let request = match current_share_token() {
-        Some(token) => request.header(SHARE_TOKEN_HEADER, encode_share_token(&token)),
+    let request = match current_operator_auth() {
+        Some(auth) => request.header(OPERATOR_AUTH_HEADER, encode_operator_auth(&auth)),
         None => request,
     };
 
@@ -1613,6 +1670,105 @@ mod tests {
         let named = api.get_track_name(target, &GetTrackNameReq { track: address(9) }).await;
 
         assert!(matches!(named, Err(ApiError::NotFound)));
+    }
+
+    // share listings round-trip by tape and by reader over TLS
+    #[tokio::test]
+    async fn list_shares_roundtrip() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let tape = address(4);
+        let reader = address(5);
+        let item = ShareListItem {
+            tape,
+            tape_number: TapeNumber(11),
+            tape_rewind_count: 2,
+            reader,
+            key_hash: Hash::from([0x33; 32]),
+            signer: address(6),
+            rent_payer: address(8),
+            expiry: 1_900_000_000,
+        };
+        let answer =
+            wincode::serialize(&ListSharesResponse { shares: vec![item] }).expect("encode");
+        let (addr, seen) = serve_answer(tls, answer).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+
+        let by_tape = api
+            .list_shares_by_tape(target, &ListSharesByTapeReq { tape })
+            .await
+            .expect("list by tape");
+        assert_eq!(by_tape.shares, vec![item]);
+        let (path, body) = seen.lock().expect("seen lock").pop().expect("one request");
+        assert_eq!(path, list_shares_by_tape_url(&tape.to_string()));
+        assert!(body.is_empty());
+
+        let by_reader = api
+            .list_shares_by_reader(target, &ListSharesByReaderReq { reader })
+            .await
+            .expect("list by reader");
+        assert_eq!(by_reader.shares, vec![item]);
+        let (path, body) = seen.lock().expect("seen lock").pop().expect("one request");
+        assert_eq!(path, list_shares_by_reader_url(&reader.to_string()));
+        assert!(body.is_empty());
+    }
+
+    // operator auth in task scope is stamped onto private read requests
+    #[tokio::test]
+    async fn stamps_operator_auth_header() {
+        use axum::http::HeaderMap;
+        use tape_core::share::OperatorAuth;
+
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let target = address(7);
+        let signer = EdKeypair::new(&mut thread_rng());
+        let auth = OperatorAuth::issue(
+            &signer,
+            address(4),
+            NetworkTlsPubkey::new([0x44; 32]),
+            1_900_000_000,
+        );
+
+        let seen_header = Arc::new(std::sync::Mutex::new(None::<String>));
+        let router = Router::new().fallback({
+            let seen_header = seen_header.clone();
+            move |headers: HeaderMap| {
+                let seen_header = seen_header.clone();
+                async move {
+                    let value = headers
+                        .get(OPERATOR_AUTH_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *seen_header.lock().expect("header lock") = value;
+                    Bytes::from_static(b"slice-bytes")
+                }
+            }
+        });
+        let (addr, _handle) = serve_tls(tls, router).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
+        let api = HttpApi::with_default_timeouts(peer_manager);
+
+        let res = with_operator_auth(
+            Some(auth),
+            api.get_slice(target, &GetSliceReq { track: address(9), spool: SpoolIndex(0) }),
+        )
+        .await
+        .expect("get_slice");
+        assert_eq!(res.data, Bytes::from_static(b"slice-bytes"));
+
+        let header = seen_header
+            .lock()
+            .expect("header lock")
+            .clone()
+            .expect("x-tape-operator-auth header present");
+        assert_eq!(decode_operator_auth(&header), Ok(auth));
     }
 
     // Plain-TcpListener warning suppression — tokio's import can otherwise go

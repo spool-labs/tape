@@ -36,6 +36,8 @@ pub enum KeyKind {
     Chunk = 3,
     /// A system track where the name or value is not meaningful
     System = 4,
+    /// A signed, encrypted keyring track for a shared file or folder
+    Share = 5,
 }
 
 #[repr(u8)]
@@ -542,7 +544,7 @@ mod tests {
     fn key_kind_in_address() {
         let unset = pinned_track(&PINNED_LEAVES[0]);
 
-        for key_kind in [KeyKind::Name, KeyKind::Value, KeyKind::Chunk] {
+        for key_kind in [KeyKind::Name, KeyKind::Value, KeyKind::Chunk, KeyKind::Share] {
             let track = CompressedTrack { key_kind: key_kind as u8, ..unset };
 
             assert_eq!(track.key_kind_enum(), Some(key_kind));

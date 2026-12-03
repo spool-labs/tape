@@ -7,11 +7,9 @@ use tape_api::program::tapedrive::TrackAddress;
 use tape_blocks::wire::Block;
 use tape_blocks::{parse, RawInstruction};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{ShareToken, ALL_TRACKS};
 use tape_core::tape::TapeFlags;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -31,7 +29,6 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::config::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::config::WriteOptions;
 
@@ -103,12 +100,12 @@ async fn private_tracks_inner() {
     let owner = scenario.sdk(harness.admin());
     let bucket = TapeKey::generate();
     let tape = bucket.address();
-    owner
+    let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
         .await
         .expect("reserve bucket tape");
     let read_key = bucket
-        .derive_read_key()
+        .derive_read_key(&tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
 
@@ -161,13 +158,23 @@ async fn private_tracks_inner() {
     assert!(owner.get_object(&tape, &stored_tiny_name).await.is_err());
     assert!(read_private(&owner, &read_key, NAME).await.is_err());
 
+    let payer = CryptoKeypair::from_solana_keypair(harness.admin()).expect("convert admin payer");
+    let bucket_op = operator_client(&scenario, &bucket).with_payer(payer);
     let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_tls = NetworkTlsPubkey::new(reader_identity.pubkey().to_bytes());
-    let token = owner
-        .share(&bucket, key_hash, reader_tls, SHARE_TTL)
+    let reader_addr = reader_identity.pubkey().address();
+    let share_info = bucket_op
+        .share(&bucket, NAME.as_bytes(), reader_addr, SHARE_TTL)
         .await
         .expect("share one object");
-    let reader = reader_client(&scenario, reader_identity.clone(), token);
+    harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the share");
+    let reader = scenario.reader_sdk(reader_identity.clone()).expect("reader sdk");
+    let shared_key = reader
+        .decrypt_share(&share_info, &reader_identity)
+        .await
+        .expect("decrypt shared object key");
 
     // an existing read gives the encrypted object, and a private read with the read key gives the plaintext
     let stored = reader.get_object(&tape, &stored_name).await.expect("shared read");
@@ -176,14 +183,14 @@ async fn private_tracks_inner() {
         "an existing read should give the encrypted object"
     );
     assert!(stored.len() > data.len(), "the stored object should hold the header and the tags");
-    let (meta, plain) = read_private(&reader, &read_key, NAME).await.expect("private read");
+    let (meta, plain) = read_private(&reader, &shared_key, NAME).await.expect("private read");
     assert_eq!(plain, data, "private coded object should round-trip");
     assert_eq!(meta.size, StorageUnits::from_bytes(data.len() as u64));
     assert_eq!(meta.content_type, ContentType::TextPlain);
 
     let mut by_address = Vec::new();
     reader
-        .read_private_into(&read_key, &first_track, NAME.as_bytes(), &mut by_address)
+        .read_private_into(&shared_key, &first_track, NAME.as_bytes(), &mut by_address)
         .await
         .expect("private read by track address");
     assert_eq!(by_address, data, "the private track should decrypt by its address");
@@ -197,14 +204,11 @@ async fn private_tracks_inner() {
     assert!(refused.is_err(), "another name's key should decrypt nothing");
     assert!(wrong_name.is_empty(), "a refused decrypt should write no plaintext");
 
-    let tape_token = owner
-        .share(&bucket, ALL_TRACKS, reader_tls, SHARE_TTL)
-        .await
-        .expect("share every object");
-    let tape_reader = reader_client(&scenario, reader_identity.clone(), tape_token);
+    // direct operator mTLS reads every track on the tape without any on-chain Share PDA
+    let tape_reader = operator_client(&scenario, &bucket);
     let (tiny_meta, plain_tiny) = read_private(&tape_reader, &read_key, TINY_NAME)
         .await
-        .expect("all-tracks read");
+        .expect("operator direct mTLS read");
     assert_eq!(plain_tiny, tiny, "private inline object should round-trip");
     assert_eq!(tiny_meta.content_type, ContentType::TextPlain);
 
@@ -226,20 +230,36 @@ async fn private_tracks_inner() {
     ];
     assert_stores_encrypted(&harness, &plain_runs, &held);
 
-    // the same token presented by another identity is refused
+    // an unshared identity is refused
     let impostor = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let borrowed = reader_client(&scenario, impostor, token);
+    let borrowed = scenario.reader_sdk(impostor).expect("impostor sdk");
     assert!(borrowed.get_object(&tape, &stored_name).await.is_err());
     assert!(read_private(&borrowed, &read_key, NAME).await.is_err());
 
-    let expired = owner
-        .share(&bucket, key_hash, reader_tls, Duration::from_secs(0))
+    // zero TTL is rejected, and a short-lived share expires on the nodes
+    let zero_ttl = owner
+        .share(&bucket, NAME.as_bytes(), reader_addr, Duration::from_secs(0))
+        .await;
+    assert!(matches!(zero_ttl, Err(TapedriveError::InvalidArgument(_))));
+    let expiring_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    bucket_op
+        .share(
+            &bucket,
+            NAME.as_bytes(),
+            expiring_identity.pubkey().address(),
+            Duration::from_secs(1),
+        )
         .await
-        .expect("share with no lifetime");
-    let stale = reader_client(&scenario, reader_identity.clone(), expired);
+        .expect("share with 1s lifetime");
+    harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the expiring share");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let stale = scenario.reader_sdk(expiring_identity).expect("expiring reader sdk");
     assert!(stale.get_object(&tape, &stored_name).await.is_err());
 
-    // a put-over keeps the name, so the token for that key opens the new version
+    // a put-over keeps the name, so the share for that key opens the new version
     let previous = track_number(&owner, &tape, key_hash).await;
     let second = vec![0xA5u8; 32 * 1024];
     let second_track = writer
@@ -252,7 +272,7 @@ async fn private_tracks_inner() {
         .await
         .expect("nodes ingested the put-over");
     wait_track_advanced(&owner, &tape, key_hash, previous).await;
-    let (_, read_over) = read_private(&reader, &read_key, NAME)
+    let (_, read_over) = read_private(&reader, &shared_key, NAME)
         .await
         .expect("read the put-over");
     assert_eq!(read_over, second, "the put-over should round-trip");
@@ -282,17 +302,21 @@ async fn private_tracks_inner() {
 
     assert_refused_plain(&owner, &writer, &bucket, &tiny).await;
 
-    owner
-        .revoke_shared_tokens(&bucket)
+    bucket_op
+        .unshare_all(&bucket)
         .await
-        .expect("revoke shared tokens");
+        .expect("revoke all on-chain shares");
     harness
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
-        .expect("nodes ingested the tape nonce advance");
+        .expect("nodes ingested the unshare");
     assert!(reader.get_object(&tape, &stored_name).await.is_err());
-    assert!(read_private(&reader, &read_key, NAME).await.is_err());
-    assert!(read_private(&tape_reader, &read_key, TINY_NAME).await.is_err());
+    assert!(read_private(&reader, &shared_key, NAME).await.is_err());
+    // direct operator mTLS access survives unshare_all
+    let (_, owner_tiny) = read_private(&tape_reader, &read_key, TINY_NAME)
+        .await
+        .expect("operator keeps direct access after unshare_all");
+    assert_eq!(owner_tiny, tiny);
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -468,18 +492,13 @@ async fn read_private(
     Ok((meta, plain))
 }
 
-fn reader_client(
-    scenario: &SimnetScenario<'_>,
-    identity: Arc<CryptoKeypair>,
-    token: ShareToken,
-) -> Client {
-    scenario
-        .reader_sdk(identity)
-        .expect("reader sdk")
-        .with_read_options(ReadOptions {
-            share_token: Some(token),
-            ..ReadOptions::default()
-        })
+fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
+    let identity = Arc::new(
+        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
+            .expect("copy cassette keypair"),
+    );
+
+    scenario.reader_sdk(identity).expect("operator sdk")
 }
 
 /// A write can confirm before every node replays its block, so reads by name wait for the track

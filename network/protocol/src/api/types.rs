@@ -8,7 +8,7 @@ use tape_core::{
     spooler::GroupIndex,
 };
 pub use tape_core::system::VoteCandidate;
-use tape_core::prelude::{BlobData, EpochNumber, SpoolIndex, TrackNumber};
+use tape_core::prelude::{BlobData, EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
 use tape_core::track::types::{KeyKind, PackedTrack, PackedTrackProof};
 use tape_core::types::{ContentType, RoundNumber, SlotNumber, SpoolBitmap, StorageUnits};
 use bytes::Bytes;
@@ -419,6 +419,23 @@ pub struct ListObjectsResponse {
     pub common_prefixes: Vec<Vec<u8>>,
     pub next_cursor: Option<Vec<u8>>,
     pub is_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct ShareListItem {
+    pub tape: Address,
+    pub tape_number: TapeNumber,
+    pub tape_rewind_count: u64,
+    pub reader: Address,
+    pub key_hash: Hash,
+    pub signer: Address,
+    pub rent_payer: Address,
+    pub expiry: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct ListSharesResponse {
+    pub shares: Vec<ShareListItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]

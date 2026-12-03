@@ -13,6 +13,8 @@
 //! - SpoolStateKey: (position, virtual group BE) (3 bytes)
 //! - OwnerKey: (epoch BE, stored spool BE) (10 bytes)
 //! - TrackGroupKey: (virtual group BE, track) (34 bytes)
+//! - ShareKey: (tape, reader, key_hash) (96 bytes)
+//! - ShareByReaderKey: (reader, tape, key_hash) (96 bytes)
 
 use std::mem::MaybeUninit;
 
@@ -218,6 +220,144 @@ impl<'de> SchemaRead<'de> for TrackLookupKey {
             tape: Address::from(tape),
             tape_number: TapeNumber(u64::from_be_bytes(tape_number)),
             track_number: TrackNumber(u64::from_be_bytes(track_number)),
+        });
+        Ok(())
+    }
+}
+
+/// Key for primary on-chain share storage (96 bytes).
+///
+/// Format: `[tape 32 bytes][reader 32 bytes][key_hash 32 bytes]`
+///
+/// Supports 32-byte prefix scans by `tape` and 64-byte prefix scans by `(tape, reader)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShareKey {
+    pub tape: Address,
+    pub reader: Address,
+    pub key_hash: Hash,
+}
+
+impl ShareKey {
+    pub const SIZE: usize = 96;
+
+    pub fn new(tape: Address, reader: Address, key_hash: Hash) -> Self {
+        Self {
+            tape,
+            reader,
+            key_hash,
+        }
+    }
+
+    /// 32-byte prefix for scanning every share on `tape`.
+    pub fn tape_prefix(tape: Address) -> [u8; 32] {
+        tape.to_bytes()
+    }
+
+    /// 64-byte prefix for scanning every share granted to `reader` on `tape`.
+    pub fn tape_reader_prefix(tape: Address, reader: Address) -> [u8; 64] {
+        let mut prefix = [0u8; 64];
+        prefix[..32].copy_from_slice(&tape.to_bytes());
+        prefix[32..].copy_from_slice(&reader.to_bytes());
+        prefix
+    }
+
+    /// Corresponding key in the `share_by_reader` secondary index.
+    pub fn by_reader(&self) -> ShareByReaderKey {
+        ShareByReaderKey::new(self.reader, self.tape, self.key_hash)
+    }
+}
+
+impl SchemaWrite for ShareKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(src.tape.as_ref())?;
+        writer.write_exact(src.reader.as_ref())?;
+        writer.write_exact(src.key_hash.as_ref())?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for ShareKey {
+    type Dst = Self;
+
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<ShareKey>) -> ReadResult<()> {
+        let tape: [u8; 32] = unsafe { reader.get_t()? };
+        let share_reader: [u8; 32] = unsafe { reader.get_t()? };
+        let key_hash: [u8; 32] = unsafe { reader.get_t()? };
+        dst.write(ShareKey {
+            tape: Address::from(tape),
+            reader: Address::from(share_reader),
+            key_hash: Hash::from(key_hash),
+        });
+        Ok(())
+    }
+}
+
+/// Key for secondary on-chain share index by reader (96 bytes).
+///
+/// Format: `[reader 32 bytes][tape 32 bytes][key_hash 32 bytes]`
+///
+/// Supports 32-byte prefix scans by `reader`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShareByReaderKey {
+    pub reader: Address,
+    pub tape: Address,
+    pub key_hash: Hash,
+}
+
+impl ShareByReaderKey {
+    pub const SIZE: usize = 96;
+
+    pub fn new(reader: Address, tape: Address, key_hash: Hash) -> Self {
+        Self {
+            reader,
+            tape,
+            key_hash,
+        }
+    }
+
+    /// 32-byte prefix for scanning every share granted to `reader`.
+    pub fn reader_prefix(reader: Address) -> [u8; 32] {
+        reader.to_bytes()
+    }
+
+    /// Corresponding primary key in `share`.
+    pub fn to_share_key(&self) -> ShareKey {
+        ShareKey::new(self.tape, self.reader, self.key_hash)
+    }
+}
+
+impl SchemaWrite for ShareByReaderKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(src.reader.as_ref())?;
+        writer.write_exact(src.tape.as_ref())?;
+        writer.write_exact(src.key_hash.as_ref())?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for ShareByReaderKey {
+    type Dst = Self;
+
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<ShareByReaderKey>) -> ReadResult<()> {
+        let share_reader: [u8; 32] = unsafe { reader.get_t()? };
+        let tape: [u8; 32] = unsafe { reader.get_t()? };
+        let key_hash: [u8; 32] = unsafe { reader.get_t()? };
+        dst.write(ShareByReaderKey {
+            reader: Address::from(share_reader),
+            tape: Address::from(tape),
+            key_hash: Hash::from(key_hash),
         });
         Ok(())
     }
@@ -1542,5 +1682,30 @@ mod tests {
         assert!(c0.starts_with(&prefix) && c1.starts_with(&prefix));
         assert!(c0 < c1, "chunks sort by index within an object");
         assert!(!longer.starts_with(&prefix), "a longer key is scanned separately");
+    }
+
+    // ShareKey and ShareByReaderKey encode at 96 bytes and align with their prefixes
+    #[test]
+    fn share_keys_encoding_and_prefixes() {
+        let tape = Address::new([0x11; 32]);
+        let reader = Address::new([0x22; 32]);
+        let key_hash = Hash::from([0x33; 32]);
+
+        let key = ShareKey::new(tape, reader, key_hash);
+        let bytes = wincode::serialize(&key).expect("serialize ShareKey");
+        assert_eq!(bytes.len(), ShareKey::SIZE);
+        assert_eq!(&bytes[..32], &ShareKey::tape_prefix(tape));
+        assert_eq!(&bytes[..64], &ShareKey::tape_reader_prefix(tape, reader));
+        let decoded: ShareKey = wincode::deserialize(&bytes).expect("deserialize ShareKey");
+        assert_eq!(decoded, key);
+
+        let by_reader = key.by_reader();
+        let rb = wincode::serialize(&by_reader).expect("serialize ShareByReaderKey");
+        assert_eq!(rb.len(), ShareByReaderKey::SIZE);
+        assert_eq!(&rb[..32], &ShareByReaderKey::reader_prefix(reader));
+        let decoded_rb: ShareByReaderKey =
+            wincode::deserialize(&rb).expect("deserialize ShareByReaderKey");
+        assert_eq!(decoded_rb, by_reader);
+        assert_eq!(decoded_rb.to_share_key(), key);
     }
 }

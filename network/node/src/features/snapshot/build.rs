@@ -225,7 +225,8 @@ where
                 tree_start: candidate.tape.tracks.tree_start(),
                 authority: SYSTEM_ADDRESS,
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             },
         )
         .map_err(store_err("put_tape"))?;

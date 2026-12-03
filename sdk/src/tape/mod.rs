@@ -7,3 +7,5 @@ mod renew;
 mod reserve;
 mod rewind;
 mod share;
+
+pub use share::ShareInfo;

@@ -34,19 +34,18 @@ pub const HEADER_BYTES: usize = FIXED_HEADER_BYTES + ENCRYPTED_METADATA_BYTES;
 const MARKER_BYTES: usize = 8;
 const VERSION_BYTES: usize = size_of::<u8>();
 const CIPHER_BYTES: usize = size_of::<u8>();
-const RESERVED_BYTES: usize = 2;
+const ENCRYPTION_INDEX_BYTES: usize = size_of::<u16>();
 const SEGMENT_SIZE_BYTES: usize = size_of::<u32>();
 const PLAINTEXT_LENGTH_BYTES: usize = size_of::<u64>();
 
 const VERSION_AT: usize = MARKER_BYTES;
 const CIPHER_AT: usize = VERSION_AT + VERSION_BYTES;
-const RESERVED_AT: usize = CIPHER_AT + CIPHER_BYTES;
-const SEGMENT_SIZE_AT: usize = RESERVED_AT + RESERVED_BYTES;
+const ENCRYPTION_INDEX_AT: usize = CIPHER_AT + CIPHER_BYTES;
+const SEGMENT_SIZE_AT: usize = ENCRYPTION_INDEX_AT + ENCRYPTION_INDEX_BYTES;
 const PLAINTEXT_LENGTH_AT: usize = SEGMENT_SIZE_AT + SEGMENT_SIZE_BYTES;
 const CONTENT_KEY_HASH_AT: usize = PLAINTEXT_LENGTH_AT + PLAINTEXT_LENGTH_BYTES;
 const SALT_AT: usize = CONTENT_KEY_HASH_AT + HASH_BYTES;
 
-const RESERVED: [u8; RESERVED_BYTES] = [0; RESERVED_BYTES];
 const HEADER_LENGTH: u64 = HEADER_BYTES as u64;
 const TAG_LENGTH: u64 = TAG_BYTES as u64;
 
@@ -57,6 +56,7 @@ const EMPTY_PAYLOAD_SEGMENTS: SegmentCount = SegmentCount(1);
 /// The fixed header. Every encrypted piece of the object authenticates it
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObjectHeader {
+    pub encryption_index: u16,
     pub segment_bytes: SegmentSize,
     pub plaintext_length: PlaintextLength,
     pub content_key_hash: Hash,
@@ -66,12 +66,14 @@ pub struct ObjectHeader {
 impl ObjectHeader {
     /// Build the header of a payload about to be encrypted
     pub fn new(
+        encryption_index: u16,
         segment_bytes: SegmentSize,
         plaintext_length: PlaintextLength,
         content_key_hash: Hash,
         salt: Salt,
     ) -> Self {
         Self {
+            encryption_index,
             segment_bytes,
             plaintext_length,
             content_key_hash,
@@ -125,6 +127,7 @@ impl ObjectHeader {
 
     /// Write the fixed header in its stored form
     pub fn pack(&self) -> [u8; FIXED_HEADER_BYTES] {
+        let encryption_index = self.encryption_index.to_le_bytes();
         let segment_bytes = self.segment_bytes.0.to_le_bytes();
         let plaintext_length = self.plaintext_length.0.to_le_bytes();
         let mut out = [0u8; FIXED_HEADER_BYTES];
@@ -132,7 +135,8 @@ impl ObjectHeader {
         out[..VERSION_AT].copy_from_slice(MARKER);
         out[VERSION_AT] = VERSION;
         out[CIPHER_AT] = CIPHER_AES_256_GCM_SIV;
-        out[RESERVED_AT..SEGMENT_SIZE_AT].copy_from_slice(&RESERVED);
+        out[ENCRYPTION_INDEX_AT..SEGMENT_SIZE_AT]
+            .copy_from_slice(&encryption_index);
         out[SEGMENT_SIZE_AT..PLAINTEXT_LENGTH_AT]
             .copy_from_slice(&segment_bytes);
         out[PLAINTEXT_LENGTH_AT..CONTENT_KEY_HASH_AT]
@@ -164,10 +168,10 @@ impl ObjectHeader {
             return Err(ObjectError::BadCipher { cipher });
         }
 
-        // every tag covers the packed header, and pack writes zeros here
-        if bytes[RESERVED_AT..SEGMENT_SIZE_AT] != RESERVED {
-            return Err(ObjectError::BadReserved);
-        }
+        let mut encryption_index = [0u8; ENCRYPTION_INDEX_BYTES];
+        encryption_index
+            .copy_from_slice(&bytes[ENCRYPTION_INDEX_AT..SEGMENT_SIZE_AT]);
+        let encryption_index = u16::from_le_bytes(encryption_index);
 
         let mut segment_bytes = [0u8; SEGMENT_SIZE_BYTES];
         let stored = &bytes[SEGMENT_SIZE_AT..PLAINTEXT_LENGTH_AT];
@@ -189,6 +193,7 @@ impl ObjectHeader {
         salt.copy_from_slice(&bytes[SALT_AT..]);
 
         Ok(Self {
+            encryption_index,
             segment_bytes,
             plaintext_length: PlaintextLength(plaintext_length),
             content_key_hash: Hash(content_key_hash),
@@ -332,7 +337,7 @@ mod tests {
     #[rustfmt::skip]
     const PACKED: [u8; FIXED_HEADER_BYTES] = [
         0x54, 0x44, 0x45, 0x4e, 0x43, 0x31, 0x00, 0x00,
-        0x01, 0x01, 0x00, 0x00,
+        0x01, 0x01, 0x34, 0x12,
         0x00, 0x00, 0x04, 0x00,
         0xc0, 0xc6, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
@@ -349,6 +354,7 @@ mod tests {
         let plaintext_length = PlaintextLength(SAMPLE_LENGTH);
 
         ObjectHeader::new(
+            0x1234,
             DEFAULT_SEGMENT_BYTES,
             plaintext_length,
             CONTENT_KEY_HASH,
@@ -359,7 +365,7 @@ mod tests {
     fn small(plaintext_length: u64) -> ObjectHeader {
         let plaintext_length = PlaintextLength(plaintext_length);
 
-        ObjectHeader::new(SMALL, plaintext_length, CONTENT_KEY_HASH, SALT)
+        ObjectHeader::new(0, SMALL, plaintext_length, CONTENT_KEY_HASH, SALT)
     }
 
     fn encrypted(
@@ -556,17 +562,19 @@ mod tests {
         }
     }
 
-    // a reserved byte that is set is refused
+    // encryption_index round-trips in little-endian across the full u16 range
     #[test]
-    fn bad_reserved() {
-        for at in RESERVED_AT..SEGMENT_SIZE_AT {
-            let mut bytes = sample().pack();
-            bytes[at] = 1;
+    fn encryption_index_round_trip() {
+        for index in [0u16, 1, 255, 256, 0x1234, u16::MAX] {
+            let mut header = sample();
+            header.encryption_index = index;
 
+            let packed = header.pack();
             assert_eq!(
-                ObjectHeader::unpack(&bytes),
-                Err(ObjectError::BadReserved)
+                &packed[ENCRYPTION_INDEX_AT..SEGMENT_SIZE_AT],
+                &index.to_le_bytes()
             );
+            assert_eq!(ObjectHeader::unpack(&packed), Ok(header));
         }
     }
 

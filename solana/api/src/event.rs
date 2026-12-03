@@ -32,7 +32,7 @@ pub enum EventType {
     TapeExtended = 0x22,
     TapeRewound = 0x23,
     TapeRenewed = 0x24,
-    TapeNonceAdvanced = 0x25,
+    TapeKeyRotated = 0x25,
 
     // Node
     NodeRegistered = 0x30,
@@ -64,6 +64,10 @@ pub enum EventType {
 
     // Assignment
     AssignmentFinalized = 0x80,
+
+    // Share
+    ShareCreated = 0x90,
+    ShareClosed = 0x91,
 }
 
 impl EventType {
@@ -198,9 +202,6 @@ pub struct TapeReserved {
 
     /// TAPE flux units scheduled into epoch rewards.
     pub scheduled: Coin<TAPE>,
-
-    /// The tape starts on this nonce
-    pub nonce: Hash,
 }
 
 tape_solana::event!(EventType, TapeReserved);
@@ -268,8 +269,8 @@ pub struct TapeRewound {
     /// The next track written gets this number, and every track numbered below it is gone
     pub tree_start: TrackNumber,
 
-    /// The tape's nonce after the rewind
-    pub nonce: Hash,
+    /// The tape's rewind count after the rewind
+    pub rewind_count: u64,
 }
 
 tape_solana::event!(EventType, TapeRewound);
@@ -305,24 +306,71 @@ pub struct TapeRenewed {
     /// The next track written gets this number, and every track numbered below it is gone
     pub tree_start: TrackNumber,
 
-    /// The tape's nonce after the renew
-    pub nonce: Hash,
+    /// The tape's rewind count after the renew
+    pub rewind_count: u64,
 }
 
 tape_solana::event!(EventType, TapeRenewed);
 
-/// Emitted when a tape's nonce advances, revoking every outstanding share token.
+/// Emitted when a tape's encryption index is incremented.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct TapeNonceAdvanced {
+pub struct TapeKeyRotated {
     /// Tape account address
     pub tape: Address,
 
-    /// The tape's nonce after the advance
-    pub nonce: Hash,
+    /// New encryption index after rotation
+    pub encryption_index: u64,
 }
 
-tape_solana::event!(EventType, TapeNonceAdvanced);
+tape_solana::event!(EventType, TapeKeyRotated);
+
+/// Emitted when an on-chain share grant is created or its expiry is updated.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ShareCreated {
+    /// Tape account address
+    pub tape: Address,
+
+    /// Tape's monotonic `Tape.id`
+    pub tape_number: TapeNumber,
+
+    /// Tape's `Tape.rewind_count`
+    pub tape_rewind_count: u64,
+
+    /// Reader identity
+    pub reader: Address,
+
+    /// Hash of the shared file or folder scope
+    pub key_hash: Hash,
+
+    /// Operator who created/updated the share
+    pub signer: Address,
+
+    /// Account that paid rent for the Share PDA
+    pub rent_payer: Address,
+
+    /// Unix timestamp (seconds) when this grant expires
+    pub expiry: i64,
+}
+
+tape_solana::event!(EventType, ShareCreated);
+
+/// Emitted when an on-chain share grant is closed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ShareClosed {
+    /// Tape account address
+    pub tape: Address,
+
+    /// Reader identity
+    pub reader: Address,
+
+    /// Hash of the shared file or folder scope
+    pub key_hash: Hash,
+}
+
+tape_solana::event!(EventType, ShareClosed);
 
 /// Emitted when a storage node registers.
 #[repr(C)]
@@ -694,7 +742,7 @@ mod tests {
         assert_eq!(EventType::TapeExtended as u8, 0x22);
         assert_eq!(EventType::TapeRewound as u8, 0x23);
         assert_eq!(EventType::TapeRenewed as u8, 0x24);
-        assert_eq!(EventType::TapeNonceAdvanced as u8, 0x25);
+        assert_eq!(EventType::TapeKeyRotated as u8, 0x25);
         assert_eq!(EventType::NodeRegistered as u8, 0x30);
         assert_eq!(EventType::NodeEvicted as u8, 0x34);
         assert_eq!(EventType::StandbyVoted as u8, 0x35);
@@ -707,6 +755,8 @@ mod tests {
         assert_eq!(EventType::SnapshotFinalized as u8, 0x72);
         assert_eq!(EventType::PoolAdvanced as u8, 0x33);
         assert_eq!(EventType::AssignmentFinalized as u8, 0x80);
+        assert_eq!(EventType::ShareCreated as u8, 0x90);
+        assert_eq!(EventType::ShareClosed as u8, 0x91);
     }
 
     #[test]
@@ -718,7 +768,9 @@ mod tests {
         assert!(TapeClosed::size_of() < 1024);
         assert!(TapeRewound::size_of() < 1024);
         assert!(TapeRenewed::size_of() < 1024);
-        assert!(TapeNonceAdvanced::size_of() < 1024);
+        assert!(TapeKeyRotated::size_of() < 1024);
+        assert!(ShareCreated::size_of() < 1024);
+        assert!(ShareClosed::size_of() < 1024);
         assert!(EpochCommitted::size_of() < 1024);
         assert!(EpochAdvanced::size_of() < 1024);
         assert!(SpoolSynced::size_of() < 1024);

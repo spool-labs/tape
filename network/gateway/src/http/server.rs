@@ -41,9 +41,8 @@ use crate::http::handlers::s3::{
     sigv4::{verifier_from_config, shape_request},
     write::S3WriteContext,
 };
-use crate::http::handlers::{health, object, site, track};
+use crate::http::handlers::{health, object, share, site, track};
 use crate::meter::GatewayMeter;
-use crate::share_tokens::ConfiguredShareTokens;
 use crate::staging::StagingStore;
 
 pub struct GatewayHttpServer<Db: Store, Cluster: Api, Blockchain: Rpc> {
@@ -87,7 +86,7 @@ where
 
     fn build_router(&self) -> Router {
         // No route on this listener writes. The delegate key lets the gateway sign its own
-        // share token for private reads on tapes that delegate to it.
+        // OperatorAuth for private reads on tapes that delegate to it.
         let write_ctx = load_delegate(&self.context.config.gateway.s3);
         let state = AppState {
             s3_delegate: write_ctx.as_ref().map(|ctx| ctx.delegate_address()),
@@ -186,6 +185,14 @@ where
             .route(
                 tape_protocol::api::TAPE_TRACK_PATH,
                 get(track::catalog::get_track_by_number::<Db, Cluster, Blockchain>),
+            )
+            .route(
+                tape_protocol::api::TAPE_SHARES_LIST_PATH,
+                get(share::list_shares_by_tape::<Db, Cluster, Blockchain>),
+            )
+            .route(
+                tape_protocol::api::READER_SHARES_LIST_PATH,
+                get(share::list_shares_by_reader::<Db, Cluster, Blockchain>),
             )
             .route(
                 tape_protocol::api::TAPE_TRACK_FIND_PATH,
@@ -345,7 +352,6 @@ where
             // The S3 listener never serves site hosts.
             site_hosts: None,
             staging: self.staging.clone(),
-            share_tokens: Arc::new(ConfiguredShareTokens::from_config(&self.context.config.gateway.share_tokens)),
             blacklists: self.blacklists.clone(),
             reputation: Arc::new(Reputation::detached()),
         };

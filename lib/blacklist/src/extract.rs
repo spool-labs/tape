@@ -115,7 +115,7 @@ mod tests {
             id,
             epoch,
             tree_start: TrackNumber(4),
-            nonce: Hash::new_unique(),
+            rewind_count: 1,
         }));
 
         assert_eq!(close, Some(Change::Tape { tape }));

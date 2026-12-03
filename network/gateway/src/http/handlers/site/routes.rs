@@ -23,7 +23,7 @@ use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_node::config::gateway::GatewaySiteConfig;
 use tape_protocol::Api;
-use tape_protocol::api::with_share_token;
+use tape_protocol::api::with_operator_auth;
 
 use super::policy::{TapeSitePolicy, tape_site_policy};
 use crate::http::error::RouteError;
@@ -299,10 +299,10 @@ async fn serve_site<
         return Err(RouteError::NotFound);
     }
     let served = Some(served_name.as_bytes());
-    let token = authorize_signed_read(&state, headers, &call.method, &call.path, &track, served)?;
+    let auth = authorize_signed_read(&state, headers, &call.method, &call.path, &track, served)?;
 
-    with_share_token(
-        token,
+    with_operator_auth(
+        auth,
         read_object_response(
             state,
             resolved.track_address,

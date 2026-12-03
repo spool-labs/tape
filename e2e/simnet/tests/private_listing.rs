@@ -93,19 +93,20 @@ async fn private_listing_inner() {
     let private = TapeKey::generate();
     let public = TapeKey::generate();
     // A write to a private tape carries the private flag, so the owner's client encrypts it under an encrypted name.
-    let stored_key = private
-        .derive_read_key()
-        .expect("derive the read key")
-        .expect("a cassette gives a read key")
-        .encrypt_name(PRIVATE_KEY.as_bytes())
-        .expect("encrypt the name");
+    let stored_key;
     {
         let scenario = harness.scenario();
         let owner = scenario.sdk(harness.admin());
-        owner
+        let private_tape = owner
             .reserve_with_flags(&private, StorageUnits::mb(1), 4, TapeFlags::PRIVATE)
             .await
             .expect("reserve private bucket");
+        stored_key = private
+            .derive_read_key(&private_tape)
+            .expect("derive the read key")
+            .expect("a cassette gives a read key")
+            .encrypt_name(PRIVATE_KEY.as_bytes())
+            .expect("encrypt the name");
         let writer = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
             flags: TrackFlags::PRIVATE,
             ..WriteOptions::default()

@@ -13,13 +13,13 @@ use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_node::features::block::pending_tracks::PendingTracks;
 use tape_privacy::errors::PrivacyError;
-use tape_privacy::keys::read_key::ReadKey;
 use tape_store::TapeStore;
 use tape_store::error::TapeStoreError;
 use tape_store::ops::{TapeOps, TrackOps};
 use tape_store::types::PendingOp;
 use tape_store_api::Store;
 
+use crate::encryption_keys::TapeKeys;
 use crate::http::handlers::resolve::{resolve_object_with_pending, resolve_readable_with_pending};
 use crate::staging::StagingStore;
 use super::error::S3Error;
@@ -36,19 +36,19 @@ pub struct StoredNames {
 impl StoredNames {
     /// Work out where a write with `flags` to an S3 key lands
     ///
-    /// `read_key` is the tape's read key when this gateway holds the tape's
+    /// `keys` is the tape's static key bundle when this gateway holds the tape's
     /// encryption key. A private write then lands under the encrypted key,
     /// and one whose encrypted key is too long to store is refused. With no
-    /// read key every write lands under the S3 key as it was sent.
-    pub fn try_new(read_key: Option<&ReadKey>, key: &str, flags: u64) -> Result<Self, S3Error> {
-        let Some(read_key) = read_key else {
+    /// keys every write lands under the S3 key as it was sent.
+    pub fn try_new(keys: Option<&TapeKeys>, key: &str, flags: u64) -> Result<Self, S3Error> {
+        let Some(keys) = keys else {
             return Ok(Self {
                 name: key.to_string(),
                 twin: None,
             });
         };
 
-        let encrypted = encrypt_key(read_key, key)?;
+        let encrypted = encrypt_key(keys, key)?;
         let (name, other) = match TrackFlags::is_private(flags) {
             true => (encrypted.ok_or_else(long_key)?, Some(key.to_string())),
             false => (key.to_string(), encrypted),
@@ -75,8 +75,8 @@ impl StoredNames {
 ///
 /// Returns nothing for a key too long to store once encrypted. No private
 /// object sits under such a key.
-pub fn encrypt_key(read_key: &ReadKey, key: &str) -> Result<Option<String>, S3Error> {
-    let encrypted = read_key.encrypt_name(key.as_bytes());
+pub fn encrypt_key(keys: &TapeKeys, key: &str) -> Result<Option<String>, S3Error> {
+    let encrypted = keys.encrypt_name(key.as_bytes());
     if let Err(PrivacyError::NameTooLong { .. }) = encrypted {
         return Ok(None);
     }
@@ -377,19 +377,21 @@ mod tests {
         }
     }
 
-    fn read_key() -> ReadKey {
-        TapeKey::generate()
-            .derive_read_key()
-            .expect("derive the read key")
-            .expect("a cassette gives a read key")
+    fn tape_keys() -> TapeKeys {
+        let cassette = TapeKey::generate();
+        let enc_key = cassette
+            .encryption_key()
+            .expect("derive encryption key")
+            .expect("a cassette gives an encryption key");
+        TapeKeys::try_new(cassette.address(), enc_key).expect("tape keys")
     }
 
-    fn private_names(read_key: &ReadKey) -> StoredNames {
-        StoredNames::try_new(Some(read_key), KEY, TrackFlags::PRIVATE).expect("private names")
+    fn private_names(keys: &TapeKeys) -> StoredNames {
+        StoredNames::try_new(Some(keys), KEY, TrackFlags::PRIVATE).expect("private names")
     }
 
-    fn public_names(read_key: &ReadKey) -> StoredNames {
-        StoredNames::try_new(Some(read_key), KEY, TrackFlags::NONE).expect("public names")
+    fn public_names(keys: &TapeKeys) -> StoredNames {
+        StoredNames::try_new(Some(keys), KEY, TrackFlags::NONE).expect("public names")
     }
 
     // with no encryption key every write lands under its S3 key and has no twin
@@ -407,13 +409,13 @@ mod tests {
     // with the key a private write lands under the encrypted key, and a public one under the plain key
     #[test]
     fn keyed_names() {
-        let read_key = read_key();
-        let encrypted = read_key.encrypt_name(KEY.as_bytes()).expect("encrypt");
+        let keys = tape_keys();
+        let encrypted = keys.encrypt_name(KEY.as_bytes()).expect("encrypt");
 
-        let private = private_names(&read_key);
-        let public = public_names(&read_key);
+        let private = private_names(&keys);
+        let public = public_names(&keys);
 
-        let decrypted = read_key.decrypt_name(private.name.as_bytes());
+        let decrypted = keys.decrypt_name(private.name.as_bytes());
         assert_eq!(private.name, encrypted);
         assert_eq!(private.twin.as_deref(), Some(KEY));
         assert_eq!(public.name, KEY);
@@ -425,10 +427,10 @@ mod tests {
     // a key made of empty parts encrypts to itself, so it has one stored name
     #[test]
     fn empty_parts() {
-        let read_key = read_key();
+        let keys = tape_keys();
 
-        let private = StoredNames::try_new(Some(&read_key), "//", TrackFlags::PRIVATE);
-        let public = StoredNames::try_new(Some(&read_key), "//", TrackFlags::NONE);
+        let private = StoredNames::try_new(Some(&keys), "//", TrackFlags::PRIVATE);
+        let public = StoredNames::try_new(Some(&keys), "//", TrackFlags::NONE);
 
         let private = private.expect("private names");
         assert_eq!(private.name, "//");
@@ -439,24 +441,24 @@ mod tests {
     // a key too long once encrypted refuses a private write, and a public one has no twin
     #[test]
     fn long_keys() {
-        let read_key = read_key();
+        let keys = tape_keys();
         let long = "k".repeat(MAX_NAME_LEN);
 
-        let private = StoredNames::try_new(Some(&read_key), &long, TrackFlags::PRIVATE);
-        let public = StoredNames::try_new(Some(&read_key), &long, TrackFlags::NONE);
+        let private = StoredNames::try_new(Some(&keys), &long, TrackFlags::PRIVATE);
+        let public = StoredNames::try_new(Some(&keys), &long, TrackFlags::NONE);
 
         assert!(matches!(private, Err(S3Error::InvalidRequest(_))));
         let public = public.expect("public names");
         assert_eq!(public.name, long);
         assert!(public.twin.is_none());
-        assert_eq!(encrypt_key(&read_key, &long).expect("encrypt"), None);
+        assert_eq!(encrypt_key(&keys, &long).expect("encrypt"), None);
     }
 
     // a private put removes the public object stored under the same plain name
     #[tokio::test]
     async fn private_removes_public() {
         let shelf = Shelf::new(TapeFlags::NONE);
-        let names = private_names(&read_key());
+        let names = private_names(&tape_keys());
         shelf.index(KEY, TrackFlags::NONE, Hash([1u8; 32]));
         shelf.queue(&names.name, Hash([2u8; 32])).await;
 
@@ -472,9 +474,9 @@ mod tests {
     #[tokio::test]
     async fn public_removes_private() {
         let shelf = Shelf::new(TapeFlags::NONE);
-        let read_key = read_key();
-        let names = public_names(&read_key);
-        let encrypted = private_names(&read_key).name;
+        let keys = tape_keys();
+        let names = public_names(&keys);
+        let encrypted = private_names(&keys).name;
         shelf.index(&encrypted, TrackFlags::PRIVATE, Hash([1u8; 32]));
         shelf.queue(KEY, Hash([2u8; 32])).await;
 
@@ -488,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn no_twin_object() {
         let shelf = Shelf::new(TapeFlags::NONE);
-        let names = private_names(&read_key());
+        let names = private_names(&tape_keys());
         shelf.queue(&names.name, Hash([2u8; 32])).await;
 
         shelf.remove(&names).await;
@@ -500,7 +502,7 @@ mod tests {
     #[tokio::test]
     async fn queued_twin() {
         let shelf = Shelf::new(TapeFlags::NONE);
-        let names = private_names(&read_key());
+        let names = private_names(&tape_keys());
         shelf.queue(KEY, Hash([1u8; 32])).await;
 
         shelf.remove(&names).await;
@@ -514,7 +516,7 @@ mod tests {
         let flagged = Shelf::new(TapeFlags::NONE);
         let locked = Shelf::new(TapeFlags::IMMUTABLE);
         let empty = Shelf::new(TapeFlags::IMMUTABLE);
-        let names = private_names(&read_key());
+        let names = private_names(&tape_keys());
         flagged.index(KEY, TrackFlags::IMMUTABLE, Hash([1u8; 32]));
         locked.index(KEY, TrackFlags::NONE, Hash([1u8; 32]));
 
@@ -529,7 +531,7 @@ mod tests {
         let private = Shelf::new(TapeFlags::NONE);
         let public = Shelf::new(TapeFlags::NONE);
         let empty = Shelf::new(TapeFlags::NONE);
-        let names = private_names(&read_key());
+        let names = private_names(&tape_keys());
         private.index(&names.name, TrackFlags::PRIVATE, Hash([1u8; 32]));
         public.index(KEY, TrackFlags::NONE, Hash([2u8; 32]));
 
@@ -541,9 +543,9 @@ mod tests {
     // a delete by plain name removes the private object, the public one, or both
     #[tokio::test]
     async fn delete_either() {
-        let read_key = read_key();
-        let names = public_names(&read_key);
-        let encrypted = private_names(&read_key).name;
+        let keys = tape_keys();
+        let names = public_names(&keys);
+        let encrypted = private_names(&keys).name;
         let private = Shelf::new(TapeFlags::NONE);
         let public = Shelf::new(TapeFlags::NONE);
         let both = Shelf::new(TapeFlags::NONE);
@@ -568,7 +570,7 @@ mod tests {
     #[tokio::test]
     async fn delete_absent() {
         let shelf = Shelf::new(TapeFlags::NONE);
-        let names = public_names(&read_key());
+        let names = public_names(&tape_keys());
         shelf.index(KEY, TrackFlags::NONE, Hash([1u8; 32]));
 
         let first = shelf.delete(&names).await.expect("first delete");
@@ -585,9 +587,9 @@ mod tests {
     // an immutable object refuses the whole delete, and its deletable twin stays as it was
     #[tokio::test]
     async fn delete_immutable() {
-        let read_key = read_key();
-        let names = public_names(&read_key);
-        let encrypted = private_names(&read_key).name;
+        let keys = tape_keys();
+        let names = public_names(&keys);
+        let encrypted = private_names(&keys).name;
         let shelf = Shelf::new(TapeFlags::NONE);
         shelf.index(&encrypted, TrackFlags::PRIVATE | TrackFlags::IMMUTABLE, Hash([1u8; 32]));
         shelf.queue(KEY, Hash([2u8; 32])).await;

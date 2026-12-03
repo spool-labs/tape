@@ -37,6 +37,8 @@ pub trait Api: Send + Sync + 'static {
     async fn find_track_by_name(&self, node: Address, req: &FindTrackByNameReq) -> Result<FindTrackByNameRes, ApiError>;
     async fn list_tracks_by_tape(&self, node: Address, req: &ListTracksByTapeReq) -> Result<ListTracksByTapeRes, ApiError>;
     async fn list_objects(&self, node: Address, req: &ListObjectsReq) -> Result<ListObjectsRes, ApiError>;
+    async fn list_shares_by_tape(&self, node: Address, req: &ListSharesByTapeReq) -> Result<ListSharesByTapeRes, ApiError>;
+    async fn list_shares_by_reader(&self, node: Address, req: &ListSharesByReaderReq) -> Result<ListSharesByReaderRes, ApiError>;
     async fn get_track_data(&self, node: Address, req: &GetTrackDataReq) -> Result<GetTrackDataRes, ApiError>;
     async fn get_track_proof(&self, node: Address, req: &GetTrackProofReq) -> Result<GetTrackProofRes, ApiError>;
     async fn get_track_name(&self, node: Address, req: &GetTrackNameReq) -> Result<GetTrackNameRes, ApiError>;

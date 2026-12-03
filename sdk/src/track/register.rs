@@ -733,13 +733,17 @@ mod tests {
         assert!(!inline_write_fits(name, max_named_payload + 1));
     }
 
-    // a hash from the writer takes its own bytes of the inline budget, for a file track and a chunk track
+    // a hash from the writer takes its own bytes of the inline budget, for file, chunk, and share tracks
     #[test]
     fn hash_budget() {
         let given = hash(b"file");
         let room = MAX_INLINE_WRITE - size_of::<Hash>();
 
-        for key_input in [KeyInputSlice::Value(Some(given)), KeyInputSlice::Chunk(given)] {
+        for key_input in [
+            KeyInputSlice::Value(Some(given)),
+            KeyInputSlice::Chunk(given),
+            KeyInputSlice::Share(given),
+        ] {
             assert!(inline_write_fits(key_input, room));
             assert!(!inline_write_fits(key_input, room + 1));
         }

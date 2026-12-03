@@ -8,6 +8,7 @@ use tokio::io::AsyncWrite;
 
 use tape_core::types::StorageUnits;
 use tape_privacy::decrypt::segments::SegmentDecryptor;
+use tape_privacy::errors::PrivacyError;
 use tape_privacy::object::content_key::ContentKey;
 use tape_privacy::object::errors::ObjectError;
 use tape_privacy::object::header::HEADER_BYTES;
@@ -15,15 +16,16 @@ use tape_privacy::object::metadata::to_content_type;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_privacy::segment::types::SegmentIndex;
 
-use crate::error::to_io_error;
+use crate::error::{privacy_to_io_error, to_io_error};
 
 /// Decrypts an encrypted object as its stored bytes are written in
 ///
 /// A segment reaches the inner writer only after its tag verifies, so no
-/// unchecked plaintext leaves this writer.
-pub(crate) struct DecryptingWriter<Writer> {
+/// unchecked plaintext leaves this writer. The object encryption key is
+/// resolved lazily from the object's fixed header `encryption_index`.
+pub(crate) struct DecryptingWriter<Writer, Resolve> {
     writer: Writer,
-    key: ContentKey,
+    resolve_key: Option<Resolve>,
     encrypted_length: EncryptedLength,
     decryptor: Option<SegmentDecryptor>,
 
@@ -36,14 +38,23 @@ pub(crate) struct DecryptingWriter<Writer> {
     decrypted: u64,
 }
 
-impl<Writer: AsyncWrite + Unpin> DecryptingWriter<Writer> {
-    /// Decrypt an object of `encrypted_length` bytes into `writer`
+impl<Writer, Resolve> DecryptingWriter<Writer, Resolve>
+where
+    Writer: AsyncWrite + Unpin,
+    Resolve: FnOnce(u16) -> Result<ContentKey, PrivacyError> + Unpin,
+{
+    /// Decrypt an object of `encrypted_length` bytes into `writer`, resolving
+    /// its object encryption key from `header.encryption_index`.
     ///
     /// `encrypted_length` is the length the storage layer holds for the object.
-    pub(crate) fn new(writer: Writer, key: ContentKey, encrypted_length: EncryptedLength) -> Self {
+    pub(crate) fn new(
+        writer: Writer,
+        resolve_key: Resolve,
+        encrypted_length: EncryptedLength,
+    ) -> Self {
         Self {
             writer,
-            key,
+            resolve_key: Some(resolve_key),
             encrypted_length,
             decryptor: None,
             stored: Vec::new(),
@@ -88,10 +99,14 @@ impl<Writer: AsyncWrite + Unpin> DecryptingWriter<Writer> {
     }
 
     /// Check the header, or decrypt the segment, that `stored` now holds whole
-    fn decrypt_stored(&mut self) -> Result<(), ObjectError> {
+    fn decrypt_stored(&mut self) -> Result<(), PrivacyError> {
         let Some(decryptor) = &self.decryptor else {
-            let decryptor =
-                SegmentDecryptor::try_new(&self.key, &self.stored, self.encrypted_length)?;
+            let resolve = self.resolve_key.take().ok_or(PrivacyError::MissingKey)?;
+            let decryptor = SegmentDecryptor::try_new_with_resolver(
+                resolve,
+                &self.stored,
+                self.encrypted_length,
+            )?;
             self.decryptor = Some(decryptor);
             self.stored.clear();
             return Ok(());
@@ -122,7 +137,11 @@ impl<Writer: AsyncWrite + Unpin> DecryptingWriter<Writer> {
     }
 }
 
-impl<Writer: AsyncWrite + Unpin> AsyncWrite for DecryptingWriter<Writer> {
+impl<Writer, Resolve> AsyncWrite for DecryptingWriter<Writer, Resolve>
+where
+    Writer: AsyncWrite + Unpin,
+    Resolve: FnOnce(u16) -> Result<ContentKey, PrivacyError> + Unpin,
+{
     fn poll_write(
         self: Pin<&mut Self>,
         ctx: &mut Context<'_>,
@@ -136,7 +155,7 @@ impl<Writer: AsyncWrite + Unpin> AsyncWrite for DecryptingWriter<Writer> {
         writer.stored.extend_from_slice(&buf[..take]);
         writer.taken += take as u64;
         if writer.stored.len() == wanted {
-            writer.decrypt_stored().map_err(to_io_error)?;
+            writer.decrypt_stored().map_err(privacy_to_io_error)?;
         }
 
         Poll::Ready(Ok(take))
@@ -165,7 +184,6 @@ mod tests {
 
     use tape_core::types::ContentType;
     use tape_privacy::encrypt::payload::encrypt_payload_with_segment_bytes;
-    use tape_privacy::errors::PrivacyError;
     use tape_privacy::object::content_key::CONTENT_KEY_BYTES;
     use tape_privacy::object::metadata::to_metadata;
     use tape_privacy::object::types::PlaintextLength;
@@ -185,10 +203,11 @@ mod tests {
         (0..length).map(|index| index as u8).collect()
     }
 
-    fn encrypt(payload: &[u8]) -> Vec<u8> {
+    fn encrypt_index(key_byte: u8, encryption_index: u16, payload: &[u8]) -> Vec<u8> {
         let mut encrypted = Vec::new();
         encrypt_payload_with_segment_bytes(
-            &key(1),
+            &key(key_byte),
+            encryption_index,
             &to_metadata(ContentType::TextPlain),
             SEGMENT_BYTES,
             payload,
@@ -200,15 +219,30 @@ mod tests {
         encrypted
     }
 
+    fn encrypt(payload: &[u8]) -> Vec<u8> {
+        encrypt_index(1, 0, payload)
+    }
+
     /// Feed stored bytes in small pieces, as chunk reads would
     async fn decrypt_with(
         key: ContentKey,
         stored: &[u8],
         stored_bytes: usize,
     ) -> Result<(PlainObjectMeta, Vec<u8>), TapedriveError> {
+        decrypt_with_resolver(move |_| Ok(key), stored, stored_bytes).await
+    }
+
+    async fn decrypt_with_resolver<F>(
+        resolve: F,
+        stored: &[u8],
+        stored_bytes: usize,
+    ) -> Result<(PlainObjectMeta, Vec<u8>), TapedriveError>
+    where
+        F: FnOnce(u16) -> Result<ContentKey, PrivacyError> + Unpin,
+    {
         let mut plain = Vec::new();
         let length = EncryptedLength(stored_bytes as u64);
-        let mut decrypting = DecryptingWriter::new(&mut plain, key, length);
+        let mut decrypting = DecryptingWriter::new(&mut plain, resolve, length);
         for piece in stored.chunks(FEED_BYTES) {
             decrypting.write_all(piece).await.map_err(from_io_error)?;
         }
@@ -231,6 +265,37 @@ mod tests {
         assert_eq!(plain, payload);
         assert_eq!(meta.size, StorageUnits::from_bytes(PLAINTEXT_BYTES as u64));
         assert_eq!(meta.content_type, ContentType::TextPlain);
+    }
+
+    // header.encryption_index selects the matching object encryption key, and unknown indices propagate cleanly
+    #[tokio::test]
+    async fn resolves_encryption_index() {
+        let payload = payload(PLAINTEXT_BYTES);
+        let encrypted_v3 = encrypt_index(3, 3, &payload);
+
+        let (_, plain) = decrypt_with_resolver(
+            |idx| match idx {
+                0 => Ok(key(1)),
+                3 => Ok(key(3)),
+                other => Err(PrivacyError::UnknownEncryptionIndex { index: other }),
+            },
+            &encrypted_v3,
+            encrypted_v3.len(),
+        )
+        .await
+        .expect("decrypt index 3");
+        assert_eq!(plain, payload);
+
+        let missing = decrypt_with_resolver(
+            |idx| Err(PrivacyError::UnknownEncryptionIndex { index: idx }),
+            &encrypted_v3,
+            encrypted_v3.len(),
+        )
+        .await;
+        assert!(matches!(
+            missing,
+            Err(TapedriveError::Privacy(PrivacyError::UnknownEncryptionIndex { index: 3 }))
+        ));
     }
 
     // an empty payload decrypts to nothing

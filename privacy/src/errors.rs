@@ -26,8 +26,8 @@ pub enum PrivacyError {
     #[error("encrypted name is {length} bytes, the limit is {MAX_NAME_BYTES}")]
     NameTooLong { length: usize },
 
-    #[error("share token does not belong to this share file")]
-    BadToken,
+    #[error("object uses encryption index {index}, which this read key does not hold")]
+    UnknownEncryptionIndex { index: u16 },
 
     #[error(
         "the track landed private with plain bytes, set the private flag on \

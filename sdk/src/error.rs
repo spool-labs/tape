@@ -156,7 +156,12 @@ pub(crate) fn to_io_error(error: ObjectError) -> io::Error {
     io::Error::other(error)
 }
 
-/// Bring an object error back out of a write or a read that failed on io
+/// Carry a privacy error through a writer that decrypts
+pub(crate) fn privacy_to_io_error(error: PrivacyError) -> io::Error {
+    io::Error::other(error)
+}
+
+/// Bring an object or privacy error back out of a write or a read that failed on io
 pub(crate) fn restore_object_error(error: TapedriveError) -> TapedriveError {
     let TapedriveError::Io(error) = error else {
         return error;
@@ -165,15 +170,22 @@ pub(crate) fn restore_object_error(error: TapedriveError) -> TapedriveError {
     from_io_error(error)
 }
 
-/// Bring an object error back out of an io error
+/// Bring an object or privacy error back out of an io error
 pub(crate) fn from_io_error(error: io::Error) -> TapedriveError {
-    let Some(inner) = error.get_ref() else {
+    let is_privacy = error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PrivacyError>() || inner.is::<ObjectError>());
+    if !is_privacy {
         return TapedriveError::Io(error);
-    };
+    }
 
-    match inner.downcast_ref::<ObjectError>() {
-        Some(object_error) => PrivacyError::Object(object_error.clone()).into(),
-        None => TapedriveError::Io(error),
+    let inner = error.into_inner().expect("checked inner error");
+    match inner.downcast::<PrivacyError>() {
+        Ok(privacy_error) => TapedriveError::Privacy(*privacy_error),
+        Err(inner) => match inner.downcast::<ObjectError>() {
+            Ok(object_error) => PrivacyError::Object(*object_error).into(),
+            Err(_) => unreachable!("checked inner error type"),
+        },
     }
 }
 

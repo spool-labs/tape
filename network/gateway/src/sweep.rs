@@ -3,12 +3,15 @@
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::encoding::ErasureCode;
+use tape_core::share::unix_now;
 use tape_core::types::EpochNumber;
 use tape_node::config::store::GcConfig;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
 use tape_node::features::gc::manager::reached_epoch;
-use tape_node::features::gc::sweep::{sweep_expired_tapes, sweep_left_tracks, GcSweepStats};
+use tape_node::features::gc::sweep::{
+    sweep_expired_tapes, sweep_left_tracks, sweep_stale_shares, GcSweepStats,
+};
 use tape_protocol::Api;
 use tape_store::TapeStore;
 use tracing::{debug, warn};
@@ -47,6 +50,7 @@ impl EpochSweep {
                 %epoch,
                 tapes_cleared = stats.tapes_cleared,
                 tracks_deleted = stats.tracks_deleted,
+                shares_deleted = stats.shares_deleted,
                 "gateway swept its store for the epoch"
             ),
             Ok(None) => {}
@@ -69,6 +73,7 @@ impl EpochSweep {
 
         let mut stats = sweep_expired_tapes(store, config, epoch, profile).await?;
         stats += sweep_left_tracks(store, config, profile).await?;
+        stats += sweep_stale_shares(store, config, unix_now()).await?;
         self.swept_epoch = Some(epoch);
         Ok(Some(stats))
     }
@@ -85,8 +90,8 @@ mod tests {
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
     use tape_node::config::store::GcConfig;
-    use tape_store::ops::{TapeOps, TrackOps};
-    use tape_store::types::TapeInfo;
+    use tape_store::ops::{ShareOps, TapeOps, TrackOps};
+    use tape_store::types::{ShareKey, ShareRecord, TapeInfo};
     use tape_store::TapeStore;
 
     use super::EpochSweep;
@@ -137,7 +142,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("put tape");
@@ -231,5 +237,58 @@ mod tests {
             .await
             .expect("next epoch sweep");
         assert!(store.get_track(track).expect("get track").is_none());
+    }
+
+    // stale shares (expired, wrong rewind_count, wrong tape number, closed tape) are swept while active ones stay
+    #[tokio::test]
+    async fn sweeps_stale_shares() {
+        let store = TapeStore::new(MemoryStore::new());
+        let config = GcConfig::default();
+        let now = tape_core::share::unix_now();
+        let (live_tape, _) = put_tape(&store, TapeNumber(1), EpochNumber(10));
+        let mut live_info = store.get_tape(live_tape).expect("get tape").expect("live tape");
+        live_info.rewind_count = 2;
+        store.put_tape(live_tape, live_info).expect("update rewind_count");
+
+        let closed_tape = Address::new_unique();
+        let reader = Address::new_unique();
+        let signer = Address::new_unique();
+
+        let active_key = ShareKey::new(live_tape, reader, Hash::from([1u8; 32]));
+        let expired_key = ShareKey::new(live_tape, reader, Hash::from([2u8; 32]));
+        let old_gen_key = ShareKey::new(live_tape, reader, Hash::from([3u8; 32]));
+        let old_num_key = ShareKey::new(live_tape, reader, Hash::from([4u8; 32]));
+        let closed_key = ShareKey::new(closed_tape, reader, Hash::from([5u8; 32]));
+
+        let base = ShareRecord {
+            tape_number: TapeNumber(1),
+            tape_rewind_count: 2,
+            signer,
+            rent_payer: signer,
+            expiry: now + 3600,
+        };
+        store.put_share(active_key, base).expect("put active");
+        store
+            .put_share(expired_key, ShareRecord { expiry: now - 1, ..base })
+            .expect("put expired");
+        store
+            .put_share(old_gen_key, ShareRecord { tape_rewind_count: 1, ..base })
+            .expect("put old gen");
+        store
+            .put_share(old_num_key, ShareRecord { tape_number: TapeNumber(99), ..base })
+            .expect("put old num");
+        store.put_share(closed_key, base).expect("put closed");
+
+        let stats = EpochSweep::default()
+            .sweep(&store, &config, EpochNumber(3), TAPENET_PROFILE)
+            .await
+            .expect("sweep")
+            .expect("epoch swept");
+
+        assert_eq!(stats.shares_deleted, 4);
+        assert!(store.get_share(active_key).expect("get active").is_some());
+        for stale in [expired_key, old_gen_key, old_num_key, closed_key] {
+            assert!(store.get_share(stale).expect("get stale").is_none());
+        }
     }
 }

@@ -24,7 +24,7 @@ use crate::features::http::auth::{
 };
 use crate::features::http::error::RouteError;
 use crate::features::http::handlers::track::{parse_track, resolve_track};
-use crate::features::http::share::check_share_token;
+use crate::features::http::share::check_private_access;
 use crate::features::http::peer_identity::PeerIdentity;
 use crate::features::http::state::{AppState, current_epoch};
 
@@ -111,7 +111,7 @@ struct SliceCaller {
     identity: PeerIdentity,
 }
 
-/// Check a slice read against staking, spool ownership, the blacklist and share tokens
+/// Check a slice read against staking, spool ownership, the blacklist and private access
 fn check_slice_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     caller: SliceCaller,
@@ -151,7 +151,7 @@ fn check_slice_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BlacklistedObject);
     }
 
-    check_share_token(state, &track, caller.identity, caller.active_peer, headers)?;
+    check_private_access(state, &track, caller.identity, caller.active_peer, headers)?;
     Ok(track_key)
 }
 
@@ -325,17 +325,18 @@ mod tests {
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
     };
-    use tape_core::share::{unix_now, ShareToken};
+    use tape_core::share::{unix_now, OperatorAuth};
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_crypto::Hash;
     use tape_crypto::hash::hash;
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes};
     use tape_protocol::api::{
-        encode_file_name, encode_share_token, SlicePayload, FILE_NAME_HEADER, SHARE_TOKEN_HEADER,
+        encode_file_name, encode_operator_auth, SlicePayload, FILE_NAME_HEADER,
+        OPERATOR_AUTH_HEADER,
     };
-    use tape_store::ops::{ObjectInfoOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
-    use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
+    use tape_store::ops::{ObjectInfoOps, ShareOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
+    use tape_store::types::{ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo};
 
     use super::*;
     use crate::features::blacklist::tests::seed_entry;
@@ -383,7 +384,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("seed snapshot tape");
@@ -487,7 +489,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority,
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("seed tape");
@@ -504,7 +507,7 @@ mod tests {
 
         let track = CompressedTrack {
             tape,
-            tape_number: TapeNumber(1),
+            tape_number: TapeNumber(11),
             key_hash,
             track_number,
             key_kind: key_kind as u8,
@@ -534,21 +537,47 @@ mod tests {
         (track_address, owned_spool, tape)
     }
 
-    fn token_headers(token: &ShareToken) -> HeaderMap {
+    fn reader_address() -> Address {
+        Address::new(*reader_identity().as_bytes())
+    }
+
+    fn seed_share(
+        ctx: &TestContext,
+        tape: Address,
+        reader: Address,
+        key_hash: Hash,
+        signer: Address,
+        expiry: i64,
+    ) {
+        ctx.store
+            .put_share(
+                ShareKey::new(tape, reader, key_hash),
+                ShareRecord {
+                    tape_number: TapeNumber(11),
+                    tape_rewind_count: 0,
+                    signer,
+                    rent_payer: signer,
+                    expiry,
+                },
+            )
+            .expect("seed share");
+    }
+
+    fn named_headers(name: &[u8]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
-            SHARE_TOKEN_HEADER,
-            encode_share_token(token).parse().expect("header value"),
+            FILE_NAME_HEADER,
+            encode_file_name(name).parse().expect("header value"),
         );
 
         headers
     }
 
-    fn named_headers(token: &ShareToken, name: &[u8]) -> HeaderMap {
-        let mut headers = token_headers(token);
+    fn operator_auth_headers(auth: &OperatorAuth) -> HeaderMap {
+        let mut headers = HeaderMap::new();
         headers.insert(
-            FILE_NAME_HEADER,
-            encode_file_name(name).parse().expect("header value"),
+            OPERATOR_AUTH_HEADER,
+            encode_operator_auth(auth).parse().expect("header value"),
         );
 
         headers
@@ -575,7 +604,7 @@ mod tests {
         .map(IntoResponse::into_response)
     }
 
-    /// Read a private track with the given `key_kind` and `key_hash` as a reader with a token for the folder
+    /// Read a private track with the given `key_kind` and `key_hash` as a reader with a share for the folder
     async fn folder_read(
         key_kind: KeyKind,
         key_hash: Hash,
@@ -585,17 +614,17 @@ mod tests {
         let signer = signing_key();
         let (track_address, spool, tape) =
             seed_private_keyed(&ctx, signer.pubkey().address(), key_kind, key_hash);
-        let token = ShareToken::issue(
-            &signer,
+        seed_share(
+            &ctx,
             tape,
+            reader_address(),
             hash(FOLDER),
-            reader_identity(),
-            Hash::default(),
+            signer.pubkey().address(),
             unix_now() + 3_600,
         );
         let headers = match name {
-            Some(name) => named_headers(&token, name),
-            None => token_headers(&token),
+            Some(name) => named_headers(name),
+            None => HeaderMap::new(),
         };
 
         private_read(
@@ -608,9 +637,9 @@ mod tests {
         .await
     }
 
-    // a private track is refused when the caller presents no share token
+    // a private track is refused when the caller has no share grant or operator auth
     #[tokio::test]
-    async fn needs_token() {
+    async fn needs_share() {
         let ctx = test_context().await;
         let (track_address, spool, _tape, _key) =
             seed_private_track(&ctx, signing_key().pubkey().address());
@@ -627,18 +656,18 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a private track serves to the reader of an unexpired share token
+    // a private track serves to the reader of an active on-chain share grant
     #[tokio::test]
-    async fn valid_token() {
+    async fn valid_share() {
         let ctx = test_context().await;
         let signer = signing_key();
         let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
-        let token = ShareToken::issue(
-            &signer,
+        seed_share(
+            &ctx,
             tape,
+            reader_address(),
             key,
-            reader_identity(),
-            Hash::default(),
+            signer.pubkey().address(),
             unix_now() + 3_600,
         );
 
@@ -647,7 +676,7 @@ mod tests {
             track_address,
             spool,
             PeerIdentity::authenticated(reader_identity()),
-            token_headers(&token),
+            HeaderMap::new(),
         )
         .await
         .expect("shared read");
@@ -660,69 +689,69 @@ mod tests {
         assert_eq!(body.as_ref(), PRIVATE_SLICE);
     }
 
-    // an expired share token is refused
+    // an expired share grant is refused
     #[tokio::test]
-    async fn expired_token() {
+    async fn expired_share() {
         let ctx = test_context().await;
         let signer = signing_key();
         let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
-        let token = ShareToken::issue(&signer, tape, key, reader_identity(), Hash::default(), 1);
+        seed_share(&ctx, tape, reader_address(), key, signer.pubkey().address(), 1);
 
         let result = private_read(
             &ctx,
             track_address,
             spool,
             PeerIdentity::authenticated(reader_identity()),
-            token_headers(&token),
+            HeaderMap::new(),
         )
         .await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // advancing the tape's nonce revokes a token already issued
+    // bumping the tape's rewind_count invalidates shares created on an earlier rewind_count
     #[tokio::test]
-    async fn revoked_token() {
+    async fn revoked_share_by_rewind_count() {
         let ctx = test_context().await;
         let signer = signing_key();
         let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
-        let token = ShareToken::issue(
-            &signer,
+        seed_share(
+            &ctx,
             tape,
+            reader_address(),
             key,
-            reader_identity(),
-            Hash::default(),
+            signer.pubkey().address(),
             unix_now() + 3_600,
         );
 
         let mut info = ctx.store.get_tape(tape).expect("tape").expect("tape");
-        info.nonce = Hash::new_unique();
-        ctx.store.put_tape(tape, info).expect("advance tape nonce");
+        info.rewind_count = 1;
+        ctx.store.put_tape(tape, info).expect("bump tape rewind_count");
 
         let result = private_read(
             &ctx,
             track_address,
             spool,
             PeerIdentity::authenticated(reader_identity()),
-            token_headers(&token),
+            HeaderMap::new(),
         )
         .await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a share token is refused for any other reader
+    // a share grant is refused for any other reader
     #[tokio::test]
     async fn wrong_reader() {
         let ctx = test_context().await;
         let signer = signing_key();
         let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
-        let token = ShareToken::issue(
-            &signer,
+        seed_share(
+            &ctx,
             tape,
+            reader_address(),
             key,
-            reader_identity(),
-            Hash::default(),
+            signer.pubkey().address(),
             unix_now() + 3_600,
         );
 
@@ -731,16 +760,37 @@ mod tests {
             track_address,
             spool,
             PeerIdentity::authenticated(NetworkTlsPubkey::new([0x77; 32])),
-            token_headers(&token),
+            HeaderMap::new(),
         )
         .await;
 
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a folder token serves a file in the folder once the reader presents its name
+    // a gateway presenting a valid OperatorAuth header can read any private track on the tape
     #[tokio::test]
-    async fn folder_token() {
+    async fn valid_operator_auth() {
+        let ctx = test_context().await;
+        let signer = signing_key();
+        let (track_address, spool, tape, _key) = seed_private_track(&ctx, signer.pubkey().address());
+        let auth = OperatorAuth::issue(&signer, tape, reader_identity(), unix_now() + 300);
+
+        let response = private_read(
+            &ctx,
+            track_address,
+            spool,
+            PeerIdentity::authenticated(reader_identity()),
+            operator_auth_headers(&auth),
+        )
+        .await
+        .expect("operator auth read");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // a folder share serves a file in the folder once the reader presents its name
+    #[tokio::test]
+    async fn folder_share() {
         let response = folder_read(KeyKind::Name, hash(FOLDER_FILE), Some(FOLDER_FILE))
             .await
             .expect("folder read");
@@ -748,7 +798,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // a folder token serves a chunk track that carries its file's `key_hash`
+    // a folder share serves a chunk track that carries its file's `key_hash`
     #[tokio::test]
     async fn folder_chunk() {
         let response = folder_read(KeyKind::Chunk, hash(FOLDER_FILE), Some(FOLDER_FILE))
@@ -758,7 +808,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // a folder token with no name presented is refused
+    // a folder share with no name presented is refused
     #[tokio::test]
     async fn folder_unnamed() {
         let result = folder_read(KeyKind::Name, hash(FOLDER_FILE), None).await;
@@ -766,7 +816,7 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a folder token is refused for a file in a sibling folder
+    // a folder share is refused for a file in a sibling folder
     #[tokio::test]
     async fn folder_sibling() {
         let name = b"photos2/a.jpg";
@@ -784,19 +834,19 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    /// Read a private track with the given `key_kind` as a reader with a token for its own `key_hash`
+    /// Read a private track with the given `key_kind` as a reader with a share for its own `key_hash`
     async fn own_key_read(key_kind: KeyKind) -> Result<Response, RouteError> {
         let ctx = test_context().await;
         let signer = signing_key();
         let key_hash = hash(FOLDER_FILE);
         let (track_address, spool, tape) =
             seed_private_keyed(&ctx, signer.pubkey().address(), key_kind, key_hash);
-        let token = ShareToken::issue(
-            &signer,
+        seed_share(
+            &ctx,
             tape,
+            reader_address(),
             key_hash,
-            reader_identity(),
-            Hash::default(),
+            signer.pubkey().address(),
             unix_now() + 3_600,
         );
 
@@ -805,12 +855,12 @@ mod tests {
             track_address,
             spool,
             PeerIdentity::authenticated(reader_identity()),
-            token_headers(&token),
+            HeaderMap::new(),
         )
         .await
     }
 
-    // a file token serves the file's chunk track with no name presented
+    // a file share serves the file's chunk track with no name presented
     #[tokio::test]
     async fn file_chunk() {
         let response = own_key_read(KeyKind::Chunk).await.expect("chunk read");
@@ -818,7 +868,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // a token for the `key_hash` of a `Value` leaf is refused
+    // a share for the `key_hash` of a `Value` leaf is refused
     #[tokio::test]
     async fn value_unshared() {
         let result = own_key_read(KeyKind::Value).await;
@@ -993,7 +1043,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("seed tape");

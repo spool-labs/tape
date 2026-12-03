@@ -100,7 +100,8 @@ fn all_column_families() {
         tree_start: TrackNumber(0),
         authority: Address::default(),
         delegate: Address::default(),
-        nonce: Hash::default(),
+        rewind_count: 0,
+        encryption_index: 0,
     };
     store.put_tape(tape_address, tape_info).unwrap();
 
@@ -358,7 +359,8 @@ fn tape_info_operations() {
         tree_start: TrackNumber(0),
         authority: Address::default(),
         delegate: Address::default(),
-        nonce: Hash::default(),
+        rewind_count: 0,
+        encryption_index: 0,
     };
 
     store.put_tape(tape, info.clone()).unwrap();
@@ -366,6 +368,61 @@ fn tape_info_operations() {
 
     store.delete_tape(tape).unwrap();
     assert!(store.get_tape(tape).unwrap().is_none());
+}
+
+#[test]
+fn share_operations_flushed_rocks() {
+    use tape_store::types::{ShareKey, ShareRecord};
+
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("share_db");
+    let store = TapeStore::open_primary(&db_path).unwrap();
+
+    let tape_a = Address::new_unique();
+    let tape_b = Address::new_unique();
+    let alice = Address::new_unique();
+    let bob = Address::new_unique();
+    let scope_1 = Hash::from([0x11; 32]);
+    let scope_2 = Hash::from([0x22; 32]);
+
+    let k1 = ShareKey::new(tape_a, alice, scope_1);
+    let k2 = ShareKey::new(tape_a, bob, scope_2);
+    let k3 = ShareKey::new(tape_b, alice, scope_1);
+    let rec = ShareRecord {
+        tape_number: TapeNumber(7),
+        tape_rewind_count: 2,
+        signer: Address::new_unique(),
+        rent_payer: Address::new_unique(),
+        expiry: 1_900_000_000,
+    };
+
+    store.put_share(k1, rec).unwrap();
+    store.put_share(k2, rec).unwrap();
+    store.put_share(k3, rec).unwrap();
+    store.inner().inner().flush().unwrap();
+
+    assert_eq!(store.get_share(k1).unwrap(), Some(rec));
+    assert_eq!(store.iter_shares_by_tape(tape_a).unwrap().len(), 2);
+    assert_eq!(store.iter_shares_by_tape_and_reader(tape_a, alice).unwrap(), vec![(k1, rec)]);
+    assert_eq!(store.iter_shares_by_reader(alice).unwrap().len(), 2);
+
+    let mut swept = 0;
+    let mut cursor = None;
+    loop {
+        let (rows, next) = store.sweep_shares(cursor.as_deref(), 2).unwrap();
+        swept += rows.len();
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(swept, 3);
+
+    store.delete_share(k1).unwrap();
+    store.inner().inner().flush().unwrap();
+    assert_eq!(store.get_share(k1).unwrap(), None);
+    assert_eq!(store.iter_shares_by_tape(tape_a).unwrap(), vec![(k2, rec)]);
+    assert_eq!(store.iter_shares_by_reader(alice).unwrap(), vec![(k3, rec)]);
 }
 
 // a live spool's handover entries are still found once flushed to disk

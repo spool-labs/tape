@@ -3,6 +3,7 @@ use tokio::task::yield_now;
 
 use tape_store_api::Store;
 use tape_core::encoding::ErasureCode;
+use tape_core::share::unix_now;
 use tape_core::spooler::VirtualGroup;
 use tape_core::types::SpoolIndex;
 use tape_core::types::EpochNumber;
@@ -11,7 +12,7 @@ use tape_core::track::types::CompressedTrack;
 use tape_store::{
     TapeStore,
     ops::{
-        ObjectInfoOps, RemovalOps, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
+        ObjectInfoOps, RemovalOps, ShareOps, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
         track_has_left, STORED_SPOOL_COUNT,
     },
     types::ObjectInfo,
@@ -32,6 +33,7 @@ pub struct GcSweepStats {
     pub tapes_cleared: usize,
     pub tracks_deleted: usize,
     pub slices_deleted: usize,
+    pub shares_deleted: usize,
 }
 
 pub async fn sweep_epoch<Db: Store>(
@@ -51,6 +53,9 @@ pub async fn sweep_epoch<Db: Store>(
             .await?;
     stats += sweep_orphan_tracks(store, config, current_epoch, at_tip, profile).await?;
     stats += sweep_orphan_slices(store, config, current_epoch, pending, at_tip).await?;
+    if at_tip {
+        stats += sweep_stale_shares(store, config, unix_now()).await?;
+    }
 
     // A removal entry is read by its own epoch's assignment round and by this
     // sweep, and the store only reaches an epoch once the round before it is over.
@@ -109,6 +114,42 @@ pub async fn sweep_left_tracks<Db: Store>(
         for ((track, info), parent) in tracks.iter().zip(parents) {
             if track_has_left(parent.as_ref(), info) {
                 stats += delete_track_local(store, *track, profile)?.into();
+            }
+        }
+
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+        yield_now().await;
+    }
+
+    Ok(stats)
+}
+
+/// Delete every stored share grant whose tape is missing, whose tape number or
+/// rewind_count no longer matches the live tape row, or whose expiry has passed.
+pub async fn sweep_stale_shares<Db: Store>(
+    store: &TapeStore<Db>,
+    config: &GcConfig,
+    now: i64,
+) -> Result<GcSweepStats, NodeError> {
+    let mut stats = GcSweepStats::default();
+    let mut cursor: Option<Vec<u8>> = None;
+
+    loop {
+        let (shares, next) = store
+            .sweep_shares(cursor.as_deref(), track_batch(config))
+            .map_err(store_error)?;
+
+        let tapes: Vec<Address> = shares.iter().map(|(key, _)| key.tape).collect();
+        let parents = store.get_tapes(&tapes).map_err(store_error)?;
+
+        for ((key, record), parent) in shares.into_iter().zip(parents) {
+            let is_active = parent.as_ref().is_some_and(|tape| record.is_active(tape, now));
+            if !is_active {
+                store.delete_share(key).map_err(store_error)?;
+                stats.shares_deleted += 1;
             }
         }
 
@@ -425,6 +466,7 @@ impl core::ops::AddAssign for GcSweepStats {
         self.tapes_cleared += rhs.tapes_cleared;
         self.tracks_deleted += rhs.tracks_deleted;
         self.slices_deleted += rhs.slices_deleted;
+        self.shares_deleted += rhs.shares_deleted;
     }
 }
 
@@ -434,6 +476,7 @@ impl From<CleanupStats> for GcSweepStats {
             tapes_cleared: value.tapes_cleared,
             tracks_deleted: value.tracks_deleted,
             slices_deleted: 0,
+            shares_deleted: 0,
         }
     }
 }
@@ -454,16 +497,17 @@ mod tests {
     use tape_recover::track::MissingTrack;
     use tape_store::{
         ops::{
-            ObjectInfoOps, RemovalOps, SliceOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
+            ObjectInfoOps, RemovalOps, ShareOps, SliceOps, SpoolOps, TapeOps, TrackDataOps,
+            TrackOps,
         },
-        types::{CountedTrack, ObjectInfo, SystemObjectKind, TapeInfo},
+        types::{CountedTrack, ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo},
         TapeStore,
     };
 
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::encoding::TAPENET_PROFILE;
 
-    use super::{should_delete_slice, sweep_epoch, PendingTracks};
+    use super::{should_delete_slice, sweep_epoch, sweep_stale_shares, PendingTracks};
     use crate::features::store::cleanup::delete_track_local;
     use crate::config::store::GcConfig;
 
@@ -539,7 +583,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -671,7 +716,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -723,7 +769,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -785,7 +832,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -832,7 +880,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -1005,7 +1054,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         }
     }
 
@@ -1128,7 +1178,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -1189,5 +1240,62 @@ mod tests {
 
         assert!(store.get_slice(spool, first).unwrap().is_none());
         assert!(store.get_slice(spool, second).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sweeps_stale_and_expired_shares() {
+        let store = test_store();
+        let config = test_config();
+        let now = 1_800_000_000i64;
+        let live = Address::new_unique();
+        let missing = Address::new_unique();
+        let reader = Address::new_unique();
+
+        store
+            .put_tape(
+                live,
+                TapeInfo {
+                    id: TapeNumber(5),
+                    flags: 0,
+                    end_epoch: EpochNumber(20),
+                    next_track_number: TrackNumber(1),
+                    tree_start: TrackNumber(0),
+                    authority: Address::default(),
+                    delegate: Address::default(),
+                    rewind_count: 2,
+                    encryption_index: 1,
+                },
+            )
+            .unwrap();
+
+        let base = ShareRecord {
+            tape_number: TapeNumber(5),
+            tape_rewind_count: 2,
+            signer: Address::new_unique(),
+            rent_payer: Address::new_unique(),
+            expiry: now + 60,
+        };
+
+        let k_active = ShareKey::new(live, reader, Hash::from([1u8; 32]));
+        let k_expired = ShareKey::new(live, reader, Hash::from([2u8; 32]));
+        let k_wrong_gen = ShareKey::new(live, reader, Hash::from([3u8; 32]));
+        let k_wrong_num = ShareKey::new(live, reader, Hash::from([4u8; 32]));
+        let k_missing_tape = ShareKey::new(missing, reader, Hash::from([5u8; 32]));
+
+        store.put_share(k_active, base).unwrap();
+        store.put_share(k_expired, ShareRecord { expiry: now, ..base }).unwrap();
+        store.put_share(k_wrong_gen, ShareRecord { tape_rewind_count: 1, ..base }).unwrap();
+        store.put_share(k_wrong_num, ShareRecord { tape_number: TapeNumber(4), ..base }).unwrap();
+        store.put_share(k_missing_tape, base).unwrap();
+
+        let stats = sweep_stale_shares(&store, &config, now).await.unwrap();
+        assert_eq!(stats.shares_deleted, 4);
+
+        assert_eq!(store.get_share(k_active).unwrap(), Some(base));
+        assert_eq!(store.get_share(k_expired).unwrap(), None);
+        assert_eq!(store.get_share(k_wrong_gen).unwrap(), None);
+        assert_eq!(store.get_share(k_wrong_num).unwrap(), None);
+        assert_eq!(store.get_share(k_missing_tape).unwrap(), None);
+        assert_eq!(store.iter_shares_by_reader(reader).unwrap(), vec![(k_active, base)]);
     }
 }

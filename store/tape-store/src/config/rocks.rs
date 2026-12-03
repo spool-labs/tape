@@ -239,6 +239,18 @@ pub fn tape_store_column_configs(cache: &Cache) -> Vec<ColumnFamilyConfig> {
         // The prune walks the whole column, so no prefix extractor.
         ColumnFamilyConfig::new("removal_log")
             .with_block_based(cache),
+
+        // Share - 96-byte ShareKey ([tape 32B][reader 32B][key_hash 32B]),
+        // 32-byte tape prefix for per-tape and per-(tape, reader) scans.
+        ColumnFamilyConfig::new("share")
+            .with_block_based(cache)
+            .with_prefix_extractor(32),
+
+        // Share by reader - 96-byte ShareByReaderKey ([reader 32B][tape 32B][key_hash 32B]),
+        // 32-byte reader prefix for per-reader scans.
+        ColumnFamilyConfig::new("share_by_reader")
+            .with_block_based(cache)
+            .with_prefix_extractor(32),
     ]
 }
 

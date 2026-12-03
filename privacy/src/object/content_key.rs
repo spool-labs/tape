@@ -10,7 +10,7 @@ use tape_crypto::hash::{hash, Hash};
 pub const CONTENT_KEY_BYTES: usize = 32;
 
 /// The key of the object at one path. Every encryption salts it into fresh keys
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ContentKey([u8; CONTENT_KEY_BYTES]);
 
 impl ContentKey {

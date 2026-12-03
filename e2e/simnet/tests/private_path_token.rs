@@ -6,15 +6,13 @@ use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{ShareToken, FOLDER_END};
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::{hash, Hash};
 use tape_e2e_simnet::{
-    NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, run_simnet_test,
+    NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::api::{with_file_name, ApiError, FindTrackVersion};
@@ -22,7 +20,6 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::config::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::config::WriteOptions;
 
@@ -32,7 +29,7 @@ const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The tape lists this many tracks at most
 const TRACK_LIMIT: u32 = 32;
 
-const FOLDER: &str = "photos";
+const FOLDER: &str = "photos/";
 const FILE: &str = "photos/a.txt";
 const NESTED_FILE: &str = "photos/2024/b.txt";
 const OUTSIDE_FILE: &str = "notes/c.txt";
@@ -98,12 +95,12 @@ async fn private_path_token_inner() {
     let owner = scenario.sdk(harness.admin());
     let bucket = TapeKey::generate();
     let tape = bucket.address();
-    owner
+    let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
         .await
         .expect("reserve bucket tape");
     let read_key = bucket
-        .derive_read_key()
+        .derive_read_key(&tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
 
@@ -164,41 +161,40 @@ async fn private_path_token_inner() {
     assert_eq!(by_name.address(), receipt.manifest, "the lookup by name should give the file track");
     assert_eq!(by_name.key_kind_enum(), Some(KeyKind::Name));
 
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_tls = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-
-    // a folder's path is its stored name and the separator that ends it
-    let mut folder_path = stored_name(&read_key, FOLDER).into_bytes();
-    folder_path.push(FOLDER_END);
-    let folder_token = owner
-        .share(&bucket, hash(&folder_path), reader_tls, SHARE_TTL)
+    let folder_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    owner
+        .share(&bucket, FOLDER.as_bytes(), folder_identity.pubkey().address(), SHARE_TTL)
         .await
         .expect("share the folder");
-    let folder_reader = reader_client(&scenario, identity.clone(), folder_token);
+    harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the folder share");
+    let folder_reader = scenario.reader_sdk(folder_identity).expect("folder reader sdk");
 
-    // a folder token opens every file under the folder, since a private read presents the file's stored name
+    // a folder share opens every file under the folder, since a private read presents the file's stored name
     assert_eq!(
         read_private(&folder_reader, &read_key, FILE).await.expect("folder read"),
         file,
-        "the folder token should open a stream in the folder, manifest and chunk"
+        "the folder share should open a stream in the folder, manifest and chunk"
     );
     assert_eq!(
         read_private(&folder_reader, &read_key, NESTED_FILE).await.expect("nested read"),
         nested,
-        "the folder token should open a file in a subfolder"
+        "the folder share should open a file in a subfolder"
     );
 
-    // the chunk fetched under the path token holds the stream's stored bytes
+    // the chunk fetched under the folder share holds the stream's stored bytes
     let stored = read_stored(&folder_reader, &receipt.manifest, &stored_file)
         .await
         .expect("stored stream read");
     assert_eq!(
         read_track(&folder_reader, &chunk_track, &stored_file).await.expect("chunk read"),
         stored,
-        "the folder token should fetch the file's chunk track"
+        "the folder share should fetch the file's chunk track"
     );
 
-    // with no name presented the folder token opens nothing
+    // with no name presented the folder share opens nothing
     assert!(folder_reader.get_object(&tape, &stored_file).await.is_err());
     assert!(folder_reader.read(&chunk_track).await.is_err());
 
@@ -206,30 +202,35 @@ async fn private_path_token_inner() {
     assert!(read_private(&folder_reader, &read_key, OUTSIDE_FILE).await.is_err());
     assert!(read_track(&folder_reader, &outside_track, &stored_file).await.is_err());
 
-    // a track with no name sits under no path, so the folder token leaves it closed under any name presented
+    // a track with no name sits under no path, so the folder share leaves it closed under any name presented
     assert!(is_refused(&folder_reader.read(&loose_track).await));
     assert!(is_refused(&read_track(&folder_reader, &loose_track, &stored_file).await));
 
-    let file_token = owner
-        .share(&bucket, file_key_hash, reader_tls, SHARE_TTL)
+    let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    owner
+        .share(&bucket, FILE.as_bytes(), file_identity.pubkey().address(), SHARE_TTL)
         .await
         .expect("share the file");
-    let file_reader = reader_client(&scenario, identity.clone(), file_token);
+    harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the file share");
+    let file_reader = scenario.reader_sdk(file_identity).expect("file reader sdk");
 
-    // a file token opens its file and the file's chunk track, and no other file in the folder
+    // a file share opens its file and the file's chunk track, and no other file in the folder
     assert_eq!(
         read_private(&file_reader, &read_key, FILE).await.expect("file read"),
         file,
-        "the file token should open its file"
+        "the file share should open its file"
     );
     assert_eq!(
         read_track(&file_reader, &chunk_track, &stored_file).await.expect("chunk read"),
         stored,
-        "the file token should fetch the file's chunk track"
+        "the file share should fetch the file's chunk track"
     );
     assert!(read_private(&file_reader, &read_key, NESTED_FILE).await.is_err());
 
-    // a token for one `key_hash` covers `Name` and `Chunk` leaves, so a track with no name stays closed to it
+    // a share for one `key_hash` covers `Name` and `Chunk` leaves, so a track with no name stays closed to it
     assert!(is_refused(&file_reader.read(&loose_track).await));
     assert!(is_refused(&read_track(&file_reader, &loose_track, &stored_file).await));
 
@@ -237,20 +238,6 @@ async fn private_path_token_inner() {
     assert_eq!(listed, LISTED, "the listing should hold the three files");
 
     harness.stop_all().await.expect("stop runtimes");
-}
-
-fn reader_client(
-    scenario: &SimnetScenario<'_>,
-    identity: Arc<CryptoKeypair>,
-    token: ShareToken,
-) -> Client {
-    scenario
-        .reader_sdk(identity)
-        .expect("reader sdk")
-        .with_read_options(ReadOptions {
-            share_token: Some(token),
-            ..ReadOptions::default()
-        })
 }
 
 /// The name a plain name is stored under on the read key's tape

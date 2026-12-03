@@ -93,7 +93,6 @@ fn sample_log() -> SnapshotLog {
         cost: TAPE(0),
         burned: TAPE(0),
         scheduled: TAPE(0),
-        nonce: Hash::default(),
     };
     let record = ReplayRecord { tx_id: Txid::new([9; Txid::LEN]), actor: None, event };
     SnapshotLog {
@@ -220,6 +219,8 @@ fn serve(
         | PeerReq::FindTrack(_)
         | PeerReq::FindTrackByName(_)
         | PeerReq::ListObjects(_)
+        | PeerReq::ListSharesByTape(_)
+        | PeerReq::ListSharesByReader(_)
         | PeerReq::GetTrackProof(_)
         | PeerReq::GetTrackName(_)
         | PeerReq::SyncSlices(_)

@@ -6,7 +6,6 @@ use tape_core::tape::{
 use tape_core::track::archive::TrackArchive;
 use tape_core::track::types::{CompressedTrack, CompressedTrackProof, TrackState};
 use tape_crypto::address::Address;
-use tape_crypto::hash::{hashv, Hash};
 
 use crate::errors::TapeError;
 use crate::program::tapedrive::SYSTEM_ADDRESS;
@@ -39,8 +38,11 @@ pub struct Tape {
     /// The epoch when this cassette expires.
     pub expiry_epoch: EpochNumber,
 
-    /// Every shared token on this tape uses this nonce; advancing it revokes them all.
-    pub nonce: Hash,
+    /// Number of times this tape has been rewound.
+    pub rewind_count: u64,
+
+    /// Current encryption index for object encryption keys.
+    pub encryption_index: u64,
 
     /// A merkle tree of compressed tracks that store the tape data
     pub tracks: TrackArchive,
@@ -153,21 +155,27 @@ impl Tape {
         Ok(())
     }
 
-    /// Every tape starts on its own nonce.
-    pub fn seed_nonce(&mut self, slot_hash: Hash) {
-        self.nonce = hashv(&[&slot_hash.to_bytes(), &self.id.pack()]);
-    }
-
-    pub fn advance_nonce(&mut self, slot_hash: Hash) {
-        self.nonce = hashv(&[&self.nonce.to_bytes(), &slot_hash.to_bytes()]);
-    }
-
-    /// Remove every track and revoke every share token. The reservation stays
-    /// as it is.
-    pub fn rewind(&mut self, slot_hash: Hash) {
+    /// Remove every track, increment rewind_count, and reset encryption_index to 0.
+    /// The reservation stays as it is.
+    pub fn rewind(&mut self) -> ProgramResult {
+        let next_rewind_count = self
+            .rewind_count
+            .checked_add(1)
+            .ok_or(ProgramError::ArithmeticOverflow)?;
         self.tracks.clear();
         self.used = StorageUnits::zero();
-        self.advance_nonce(slot_hash);
+        self.rewind_count = next_rewind_count;
+        self.encryption_index = 0;
+        Ok(())
+    }
+
+    /// Increment the tape's encryption index, capped at `u16::MAX` to fit `ObjectHeader`.
+    pub fn advance_encryption_index(&mut self) -> ProgramResult {
+        if self.encryption_index >= u16::MAX as u64 {
+            return Err(TapeError::EncryptionIndexOverflow.into());
+        }
+        self.encryption_index += 1;
+        Ok(())
     }
 
     #[inline(always)]
@@ -217,5 +225,26 @@ mod tests {
     #[test]
     fn short_account() {
         assert!(Tape::unpack_with_discriminator(&[0u8; 14]).is_err());
+    }
+
+    #[test]
+    fn rewind_and_advance_encryption_index() {
+        let mut tape = Tape::zeroed();
+        assert_eq!(tape.rewind_count, 0);
+        assert_eq!(tape.encryption_index, 0);
+
+        tape.advance_encryption_index().unwrap();
+        tape.advance_encryption_index().unwrap();
+        assert_eq!(tape.encryption_index, 2);
+
+        tape.rewind().unwrap();
+        assert_eq!(tape.rewind_count, 1);
+        assert_eq!(tape.encryption_index, 0);
+
+        tape.encryption_index = u16::MAX as u64;
+        assert_eq!(
+            tape.advance_encryption_index(),
+            Err(TapeError::EncryptionIndexOverflow.into())
+        );
     }
 }

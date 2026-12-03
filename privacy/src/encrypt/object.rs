@@ -40,19 +40,25 @@ pub fn encrypt_object<Data>(
 where
     Data: AsRef<[u8]>,
 {
-    let content_key = key.content_key(name)?;
+    let (content_key, encryption_index) = key.write_content_key(name)?;
     let name = key.encrypt_name(name)?;
-    let data = encrypt_whole(&content_key, content_type, data.as_ref())?;
+    let data = encrypt_whole(
+        &content_key,
+        encryption_index,
+        content_type,
+        data.as_ref(),
+    )?;
 
     Ok(EncryptedObject { name, data })
 }
 
 /// Encrypt a whole payload under a salt made from its content
 ///
-/// The same bytes under the same key and content type encrypt to the same
-/// bytes every time.
+/// The same bytes under the same key, encryption index, and content type
+/// encrypt to the same bytes every time.
 pub fn encrypt_whole(
     key: &ContentKey,
+    encryption_index: u16,
     content_type: ContentType,
     data: &[u8],
 ) -> Result<Vec<u8>, PrivacyError> {
@@ -64,7 +70,14 @@ pub fn encrypt_whole(
     let metadata = to_metadata(content_type);
 
     let mut encrypted = Vec::with_capacity(encrypted_length.0 as usize);
-    encrypt_payload_with_digest(key, &metadata, data, digest, &mut encrypted)?;
+    encrypt_payload_with_digest(
+        key,
+        encryption_index,
+        &metadata,
+        data,
+        digest,
+        &mut encrypted,
+    )?;
 
     Ok(encrypted)
 }
@@ -79,38 +92,69 @@ mod tests {
     use crate::decrypt::payload::decrypt_payload;
     use crate::keys::encryption_key::{EncryptionKey, ENCRYPTION_KEY_BYTES};
     use crate::object::content_key::CONTENT_KEY_BYTES;
-    use crate::object::header::is_encrypted_object;
+    use crate::object::header::{is_encrypted_object, ObjectHeader};
     use crate::object::metadata::to_content_type;
     use crate::object::types::EncryptedLength;
-    use crate::share::share_file::decrypt_share;
+    use crate::share::keyring::{build_keyring, decrypt_keyring_as_reader};
 
     const FOLDER: &[u8] = b"notes";
     const NAME: &[u8] = b"notes/a.txt";
     const OUTSIDE: &[u8] = b"photos/a.jpg";
     const NOTE: &[u8] = b"a short note";
-    const TOKEN: &[u8] = b"an opaque share token";
+    const TAPE_NUMBER: u64 = 7;
+    const TAPE_REWIND_COUNT: u64 = 0;
 
     fn content_key() -> ContentKey {
         ContentKey::new([0x11; CONTENT_KEY_BYTES])
     }
 
+    fn encryption_key() -> EncryptionKey {
+        EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES])
+    }
+
     // the read key of a tape of its own, so two calls give unrelated keys
     fn read_key() -> ReadKey {
-        let key = EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES]);
-
-        ReadKey::from_encryption_key(&key, Address::new_unique())
-            .expect("tape read key")
+        ReadKey::from_encryption_key(
+            &encryption_key(),
+            Address::new_unique(),
+            TAPE_NUMBER,
+            TAPE_REWIND_COUNT,
+            0,
+        )
+        .expect("tape read key")
     }
 
     // the read key a share of a folder gives its reader
     fn share_folder(owner: &ReadKey, folder: &[u8]) -> ReadKey {
+        let operator = Keypair::from_secret(SecretKey::from_bytes([9; 32]));
         let reader = Keypair::from_secret(SecretKey::from_bytes([7; 32]));
-        let share = owner
-            .encrypt_share(TOKEN, folder, &reader.pubkey())
-            .expect("encrypt the share file");
-        let share = decrypt_share(&share, &reader).expect("decrypt the share");
+        let keyring = build_keyring(
+            &operator,
+            &encryption_key(),
+            owner.tape(),
+            owner.tape_number(),
+            owner.tape_rewind_count(),
+            owner.encryption_index(),
+            folder,
+            true,
+            &[reader.pubkey()],
+        )
+        .expect("build keyring");
+        let header =
+            crate::share::keyring::KeyringHeader::unpack(&keyring).expect("hdr");
 
-        ReadKey::from_share(owner.tape(), share).expect("folder read key")
+        decrypt_keyring_as_reader(
+            &keyring,
+            &reader,
+            owner.tape(),
+            owner.tape_number(),
+            owner.tape_rewind_count(),
+            owner.encryption_index(),
+            header.scope_hash,
+            operator.pubkey().address(),
+            Address::default(),
+        )
+        .expect("decrypt keyring")
     }
 
     // encrypt `NOTE` as text under a plain name
@@ -190,12 +234,13 @@ mod tests {
     #[test]
     fn whole_payload() {
         let key = content_key();
-        let first = encrypt_whole(&key, ContentType::TextPlain, NOTE)
+        let first = encrypt_whole(&key, 3, ContentType::TextPlain, NOTE)
             .expect("first pass");
-        let second = encrypt_whole(&key, ContentType::TextPlain, NOTE)
+        let second = encrypt_whole(&key, 3, ContentType::TextPlain, NOTE)
             .expect("second pass");
         let mut plain = Vec::new();
 
+        let header = ObjectHeader::unpack(&first).expect("header");
         let metadata = decrypt_payload(
             &key,
             first.as_slice(),
@@ -204,6 +249,7 @@ mod tests {
         )
         .expect("decrypt");
 
+        assert_eq!(header.encryption_index, 3);
         assert_eq!(first, second);
         assert_eq!(plain, NOTE);
         assert_eq!(to_content_type(metadata), ContentType::TextPlain);

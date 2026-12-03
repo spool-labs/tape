@@ -49,6 +49,7 @@ pub const VOTE_EVICTION:      &[u8] = b"eviction";
 pub const VOTE_STANDBY:       &[u8] = b"standby";
 pub const SNAPSHOT_TAPE:      &[u8] = b"snapshot_tape";
 pub const EVENT:              &[u8] = b"event";
+pub const SHARE:              &[u8] = b"share";
 
 pub const SYSTEM_ADDRESS: Address =
     Address::new(ed25519::derive_program_address(&[SYSTEM], &PROGRAM_ID).0);
@@ -310,6 +311,14 @@ pub fn standby_vote_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) ->
     Address::find_program_address(&[VOTE, VOTE_STANDBY, &voting.pack(), &target.pack(), hash.as_ref()], id())
 }
 
+#[inline(always)]
+pub fn share_pda(tape: Address, reader: Address, key_hash: Hash) -> (Address, u8) {
+    Address::find_program_address(
+        &[SHARE, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
+        id(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use solana_program::pubkey::Pubkey;
@@ -435,5 +444,24 @@ mod tests {
         for other in changed {
             assert_ne!(track.address(), other.address());
         }
+    }
+
+    #[test]
+    fn share_pda_distinct_per_seed() {
+        let tape = Address::new([1u8; 32]);
+        let reader = Address::new([2u8; 32]);
+        let key_hash = Hash([3u8; 32]);
+
+        let (pda, bump) = share_pda(tape, reader, key_hash);
+        let (recomputed, recomputed_bump) = Pubkey::find_program_address(
+            &[SHARE, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
+            &id(),
+        );
+        assert_eq!(pda, Address::from(recomputed));
+        assert_eq!(bump, recomputed_bump);
+
+        assert_ne!(pda, share_pda(Address::new([9u8; 32]), reader, key_hash).0);
+        assert_ne!(pda, share_pda(tape, Address::new([9u8; 32]), key_hash).0);
+        assert_ne!(pda, share_pda(tape, reader, Hash([9u8; 32])).0);
     }
 }

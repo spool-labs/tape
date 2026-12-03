@@ -50,7 +50,7 @@ use tape_store_rocks::{RocksStore, SplitStore};
 ///
 /// A store with no version key is at version 0. tape-migrate brings an older
 /// store up to this version, and the node refuses to start on any other.
-pub const SCHEMA_VERSION: u64 = 3;
+pub const SCHEMA_VERSION: u64 = 4;
 
 /// Wrapper around TypedStore providing tape-specific storage operations
 pub struct TapeStore<S: Store> {
@@ -277,7 +277,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         };
 
         store.put_tape(address, info.clone()).unwrap();
@@ -506,7 +507,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -640,7 +642,8 @@ mod tests {
                         tree_start: TrackNumber(0),
                         authority: Address::default(),
                         delegate: Address::default(),
-                        nonce: Hash::default(),
+                        rewind_count: 0,
+                        encryption_index: 0,
                     },
                 )
                 .unwrap();

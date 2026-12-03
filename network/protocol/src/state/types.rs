@@ -451,9 +451,11 @@ impl ProtocolState {
             | ReplayableEvent::VoteProposed { .. }
             | ReplayableEvent::VoteRecorded { .. }
             | ReplayableEvent::SetTapeDelegate { .. }
-            | ReplayableEvent::AdvanceTapeNonce { .. }
             | ReplayableEvent::RewindTape { .. }
-            | ReplayableEvent::RenewTape { .. } => {}
+            | ReplayableEvent::RenewTape { .. }
+            | ReplayableEvent::ShareCreated(_)
+            | ReplayableEvent::ShareClosed(_)
+            | ReplayableEvent::TapeKeyRotated { .. } => {}
         }
     }
 

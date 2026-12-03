@@ -279,7 +279,16 @@ pub async fn query_find_track<Blockchain: Rpc, Cluster: Api>(
             };
             async move { client.api.find_track(node, &req).await }
         },
-        |res: FindTrackRes| async move { Ok(Some(res)) },
+        |res: FindTrackRes| async move {
+            if key_kind == KeyKind::Share {
+                let valid = res.track.tape == *tape
+                    && res.track.key_hash == key_hash
+                    && res.track.key_kind_enum() == Some(KeyKind::Share)
+                    && res.track.is_certified();
+                return Ok(valid.then_some(res));
+            }
+            Ok(Some(res))
+        },
     )
     .await
     .map(|res| res.track)

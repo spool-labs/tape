@@ -8,7 +8,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::track::TRACK_TREE_HEIGHT;
-use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_core::types::TrackNumber;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
@@ -179,42 +179,58 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .key_kind_enum()
         .ok_or_else(|| RouteError::BadRequest("find track request: unknown key_kind".into()))?;
 
-    let pending_tracks = state.context.pending.registered_tracks_by_tape(tape);
-    // The row has the number of the tape at this address now, and the tracks
-    // from its tree's start on are the ones the tape holds.
-    let tape_row = tape_with_pending(&state, tape)?;
-    let disk_tracks = match &tape_row {
-        Some(tape_row) => state
-            .context
-            .store
-            .iter_tracks_by_tape_from(
-                tape,
-                tape_row.id,
-                tape_row.tree_start.checked_prev(),
-                MAX_TRACK_SCAN_LIMIT,
-            )
-            .map_err(store_error)?,
-        None => Vec::new(),
-    };
-    // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
-    let mut matches =
-        merge_pending_tape_tracks(&state, tape_row.as_ref(), disk_tracks, pending_tracks)
-        .into_iter()
-        .filter(|track| track.key_hash == request.key_hash)
-        .filter(|track| track.key_kind_enum() == Some(key_kind))
-        .collect::<Vec<_>>();
-    matches.sort_by_key(|track| track.track_number.0);
-
-    let track = match request.version {
-        tape_protocol::api::ops::FindTrackVersion::Latest => matches.pop(),
-        tape_protocol::api::ops::FindTrackVersion::Number(track_number) => matches
-            .into_iter()
-            .find(|track| track.track_number == track_number),
-    }
+    let track = find_track_in(
+        state.context.store.as_ref(),
+        state.context.pending.as_ref(),
+        tape,
+        &request,
+        key_kind,
+    )
+    .map_err(store_error)?
     .ok_or(RouteError::NotFound)?;
 
     binary_response(&TrackResponse {
         track: track.pack(),
+    })
+}
+
+fn find_track_in<Db: Store>(
+    store: &TapeStore<Db>,
+    pending: &PendingTracks,
+    tape: Address,
+    request: &FindTrackRequest,
+    key_kind: KeyKind,
+) -> Result<Option<CompressedTrack>, TapeStoreError> {
+    let pending_tracks = pending.registered_tracks_by_tape(tape);
+    // The row has the number of the tape at this address now, and the tracks
+    // from its tree's start on are the ones the tape holds.
+    let tape_row = pending.apply_to_tape(tape, store.get_tape(tape)?);
+    let disk_tracks = match &tape_row {
+        Some(tape_row) => store.iter_tracks_by_tape_from(
+            tape,
+            tape_row.id,
+            tape_row.tree_start.checked_prev(),
+            MAX_TRACK_SCAN_LIMIT,
+        )?,
+        None => Vec::new(),
+    };
+    // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
+    // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
+    // an in-progress `Prepare` (`K_next`) is never exposed before certification.
+    let mut matches =
+        merge_pending_tape_tracks_in(pending, tape_row.as_ref(), disk_tracks, pending_tracks)
+            .into_iter()
+            .filter(|track| track.key_hash == request.key_hash)
+            .filter(|track| track.key_kind_enum() == Some(key_kind))
+            .filter(|track| key_kind != KeyKind::Share || track.is_certified())
+            .collect::<Vec<_>>();
+    matches.sort_by_key(|track| track.track_number.0);
+
+    Ok(match request.version {
+        tape_protocol::api::ops::FindTrackVersion::Latest => matches.pop(),
+        tape_protocol::api::ops::FindTrackVersion::Number(track_number) => matches
+            .into_iter()
+            .find(|track| track.track_number == track_number),
     })
 }
 
@@ -354,15 +370,25 @@ fn merge_pending_tape_tracks<Db: Store, Cluster: Api, Blockchain: Rpc>(
     disk_tracks: Vec<CompressedTrack>,
     pending_tracks: Vec<(Address, CompressedTrack)>,
 ) -> Vec<CompressedTrack> {
+    merge_pending_tape_tracks_in(
+        state.context.pending.as_ref(),
+        tape_row,
+        disk_tracks,
+        pending_tracks,
+    )
+}
+
+fn merge_pending_tape_tracks_in(
+    pending: &PendingTracks,
+    tape_row: Option<&TapeInfo>,
+    disk_tracks: Vec<CompressedTrack>,
+    pending_tracks: Vec<(Address, CompressedTrack)>,
+) -> Vec<CompressedTrack> {
     let mut by_number = BTreeMap::new();
 
     for disk_track in disk_tracks {
         let track_addr = disk_track.address();
-        if let Some(track) = state
-            .context
-            .pending
-            .apply_to_track(track_addr, Some(disk_track))
-        {
+        if let Some(track) = pending.apply_to_track(track_addr, Some(disk_track)) {
             by_number.insert(track.track_number, track);
         }
     }
@@ -699,5 +725,85 @@ mod tests {
         assert_eq!(shelf.name_of(&stored), None);
         assert_eq!(shelf.name_of(&confirmed), None);
         assert_eq!(shelf.name_of(&unknown), None);
+    }
+
+    // find_track returns certified KeyKind::Share keyrings and ignores uncertified ones
+    #[test]
+    fn find_track_share_requires_certified() {
+        use tape_protocol::api::ops::FindTrackVersion;
+
+        let shelf = Shelf::new();
+        let key_hash = tape_core::share::keyring_key_hash(hash(b"photos/"), 1);
+
+        let mut registered = shelf.named_write(1, b"");
+        registered.state.key_hash = key_hash;
+        registered.state.key_kind = KeyKind::Share as u8;
+        registered.state.value_kind = ValueKind::Coded as u8;
+        registered.state.state = TrackState::Registered as u8;
+        registered.state.flags = TrackFlags::PRIVATE as u8;
+        registered.object = None;
+
+        // Uncertified pending KeyKind::Share is invisible to both Latest and Number lookups.
+        shelf.confirm_write(&registered);
+        let latest_req = FindTrackRequest {
+            key_hash,
+            key_kind: KeyKind::Share as u8,
+            version: FindTrackVersion::Latest,
+        };
+        let number_req = FindTrackRequest {
+            key_hash,
+            key_kind: KeyKind::Share as u8,
+            version: FindTrackVersion::Number(TrackNumber(1)),
+        };
+        assert_eq!(
+            find_track_in(&shelf.store, &shelf.pending, shelf.tape, &latest_req, KeyKind::Share)
+                .expect("find"),
+            None,
+        );
+        assert_eq!(
+            find_track_in(&shelf.store, &shelf.pending, shelf.tape, &number_req, KeyKind::Share)
+                .expect("find"),
+            None,
+        );
+
+        // Once certified, find_track returns it.
+        shelf
+            .pending
+            .apply_certify(SlotNumber(31), registered.state.address());
+        let certified = CompressedTrack {
+            state: TrackState::Certified as u8,
+            ..registered.state
+        };
+        assert_eq!(
+            find_track_in(&shelf.store, &shelf.pending, shelf.tape, &latest_req, KeyKind::Share)
+                .expect("find"),
+            Some(certified),
+        );
+
+        // A newer uncertified keyring at the same key_hash does not shadow the certified one.
+        let mut newer_uncertified = registered.clone();
+        newer_uncertified.state.track_number = TrackNumber(2);
+        shelf.confirm_write(&newer_uncertified);
+        assert_eq!(
+            find_track_in(&shelf.store, &shelf.pending, shelf.tape, &latest_req, KeyKind::Share)
+                .expect("find"),
+            Some(certified),
+        );
+
+        // By contrast, non-Share (Name) tracks still return uncertified registrations.
+        let mut uncertified_name = shelf.named_write(3, NAME);
+        uncertified_name.state.value_kind = ValueKind::Coded as u8;
+        uncertified_name.state.state = TrackState::Registered as u8;
+        shelf.confirm_write(&uncertified_name);
+        let name_req = FindTrackRequest {
+            key_hash: hash(NAME),
+            key_kind: KeyKind::Name as u8,
+            version: FindTrackVersion::Latest,
+        };
+        assert_eq!(
+            find_track_in(&shelf.store, &shelf.pending, shelf.tape, &name_req, KeyKind::Name)
+                .expect("find"),
+            Some(uncertified_name.state),
+        );
     }
 }

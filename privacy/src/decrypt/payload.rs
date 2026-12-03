@@ -26,15 +26,46 @@ pub fn decrypt_payload(
     key: &ContentKey,
     mut reader: impl Read,
     encrypted_length: EncryptedLength,
-    mut writer: impl Write,
+    writer: impl Write,
 ) -> Result<Metadata, ObjectError> {
     let header = read_header(&mut reader)?;
     let decryptor = SegmentDecryptor::try_new(key, &header, encrypted_length)?;
 
+    decrypt_payload_with_decryptor(&decryptor, reader, writer)
+}
+
+/// Decrypt an object of `encrypted_length` bytes by reading its header first
+/// and resolving the object encryption key (`ContentKey`) for
+/// `header.encryption_index`.
+pub fn decrypt_payload_with_resolver<F, E>(
+    resolve_key: F,
+    mut reader: impl Read,
+    encrypted_length: EncryptedLength,
+    writer: impl Write,
+) -> Result<Metadata, E>
+where
+    F: FnOnce(u16) -> Result<ContentKey, E>,
+    E: From<ObjectError>,
+{
+    let header = read_header(&mut reader)?;
+    let decryptor = SegmentDecryptor::try_new_with_resolver(
+        resolve_key,
+        &header,
+        encrypted_length,
+    )?;
+
+    decrypt_payload_with_decryptor(&decryptor, reader, writer).map_err(E::from)
+}
+
+fn decrypt_payload_with_decryptor(
+    decryptor: &SegmentDecryptor,
+    mut reader: impl Read,
+    mut writer: impl Write,
+) -> Result<Metadata, ObjectError> {
     let mut segment = Vec::new();
     for index in 0..decryptor.header().segment_count().0 {
         let index = SegmentIndex(index);
-        read_segment(&decryptor, index, &mut reader, &mut segment)?;
+        read_segment(decryptor, index, &mut reader, &mut segment)?;
         writer.write_all(&segment).map_err(ObjectError::from_io)?;
     }
 
@@ -57,7 +88,7 @@ pub fn decrypt_range(
     mut reader: impl Read + Seek,
     encrypted_length: EncryptedLength,
     range: Range<PlaintextOffset>,
-    mut writer: impl Write,
+    writer: impl Write,
 ) -> Result<Metadata, ObjectError> {
     reader
         .seek(SeekFrom::Start(0))
@@ -65,6 +96,42 @@ pub fn decrypt_range(
     let header = read_header(&mut reader)?;
     let decryptor = SegmentDecryptor::try_new(key, &header, encrypted_length)?;
 
+    decrypt_range_with_decryptor(&decryptor, reader, range, writer)
+}
+
+/// Decrypt a plaintext byte range by reading the header first and resolving
+/// the object encryption key (`ContentKey`) for `header.encryption_index`.
+pub fn decrypt_range_with_resolver<F, E>(
+    resolve_key: F,
+    mut reader: impl Read + Seek,
+    encrypted_length: EncryptedLength,
+    range: Range<PlaintextOffset>,
+    writer: impl Write,
+) -> Result<Metadata, E>
+where
+    F: FnOnce(u16) -> Result<ContentKey, E>,
+    E: From<ObjectError>,
+{
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ObjectError::from_io)?;
+    let header = read_header(&mut reader)?;
+    let decryptor = SegmentDecryptor::try_new_with_resolver(
+        resolve_key,
+        &header,
+        encrypted_length,
+    )?;
+
+    decrypt_range_with_decryptor(&decryptor, reader, range, writer)
+        .map_err(E::from)
+}
+
+fn decrypt_range_with_decryptor(
+    decryptor: &SegmentDecryptor,
+    mut reader: impl Read + Seek,
+    range: Range<PlaintextOffset>,
+    mut writer: impl Write,
+) -> Result<Metadata, ObjectError> {
     let wanted = range.start.0..range.end.0;
     let segments = find_segments(decryptor.header(), &range)?;
     let start = decryptor.encrypted_range(segments.start)?.start;
@@ -77,7 +144,7 @@ pub fn decrypt_range(
     for index in segments.start.0..segments.end.0 {
         let segment_start = index * segment_size;
         let index = SegmentIndex(index);
-        read_segment(&decryptor, index, &mut reader, &mut segment)?;
+        read_segment(decryptor, index, &mut reader, &mut segment)?;
 
         let plaintext_bytes = segment.len() as u64;
         let from = wanted.start.saturating_sub(segment_start);
@@ -193,6 +260,7 @@ mod tests {
         let key = test_key();
         encrypt_payload_with_segment_bytes(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext,
@@ -570,6 +638,7 @@ mod tests {
     #[test]
     fn zero_segment() {
         let header = ObjectHeader::new(
+            0,
             SegmentSize(0),
             PlaintextLength(10),
             Hash([0; HASH_BYTES]),
@@ -582,5 +651,55 @@ mod tests {
             segment_bytes: SegmentSize(0),
         };
         assert_eq!(segments, Err(refused));
+    }
+
+    // resolver helpers inspect header.encryption_index before decrypting
+    #[test]
+    fn resolver_decrypt_payload_and_range() {
+        let key_v0 = ContentKey::new([0x11; CONTENT_KEY_BYTES]);
+        let key_v2 = ContentKey::new([0x22; CONTENT_KEY_BYTES]);
+        let plain = payload(2 * SEGMENT + 15);
+        let mut obj = Vec::new();
+        encrypt_payload_with_segment_bytes(
+            &key_v2,
+            2,
+            &METADATA,
+            SEGMENT_BYTES,
+            plain.as_slice(),
+            PlaintextLength(plain.len() as u64),
+            &mut obj,
+        )
+        .expect("encrypt v2");
+
+        let resolve = |v: u16| -> Result<ContentKey, ObjectError> {
+            match v {
+                0 => Ok(key_v0.clone()),
+                2 => Ok(key_v2.clone()),
+                _ => Err(ObjectError::WrongKey),
+            }
+        };
+
+        let mut out = Vec::new();
+        let meta = decrypt_payload_with_resolver(
+            resolve,
+            obj.as_slice(),
+            encrypted_length(&obj),
+            &mut out,
+        )
+        .expect("decrypt payload");
+        assert_eq!(meta, METADATA);
+        assert_eq!(out, plain);
+
+        let mut ranged = Vec::new();
+        let meta = decrypt_range_with_resolver(
+            resolve,
+            Cursor::new(&obj),
+            encrypted_length(&obj),
+            offsets(20..90),
+            &mut ranged,
+        )
+        .expect("decrypt range");
+        assert_eq!(meta, METADATA);
+        assert_eq!(ranged, plain[20..90]);
     }
 }

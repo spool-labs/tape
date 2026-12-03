@@ -92,7 +92,8 @@ pub fn put_tape(
         tree_start,
         authority: Address::default(),
         delegate: Address::default(),
-        nonce: Hash::default(),
+        rewind_count: 0,
+        encryption_index: 0,
     };
     store.put_tape(tape_at(seed), row).expect("tape stored");
 
@@ -338,7 +339,7 @@ pub fn rewind(seed: u8, tree_start: u64) -> ReplayableEvent {
         id: tape_number(seed),
         epoch: EPOCH,
         tree_start: TrackNumber(tree_start),
-        nonce: Hash::default(),
+        rewind_count: 1,
     }
 }
 
@@ -354,7 +355,7 @@ pub fn renew(seed: u8, tree_start: u64) -> ReplayableEvent {
         burned: TAPE(0),
         scheduled: TAPE(0),
         tree_start: TrackNumber(tree_start),
-        nonce: Hash::default(),
+        rewind_count: 1,
     }
 }
 

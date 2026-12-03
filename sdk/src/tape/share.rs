@@ -1,327 +1,1624 @@
-use std::time::Duration;
+//! On-chain shares (`Share` PDAs) and signed encrypted keyring tracks (`KeyKind::Share`).
 
-use tape_rpc::Rpc;
-use tape_api::instruction::build_advance_tape_nonce_ix;
-use tape_core::share::{unix_now, ShareToken, ALL_TRACKS, FOLDER_END};
-use tape_core::types::tls::NetworkTlsPubkey;
-use tape_crypto::ed25519::Pubkey;
-use tape_crypto::hash::{hash, Hash};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use solana_hash::Hash as Blockhash;
+use solana_instruction::Instruction;
+use tracing::debug;
+
+use tape_api::compute::{CLOSE_SHARE_CU, ROTATE_TAPE_KEY_CU};
+use tape_api::instruction::{
+    build_close_share_ix, build_create_share_ix, build_rotate_tape_key_ix,
+};
+use tape_api::program::tapedrive::{self, share_pda, TrackAddress};
+use tape_api::state::{Share, Tape};
+use tape_core::share::{keyring_key_hash, unix_now, FOLDER_END};
+use tape_core::track::data::KeyInput;
+use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
+use tape_crypto::address::Address;
+use tape_crypto::ed25519::{Keypair, Pubkey};
+use tape_crypto::hash::Hash;
 use tape_privacy::errors::PrivacyError;
+use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::read_key::ReadKey;
+use tape_privacy::share::errors::ShareError;
+use tape_privacy::share::keyring::{
+    build_keyring, decrypt_keyring_as_owner, decrypt_keyring_as_reader, encrypt_scope,
+    KeyringHeader,
+};
+use tape_protocol::api::{
+    ApiError, FindTrackVersion, ListSharesByReaderReq, ListSharesByTapeReq, ShareListItem,
+};
 use tape_protocol::Api;
+use tape_rpc::{Rpc, RpcError};
+use tape_rpc_client::sign_transaction;
 
+use crate::bootstrap::counts_against_peer;
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
+use crate::metrics::Operation;
 use crate::tapedrive::Tapedrive;
+use crate::track::resume::load_verified_tracks;
+use crate::track::write::write_key_input_track;
+use crate::track::{queryable_peers, ReadRole};
+
+/// Maximum accounts fetched per Solana `getMultipleAccounts` RPC call.
+const MAX_ACCOUNTS_PER_CALL: usize = 100;
+
+/// Minimum peer fan-out when listing shares so no single rogue node can omit grants.
+const MIN_SHARE_FAN_OUT: usize = 3;
+
+/// Maximum `CloseShare` instructions packed into a single transaction.
+const MAX_CLOSES_PER_TX: usize = 16;
+
+/// Verified on-chain share grant for one reader on one file or folder scope of a tape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShareInfo {
+    pub address: Address,
+    pub tape: Address,
+    pub tape_number: u64,
+    pub tape_rewind_count: u64,
+    pub reader: Address,
+    pub key_hash: Hash,
+    pub signer: Address,
+    pub rent_payer: Address,
+    pub expiry: i64,
+}
+
+impl ShareInfo {
+    fn from_onchain(address: Address, share: &Share) -> Self {
+        Self {
+            address,
+            tape: share.tape,
+            tape_number: share.tape_number.as_u64(),
+            tape_rewind_count: share.tape_rewind_count,
+            reader: share.reader,
+            key_hash: share.key_hash,
+            signer: share.signer,
+            rent_payer: share.rent_payer,
+            expiry: share.expiry,
+        }
+    }
+}
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
-    /// Sign a share token that lets one reader fetch the tracks under one `key_hash`, or every track with `ALL_TRACKS`
+    /// Share a named file (`b"notes.txt"`) or folder (`b"photos/"`) with `reader` for `ttl`.
     ///
-    /// A token for one `key_hash` opens the `Name` track that holds it and
-    /// that file's `Chunk` tracks. A track written with no name opens only
-    /// with `ALL_TRACKS`.
+    /// Executes Solana first, then Tapedrive, then best-effort cleanup:
+    /// 1. Creates the on-chain `Share` PDA (atomically closing any existing PDA at the same
+    ///    address first and refunding its original `rent_payer`).
+    /// 2. Builds, signs, writes, and certifies the updated `KeyKind::Share` keyring track at
+    ///    the tape's current `encryption_index` containing all active readers for this scope.
+    /// 3. On mutable tapes, best-effort deletes the previous keyring track for this scope and
+    ///    `encryption_index`.
     pub async fn share(
         &self,
         operator: &impl TapeOperator,
-        key_hash: Hash,
-        reader: NetworkTlsPubkey,
+        path: &[u8],
+        reader: Address,
         ttl: Duration,
-    ) -> Result<ShareToken, TapedriveError> {
-        let tape = self.get_tape(&operator.address()).await?;
-        let expiry = unix_now().saturating_add(ttl.as_secs() as i64);
+    ) -> Result<ShareInfo, TapedriveError> {
+        let payer = self.payer()?;
+        let encryption_key = operator
+            .encryption_key()?
+            .ok_or(PrivacyError::MissingKey)?;
+        let reader_pubkey = validate_reader_address(reader)?;
+        let ttl_secs = validate_ttl(ttl)?;
 
-        Ok(ShareToken::issue(
-            operator.keypair(),
-            operator.address(),
-            key_hash,
+        let tape_addr = operator.address();
+        let (normalized_path, is_folder, scope_hash) =
+            parse_and_encrypt_scope(&encryption_key, &tape_addr, path)?;
+
+        let tape = self.get_tape(&tape_addr).await?;
+        let encryption_index = to_encryption_index(tape.encryption_index)?;
+
+        // Discover existing active readers for this scope (from peer share listings and any
+        // existing keyring track) and verify every candidate PDA directly against Solana.
+        let mut candidate_readers: HashSet<Address> = HashSet::new();
+        for item in fan_out_shares_by_tape(self, tape_addr).await? {
+            if item.tape == tape_addr && item.key_hash == scope_hash {
+                candidate_readers.insert(item.reader);
+            }
+        }
+
+        let target_keyring_hash = keyring_key_hash(scope_hash, encryption_index);
+        let prev_track = match self
+            .find_track(
+                &tape_addr,
+                target_keyring_hash,
+                KeyKind::Share,
+                FindTrackVersion::Latest,
+            )
+            .await
+        {
+            Ok(track) => {
+                if let Ok(bytes) = self
+                    .read_known(&track.address(), track, Operation::ReadTrack, ReadRole::Lone)
+                    .await
+                {
+                    if let Ok(info) = decrypt_keyring_as_owner(
+                        &bytes,
+                        &encryption_key,
+                        tape_addr,
+                        tape.id.as_u64(),
+                        tape.rewind_count,
+                    ) {
+                        if info.encryption_index == encryption_index
+                            && info.scope_hash == scope_hash
+                        {
+                            candidate_readers.extend(info.readers);
+                        }
+                    }
+                }
+                Some(track)
+            }
+            Err(TapedriveError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+
+        let candidates: Vec<(Address, Address, Hash)> = candidate_readers
+            .into_iter()
+            .map(|r| (tape_addr, r, scope_hash))
+            .collect();
+        let now = unix_now();
+        let verified_existing = fetch_verified_shares(self, &candidates).await?;
+
+        // Step 1 (Solana first): close any existing PDA at `(tape, reader, scope_hash)` and
+        // create the new immutable Share PDA atomically.
+        let (share_address, _) = share_pda(tape_addr, reader, scope_hash);
+        let payer_addr: Address = payer.pubkey().into();
+        let signer_addr: Address = operator.pubkey().into();
+
+        let mut ixs = Vec::with_capacity(2);
+        if let Some(existing) = fetch_optional_share(self, share_address).await? {
+            ixs.push(build_close_share_ix(
+                payer_addr,
+                signer_addr,
+                tape_addr,
+                share_address,
+                existing.rent_payer,
+            ));
+        }
+
+        let expiry = unix_now().saturating_add(ttl_secs);
+        ixs.push(build_create_share_ix(
+            payer_addr,
+            signer_addr,
+            tape_addr,
             reader,
-            tape.nonce,
+            scope_hash,
             expiry,
-        ))
+        ));
+
+        self.rpc()
+            .send_instructions_with_signers(payer, ixs, &[operator.keypair()])
+            .await?;
+
+        let created = fetch_optional_share(self, share_address)
+            .await?
+            .ok_or(TapedriveError::NotFound)?;
+
+        // Step 2 (Tapedrive second): build, write, and certify the updated keyring track.
+        let mut active_readers = Vec::with_capacity(verified_existing.len() + 1);
+        for (_, share) in verified_existing {
+            if share.tape == tape_addr
+                && share.key_hash == scope_hash
+                && share.reader != reader
+                && share.is_active(created.tape_number, created.tape_rewind_count, now)
+            {
+                if let Ok(pubkey) = Pubkey::from_bytes(share.reader.to_bytes()) {
+                    active_readers.push(pubkey);
+                }
+            }
+        }
+        active_readers.push(reader_pubkey);
+
+        let keyring_bytes = build_keyring(
+            operator.keypair(),
+            &encryption_key,
+            tape_addr,
+            created.tape_number.as_u64(),
+            created.tape_rewind_count,
+            encryption_index,
+            &normalized_path,
+            is_folder,
+            &active_readers,
+        )
+        .map_err(PrivacyError::Share)?;
+
+        write_key_input_track(
+            self,
+            operator,
+            KeyInput::Share(target_keyring_hash),
+            &keyring_bytes,
+            None,
+            TrackFlags::PRIVATE,
+        )
+        .await?;
+
+        // Step 3 (Cleanup, mutable tapes only): best-effort delete previous keyring track.
+        if !tape.is_immutable() {
+            if let Some(prev) = prev_track {
+                if !prev.is_immutable() {
+                    if let Err(error) = self.delete_as(operator, prev.address()).await {
+                        debug!(
+                            %error,
+                            track = %prev.address(),
+                            "best-effort delete of previous keyring track failed"
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(ShareInfo::from_onchain(share_address, &created))
     }
 
-    /// Make a share file that lets one reader read one path of a tape's private objects
+    /// Revoke `reader`'s access to `path` using Prepare -> Commit -> Cleanup.
     ///
-    /// A path that ends with `/` is a folder, and the share covers every
-    /// object under it, those added later included. Any other path is one
-    /// object, with every later write under its name. An empty path is the
-    /// whole tape, the only share whose token covers every track.
-    ///
-    /// The file holds a token for the path, signed as `share` signs one, and
-    /// the key of the path, locked to the reader's key. An operator with no
-    /// encryption key fails with `PrivacyError::MissingKey`.
-    pub async fn share_path(
+    /// - If the `Share` PDA is already stale (from an earlier rewind/renew/tape incarnation),
+    ///   closes the PDA without rotating `encryption_index`.
+    /// - Otherwise, prepares new `K_next` keyrings at `encryption_index + 1` for every surviving
+    ///   active scope on the tape before atomically closing the target `Share` PDA and rotating
+    ///   `Tape.encryption_index` on Solana. On mutable tapes, best-effort deletes old `K_curr` tracks.
+    pub async fn unshare(
         &self,
         operator: &impl TapeOperator,
         path: &[u8],
-        reader: NetworkTlsPubkey,
-        ttl: Duration,
-    ) -> Result<Vec<u8>, TapedriveError> {
-        let read_key = operator.derive_read_key()?.ok_or(PrivacyError::MissingKey)?;
-        let key_path = get_key_path(path)?;
-        // a folder path ends with an empty part, which stays empty when
-        // encrypted, so its stored form keeps the separator that ends it
-        let key_hash = match path.is_empty() {
-            true => ALL_TRACKS,
-            false => hash(read_key.encrypt_name(path)?.as_bytes()),
-        };
-        let Ok(lock) = Pubkey::from_bytes(reader.into_bytes()) else {
-            return Err(TapedriveError::InvalidArgument(
-                "reader key is no ed25519 public key".into(),
-            ));
-        };
+        reader: Address,
+    ) -> Result<(), TapedriveError> {
+        let payer = self.payer()?;
+        let encryption_key = operator
+            .encryption_key()?
+            .ok_or(PrivacyError::MissingKey)?;
 
-        let token = self.share(operator, key_hash, reader, ttl).await?;
+        let tape_addr = operator.address();
+        let (normalized_path, is_folder, target_scope_hash) =
+            parse_and_encrypt_scope(&encryption_key, &tape_addr, path)?;
 
-        Ok(read_key.encrypt_share(&token.pack(), key_path, &lock)?)
+        let (target_addr, _) = share_pda(tape_addr, reader, target_scope_hash);
+        let target_share = fetch_optional_share(self, target_addr)
+            .await?
+            .ok_or(TapedriveError::NotFound)?;
+
+        let tape = self.get_tape(&tape_addr).await?;
+        let payer_addr: Address = payer.pubkey().into();
+        let signer_addr: Address = operator.pubkey().into();
+
+        // Stale PDAs from an earlier tape incarnation already have rotated object encryption keys;
+        // close them cleanly without bumping `encryption_index`.
+        if target_share.tape_number != tape.id
+            || target_share.tape_rewind_count != tape.rewind_count
+        {
+            let ix = build_close_share_ix(
+                payer_addr,
+                signer_addr,
+                tape_addr,
+                target_addr,
+                target_share.rent_payer,
+            );
+            self.rpc()
+                .send_instructions_with_signers(payer, vec![ix], &[operator.keypair()])
+                .await?;
+            return Ok(());
+        }
+
+        // Discover all active shares and scopes without trusting a single node.
+        let mut discovered = discover_tape_shares(self, &encryption_key, tape_addr).await?;
+        discovered
+            .scopes
+            .entry(target_scope_hash)
+            .or_insert_with(|| ScopeMeta {
+                plain_path: normalized_path,
+                is_folder,
+            });
+
+        let current_index = to_encryption_index(discovered.tape.encryption_index)?;
+        let next_index = current_index.checked_add(1).ok_or_else(|| {
+            TapedriveError::InvalidArgument("tape encryption_index reached u16::MAX".into())
+        })?;
+
+        // Prepare: group remaining active readers by scope, excluding the revoked share.
+        let mut surviving_by_scope: BTreeMap<Hash, Vec<Pubkey>> = BTreeMap::new();
+        for (addr, share) in &discovered.active_shares {
+            if *addr == target_addr {
+                continue;
+            }
+            if let Ok(pubkey) = Pubkey::from_bytes(share.reader.to_bytes()) {
+                surviving_by_scope
+                    .entry(share.key_hash)
+                    .or_default()
+                    .push(pubkey);
+            }
+        }
+
+        // Write & certify `K_next` at `index + 1` for every scope that still has >= 1 active reader.
+        // Any failure here (e.g., NoSpace) aborts cleanly with Solana untouched.
+        for (scope_hash, readers) in surviving_by_scope {
+            let meta = discovered
+                .scopes
+                .get(&scope_hash)
+                .ok_or(TapedriveError::NotFound)?;
+            let keyring_bytes = build_keyring(
+                operator.keypair(),
+                &encryption_key,
+                tape_addr,
+                discovered.tape.id.as_u64(),
+                discovered.tape.rewind_count,
+                next_index,
+                &meta.plain_path,
+                meta.is_folder,
+                &readers,
+            )
+            .map_err(PrivacyError::Share)?;
+
+            write_key_input_track(
+                self,
+                operator,
+                KeyInput::Share(keyring_key_hash(scope_hash, next_index)),
+                &keyring_bytes,
+                None,
+                TrackFlags::PRIVATE,
+            )
+            .await?;
+        }
+
+        // Commit: CloseShare + RotateTapeKey in one atomic Solana transaction.
+        let ixs = vec![
+            build_close_share_ix(
+                payer_addr,
+                signer_addr,
+                tape_addr,
+                target_addr,
+                target_share.rent_payer,
+            ),
+            build_rotate_tape_key_ix(payer_addr, signer_addr, tape_addr),
+        ];
+        self.rpc()
+            .send_instructions_with_signers(payer, ixs, &[operator.keypair()])
+            .await?;
+
+        // Cleanup (mutable tapes only): best-effort delete old K_curr tracks.
+        cleanup_keyring_tracks(self, operator, &discovered.tape, &discovered.curr_keyring_tracks)
+            .await;
+
+        Ok(())
     }
 
-    /// Revoke every shared token on a tape by advancing its nonce
-    pub async fn revoke_shared_tokens(
+    /// Revoke all shares on the operator's tape and rotate `Tape.encryption_index`.
+    ///
+    /// Discovers all shares via multi-peer fan-out, Merkle-verified `KeyKind::Share` tracks,
+    /// and Solana `getMultipleAccounts`, closes every `Share` PDA (putting `RotateTapeKey` in the
+    /// first transaction when any share belongs to the current tape incarnation), and on mutable
+    /// tapes best-effort deletes old keyring tracks.
+    pub async fn unshare_all(
         &self,
         operator: &impl TapeOperator,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let ix = build_advance_tape_nonce_ix(
-            payer.pubkey().into(),
-            operator.pubkey().into(),
-            operator.address(),
-        );
+        let encryption_key = operator
+            .encryption_key()?
+            .ok_or(PrivacyError::MissingKey)?;
 
-        self.rpc()
-            .send_instructions_with_signers(payer, vec![ix], &[operator.keypair()])
-            .await?;
+        let tape_addr = operator.address();
+        let discovered = discover_tape_shares(self, &encryption_key, tape_addr).await?;
+
+        let mut shares_to_close: Vec<(Address, Share)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (addr, share) in discovered
+            .active_shares
+            .iter()
+            .chain(discovered.stale_shares.iter())
+        {
+            if seen.insert(*addr) {
+                shares_to_close.push((*addr, *share));
+            }
+        }
+
+        let needs_rotate = shares_to_close.iter().any(|(_, s)| {
+            s.tape_number == discovered.tape.id
+                && s.tape_rewind_count == discovered.tape.rewind_count
+        });
+
+        if needs_rotate {
+            let current_index = to_encryption_index(discovered.tape.encryption_index)?;
+            current_index.checked_add(1).ok_or_else(|| {
+                TapedriveError::InvalidArgument("tape encryption_index reached u16::MAX".into())
+            })?;
+        }
+
+        let payer_addr: Address = payer.pubkey().into();
+        let signer_addr: Address = operator.pubkey().into();
+
+        if !shares_to_close.is_empty() {
+            let close_ixs: Vec<Instruction> = shares_to_close
+                .iter()
+                .map(|(addr, share)| {
+                    build_close_share_ix(payer_addr, signer_addr, tape_addr, *addr, share.rent_payer)
+                })
+                .collect();
+            let rotate_ix =
+                needs_rotate.then(|| build_rotate_tape_key_ix(payer_addr, signer_addr, tape_addr));
+            let batches = pack_close_batches(payer, operator.keypair(), close_ixs, rotate_ix)?;
+
+            for batch in batches {
+                self.rpc()
+                    .send_instructions_with_signers(payer, batch, &[operator.keypair()])
+                    .await?;
+            }
+        }
+
+        cleanup_keyring_tracks(self, operator, &discovered.tape, &discovered.curr_keyring_tracks)
+            .await;
 
         Ok(())
     }
+
+    /// List all active, unexpired, Solana-verified shares on `tape`.
+    pub async fn list_shares(&self, tape: &Address) -> Result<Vec<ShareInfo>, TapedriveError> {
+        let tape_account = self.get_tape(tape).await?;
+        let items = fan_out_shares_by_tape(self, *tape).await?;
+
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for item in items {
+            if item.tape == *tape && seen.insert((item.reader, item.key_hash)) {
+                candidates.push((*tape, item.reader, item.key_hash));
+            }
+        }
+
+        let now = unix_now();
+        let verified = fetch_verified_shares(self, &candidates).await?;
+        let mut out: Vec<ShareInfo> = verified
+            .into_iter()
+            .filter(|(_, share)| {
+                share.tape == *tape
+                    && share.is_active(tape_account.id, tape_account.rewind_count, now)
+            })
+            .map(|(addr, share)| ShareInfo::from_onchain(addr, &share))
+            .collect();
+        out.sort_by_key(|s| (s.key_hash.0, s.reader.to_bytes()));
+
+        Ok(out)
+    }
+
+    /// List all active, unexpired, Solana-verified shares granted to `reader` across tapes.
+    pub async fn list_shared_with(
+        &self,
+        reader: &Address,
+    ) -> Result<Vec<ShareInfo>, TapedriveError> {
+        let items = fan_out_shares_by_reader(self, *reader).await?;
+
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for item in items {
+            if item.reader == *reader && seen.insert((item.tape, item.key_hash)) {
+                candidates.push((item.tape, *reader, item.key_hash));
+            }
+        }
+
+        let verified_shares: Vec<(Address, Share)> = fetch_verified_shares(self, &candidates)
+            .await?
+            .into_iter()
+            .filter(|(_, share)| share.reader == *reader)
+            .collect();
+        if verified_shares.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let unique_tapes: Vec<Address> = {
+            let mut set = HashSet::new();
+            verified_shares
+                .iter()
+                .filter_map(|(_, s)| set.insert(s.tape).then_some(s.tape))
+                .collect()
+        };
+        let tapes = fetch_verified_tapes(self, &unique_tapes).await?;
+
+        let now = unix_now();
+        let mut out: Vec<ShareInfo> = verified_shares
+            .into_iter()
+            .filter_map(|(addr, share)| {
+                let tape = tapes.get(&share.tape)?;
+                share
+                    .is_active(tape.id, tape.rewind_count, now)
+                    .then(|| ShareInfo::from_onchain(addr, &share))
+            })
+            .collect();
+        out.sort_by_key(|s| (s.tape.to_bytes(), s.key_hash.0));
+
+        Ok(out)
+    }
+
+    /// Decrypt a single share grant as `reader`, performing zero-node-trust verification against
+    /// the live on-chain `Tape` account and the signed keyring track.
+    pub async fn decrypt_share(
+        &self,
+        share: &ShareInfo,
+        reader: &Keypair,
+    ) -> Result<ReadKey, TapedriveError> {
+        if share.reader != reader.pubkey().address() {
+            return Err(TapedriveError::InvalidArgument(
+                "share belongs to another reader".into(),
+            ));
+        }
+
+        let tape = self.get_tape(&share.tape).await?;
+        decrypt_share_with_tape(self, &tape, share, reader).await
+    }
+
+    /// Discover and decrypt all active, verified shares for `reader` on `tape`.
+    pub async fn decrypt_shares(
+        &self,
+        tape: &Address,
+        reader: &Keypair,
+    ) -> Result<Vec<ReadKey>, TapedriveError> {
+        let reader_addr = reader.pubkey().address();
+        let shares: Vec<ShareInfo> = self
+            .list_shared_with(&reader_addr)
+            .await?
+            .into_iter()
+            .filter(|share| share.tape == *tape)
+            .collect();
+        if shares.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tape_account = self.get_tape(tape).await?;
+        let mut keys = Vec::with_capacity(shares.len());
+        for share in &shares {
+            keys.push(decrypt_share_with_tape(self, &tape_account, share, reader).await?);
+        }
+
+        Ok(keys)
+    }
 }
 
-/// Get the path a share's key reads: the shared path, with a folder's closing separator taken off
-///
-/// A folder with no name is refused, since the path left over is the whole tape's.
-fn get_key_path(path: &[u8]) -> Result<&[u8], TapedriveError> {
-    let Some((&FOLDER_END, folder)) = path.split_last() else {
-        return Ok(path);
-    };
-    if folder.is_empty() {
+struct ScopeMeta {
+    plain_path: Vec<u8>,
+    is_folder: bool,
+}
+
+struct DiscoveredTapeShares {
+    tape: Tape,
+    active_shares: Vec<(Address, Share)>,
+    stale_shares: Vec<(Address, Share)>,
+    scopes: HashMap<Hash, ScopeMeta>,
+    curr_keyring_tracks: Vec<CompressedTrack>,
+}
+
+async fn decrypt_share_with_tape<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape: &Tape,
+    share: &ShareInfo,
+    reader: &Keypair,
+) -> Result<ReadKey, TapedriveError> {
+    if share.tape_number != tape.id.as_u64() {
+        return Err(PrivacyError::Share(ShareError::WrongTapeNumber).into());
+    }
+    if share.tape_rewind_count != tape.rewind_count {
+        return Err(PrivacyError::Share(ShareError::WrongTapeRewindCount).into());
+    }
+    if unix_now() >= share.expiry {
+        return Err(TapedriveError::InvalidArgument("share has expired".into()));
+    }
+
+    let encryption_index = to_encryption_index(tape.encryption_index)?;
+    let target_key_hash = keyring_key_hash(share.key_hash, encryption_index);
+    let track = client
+        .find_track(
+            &share.tape,
+            target_key_hash,
+            KeyKind::Share,
+            FindTrackVersion::Latest,
+        )
+        .await?;
+
+    if track.tape != share.tape
+        || track.key_hash != target_key_hash
+        || track.key_kind_enum() != Some(KeyKind::Share)
+        || !track.is_certified()
+    {
         return Err(TapedriveError::InvalidArgument(
-            "a shared folder needs a name ahead of its `/`".into(),
+            "peer returned an invalid keyring track".into(),
         ));
     }
 
-    Ok(folder)
+    let bytes = client
+        .read_known(&track.address(), track, Operation::ReadTrack, ReadRole::Lone)
+        .await?;
+
+    let read_key = decrypt_keyring_as_reader(
+        &bytes,
+        reader,
+        share.tape,
+        tape.id.as_u64(),
+        tape.rewind_count,
+        encryption_index,
+        share.key_hash,
+        tape.authority,
+        tape.delegate,
+    )
+    .map_err(PrivacyError::Share)?;
+
+    Ok(read_key)
+}
+
+/// Zero-single-node-trust discovery of all shares and current keyring scopes on `tape_addr`.
+async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    encryption_key: &EncryptionKey,
+    tape_addr: Address,
+) -> Result<DiscoveredTapeShares, TapedriveError> {
+    let (tape, verified_tracks) = load_verified_tracks(client, tape_addr).await?;
+    let current_index = to_encryption_index(tape.encryption_index)?;
+
+    let mut candidates: HashSet<(Address, Hash)> = HashSet::new();
+    for item in fan_out_shares_by_tape(client, tape_addr).await? {
+        if item.tape == tape_addr {
+            candidates.insert((item.reader, item.key_hash));
+        }
+    }
+
+    // Group certified `KeyKind::Share` tracks by `key_hash`, keeping all tracks for cleanup
+    // and reading the latest track per `key_hash` to recover scopes and readers via the owner-encrypted keyring key.
+    let mut latest_by_key_hash: HashMap<Hash, CompressedTrack> = HashMap::new();
+    let mut all_by_key_hash: HashMap<Hash, Vec<CompressedTrack>> = HashMap::new();
+    for track in verified_tracks {
+        if track.key_kind_enum() != Some(KeyKind::Share) || !track.is_certified() {
+            continue;
+        }
+        all_by_key_hash
+            .entry(track.key_hash)
+            .or_default()
+            .push(track);
+        latest_by_key_hash
+            .entry(track.key_hash)
+            .and_modify(|existing| {
+                if track.track_number > existing.track_number {
+                    *existing = track;
+                }
+            })
+            .or_insert(track);
+    }
+
+    let mut scopes: HashMap<Hash, ScopeMeta> = HashMap::new();
+    let mut curr_keyring_tracks: Vec<CompressedTrack> = Vec::new();
+    for (track_key_hash, track) in latest_by_key_hash {
+        let bytes = client
+            .read_known(&track.address(), track, Operation::ReadTrack, ReadRole::Lone)
+            .await?;
+
+        let Ok(header) = KeyringHeader::unpack(&bytes) else {
+            continue;
+        };
+        if header.encryption_index != current_index {
+            continue;
+        }
+
+        let info = decrypt_keyring_as_owner(
+            &bytes,
+            encryption_key,
+            tape_addr,
+            tape.id.as_u64(),
+            tape.rewind_count,
+        )
+        .map_err(PrivacyError::Share)?;
+        if info.encryption_index != current_index
+            || keyring_key_hash(info.scope_hash, current_index) != track_key_hash
+        {
+            continue;
+        }
+
+        for r in info.readers {
+            candidates.insert((r, info.scope_hash));
+        }
+        scopes.insert(
+            info.scope_hash,
+            ScopeMeta {
+                plain_path: info.plain_path,
+                is_folder: info.is_folder,
+            },
+        );
+        if let Some(tracks) = all_by_key_hash.remove(&track_key_hash) {
+            curr_keyring_tracks.extend(tracks);
+        }
+    }
+
+    let candidate_list: Vec<(Address, Address, Hash)> = candidates
+        .into_iter()
+        .map(|(r, kh)| (tape_addr, r, kh))
+        .collect();
+    let verified = fetch_verified_shares(client, &candidate_list).await?;
+
+    let now = unix_now();
+    let mut active_shares = Vec::new();
+    let mut stale_shares = Vec::new();
+    for (addr, share) in verified {
+        if share.tape != tape_addr {
+            continue;
+        }
+        if share.is_active(tape.id, tape.rewind_count, now) {
+            active_shares.push((addr, share));
+        } else {
+            stale_shares.push((addr, share));
+        }
+    }
+
+    Ok(DiscoveredTapeShares {
+        tape,
+        active_shares,
+        stale_shares,
+        scopes,
+        curr_keyring_tracks,
+    })
+}
+
+async fn cleanup_keyring_tracks<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    tape: &Tape,
+    tracks: &[CompressedTrack],
+) {
+    if tape.is_immutable() {
+        return;
+    }
+
+    for track in tracks {
+        if track.is_immutable() {
+            continue;
+        }
+        if let Err(error) = client.delete_as(operator, track.address()).await {
+            debug!(
+                %error,
+                track = %track.address(),
+                "best-effort delete of old keyring track failed"
+            );
+        }
+    }
+}
+
+/// Pack `CloseShare` instructions (plus optional `RotateTapeKey` in the first transaction) into
+/// batches that fit both `MAX_CLOSES_PER_TX` and Solana's transaction size limit.
+fn pack_close_batches(
+    payer: &Keypair,
+    operator_signer: &Keypair,
+    close_ixs: Vec<Instruction>,
+    rotate_ix: Option<Instruction>,
+) -> Result<Vec<Vec<Instruction>>, TapedriveError> {
+    let mut batches: Vec<Vec<Instruction>> = Vec::new();
+    let mut current: Vec<Instruction> = Vec::new();
+    let mut pending_rotate = rotate_ix;
+
+    for ix in close_ixs {
+        let mut trial = current.clone();
+        trial.push(ix.clone());
+        if let Some(rotate) = &pending_rotate {
+            trial.push(rotate.clone());
+        }
+
+        let close_count = current.len() + 1;
+        let cu = CLOSE_SHARE_CU
+            .saturating_mul(close_count as u32)
+            .saturating_add(if pending_rotate.is_some() {
+                ROTATE_TAPE_KEY_CU
+            } else {
+                0
+            });
+        let fits = close_count <= MAX_CLOSES_PER_TX
+            && sign_transaction(payer, &[operator_signer], cu, &trial, Blockhash::default())
+                .is_ok();
+
+        if fits || current.is_empty() {
+            current.push(ix);
+        } else {
+            if let Some(rotate) = pending_rotate.take() {
+                current.push(rotate);
+            }
+            batches.push(std::mem::take(&mut current));
+            current.push(ix);
+        }
+    }
+
+    if !current.is_empty() {
+        if let Some(rotate) = pending_rotate.take() {
+            current.push(rotate);
+        }
+        batches.push(current);
+    } else if let Some(rotate) = pending_rotate.take() {
+        batches.push(vec![rotate]);
+    }
+
+    Ok(batches)
+}
+
+async fn fan_out_shares_by_tape<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape: Address,
+) -> Result<Vec<ShareListItem>, TapedriveError> {
+    fan_out_share_query(client, move |node| {
+        let req = ListSharesByTapeReq { tape };
+        async move { client.api.list_shares_by_tape(node, &req).await.map(|r| r.shares) }
+    })
+    .await
+}
+
+async fn fan_out_shares_by_reader<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    reader: Address,
+) -> Result<Vec<ShareListItem>, TapedriveError> {
+    fan_out_share_query(client, move |node| {
+        let req = ListSharesByReaderReq { reader };
+        async move {
+            client
+                .api
+                .list_shares_by_reader(node, &req)
+                .await
+                .map(|r| r.shares)
+        }
+    })
+    .await
+}
+
+/// Query multiple peers in parallel and return the union of all returned `ShareListItem`s so
+/// no single rogue peer can omit shares.
+async fn fan_out_share_query<Blockchain, Cluster, PeerFuture>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    call: impl Fn(Address) -> PeerFuture,
+) -> Result<Vec<ShareListItem>, TapedriveError>
+where
+    Blockchain: Rpc,
+    Cluster: Api,
+    PeerFuture: std::future::Future<Output = Result<Vec<ShareListItem>, ApiError>>,
+{
+    let peers = queryable_peers(client).await?;
+    let ordered = client.reputation.order(&peers);
+    let target_successes = client
+        .read_options
+        .query_fan_out
+        .max(MIN_SHARE_FAN_OUT)
+        .min(ordered.len());
+
+    let mut launched = 0usize;
+    let mut successes = 0usize;
+    let mut last_error: Option<ApiError> = None;
+    let mut items = Vec::new();
+    let mut pending = FuturesUnordered::new();
+
+    let launch = |index: usize, pending: &mut FuturesUnordered<_>| {
+        let node = ordered[index];
+        let started = Instant::now();
+        let fut = call(node);
+        pending.push(async move { (node, started, fut.await) });
+    };
+
+    while launched < target_successes {
+        launch(launched, &mut pending);
+        launched += 1;
+    }
+
+    while let Some((node, started, result)) = pending.next().await {
+        match result {
+            Ok(shares) => {
+                client.reputation.record_success(node, started.elapsed());
+                successes += 1;
+                items.extend(shares);
+            }
+            Err(error) => {
+                match counts_against_peer(&error) {
+                    true => client.reputation.record_failure(node),
+                    false => client.reputation.record_success(node, started.elapsed()),
+                }
+                last_error = Some(error);
+                if launched < ordered.len() {
+                    launch(launched, &mut pending);
+                    launched += 1;
+                }
+            }
+        }
+    }
+
+    if successes > 0 {
+        return Ok(items);
+    }
+
+    match last_error {
+        Some(error) => Err(TapedriveError::from(error)),
+        None => Err(TapedriveError::Peer(ApiError::Other(
+            "no responsive peers available".into(),
+        ))),
+    }
+}
+
+/// Fetch a single optional `Share` account from Solana, validating owner and discriminator.
+async fn fetch_optional_share<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    address: Address,
+) -> Result<Option<Share>, TapedriveError> {
+    match client.rpc().rpc().get_account(&address).await {
+        Ok(account) => {
+            if account.owner != tapedrive::ID || account.data.is_empty() {
+                return Ok(None);
+            }
+            let share = Share::unpack_with_discriminator(&account.data)
+                .copied()
+                .map_err(|e| TapedriveError::Rpc(RpcError::Deserialization(e.to_string())))?;
+            Ok(Some(share))
+        }
+        Err(RpcError::AccountNotFound(_)) => Ok(None),
+        Err(error) => Err(TapedriveError::Rpc(error)),
+    }
+}
+
+/// Batch-verify candidate `(tape, reader, key_hash)` `Share` PDAs on Solana via
+/// `getMultipleAccounts` (in chunks of at most 100).
+async fn fetch_verified_shares<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    candidates: &[(Address, Address, Hash)],
+) -> Result<Vec<(Address, Share)>, TapedriveError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut addresses = Vec::with_capacity(candidates.len());
+    for &(tape, reader, key_hash) in candidates {
+        let (addr, _) = share_pda(tape, reader, key_hash);
+        if seen.insert(addr) {
+            addresses.push(addr);
+        }
+    }
+
+    let mut verified = Vec::new();
+    for chunk in addresses.chunks(MAX_ACCOUNTS_PER_CALL) {
+        let accounts = client
+            .rpc()
+            .rpc()
+            .get_multiple_accounts(chunk)
+            .await
+            .map_err(TapedriveError::Rpc)?;
+        if accounts.len() != chunk.len() {
+            return Err(TapedriveError::Rpc(RpcError::Deserialization(format!(
+                "share batch returned {} accounts, expected {}",
+                accounts.len(),
+                chunk.len()
+            ))));
+        }
+
+        for (&addr, account) in chunk.iter().zip(accounts) {
+            let Some(account) = account else {
+                continue;
+            };
+            if account.owner != tapedrive::ID || account.data.is_empty() {
+                continue;
+            }
+            let Ok(share) = Share::unpack_with_discriminator(&account.data).copied() else {
+                continue;
+            };
+            if share_pda(share.tape, share.reader, share.key_hash).0 != addr {
+                continue;
+            }
+            verified.push((addr, share));
+        }
+    }
+
+    Ok(verified)
+}
+
+/// Batch-fetch `Tape` accounts from Solana via `getMultipleAccounts` (in chunks of at most 100).
+async fn fetch_verified_tapes<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    addresses: &[Address],
+) -> Result<HashMap<Address, Tape>, TapedriveError> {
+    let mut tapes = HashMap::with_capacity(addresses.len());
+    for chunk in addresses.chunks(MAX_ACCOUNTS_PER_CALL) {
+        let accounts = client
+            .rpc()
+            .rpc()
+            .get_multiple_accounts(chunk)
+            .await
+            .map_err(TapedriveError::Rpc)?;
+        if accounts.len() != chunk.len() {
+            return Err(TapedriveError::Rpc(RpcError::Deserialization(format!(
+                "tape batch returned {} accounts, expected {}",
+                accounts.len(),
+                chunk.len()
+            ))));
+        }
+
+        for (&addr, account) in chunk.iter().zip(accounts) {
+            let Some(account) = account else {
+                continue;
+            };
+            if account.owner != tapedrive::ID || account.data.is_empty() {
+                continue;
+            }
+            let Ok(tape) = Tape::unpack_with_discriminator(&account.data).copied() else {
+                continue;
+            };
+            tapes.insert(addr, tape);
+        }
+    }
+
+    Ok(tapes)
+}
+
+fn validate_reader_address(reader: Address) -> Result<Pubkey, TapedriveError> {
+    if reader == Address::default() {
+        return Err(TapedriveError::InvalidArgument(
+            "reader address cannot be zero".into(),
+        ));
+    }
+    Pubkey::from_bytes(reader.to_bytes()).map_err(|_| {
+        TapedriveError::InvalidArgument("reader key is not a valid ed25519 public key".into())
+    })
+}
+
+fn validate_ttl(ttl: Duration) -> Result<i64, TapedriveError> {
+    let secs = ttl.as_secs();
+    if secs == 0 {
+        return Err(TapedriveError::InvalidArgument(
+            "share ttl must be at least 1 second".into(),
+        ));
+    }
+    i64::try_from(secs).map_err(|_| TapedriveError::InvalidArgument("share ttl overflows i64".into()))
+}
+
+fn to_encryption_index(encryption_index: u64) -> Result<u16, TapedriveError> {
+    u16::try_from(encryption_index)
+        .map_err(|_| PrivacyError::UnknownEncryptionIndex { index: u16::MAX }.into())
+}
+
+fn parse_and_encrypt_scope(
+    encryption_key: &EncryptionKey,
+    tape: &Address,
+    path: &[u8],
+) -> Result<(Vec<u8>, bool, Hash), TapedriveError> {
+    if path.is_empty() || path == [FOLDER_END] {
+        return Err(TapedriveError::InvalidArgument(
+            "shared path must be a non-empty file or folder path".into(),
+        ));
+    }
+    let is_folder = path.ends_with(&[FOLDER_END]);
+    let names_top = encryption_key
+        .names_top_key(tape)
+        .map_err(PrivacyError::Key)?;
+    let (normalized_path, _encrypted_scope, scope_hash) =
+        encrypt_scope(&names_top, path, is_folder).map_err(PrivacyError::Share)?;
+
+    Ok((normalized_path, is_folder, scope_hash))
 }
 
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use rpc_litesvm::LiteSvmRpc;
-    use tape_api::program::tapedrive;
-    use tape_api::state::Tape;
-    use tape_core::share::ShareContext;
-    use tape_core::track::types::KeyKind;
-    use tape_crypto::address::Address;
+    use tape_api::state::Share;
+    use tape_core::types::{EpochNumber, StorageUnits, TapeNumber};
     use tape_crypto::ed25519::Keypair;
-    use tape_peer_http::HttpApi;
-    use tape_privacy::keys::read_key::ReadKey;
-    use tape_privacy::share::errors::ShareError;
-    use tape_privacy::share::share_file::{open_share_file, DecryptedShare};
+    use tape_crypto::hash::hash;
 
     use crate::keys::operator::TapeDelegate;
     use crate::keys::tape_key::TapeKey;
+    use crate::testing::{inline_track, Cluster};
 
     use super::*;
 
     const FOLDER: &[u8] = b"photos/";
     const FILE: &[u8] = b"photos/2024/a.jpg";
     const SIBLING: &[u8] = b"photos2/a.jpg";
-    const OUTSIDE: &[u8] = b"notes/b.txt";
     const TTL: Duration = Duration::from_secs(3600);
 
-    /// The tape's nonce, which every token on it carries
-    const NONCE: Hash = Hash([0x07; 32]);
-
-    type Client = Tapedrive<LiteSvmRpc, HttpApi>;
-
-    /// A client whose chain holds the cassette's tape
-    fn client(cassette: &TapeKey) -> Client {
-        let rpc = LiteSvmRpc::new();
-        let mut tape = Tape::zeroed();
-        tape.authority = cassette.pubkey().into();
-        tape.nonce = NONCE;
-        rpc.set_account_data(cassette.address(), tapedrive::ID, &tape.pack())
-            .expect("put the tape on chain");
-
-        Tapedrive::new_read_only(rpc)
+    fn make_tape(cassette: &TapeKey, id: u64, rewind_count: u64, encryption_index: u64) -> Tape {
+        Tape {
+            id: TapeNumber(id),
+            authority: cassette.pubkey().into(),
+            capacity: StorageUnits::mb(10),
+            active_epoch: EpochNumber(1),
+            expiry_epoch: EpochNumber(100),
+            rewind_count,
+            encryption_index,
+            ..Tape::zeroed()
+        }
     }
 
-    fn reader() -> Keypair {
-        Keypair::new(&mut rand::thread_rng())
+    fn put_tape(cluster: &Cluster, cassette: &TapeKey, tape: &Tape) {
+        cluster
+            .client
+            .rpc()
+            .rpc()
+            .set_account_data(cassette.address(), tapedrive::ID, &tape.pack())
+            .expect("put tape");
     }
 
-    fn to_tls(reader: &Keypair) -> NetworkTlsPubkey {
-        NetworkTlsPubkey::new(reader.pubkey().to_bytes())
+    fn put_share(cluster: &Cluster, share: &Share) -> Address {
+        let (addr, _) = share_pda(share.tape, share.reader, share.key_hash);
+        cluster
+            .client
+            .rpc()
+            .rpc()
+            .set_account_data(addr, tapedrive::ID, &share.pack())
+            .expect("put share");
+        addr
     }
 
-    fn owner_key(cassette: &TapeKey) -> ReadKey {
-        cassette
-            .derive_read_key()
-            .expect("derive the read key")
-            .expect("a cassette gives a read key")
+    fn to_list_item(share: &Share) -> ShareListItem {
+        ShareListItem {
+            tape: share.tape,
+            tape_number: share.tape_number,
+            tape_rewind_count: share.tape_rewind_count,
+            reader: share.reader,
+            key_hash: share.key_hash,
+            signer: share.signer,
+            rent_payer: share.rent_payer,
+            expiry: share.expiry,
+        }
     }
 
-    fn stored_name(cassette: &TapeKey, name: &[u8]) -> Vec<u8> {
-        owner_key(cassette).encrypt_name(name).expect("encrypt").into_bytes()
-    }
-
-    /// Share a path with a reader, and open the share file as that reader
-    async fn share(cassette: &TapeKey, path: &[u8], reader: &Keypair) -> DecryptedShare {
-        let bytes = client(cassette)
-            .share_path(cassette, path, to_tls(reader), TTL)
-            .await
-            .expect("share the path");
-
-        open_share_file(&bytes, reader).expect("open the share file")
-    }
-
-    /// Check a token as a node does for a leaf with this `key_kind` and `key_hash`, with the name the reader presents
-    fn is_allowed(
-        cassette: &TapeKey,
-        token: &ShareToken,
-        key_kind: KeyKind,
+    fn make_share(
+        tape_addr: Address,
+        tape: &Tape,
+        reader: Address,
         key_hash: Hash,
-        name: &[u8],
-    ) -> bool {
-        let context = ShareContext {
-            tape: cassette.address(),
-            tape_authority: cassette.pubkey().into(),
-            tape_delegate: Address::default(),
-            nonce: NONCE,
+        expiry: i64,
+    ) -> Share {
+        Share {
+            tape: tape_addr,
+            tape_number: tape.id,
+            tape_rewind_count: tape.rewind_count,
+            reader,
             key_hash,
-            key_kind: Some(key_kind),
-            reader: token.reader,
-            now: unix_now(),
-        };
-
-        token.verify(&context, Some(name)).is_ok()
+            signer: tape.authority,
+            rent_payer: tape.authority,
+            expiry,
+        }
     }
 
-    // a folder share carries a token for the folder's stored path and the folder's key
+    // input validation refuses empty path, "/", zero ttl, invalid ed25519 reader, and missing encryption key
     #[tokio::test]
-    async fn folder() {
+    async fn share_validates_inputs() {
+        let cluster = Cluster::new();
+        let payer = Keypair::new(&mut rand::thread_rng());
+        let client = cluster.client.with_payer(payer);
         let cassette = TapeKey::generate();
-        let reader = reader();
-        let inside = stored_name(&cassette, FILE);
-        let sibling = stored_name(&cassette, SIBLING);
+        let reader = Keypair::new(&mut rand::thread_rng());
+        let reader_addr = reader.pubkey().address();
 
-        let shared = share(&cassette, FOLDER, &reader).await;
-
-        let mut stored_folder = stored_name(&cassette, b"photos");
-        stored_folder.push(FOLDER_END);
-        assert_eq!(shared.token.key_hash, hash(&stored_folder));
-        assert_eq!(shared.token.tape, cassette.address());
-        assert_eq!(shared.token.reader, to_tls(&reader));
-        assert_eq!(shared.token.nonce, NONCE);
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&inside), &inside));
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Chunk, hash(&inside), &inside));
-        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&inside), &inside));
-        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&sibling), &sibling));
-        assert_eq!(shared.read_key.path(), b"photos");
-        assert_eq!(shared.read_key.encrypt_name(FILE).expect("encrypt").into_bytes(), inside);
+        // empty path and "/" refused
         assert!(matches!(
-            shared.read_key.encrypt_name(SIBLING),
-            Err(PrivacyError::OutsidePath)
+            client.share(&cassette, b"", reader_addr, TTL).await,
+            Err(TapedriveError::InvalidArgument(_))
         ));
-    }
-
-    // a file share carries a token for the file's stored name and the file's key
-    #[tokio::test]
-    async fn file() {
-        let cassette = TapeKey::generate();
-        let reader = reader();
-        let stored = stored_name(&cassette, FILE);
-        let other = stored_name(&cassette, b"photos/2024/b.jpg");
-
-        let shared = share(&cassette, FILE, &reader).await;
-
-        let shared_content = shared.read_key.content_key(FILE).expect("shared content key");
-        let owner_content = owner_key(&cassette).content_key(FILE).expect("owner content key");
-        assert_eq!(shared.token.key_hash, hash(&stored));
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&stored), &stored));
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Chunk, hash(&stored), &stored));
-        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&stored), &stored));
-        assert!(!is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&other), &other));
-        assert_eq!(shared.read_key.path(), FILE);
-        assert_eq!(shared_content.get_hash(), owner_content.get_hash());
-    }
-
-    // an empty path shares the whole tape: a token for every track and the tape's top key
-    #[tokio::test]
-    async fn whole_tape() {
-        let cassette = TapeKey::generate();
-        let reader = reader();
-        let outside = stored_name(&cassette, OUTSIDE);
-
-        let shared = share(&cassette, b"", &reader).await;
-
-        assert_eq!(shared.token.key_hash, ALL_TRACKS);
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Name, hash(&outside), &outside));
-        assert!(is_allowed(&cassette, &shared.token, KeyKind::Value, hash(&outside), &outside));
-        assert!(shared.read_key.path().is_empty());
-        assert_eq!(shared.read_key.encrypt_name(OUTSIDE).expect("encrypt").into_bytes(), outside);
-    }
-
-    // an operator with no encryption key makes no share file
-    #[tokio::test]
-    async fn no_key() {
-        let cassette = TapeKey::generate();
-        let delegate = TapeDelegate::new(reader(), cassette.address());
-
-        let refused = client(&cassette)
-            .share_path(&delegate, FILE, to_tls(&reader()), TTL)
-            .await;
-
         assert!(matches!(
-            refused,
+            client.share(&cassette, b"/", reader_addr, TTL).await,
+            Err(TapedriveError::InvalidArgument(_))
+        ));
+        // zero ttl refused
+        assert!(matches!(
+            client
+                .share(&cassette, FOLDER, reader_addr, Duration::ZERO)
+                .await,
+            Err(TapedriveError::InvalidArgument(_))
+        ));
+        // zero reader address refused
+        assert!(matches!(
+            client.share(&cassette, FOLDER, Address::default(), TTL).await,
+            Err(TapedriveError::InvalidArgument(_))
+        ));
+        // keyless delegate refused with MissingKey
+        let delegate = TapeDelegate::new(Keypair::new(&mut rand::thread_rng()), cassette.address());
+        assert!(matches!(
+            client.share(&delegate, FILE, reader_addr, TTL).await,
             Err(TapedriveError::Privacy(PrivacyError::MissingKey))
         ));
     }
 
-    // a share file decrypts for the reader it was made for and for no other
+    // list_shares & list_shared_with fan out across peers, reject fake/stale/expired grants via Solana
     #[tokio::test]
-    async fn one_reader() {
+    async fn list_shares_verifies_onchain_and_defeats_liar() {
+        let cluster = Cluster::with_liar();
         let cassette = TapeKey::generate();
-        let bytes = client(&cassette)
-            .share_path(&cassette, FOLDER, to_tls(&reader()), TTL)
+        let tape = make_tape(&cassette, 42, 2, 1);
+        put_tape(&cluster, &cassette, &tape);
+
+        let alice = Keypair::new(&mut rand::thread_rng()).pubkey().address();
+        let bob = Keypair::new(&mut rand::thread_rng()).pubkey().address();
+        let fake_reader = Keypair::new(&mut rand::thread_rng()).pubkey().address();
+
+        let now = unix_now();
+        let active = make_share(cassette.address(), &tape, alice, hash(b"scope-a"), now + 3600);
+        let active_addr = put_share(&cluster, &active);
+
+        let expired = make_share(cassette.address(), &tape, bob, hash(b"scope-b"), now - 10);
+        put_share(&cluster, &expired);
+
+        let stale_gen = Share {
+            tape_rewind_count: 1,
+            ..make_share(cassette.address(), &tape, bob, hash(b"scope-c"), now + 3600)
+        };
+        put_share(&cluster, &stale_gen);
+
+        // Fake share exists ONLY on the liar peer, never on Solana.
+        let fake = make_share(cassette.address(), &tape, fake_reader, hash(b"fake"), now + 3600);
+
+        // Honest peer knows active + expired + stale; liar omits active and injects fake.
+        {
+            let mut shelf = cluster.shelf.lock().unwrap();
+            shelf.shares.push(to_list_item(&active));
+            shelf.shares.push(to_list_item(&expired));
+            shelf.shares.push(to_list_item(&stale_gen));
+        }
+        {
+            let mut liar = cluster.liar.lock().unwrap();
+            liar.shares.push(to_list_item(&fake));
+        }
+
+        let by_tape = cluster
+            .client
+            .list_shares(&cassette.address())
             .await
-            .expect("share the folder");
+            .expect("list_shares");
+        assert_eq!(by_tape.len(), 1);
+        assert_eq!(by_tape[0].address, active_addr);
+        assert_eq!(by_tape[0].reader, alice);
+        assert_eq!(by_tape[0].tape_number, 42);
+        assert_eq!(by_tape[0].tape_rewind_count, 2);
 
-        let refused = open_share_file(&bytes, &reader());
+        let by_reader = cluster
+            .client
+            .list_shared_with(&alice)
+            .await
+            .expect("list_shared_with alice");
+        assert_eq!(by_reader, by_tape);
 
+        let for_bob = cluster
+            .client
+            .list_shared_with(&bob)
+            .await
+            .expect("list_shared_with bob");
+        assert!(for_bob.is_empty());
+
+        let for_fake = cluster
+            .client
+            .list_shared_with(&fake_reader)
+            .await
+            .expect("list_shared_with fake");
+        assert!(for_fake.is_empty());
+    }
+
+    // decrypt_share & decrypt_shares verify keyring against live Tape and reject wrong reader / wrong signer / tampered scope
+    #[tokio::test]
+    async fn decrypt_share_and_decrypt_shares_roundtrip() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let tape = make_tape(&cassette, 7, 1, 2);
+        put_tape(&cluster, &cassette, &tape);
+
+        let reader = Keypair::new(&mut rand::thread_rng());
+        let other_reader = Keypair::new(&mut rand::thread_rng());
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let (_, _, folder_scope) =
+            parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
+        let (_, _, file_scope) =
+            parse_and_encrypt_scope(&enc, &cassette.address(), FILE).unwrap();
+
+        let now = unix_now();
+        let folder_share = make_share(
+            cassette.address(),
+            &tape,
+            reader.pubkey().address(),
+            folder_scope,
+            now + 3600,
+        );
+        let file_share = make_share(
+            cassette.address(),
+            &tape,
+            reader.pubkey().address(),
+            file_scope,
+            now + 3600,
+        );
+        let folder_addr = put_share(&cluster, &folder_share);
+        put_share(&cluster, &file_share);
+
+        {
+            let mut shelf = cluster.shelf.lock().unwrap();
+            shelf.shares.push(to_list_item(&folder_share));
+            shelf.shares.push(to_list_item(&file_share));
+        }
+
+        // Build and hold keyring tracks at encryption_index = 2
+        let folder_keyring = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            7,
+            1,
+            2,
+            b"photos",
+            true,
+            &[reader.pubkey()],
+        )
+        .expect("folder keyring");
+        let file_keyring = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            7,
+            1,
+            2,
+            FILE,
+            false,
+            &[reader.pubkey()],
+        )
+        .expect("file keyring");
+
+        cluster.hold(
+            inline_track(
+                cassette.address(),
+                KeyKind::Share,
+                keyring_key_hash(folder_scope, 2),
+                0,
+                TrackFlags::PRIVATE,
+                &folder_keyring,
+            ),
+            &folder_keyring,
+        );
+        cluster.hold(
+            inline_track(
+                cassette.address(),
+                KeyKind::Share,
+                keyring_key_hash(file_scope, 2),
+                1,
+                TrackFlags::PRIVATE,
+                &file_keyring,
+            ),
+            &file_keyring,
+        );
+
+        let folder_info = ShareInfo::from_onchain(folder_addr, &folder_share);
+        let decrypted_folder = cluster
+            .client
+            .decrypt_share(&folder_info, &reader)
+            .await
+            .expect("decrypt folder share");
+        assert!(decrypted_folder.is_folder());
+        assert_eq!(decrypted_folder.plain_path(), b"photos");
+        assert_eq!(decrypted_folder.encryption_index(), 2);
+        assert!(decrypted_folder.encrypt_name(FILE).is_ok());
         assert!(matches!(
-            refused,
-            Err(PrivacyError::Share(ShareError::DecryptionFailed))
+            decrypted_folder.encrypt_name(SIBLING),
+            Err(PrivacyError::OutsidePath)
+        ));
+
+        // Wrong reader is refused
+        assert!(matches!(
+            cluster.client.decrypt_share(&folder_info, &other_reader).await,
+            Err(TapedriveError::InvalidArgument(_))
+        ));
+
+        // decrypt_shares discovers and decrypts both shares on the tape
+        let all = cluster
+            .client
+            .decrypt_shares(&cassette.address(), &reader)
+            .await
+            .expect("decrypt_shares");
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|k| k.is_folder() && k.plain_path() == b"photos"));
+        assert!(all.iter().any(|k| !k.is_folder() && k.plain_path() == FILE));
+
+        // Expired share info is refused
+        let expired_info = ShareInfo {
+            expiry: now - 1,
+            ..folder_info
+        };
+        assert!(matches!(
+            cluster.client.decrypt_share(&expired_info, &reader).await,
+            Err(TapedriveError::InvalidArgument(_))
+        ));
+
+        // Stale rewind_count share info is refused
+        let stale_info = ShareInfo {
+            tape_rewind_count: 0,
+            ..folder_info
+        };
+        assert!(matches!(
+            cluster.client.decrypt_share(&stale_info, &reader).await,
+            Err(TapedriveError::Privacy(PrivacyError::Share(
+                ShareError::WrongTapeRewindCount
+            )))
         ));
     }
 
-    // a folder with no name is refused, since its key would be the whole tape's
-    #[tokio::test]
-    async fn nameless_folder() {
-        let cassette = TapeKey::generate();
+    // pack_close_batches splits large close sets while putting RotateTapeKey in the first batch
+    #[test]
+    fn close_batches_pack_and_place_rotate_first() {
+        let payer = Keypair::new(&mut rand::thread_rng());
+        let op = Keypair::new(&mut rand::thread_rng());
+        let tape = Address::new_unique();
+        let payer_addr: Address = payer.pubkey().into();
+        let op_addr: Address = op.pubkey().into();
 
-        let refused = client(&cassette)
-            .share_path(&cassette, b"/", to_tls(&reader()), TTL)
-            .await;
+        let close_ixs: Vec<Instruction> = (0..25)
+            .map(|_| {
+                build_close_share_ix(
+                    payer_addr,
+                    op_addr,
+                    tape,
+                    Address::new_unique(),
+                    Address::new_unique(),
+                )
+            })
+            .collect();
+        let rotate_ix = build_rotate_tape_key_ix(payer_addr, op_addr, tape);
 
-        assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
+        let batches = pack_close_batches(&payer, &op, close_ixs, Some(rotate_ix.clone()))
+            .expect("pack batches");
+        assert!(batches.len() >= 2);
+        assert_eq!(batches[0].last(), Some(&rotate_ix));
+        let total_ixs: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(total_ixs, 26);
     }
 
-    // a folder's key path drops the closing separator, and any other path is its own
-    #[test]
-    fn key_path() {
-        assert_eq!(get_key_path(b"photos/").expect("folder"), b"photos");
-        assert_eq!(get_key_path(b"photos/2024/").expect("folder"), b"photos/2024");
-        assert_eq!(get_key_path(FILE).expect("file"), FILE);
-        assert_eq!(get_key_path(b"").expect("whole tape"), b"");
-        assert!(get_key_path(b"/").is_err());
+    // discover_tape_shares catches active scopes and readers omitted by peers via Merkle-verified KeyKind::Share tracks
+    #[tokio::test]
+    async fn discover_catches_omitted_scope_via_merkle_keyring_and_skips_old_versions() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let alice = Keypair::new(&mut rand::thread_rng());
+        let bob = Keypair::new(&mut rand::thread_rng());
+
+        let (_, _, photos_scope) =
+            parse_and_encrypt_scope(&enc, &cassette.address(), b"photos/").unwrap();
+        let (_, _, taxes_scope) =
+            parse_and_encrypt_scope(&enc, &cassette.address(), b"taxes/").unwrap();
+
+        let mut tape = make_tape(&cassette, 9, 0, 1);
+
+        // Historical K_v0 keyring (e.g. left behind on an immutable tape)
+        let photos_k0 = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            9,
+            0,
+            0,
+            b"photos",
+            true,
+            &[alice.pubkey()],
+        )
+        .unwrap();
+        let track_k0 = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(photos_scope, 0),
+            0,
+            TrackFlags::PRIVATE | TrackFlags::IMMUTABLE,
+            &photos_k0,
+        );
+
+        // Current K_v1 keyring for `taxes/` (omitted completely from shelf.shares!)
+        let taxes_k1 = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            9,
+            0,
+            1,
+            b"taxes",
+            true,
+            &[bob.pubkey()],
+        )
+        .unwrap();
+        let track_k1 = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(taxes_scope, 1),
+            1,
+            TrackFlags::PRIVATE,
+            &taxes_k1,
+        );
+
+        tape.tracks.append(&track_k0).unwrap();
+        tape.tracks.append(&track_k1).unwrap();
+        put_tape(&cluster, &cassette, &tape);
+
+        cluster.hold(track_k0, &photos_k0);
+        cluster.hold(track_k1, &taxes_k1);
+
+        // Bob's Share PDA exists on Solana, but shelf.shares is completely empty (rogue omission).
+        let now = unix_now();
+        let bob_share = make_share(
+            cassette.address(),
+            &tape,
+            bob.pubkey().address(),
+            taxes_scope,
+            now + 3600,
+        );
+        let bob_addr = put_share(&cluster, &bob_share);
+
+        let discovered = discover_tape_shares(&cluster.client, &enc, cassette.address())
+            .await
+            .expect("discover");
+
+        assert_eq!(discovered.active_shares.len(), 1);
+        assert_eq!(discovered.active_shares[0].0, bob_addr);
+        assert_eq!(discovered.active_shares[0].1.reader, bob.pubkey().address());
+        assert_eq!(discovered.scopes.len(), 1);
+        let taxes_meta = discovered.scopes.get(&taxes_scope).expect("taxes scope recovered");
+        assert_eq!(taxes_meta.plain_path, b"taxes");
+        assert!(taxes_meta.is_folder);
+        // Only the v1 keyring track is queued for cleanup, never historical v0
+        assert_eq!(discovered.curr_keyring_tracks.len(), 1);
+        assert_eq!(discovered.curr_keyring_tracks[0].track_number, track_k1.track_number);
+    }
+
+    // decrypt_share refuses a keyring signed by a revoked delegate and skips an uncertified keyring from a liar
+    #[tokio::test]
+    async fn decrypt_share_rejects_revoked_delegate_and_uncertified_liar() {
+        let cluster = Cluster::with_liar();
+        let cassette = TapeKey::generate();
+        let old_delegate = Keypair::new(&mut rand::thread_rng());
+        let reader = Keypair::new(&mut rand::thread_rng());
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let (_, _, scope) = parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
+
+        let tape = make_tape(&cassette, 5, 0, 0);
+        put_tape(&cluster, &cassette, &tape);
+
+        let now = unix_now();
+        let share = make_share(
+            cassette.address(),
+            &tape,
+            reader.pubkey().address(),
+            scope,
+            now + 3600,
+        );
+        let share_addr = put_share(&cluster, &share);
+        let share_info = ShareInfo::from_onchain(share_addr, &share);
+
+        // Liar serves an uncertified KeyKind::Share track; honest peer serves a keyring signed by old_delegate
+        let revoked_keyring = build_keyring(
+            &old_delegate,
+            &enc,
+            cassette.address(),
+            5,
+            0,
+            0,
+            b"photos",
+            true,
+            &[reader.pubkey()],
+        )
+        .unwrap();
+        let mut uncertified = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(scope, 0),
+            0,
+            TrackFlags::PRIVATE,
+            &revoked_keyring,
+        );
+        uncertified.state = tape_core::track::types::TrackState::Registered as u8;
+        cluster.liar.lock().unwrap().tracks.push(uncertified);
+
+        let certified_revoked = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(scope, 0),
+            1,
+            TrackFlags::PRIVATE,
+            &revoked_keyring,
+        );
+        cluster.hold(certified_revoked, &revoked_keyring);
+
+        // Uncertified track on liar is skipped; honest peer's track fails SignerNotOperator
+        let refused = cluster.client.decrypt_share(&share_info, &reader).await;
+        assert!(matches!(
+            refused,
+            Err(TapedriveError::Privacy(PrivacyError::Share(
+                ShareError::SignerNotOperator
+            )))
+        ));
     }
 }

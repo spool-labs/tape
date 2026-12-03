@@ -8,7 +8,6 @@ use crate::tape::helpers::{
     schedule_reservation,
     verified_tape_address,
 };
-use crate::track::helpers::slot_hash_seed;
 
 pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let args = RenewTape::try_from_bytes(data)?;
@@ -24,7 +23,6 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
         mint_info,
 
         token_program_info,
-        slot_hashes_info,
 
         event_info,
         program_info,
@@ -106,7 +104,7 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
     )?;
 
     // Nodes dropped the tape's data when it expired, so its tracks leave the tree.
-    tape.rewind(slot_hash_seed(slot_hashes_info)?);
+    tape.rewind()?;
     tape.capacity = spec.capacity;
     tape.active_epoch = epoch;
     tape.expiry_epoch = spec.expiry_epoch;
@@ -121,7 +119,7 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
         burned: payment.burned,
         scheduled: payment.scheduled,
         tree_start: tape.tracks.tree_start(),
-        nonce: tape.nonce,
+        rewind_count: tape.rewind_count,
     }
     .emit(event_info, program_info)?;
 
@@ -131,14 +129,12 @@ pub fn process_renew_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_account::Account;
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::TapeFlags;
     use tape_core::track::archive::TrackArchive;
     use tape_core::track::types::{
         CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
     };
-    use tape_crypto::hash::hashv;
     use tape_crypto::merkle::MerkleTree;
     use tape_test::*;
 
@@ -146,22 +142,8 @@ mod tests {
 
     const CURRENT_EPOCH: EpochNumber = EpochNumber(60);
     const NEW_EXPIRY: EpochNumber = EpochNumber(62);
-    const SLOT_HASH: Hash = Hash([0x5A; 32]);
     const TAPES_RESERVED: u64 = 7;
     const TOKENS: u64 = 1_000_000_000_000;
-
-    fn slot_hashes_account() -> (Pubkey, Account) {
-        let mut data = vec![0u8; 48];
-        data[0] = 1;
-        data[16..48].copy_from_slice(&SLOT_HASH.to_bytes());
-        (sysvar::slot_hashes::ID, Account {
-            lamports: 1,
-            data,
-            owner: sysvar::ID,
-            executable: false,
-            rent_epoch: 0,
-        })
-    }
 
     fn system() -> System {
         System {
@@ -191,7 +173,8 @@ mod tests {
             capacity: StorageUnits::mb(100),
             active_epoch: EpochNumber(40),
             expiry_epoch: EpochNumber(50),
-            nonce: Hash([0x04; 32]),
+            rewind_count: 4,
+            encryption_index: 9,
             ..Tape::zeroed()
         };
 
@@ -246,7 +229,6 @@ mod tests {
             mint(0),
 
             token_program(),
-            slot_hashes_account(),
         ];
 
         let env = test_env();
@@ -281,7 +263,8 @@ mod tests {
             used: StorageUnits::zero(),
             active_epoch: CURRENT_EPOCH,
             expiry_epoch: NEW_EXPIRY,
-            nonce: hashv(&[&tape.nonce.to_bytes(), &SLOT_HASH.to_bytes()]),
+            rewind_count: tape.rewind_count + 1,
+            encryption_index: 0,
             tracks: TrackArchive {
                 tree: MerkleTree::zeroed(),
                 next_number: tape.tracks.next_number(),

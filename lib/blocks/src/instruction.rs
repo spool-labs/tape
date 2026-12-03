@@ -1,10 +1,9 @@
 use crate::wire::CompiledInstruction;
 use tape_api::event::{
-    AssignmentFinalized, CommissionClaimed,
-    EpochAdvanced, EpochCommitted, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
-    PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
-    StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeNonceAdvanced,
-    TapeRenewed, TapeReserved, TapeRewound,
+    AssignmentFinalized, CommissionClaimed, EpochAdvanced, EpochCommitted, EpochCreated,
+    NodeEvicted, NodeJoinedCommittee, NodeRegistered, PoolAdvanced, ShareClosed, ShareCreated,
+    SnapshotFinalized, SpoolSynced, StakeDeposited, StakeUnlockRequested, StakeWithdrawn,
+    StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound,
     TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
 };
 use tape_api::instruction::{self as ix, TapeInstruction};
@@ -134,7 +133,20 @@ pub enum RawInstruction {
         tape: Address,
         delegate: Address,
     },
-    AdvanceTapeNonce {
+    CreateShare {
+        signer: Address,
+        tape: Address,
+        reader: Address,
+        key_hash: Hash,
+        expiry: i64,
+    },
+    CloseShare {
+        signer: Address,
+        tape: Address,
+        share: Address,
+    },
+    RotateTapeKey {
+        signer: Address,
         tape: Address,
     },
     CloseTape {
@@ -316,9 +328,20 @@ pub enum ParsedInstruction {
         tape: Address,
         delegate: Address,
     },
-    AdvanceTapeNonce {
+    CreateShare {
+        signer: Address,
         tape: Address,
-        event: TapeNonceAdvanced,
+        event: ShareCreated,
+    },
+    CloseShare {
+        signer: Address,
+        tape: Address,
+        event: ShareClosed,
+    },
+    RotateTapeKey {
+        signer: Address,
+        tape: Address,
+        event: TapeKeyRotated,
     },
     CloseTape {
         authority: Address,
@@ -621,9 +644,35 @@ pub fn parse_raw_instruction(
             }))
         }
 
-        TapeInstruction::AdvanceTapeNonce => {
+        TapeInstruction::CreateShare => {
+            let args = ix::CreateShare::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("create_share: {e:?}")))?;
+            let signer = get_account(1)?;
             let tape = get_account(2)?;
-            Ok(Some(RawInstruction::AdvanceTapeNonce { tape }))
+            Ok(Some(RawInstruction::CreateShare {
+                signer,
+                tape,
+                reader: args.reader,
+                key_hash: args.key_hash,
+                expiry: args.expiry,
+            }))
+        }
+
+        TapeInstruction::CloseShare => {
+            let signer = get_account(1)?;
+            let tape = get_account(2)?;
+            let share = get_account(3)?;
+            Ok(Some(RawInstruction::CloseShare {
+                signer,
+                tape,
+                share,
+            }))
+        }
+
+        TapeInstruction::RotateTapeKey => {
+            let signer = get_account(1)?;
+            let tape = get_account(2)?;
+            Ok(Some(RawInstruction::RotateTapeKey { signer, tape }))
         }
 
         TapeInstruction::CloseTape => {
@@ -808,19 +857,20 @@ mod tests {
     use crate::merge::merge;
     use solana_instruction::Instruction;
     use tape_api::instruction::{
-        build_add_to_blacklist_ix, build_advance_pool_ix, build_advance_tape_nonce_ix,
-        build_claim_commission_ix, build_close_tape_ix, build_delete_track_ix,
+        build_add_to_blacklist_ix, build_advance_pool_ix, build_claim_commission_ix,
+        build_close_share_ix, build_close_tape_ix, build_create_share_ix, build_delete_track_ix,
         build_extend_tape_capacity_ix, build_extend_tape_expiry_ix, build_finalize_group_ix,
         build_join_committee_ix, build_propose_assignment_ix, build_propose_eviction_ix,
-        build_propose_snapshot_ix, build_propose_standby_ix, build_register_node_ix, build_remove_from_blacklist_ix,
-        build_renew_tape_ix, build_request_stake_unlock_ix, build_reserve_tape_ix,
-        build_revoke_tape_delegate_ix, build_rewind_tape_ix, build_set_bls_pubkey_ix,
-        build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
-        build_set_tape_delegate_ix, build_stage_genesis_node_ix, build_stake_with_pool_ix,
-        build_sync_spool_ix, build_track_write_ix, build_unstake_from_pool_ix,
-        build_vote_assignment_ix, build_vote_snapshot_ix,
+        build_propose_snapshot_ix, build_propose_standby_ix, build_register_node_ix,
+        build_remove_from_blacklist_ix, build_renew_tape_ix, build_request_stake_unlock_ix,
+        build_reserve_tape_ix, build_revoke_tape_delegate_ix, build_rewind_tape_ix,
+        build_rotate_tape_key_ix, build_set_bls_pubkey_ix, build_set_name_ix,
+        build_set_network_address_ix, build_set_network_tls_ix, build_set_tape_delegate_ix,
+        build_stage_genesis_node_ix, build_stake_with_pool_ix, build_sync_spool_ix,
+        build_track_write_ix, build_unstake_from_pool_ix, build_vote_assignment_ix,
+        build_vote_snapshot_ix,
     };
-    use tape_api::program::tapedrive::{stake_pda, tape_pda};
+    use tape_api::program::tapedrive::{share_pda, stake_pda, tape_pda};
     use tape_core::staking::PoolRate;
     use tape_core::tape::TapeFlags;
     use tape_core::types::SpoolIndex;
@@ -903,6 +953,7 @@ mod tests {
             (KeyInput::Value(None), KeyKind::Value, hash(PAYLOAD)),
             (KeyInput::Value(Some(given)), KeyKind::Value, given),
             (KeyInput::Chunk(given), KeyKind::Chunk, given),
+            (KeyInput::Share(given), KeyKind::Share, given),
         ];
 
         for (key_input, expected_kind, expected_hash) in cases {
@@ -1129,11 +1180,52 @@ mod tests {
             assert_eq!(delegate, expected);
         }
 
-        let nonce = build_advance_tape_nonce_ix(fee_payer, authority, tape);
-        let RawInstruction::AdvanceTapeNonce { tape: advanced } = parse_built(&nonce) else {
-            panic!("expected AdvanceTapeNonce");
+        let reader = Address::new_unique();
+        let key_hash = Hash::new_unique();
+        let share_expiry = 1_900_000_000;
+        let create_share =
+            build_create_share_ix(fee_payer, authority, tape, reader, key_hash, share_expiry);
+        let RawInstruction::CreateShare {
+            signer: share_signer,
+            tape: shared_tape,
+            reader: share_reader,
+            key_hash: share_key_hash,
+            expiry: parsed_expiry,
+        } = parse_built(&create_share)
+        else {
+            panic!("expected CreateShare");
         };
-        assert_eq!(advanced, tape);
+        assert_eq!(share_signer, authority);
+        assert_eq!(shared_tape, tape);
+        assert_eq!(share_reader, reader);
+        assert_eq!(share_key_hash, key_hash);
+        assert_eq!(parsed_expiry, share_expiry);
+
+        let (share_addr, _) = share_pda(tape, reader, key_hash);
+        let close_share =
+            build_close_share_ix(fee_payer, authority, tape, share_addr, fee_payer);
+        let RawInstruction::CloseShare {
+            signer: close_signer,
+            tape: closed_tape,
+            share: parsed_share,
+        } = parse_built(&close_share)
+        else {
+            panic!("expected CloseShare");
+        };
+        assert_eq!(close_signer, authority);
+        assert_eq!(closed_tape, tape);
+        assert_eq!(parsed_share, share_addr);
+
+        let rotate = build_rotate_tape_key_ix(fee_payer, authority, tape);
+        let RawInstruction::RotateTapeKey {
+            signer: rotate_signer,
+            tape: rotated_tape,
+        } = parse_built(&rotate)
+        else {
+            panic!("expected RotateTapeKey");
+        };
+        assert_eq!(rotate_signer, authority);
+        assert_eq!(rotated_tape, tape);
 
         let close = parse_built(&build_close_tape_ix(fee_payer, authority, tape));
         let rewind = parse_built(&build_rewind_tape_ix(fee_payer, authority, tape));

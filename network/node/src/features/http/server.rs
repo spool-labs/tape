@@ -174,6 +174,22 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                         admission::metered_route_admission::<Db, Cluster, Blockchain>,
                     )),
             )
+            .route(
+                api_routes::TAPE_SHARES_LIST_PATH,
+                get(handlers::share::list_shares_by_tape::<Db, Cluster, Blockchain>)
+                    .layer(from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    )),
+            )
+            .route(
+                api_routes::READER_SHARES_LIST_PATH,
+                get(handlers::share::list_shares_by_reader::<Db, Cluster, Blockchain>)
+                    .layer(from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    )),
+            )
             // Open direct-write support.
             .route(
                 api_routes::TRACK_SIGN_PATH,

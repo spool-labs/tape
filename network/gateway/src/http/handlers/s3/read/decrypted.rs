@@ -17,7 +17,7 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{Stream, StreamExt};
-use tape_core::share::ShareToken;
+use tape_core::share::OperatorAuth;
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -28,21 +28,23 @@ use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::header::HEADER_BYTES;
 use tape_privacy::object::types::PlaintextOffset;
 use tape_protocol::Api;
-use tape_protocol::api::with_share_token;
+use tape_protocol::api::with_operator_auth;
 use tape_rpc::Rpc;
 use tape_store::error::TapeStoreError;
+use tape_store::types::TapeInfo;
 use tape_store_api::Store;
 
+use crate::encryption_keys::TapeKeys;
 use crate::http::error::RouteError;
 use crate::http::handlers::object::{
     CachePolicy, ObjectResponseMetadata, ranged_object_headers, read_object_response,
     resolve_range,
 };
 use crate::http::handlers::resolve::Readable;
-use crate::http::handlers::share::{node_share_token, tape_for_track};
+use crate::http::handlers::share::{node_operator_auth, tape_info, unknown_tape};
 use crate::http::state::AppState;
 use crate::meter::MeterCaller;
-use crate::http::handlers::s3::authz::{Auth, get_read_key};
+use crate::http::handlers::s3::authz::{Auth, get_tape_keys};
 use crate::http::handlers::s3::conditional::Preconditions;
 use super::decrypting_stream::decrypt_stream;
 use crate::http::handlers::s3::error::S3Error;
@@ -116,10 +118,10 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let Some(read_key) = get_read_key(state, auth, tape) else {
+    let Some(keys) = get_tape_keys(state, auth, tape) else {
         return Ok(None);
     };
-    let Some(object) = find_private_object(state, read_key, tape, key)? else {
+    let Some(object) = find_private_object(state, keys, tape, key)? else {
         return Ok(None);
     };
     if let Some(answer) = conditional_read_answer(preconditions, &object.readable)? {
@@ -131,9 +133,11 @@ where
         }));
     }
 
-    let source = StoredSource::try_new(state, tape, &object)?;
+    let info = tape_info(state, tape)?.ok_or_else(unknown_tape)?;
+    let read_key = keys.read_key(&info).map_err(to_decrypt_error)?;
+    let source = StoredSource::try_new(state, tape, &info, &object)?;
     let head = source.read_head(state, caller, object.readable.size()).await?;
-    let checked = plan_read(read_key, key, &head, &object.readable, range)?;
+    let checked = plan_read(&read_key, key, &head, &object.readable, range)?;
     let body = DecryptedBody {
         object_header: checked.object_header,
         window: checked.window,
@@ -167,12 +171,12 @@ struct PrivateObject {
 /// Find the object a tape holds under the encrypted form of an S3 key
 fn find_private_object<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
-    read_key: &ReadKey,
+    keys: &TapeKeys,
     tape: Address,
     key: &str,
 ) -> Result<Option<PrivateObject>, S3Error> {
     // A public write to the key lands under the key, and a private one under its twin.
-    let names = StoredNames::try_new(Some(read_key), key, TrackFlags::NONE)?;
+    let names = StoredNames::try_new(Some(keys), key, TrackFlags::NONE)?;
     let Some(stored_name) = names.twin else {
         return Ok(None);
     };
@@ -196,11 +200,11 @@ enum StoredSource {
     Track(Box<StoredTrack>),
 }
 
-/// The track of a private object, and the share token its fetches present to nodes
+/// The track of a private object, and the `OperatorAuth` its fetches present to nodes
 struct StoredTrack {
     address: Address,
     track: CompressedTrack,
-    token: Option<ShareToken>,
+    operator_auth: Option<OperatorAuth>,
 }
 
 impl StoredSource {
@@ -208,6 +212,7 @@ impl StoredSource {
     fn try_new<Db: Store, Cluster: Api, Blockchain: Rpc>(
         state: &AppState<Db, Cluster, Blockchain>,
         tape: Address,
+        info: &TapeInfo,
         object: &PrivateObject,
     ) -> Result<Self, S3Error> {
         let resolved = match &object.readable {
@@ -215,15 +220,15 @@ impl StoredSource {
             Readable::Track(resolved) => resolved,
         };
         let track = object.track.ok_or(S3Error::NoSuchKey)?;
-        let token = match track.is_private() {
-            true => node_share_token(state, &track, &tape_for_track(state, &track)?),
+        let operator_auth = match track.is_private() {
+            true => node_operator_auth(state, track.tape, info),
             false => None,
         };
 
         Ok(Self::Track(Box::new(StoredTrack {
             address: resolved.track_address,
             track,
-            token,
+            operator_auth,
         })))
     }
 
@@ -327,7 +332,9 @@ where
         Some(header),
         rate_limited,
     );
-    let response = with_share_token(stored.token, read).await.map_err(to_fetch_error)?;
+    let response = with_operator_auth(stored.operator_auth, read)
+        .await
+        .map_err(to_fetch_error)?;
 
     let retry_after_seconds = retry_after_secs.load(Ordering::Relaxed);
     if retry_after_seconds > 0 {
@@ -514,10 +521,13 @@ mod tests {
         }
 
         fn with_plain(plain: Vec<u8>) -> Self {
-            let read_key = TapeKey::generate()
-                .derive_read_key()
-                .expect("derive the read key")
-                .expect("a cassette gives a read key");
+            let cassette = TapeKey::generate();
+            let enc_key = cassette
+                .encryption_key()
+                .expect("derive encryption key")
+                .expect("a cassette gives an encryption key");
+            let read_key = ReadKey::from_encryption_key(&enc_key, cassette.address(), 1, 0, 0)
+                .expect("derive the read key");
             let name = KEY.as_bytes();
             let object = encrypt_object(&read_key, name, ContentType::ImageJpeg, plain.clone())
                 .expect("encrypt the object");
@@ -834,5 +844,39 @@ mod tests {
         assert!(head.contains(&format!("content-length: {PLAIN_BYTES}")));
         assert!(body.len() <= SEGMENT);
         assert!(payload().starts_with(body));
+    }
+
+    // a dynamic ReadKey built at a higher encryption_index decrypts objects written at older indices (0, 1, 2)
+    #[tokio::test]
+    async fn decrypts_historical_encryption_indices() {
+        let cassette = TapeKey::generate();
+        let enc_key = cassette
+            .encryption_key()
+            .expect("enc key")
+            .expect("cassette gives key");
+        let tape = cassette.address();
+        let keys = TapeKeys::try_new(tape, enc_key).expect("tape keys");
+        let plain = payload();
+
+        let rk_v0 = keys.read_key_for(7, 1, 0).expect("v0");
+        let rk_v1 = keys.read_key_for(7, 1, 1).expect("v1");
+        let rk_v2 = keys.read_key_for(7, 1, 2).expect("v2");
+
+        for write_key in [&rk_v0, &rk_v1, &rk_v2] {
+            let encrypted = Bytes::from(
+                encrypt_object(write_key, KEY.as_bytes(), ContentType::ImageJpeg, plain.clone())
+                    .expect("encrypt")
+                    .data,
+            );
+            let stored = Stored {
+                read_key: rk_v2.clone(),
+                plain: plain.clone(),
+                encrypted,
+            };
+            let response = stored.get(&stored.encrypted, None).await.expect("get");
+            assert_eq!(response.status(), StatusCode::OK);
+            let got = body_bytes(response).await.expect("body");
+            assert_eq!(got, plain);
+        }
     }
 }

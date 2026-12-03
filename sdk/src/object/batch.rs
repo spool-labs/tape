@@ -22,7 +22,9 @@ use crate::stream::certify::{TrackCertification, certify_track_run};
 use crate::stream::manifest::max_track_size;
 use crate::stream::mirror::append_to_mirror;
 use crate::tapedrive::Tapedrive;
-use crate::track::helpers::{encrypt_if_private, EncryptedBy};
+use crate::track::helpers::{
+    encrypt_if_private_with_key, resolve_batch_read_key, EncryptedBy,
+};
 use crate::track::certify::{collect_certification, confirm_certifies};
 use crate::track::plan::{UploadPlan, check_plan_matches, encode_blob};
 use crate::track::register::{
@@ -197,12 +199,19 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         validate_batch(&objects, profile)?;
 
         let flags = self.write_options.flags;
+        let read_key = resolve_batch_read_key(self, bucket, flags).await?;
         let mut stored = Vec::with_capacity(objects.len());
         let mut labels = Vec::with_capacity(objects.len());
         for object in objects {
             let name = object.name.as_bytes();
-            let write =
-                encrypt_if_private(bucket, flags, name, object.content_type, object.data).await?;
+            let write = encrypt_if_private_with_key(
+                read_key.as_ref(),
+                flags,
+                name,
+                object.content_type,
+                object.data,
+            )
+            .await?;
             let name = match String::from_utf8(write.name) {
                 Ok(name) => name,
                 Err(error) => {

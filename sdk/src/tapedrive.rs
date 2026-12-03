@@ -34,7 +34,10 @@ use crate::stream::{
         write_stream as write_reader_stream,
     },
 };
-use crate::track::helpers::encrypt_if_private;
+use crate::track::helpers::{
+    can_store_name, derive_write_read_key, encrypt_if_private_with_key, get_write_size,
+    is_encrypted_write,
+};
 use crate::track::network_params;
 use crate::track::resume::resume_track;
 use crate::track::write::{write_stored_track, UNNAMED_TRACK, UNTYPED_TRACK};
@@ -268,17 +271,59 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = async {
             let flags = self.write_options.flags;
             let name = name.as_ref();
-            let stored = encrypt_if_private(tape_key, flags, name, content_type, data).await?;
-            let track = write_or_resume(
-                self,
-                tape_key,
-                &stored.name,
-                stored.content_type,
-                stored.payload.as_slice(),
-                epochs,
+            // Validate name and compute stored size before touching the chain.
+            if !is_encrypted_write(tape_key, flags, name)? {
+                can_store_name(name)?;
+            }
+            let stored_size =
+                get_write_size(tape_key, flags, name, StorageUnits::from_bytes(data.len() as u64))?;
+
+            // Reserve or fetch the tape BEFORE encrypting so live `(tape.id, rewind_count, encryption_index)`
+            // are bound into the content key.
+            let (tape, was_reserved) = match self.get_tape(&tape_key.address()).await {
+                Ok(tape) => (tape, false),
+                Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => {
+                    let reserve_capacity = stored_size + StorageUnits::mb(1);
+                    let reserve = self.timer(Operation::Write, Phase::Reserve);
+                    let reserved = self.reserve(tape_key, reserve_capacity, epochs).await;
+                    reserve.finish_result(&reserved);
+                    (reserved?, true)
+                }
+                Err(other) => return Err(other),
+            };
+
+            let read_key = derive_write_read_key(tape_key, &tape, flags)?;
+            let stored = encrypt_if_private_with_key(
+                read_key.as_ref(),
                 flags,
+                name,
+                content_type,
+                data,
             )
             .await?;
+
+            let track = if was_reserved || !self.write_options.resume {
+                write_stored_track(
+                    self,
+                    tape_key,
+                    &stored.name,
+                    stored.content_type,
+                    stored.payload.as_slice(),
+                    None,
+                    flags,
+                )
+                .await?
+            } else {
+                resume_track(
+                    self,
+                    tape_key,
+                    &stored.name,
+                    stored.content_type,
+                    stored.payload.as_slice(),
+                    flags,
+                )
+                .await?
+            };
             stored.encrypted_by.check_landed(&track)?;
 
             Ok(track)
@@ -434,41 +479,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = read_into(self, manifest, writer).await;
         timer.finish_result(&result);
         result
-    }
-}
-
-/// One-call write that reserves a fresh tape, or writes to the one already there.
-///
-/// A missing tape is reserved and written normally. An existing tape gets the
-/// track appended, unless the client asks to resume: then the tape is listed
-/// first, and a track that holds this content is finished or returned.
-/// Backs the one-call write and write_named entry points.
-async fn write_or_resume<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &TapeKey,
-    name: &[u8],
-    content_type: ContentType,
-    data: &[u8],
-    epochs: u64,
-    flags: u64,
-) -> Result<CompressedTrack, TapedriveError> {
-    match client.get_tape(&tape_key.address()).await {
-        Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => {
-            let capacity = StorageUnits::from_bytes(data.len() as u64);
-            let reserve_capacity = capacity + StorageUnits::mb(1);
-
-            let reserve = client.timer(Operation::Write, Phase::Reserve);
-            let reserved = client.reserve(tape_key, reserve_capacity, epochs).await;
-            reserve.finish_result(&reserved);
-            reserved?;
-
-            write_stored_track(client, tape_key, name, content_type, data, None, flags).await
-        }
-        Ok(_) if !client.write_options.resume => {
-            write_stored_track(client, tape_key, name, content_type, data, None, flags).await
-        }
-        Ok(_) => resume_track(client, tape_key, name, content_type, data, flags).await,
-        Err(other) => Err(other),
     }
 }
 

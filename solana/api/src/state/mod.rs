@@ -3,6 +3,7 @@ mod epoch;
 mod exchange;
 mod group;
 mod node;
+mod share;
 mod stake;
 mod system;
 mod tape;
@@ -14,6 +15,7 @@ pub use epoch::*;
 pub use exchange::*;
 pub use group::*;
 pub use node::*;
+pub use share::*;
 pub use stake::*;
 pub use system::*;
 pub use tape::*;
@@ -36,4 +38,5 @@ pub enum AccountType {
     Tape,
     Treasury,
     Vote,
+    Share,
 }

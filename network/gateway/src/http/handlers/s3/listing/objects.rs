@@ -11,7 +11,7 @@ use tape_store::ops::TapeOps;
 use tape_store::types::TapeInfo;
 use tape_store_api::Store;
 
-use crate::http::handlers::s3::authz::{Auth, authorize_private_read, get_read_key};
+use crate::http::handlers::s3::authz::{Auth, authorize_private_read, get_tape_keys};
 use crate::http::handlers::s3::error::S3Error;
 use crate::http::handlers::s3::resolve::parse_bucket;
 use crate::http::handlers::s3::response::xml_ok_response;
@@ -206,13 +206,13 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let Some(read_key) = get_read_key(state, auth, bucket) else {
+    let Some(keys) = get_tape_keys(state, auth, bucket) else {
         let prefix = prefix.as_bytes();
         let delimiter = delimiter.map(str::as_bytes);
         return list_objects_merged(state, bucket, prefix, delimiter, start, max_keys);
     };
 
-    list_objects_decrypted(state, read_key, bucket, prefix, delimiter, start, max_keys)
+    list_objects_decrypted(state, keys, bucket, prefix, delimiter, start, max_keys)
 }
 
 /// Encode a store raw-name cursor as the opaque base64 `continuation-token` S3

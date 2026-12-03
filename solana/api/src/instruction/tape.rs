@@ -38,10 +38,6 @@ pub struct RevokeTapeDelegate {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct AdvanceTapeNonce {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct CloseTape {}
 
 #[repr(C)]
@@ -88,7 +84,6 @@ pub fn build_reserve_tape_ix(
             AccountMeta::new_readonly(spl_token::ID, false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(sysvar::rent::ID, false),
-            AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
 
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -190,27 +185,6 @@ pub fn build_revoke_tape_delegate_ix(
     }
 }
 
-pub fn build_advance_tape_nonce_ix(
-    fee_payer: Address,
-    signer: Address,
-    tape: Address,
-) -> Instruction {
-    let (event_address, _) = event_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(signer.into(), true),
-            AccountMeta::new(tape.into(), false),
-            AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
-            AccountMeta::new_readonly(event_address.into(), false),
-            AccountMeta::new_readonly(tapedrive::ID, false),
-        ],
-        data: AdvanceTapeNonce {}.to_bytes(),
-    }
-}
-
 pub fn build_close_tape_ix(
     fee_payer: Address,
     authority: Address,
@@ -248,7 +222,6 @@ pub fn build_rewind_tape_ix(
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(tape.into(), false),
             AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
@@ -284,7 +257,6 @@ pub fn build_renew_tape_ix(
             AccountMeta::new(mint_address.into(), false),
 
             AccountMeta::new_readonly(spl_token::ID, false),
-            AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
 
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),

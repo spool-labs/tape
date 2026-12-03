@@ -92,8 +92,8 @@ where
 
     // On a tape whose encryption key this gateway holds, the key can hold a
     // public object or a private one, and the delete takes whichever is there.
-    let read_key = state.encryption_keys.read_key(tape);
-    let names = StoredNames::try_new(read_key, key, TrackFlags::NONE)?;
+    let keys = state.encryption_keys.get(tape);
+    let names = StoredNames::try_new(keys, key, TrackFlags::NONE)?;
 
     // Authorization chokepoint runs before the existence check so an
     // unauthorized caller cannot probe which keys exist via the response code.

@@ -238,7 +238,9 @@ pub fn track_write_ix_len(
             size_of::<TrackWriteObject>().checked_add(object.name.len())?
         }
         KeyInputSlice::Value(None) => 0,
-        KeyInputSlice::Value(Some(_)) | KeyInputSlice::Chunk(_) => size_of::<Hash>(),
+        KeyInputSlice::Value(Some(_)) | KeyInputSlice::Chunk(_) | KeyInputSlice::Share(_) => {
+            size_of::<Hash>()
+        }
     };
 
     1usize
@@ -247,7 +249,7 @@ pub fn track_write_ix_len(
         .checked_add(trailer_len)
 }
 
-// A user write gives `Name`, `Value` or `Chunk`, with the trailer that `key_kind` takes.
+// A user write gives `Name`, `Value`, `Chunk` or `Share`, with the trailer that `key_kind` takes.
 fn parse_key_input(key_kind: u8, trailer: &[u8]) -> Result<KeyInputSlice<'_>, ProgramError> {
     let key_kind =
         KeyKind::try_from(key_kind).map_err(|_| ProgramError::InvalidInstructionData)?;
@@ -256,6 +258,7 @@ fn parse_key_input(key_kind: u8, trailer: &[u8]) -> Result<KeyInputSlice<'_>, Pr
         KeyKind::Name => parse_object(trailer),
         KeyKind::Value => parse_value(trailer),
         KeyKind::Chunk => parse_chunk(trailer),
+        KeyKind::Share => parse_share(trailer),
         KeyKind::System => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -275,6 +278,12 @@ fn parse_chunk(trailer: &[u8]) -> Result<KeyInputSlice<'_>, ProgramError> {
     let file_key_hash = read_instruction_pod::<Hash>(trailer)?;
 
     Ok(KeyInputSlice::Chunk(file_key_hash))
+}
+
+fn parse_share(trailer: &[u8]) -> Result<KeyInputSlice<'_>, ProgramError> {
+    let key_hash = read_instruction_pod::<Hash>(trailer)?;
+
+    Ok(KeyInputSlice::Share(key_hash))
 }
 
 fn parse_object(trailer: &[u8]) -> Result<KeyInputSlice<'_>, ProgramError> {
@@ -359,6 +368,9 @@ fn make_trailer(key_input: KeyInput) -> Result<(KeyKind, Vec<u8>), ProgramError>
         KeyInput::Value(Some(key_hash)) => Ok((KeyKind::Value, key_hash.to_bytes().to_vec())),
         KeyInput::Chunk(file_key_hash) => {
             Ok((KeyKind::Chunk, file_key_hash.to_bytes().to_vec()))
+        }
+        KeyInput::Share(key_hash) => {
+            Ok((KeyKind::Share, key_hash.to_bytes().to_vec()))
         }
     }
 }
@@ -535,7 +547,11 @@ mod tests {
         let given = Hash::from([0x55; 32]);
         let payload = b"chunk-data".to_vec();
 
-        for key_input in [KeyInput::Value(Some(given)), KeyInput::Chunk(given)] {
+        for key_input in [
+            KeyInput::Value(Some(given)),
+            KeyInput::Chunk(given),
+            KeyInput::Share(given),
+        ] {
             let ix = build_track_write_ix(
                 Address::new_unique(),
                 Address::new_unique(),
@@ -561,7 +577,7 @@ mod tests {
     #[test]
     fn refused_key_kinds() {
         let given = [0x55; size_of::<Hash>()];
-        let unknown = KeyKind::System as u8 + 1;
+        let unknown = KeyKind::Share as u8 + 1;
 
         for key_kind in [0, KeyKind::System as u8, unknown, u8::MAX] {
             for trailer in [&given[..0], &given[..]] {
@@ -584,6 +600,9 @@ mod tests {
             (KeyKind::Chunk, &bytes[..0]),
             (KeyKind::Chunk, &bytes[..short]),
             (KeyKind::Chunk, &bytes[..]),
+            (KeyKind::Share, &bytes[..0]),
+            (KeyKind::Share, &bytes[..short]),
+            (KeyKind::Share, &bytes[..]),
         ];
 
         for (key_kind, trailer) in cases {

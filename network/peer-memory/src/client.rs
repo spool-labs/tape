@@ -7,9 +7,10 @@ use tape_protocol::api::{
     GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes,
     GetTrackDataReq, GetTrackDataRes, GetTrackNameReq, GetTrackNameRes, GetTrackProofReq,
     GetTrackProofRes, GetTrackReq, GetTrackRes, InvalidateReq, InvalidateRes, ListObjectsReq,
-    ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, PeerReq, PeerRes,
-    PutSliceReq, PutSliceRes, RepairReq, RepairRes, SyncSlicesReq, SyncSlicesRes,
-    SyncTrackDataReq, SyncTrackDataRes, VoteReq, VoteRes,
+    ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq,
+    ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes, PeerReq, PeerRes, PutSliceReq,
+    PutSliceRes, RepairReq, RepairRes, SyncSlicesReq, SyncSlicesRes, SyncTrackDataReq,
+    SyncTrackDataRes, VoteReq, VoteRes,
 };
 use tape_crypto::Address;
 
@@ -37,6 +38,8 @@ impl MemoryApi {
             PeerReq::FindTrackByName(_) => PeerRes::FindTrackByName(Err(not_impl())),
             PeerReq::ListTracksByTape(_) => PeerRes::ListTracksByTape(Err(not_impl())),
             PeerReq::ListObjects(_) => PeerRes::ListObjects(Err(not_impl())),
+            PeerReq::ListSharesByTape(_) => PeerRes::ListSharesByTape(Err(not_impl())),
+            PeerReq::ListSharesByReader(_) => PeerRes::ListSharesByReader(Err(not_impl())),
             PeerReq::GetTrackData(_) => PeerRes::GetTrackData(Err(not_impl())),
             PeerReq::GetTrackProof(_) => PeerRes::GetTrackProof(Err(not_impl())),
             PeerReq::GetTrackName(_) => PeerRes::GetTrackName(Err(not_impl())),
@@ -129,6 +132,27 @@ impl Api for MemoryApi {
                 limit: req.limit,
             },
             ListObjects
+        )
+    }
+
+    async fn list_shares_by_tape(
+        &self,
+        node: Address,
+        req: &ListSharesByTapeReq,
+    ) -> Result<ListSharesByTapeRes, ApiError> {
+        dispatch!(self, node, ListSharesByTapeReq { tape: req.tape }, ListSharesByTape)
+    }
+
+    async fn list_shares_by_reader(
+        &self,
+        node: Address,
+        req: &ListSharesByReaderReq,
+    ) -> Result<ListSharesByReaderRes, ApiError> {
+        dispatch!(
+            self,
+            node,
+            ListSharesByReaderReq { reader: req.reader },
+            ListSharesByReader
         )
     }
 
@@ -390,5 +414,47 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_shares_dispatches() {
+        use tape_core::types::TapeNumber;
+        use tape_protocol::api::ShareListItem;
+
+        let item = ShareListItem {
+            tape: address(2),
+            tape_number: TapeNumber(3),
+            tape_rewind_count: 1,
+            reader: address(4),
+            key_hash: Hash::from([0x55; 32]),
+            signer: address(6),
+            rent_payer: address(8),
+            expiry: 1_900_000_000,
+        };
+        let client = MemoryApi::new(move |node, req| match req {
+            PeerReq::ListSharesByTape(req) => {
+                assert_eq!(node, address(7));
+                assert_eq!(req.tape, address(2));
+                PeerRes::ListSharesByTape(Ok(ListSharesByTapeRes { shares: vec![item] }))
+            }
+            PeerReq::ListSharesByReader(req) => {
+                assert_eq!(node, address(7));
+                assert_eq!(req.reader, address(4));
+                PeerRes::ListSharesByReader(Ok(ListSharesByReaderRes { shares: vec![item] }))
+            }
+            _ => PeerRes::GetHealth(Err(ApiError::Other("unexpected".into()))),
+        });
+
+        let by_tape = client
+            .list_shares_by_tape(address(7), &ListSharesByTapeReq { tape: address(2) })
+            .await
+            .expect("list_shares_by_tape");
+        assert_eq!(by_tape.shares, vec![item]);
+
+        let by_reader = client
+            .list_shares_by_reader(address(7), &ListSharesByReaderReq { reader: address(4) })
+            .await
+            .expect("list_shares_by_reader");
+        assert_eq!(by_reader.shares, vec![item]);
     }
 }

@@ -3,6 +3,7 @@ use tracing::{debug, warn};
 
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, StorageUnits};
+use tape_core::track::data::KeyInput;
 use tape_core::track::mirror::ArchiveMirror;
 use tape_core::types::ContentType;
 use tape_protocol::api::CertifyRes;
@@ -118,7 +119,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let flags = self.write_options.flags;
 
         let stored = encrypt_if_private(
-            tape_key, flags, name, content_type, raw).await?;
+            self, tape_key, flags, name, content_type, raw).await?;
 
         let payload = stored.payload.as_slice();
         let track = self
@@ -191,7 +192,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let flags = self.write_options.flags;
 
         let stored = encrypt_if_private(
-            tape_key, flags, name, content_type, data).await?;
+            self, tape_key, flags, name, content_type, data).await?;
 
         let payload = stored.payload.into_vec();
         let (written, plan) = self
@@ -332,7 +333,7 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
     let stored = encrypt_if_private(
-        tape_key, flags, name, content_type, data).await?;
+        client, tape_key, flags, name, content_type, data).await?;
 
     let written = write_stored_track(
         client,
@@ -375,12 +376,27 @@ pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
     plan: Option<UploadPlan>,
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
+    let size = StorageUnits::from_bytes(data.len() as u64);
+    let key_input = to_key_input(name, content_type, size);
+
+    write_key_input_track(client, tape_key, key_input, data, plan, flags).await
+}
+
+/// Write and certify a single track for any [`KeyInput`] (including `KeyInput::Share`),
+/// choosing inline when it fits the transaction limit and coded otherwise.
+pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    tape_key: &impl TapeOperator,
+    key_input: KeyInput,
+    data: &[u8],
+    plan: Option<UploadPlan>,
+    flags: u64,
+) -> Result<CompressedTrack, TapedriveError> {
     let timer = client
         .timer(Operation::WriteTrack, Phase::Total)
         .bytes(data.len() as u64);
     let result = async {
         let size = StorageUnits::from_bytes(data.len() as u64);
-        let key_input = to_key_input(name, content_type, size);
         if inline_write_fits(key_input.as_slice(), data.len()) {
             return register_inline(client, tape_key, key_input, data, Operation::WriteTrack, flags)
                 .await;

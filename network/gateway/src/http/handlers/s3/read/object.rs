@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use tape_core::track::types::CompressedTrack;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::with_share_token;
+use tape_protocol::api::with_operator_auth;
 use tape_rpc::Rpc;
 use tape_store::ops::CredentialOps;
 use tape_store_api::Store;
@@ -23,7 +23,7 @@ use crate::http::handlers::s3::resolve::parse_bucket;
 use crate::http::handlers::s3::response::{
     head_response, head_response_parts, not_modified_response, set_last_modified,
 };
-use crate::http::handlers::share::{is_private_queued, node_share_token, tape_for_track, tape_info};
+use crate::http::handlers::share::{is_private_queued, node_operator_auth, tape_for_track, tape_info};
 use crate::http::handlers::track::track_with_pending;
 use crate::http::state::AppState;
 use crate::meter::{GatewayMeterDecision, MeterCaller};
@@ -102,8 +102,8 @@ where
     };
     let block_time = resolved.block_time;
 
-    let token = if track.is_private() {
-        node_share_token(&state, &track, &tape_for_track(&state, &track)?)
+    let auth = if track.is_private() {
+        node_operator_auth(&state, track.tape, &tape_for_track(&state, &track)?)
     } else {
         None
     };
@@ -111,8 +111,8 @@ where
     // `Range` is honored for every object: single-track objects slice the
     // decoded bytes, multi-track streams decode only the chunks the range
     // touches; see docs/s3-gateway-status.md (Range).
-    let mut response = with_share_token(
-        token,
+    let mut response = with_operator_auth(
+        auth,
         read_object_response(
             state,
             resolved.track_address,

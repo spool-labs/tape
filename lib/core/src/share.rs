@@ -1,4 +1,4 @@
-//! Owner-signed token that lets one reader fetch private tracks on a tape
+//! Operator authorization for delegated gateways, keyring addressing, and signed read requests.
 
 use core::mem::size_of;
 
@@ -8,69 +8,53 @@ use tape_crypto::ed25519::consts::ED25519_SIG_LEN;
 use tape_crypto::ed25519::sig_verify;
 #[cfg(not(target_os = "solana"))]
 use tape_crypto::ed25519::{Keypair, Signature};
-use tape_crypto::hash::{hash, Hash, HASH_BYTES};
+use tape_crypto::hash::{hash, hashv, Hash};
 
-use crate::track::types::KeyKind;
 use crate::types::tls::NetworkTlsPubkey;
 
-/// The signature covers this domain tag, ahead of the token fields
-pub const SHARE_V1: &[u8; 8] = b"SHARE_V1";
+/// The operator auth signature covers this domain tag, ahead of the struct fields.
+pub const OP_AUTH_V1: &[u8; 10] = b"OP_AUTH_V1";
 
-/// The reader's per-request signature covers this domain tag
+/// The reader's per-request signature covers this domain tag.
 pub const READ_V1: &[u8; 7] = b"READ_V1";
 
-/// A read request may expire at most this many seconds after now
+/// Domain tag for deriving a scope's keyring track `key_hash`.
+pub const SHARE_KEYRING_DOMAIN: &[u8; 13] = b"SHARE_KEYRING";
+
+/// A read request may expire at most this many seconds after now.
 pub const MAX_READ_REQUEST_TTL: i64 = 300;
 
-/// Separates the read request's fields; no field may contain it
+/// Separates the read request's fields; no field may contain it.
 #[cfg(not(target_os = "solana"))]
 const READ_FIELD_SEPARATOR: u8 = 0x00;
 
-/// A token with this `key_hash` opens every track on the tape
-pub const ALL_TRACKS: Hash = Hash([0u8; HASH_BYTES]);
-
-/// A folder path ends with this byte
+/// A folder path ends with this byte.
 pub const FOLDER_END: u8 = b'/';
 
-/// The signature covers the domain tag and every field ahead of it
-pub const SHARE_MESSAGE_BYTES: usize = SHARE_V1.len() + size_of::<ShareToken>() - ED25519_SIG_LEN;
+/// The operator auth signature covers the domain tag and every field ahead of `signature`.
+pub const OP_AUTH_MESSAGE_BYTES: usize =
+    OP_AUTH_V1.len() + size_of::<OperatorAuth>() - ED25519_SIG_LEN;
 
-/// Share token bound to one reader identity, one `key_hash`, and one tape nonce
+/// Short-lived offline authorization signed by a tape's authority or delegate,
+/// letting a gateway whose mTLS identity differs from `tape.delegate` perform
+/// operator reads on the tape.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
-pub struct ShareToken {
+pub struct OperatorAuth {
     pub tape: Address,
-    pub key_hash: Hash,
-    pub reader: NetworkTlsPubkey,
+    pub gateway: NetworkTlsPubkey,
     pub signer: Address,
-    pub nonce: Hash,
     pub expiry: i64,
     pub signature: [u8; ED25519_SIG_LEN],
 }
 
-/// A node checks a token against this tape state and connection
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ShareContext {
-    pub tape: Address,
-    pub tape_authority: Address,
-    pub tape_delegate: Address,
-    pub nonce: Hash,
-    pub key_hash: Hash,
-    pub key_kind: Option<KeyKind>,
-    pub reader: NetworkTlsPubkey,
-    pub now: i64,
-}
-
-/// The reasons for refusing a share token
+/// Reasons for refusing an `OperatorAuth` header or signed `ReadRequest`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShareError {
     WrongTape,
     SignerNotOperator,
-    Revoked,
     Expired,
-    WrongReader,
-    WrongKey,
-    WrongName,
+    WrongGateway,
     BadSignature,
     Malformed,
     RequestExpired,
@@ -79,18 +63,15 @@ pub enum ShareError {
 }
 
 impl ShareError {
-    /// Short reason, safe to return to the caller
+    /// Short reason, safe to return to the caller.
     pub fn reason(&self) -> &'static str {
         match self {
-            ShareError::WrongTape => "share token is for another tape",
-            ShareError::SignerNotOperator => "share token signer does not operate this tape",
-            ShareError::Revoked => "share token was revoked",
-            ShareError::Expired => "share token has expired",
-            ShareError::WrongReader => "share token is for another reader",
-            ShareError::WrongKey => "share token is for another track",
-            ShareError::WrongName => "file name is for another track",
-            ShareError::BadSignature => "share token signature is invalid",
-            ShareError::Malformed => "share token is malformed",
+            ShareError::WrongTape => "operator auth is for another tape",
+            ShareError::SignerNotOperator => "operator auth signer does not operate this tape",
+            ShareError::Expired => "operator auth has expired",
+            ShareError::WrongGateway => "operator auth is for another gateway",
+            ShareError::BadSignature => "operator auth signature is invalid",
+            ShareError::Malformed => "operator auth is malformed",
             ShareError::RequestExpired => "read request has expired",
             ShareError::RequestTooFarAhead => "read request expiry is too far ahead",
             ShareError::RequestSignature => "read request signature is invalid",
@@ -98,112 +79,92 @@ impl ShareError {
     }
 }
 
-impl ShareToken {
-    /// Sign a token with the tape's authority or delegate key
+impl OperatorAuth {
+    /// Sign an authorization with the tape's authority or delegate key.
     #[cfg(not(target_os = "solana"))]
     pub fn issue(
         signer: &Keypair,
         tape: Address,
-        key_hash: Hash,
-        reader: NetworkTlsPubkey,
-        nonce: Hash,
+        gateway: NetworkTlsPubkey,
         expiry: i64,
     ) -> Self {
-        let mut token = Self {
+        let mut auth = Self {
             tape,
-            key_hash,
-            reader,
+            gateway,
             signer: signer.pubkey().address(),
-            nonce,
             expiry,
             signature: [0u8; ED25519_SIG_LEN],
         };
 
-        token.signature = signer.sign(&token.signing_message()).to_bytes();
-        token
+        auth.signature = signer.sign(&auth.signing_message()).to_bytes();
+        auth
     }
 
-    /// The signer signs these bytes and the verifier rebuilds them
-    pub fn signing_message(&self) -> [u8; SHARE_MESSAGE_BYTES] {
-        let fields = &bytemuck::bytes_of(self)[..size_of::<ShareToken>() - ED25519_SIG_LEN];
+    /// The signer signs these bytes and the verifier rebuilds them.
+    pub fn signing_message(&self) -> [u8; OP_AUTH_MESSAGE_BYTES] {
+        let fields = &bytemuck::bytes_of(self)[..size_of::<OperatorAuth>() - ED25519_SIG_LEN];
 
-        let mut out = [0u8; SHARE_MESSAGE_BYTES];
-        out[..SHARE_V1.len()].copy_from_slice(SHARE_V1);
-        out[SHARE_V1.len()..].copy_from_slice(fields);
+        let mut out = [0u8; OP_AUTH_MESSAGE_BYTES];
+        out[..OP_AUTH_V1.len()].copy_from_slice(OP_AUTH_V1);
+        out[OP_AUTH_V1.len()..].copy_from_slice(fields);
         out
     }
 
-    /// Verify the token against the tape, connection and presented file name before a node serves a private track
-    pub fn verify(&self, context: &ShareContext, name: Option<&[u8]>) -> Result<(), ShareError> {
-        if self.tape != context.tape {
+    /// Verify the authorization against the tape, its current operators, the
+    /// presenting gateway's mTLS pubkey, and the local clock.
+    pub fn verify(
+        &self,
+        tape: Address,
+        tape_authority: Address,
+        tape_delegate: Address,
+        gateway: NetworkTlsPubkey,
+        now: i64,
+    ) -> Result<(), ShareError> {
+        if self.tape != tape {
             return Err(ShareError::WrongTape);
         }
 
-        let is_operator = self.signer == context.tape_authority
-            || (context.tape_delegate != Address::default()
-                && self.signer == context.tape_delegate);
+        let is_operator = self.signer == tape_authority
+            || (tape_delegate != Address::default() && self.signer == tape_delegate);
         if !is_operator {
             return Err(ShareError::SignerNotOperator);
         }
 
-        if self.nonce != context.nonce {
-            return Err(ShareError::Revoked);
-        }
-
-        if self.expiry <= context.now {
+        if self.expiry <= now {
             return Err(ShareError::Expired);
         }
 
-        if self.reader != context.reader {
-            return Err(ShareError::WrongReader);
+        if self.gateway != gateway {
+            return Err(ShareError::WrongGateway);
         }
-
-        self.verify_key_hash(context, name)?;
 
         sig_verify(&self.signer.to_bytes(), &self.signature, &self.signing_message())
             .map_err(|_| ShareError::BadSignature)
     }
 
-    /// Check that the token opens a leaf, by the leaf's own `key_hash` or by the path of the named file
-    fn verify_key_hash(&self, context: &ShareContext, name: Option<&[u8]>) -> Result<(), ShareError> {
-        if self.key_hash == ALL_TRACKS {
-            return Ok(());
-        }
-
-        // A `Value` or `System` leaf, and a leaf with `key_kind` 0, takes a whole-tape token
-        if !matches!(context.key_kind, Some(KeyKind::Name | KeyKind::Chunk)) {
-            return Err(ShareError::WrongKey);
-        }
-
-        if self.key_hash == context.key_hash {
-            return Ok(());
-        }
-
-        let name = name.ok_or(ShareError::WrongKey)?;
-        if context.key_hash != hash(name) {
-            return Err(ShareError::WrongName);
-        }
-        if !is_path_covering(self.key_hash, name) {
-            return Err(ShareError::WrongKey);
-        }
-
-        Ok(())
-    }
-
-    /// Serialize for the wire
-    pub fn pack(&self) -> [u8; size_of::<ShareToken>()] {
-        let mut out = [0u8; size_of::<ShareToken>()];
+    /// Serialize for the wire (168 bytes).
+    pub fn pack(&self) -> [u8; size_of::<OperatorAuth>()] {
+        let mut out = [0u8; size_of::<OperatorAuth>()];
         out.copy_from_slice(bytemuck::bytes_of(self));
         out
     }
 
-    /// Parse from the wire
+    /// Parse from the wire.
     pub fn unpack(bytes: &[u8]) -> Result<Self, ShareError> {
         bytemuck::try_pod_read_unaligned(bytes).map_err(|_| ShareError::Malformed)
     }
 }
 
-/// A request signed by the token's reader, binding the reader key to one call
+/// Derive the `KeyKind::Share` track `key_hash` for a shared scope at `encryption_index`.
+pub fn keyring_key_hash(scope_hash: Hash, encryption_index: u16) -> Hash {
+    hashv(&[
+        SHARE_KEYRING_DOMAIN,
+        scope_hash.as_ref(),
+        &encryption_index.to_le_bytes(),
+    ])
+}
+
+/// A request signed by a reader, binding the reader key to one HTTP call.
 #[cfg(not(target_os = "solana"))]
 pub struct ReadRequest {
     pub method: String,
@@ -213,7 +174,7 @@ pub struct ReadRequest {
 
 #[cfg(not(target_os = "solana"))]
 impl ReadRequest {
-    /// Bind one method, path, and expiry into a request for the reader to sign
+    /// Bind one method, path, and expiry into a request for the reader to sign.
     pub fn new(method: &str, path: &str, expiry: i64) -> Self {
         Self {
             method: method.to_ascii_uppercase(),
@@ -222,7 +183,7 @@ impl ReadRequest {
         }
     }
 
-    /// The reader signs these bytes and the verifier rebuilds them
+    /// The reader signs these bytes and the verifier rebuilds them.
     pub fn signing_message(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             READ_V1.len() + self.method.len() + self.path.len() + 2 + size_of::<i64>(),
@@ -238,12 +199,12 @@ impl ReadRequest {
         out
     }
 
-    /// Sign one call with the token's reader key
+    /// Sign one call with the reader key.
     pub fn sign(keypair: &Keypair, method: &str, path: &str, expiry: i64) -> Signature {
         keypair.sign(&Self::new(method, path, expiry).signing_message())
     }
 
-    /// Check a presented request against the token's reader and the local clock
+    /// Check a presented request against the reader's public key and the local clock.
     pub fn verify(
         reader: &NetworkTlsPubkey,
         method: &str,
@@ -266,7 +227,7 @@ impl ReadRequest {
     }
 }
 
-/// Whether a path covers a file: the path is the file's stored name or a folder above it
+/// Whether a path covers a file: the path is the file's stored name or a folder above it.
 pub fn is_path_covering(path_key: Hash, name: &[u8]) -> bool {
     if path_key == hash(name) {
         return true;
@@ -281,7 +242,7 @@ pub fn is_path_covering(path_key: Hash, name: &[u8]) -> bool {
     false
 }
 
-/// Current unix time in seconds; token expiry is judged by the local clock
+/// Current unix time in seconds; expiry is judged by the local clock.
 #[cfg(not(target_os = "solana"))]
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -299,17 +260,12 @@ mod tests {
     const EXPIRY: i64 = 1_800_000_000;
     const REQUEST_PATH: &str = "/object/abc";
 
-    fn context(token: &ShareToken) -> ShareContext {
-        ShareContext {
-            tape: token.tape,
-            tape_authority: token.signer,
-            tape_delegate: Address::default(),
-            nonce: token.nonce,
-            key_hash: token.key_hash,
-            key_kind: Some(KeyKind::Name),
-            reader: token.reader,
-            now: token.expiry - 1,
-        }
+    fn sample_auth() -> (OperatorAuth, Address, NetworkTlsPubkey) {
+        let signer = Keypair::new(&mut OsRng);
+        let tape = Address::new_unique();
+        let gateway = NetworkTlsPubkey::new([0x13; 32]);
+        let auth = OperatorAuth::issue(&signer, tape, gateway, EXPIRY);
+        (auth, tape, gateway)
     }
 
     fn request() -> (Keypair, NetworkTlsPubkey, Signature) {
@@ -320,242 +276,119 @@ mod tests {
         (reader, pubkey, signature)
     }
 
-    fn sample(key_hash: Hash) -> ShareToken {
-        ShareToken::issue(
-            &Keypair::new(&mut OsRng),
-            Address::new_unique(),
-            key_hash,
-            NetworkTlsPubkey::new([0x13; 32]),
-            Hash([0x07; 32]),
-            EXPIRY,
-        )
-    }
-
-    fn verify_named(token: &ShareToken, key_hash: Hash, name: &[u8]) -> Result<(), ShareError> {
-        let mut context = context(token);
-        context.key_hash = key_hash;
-
-        token.verify(&context, Some(name))
-    }
-
-    fn chunk_context(token: &ShareToken, file_key_hash: Hash) -> ShareContext {
-        let mut context = context(token);
-        context.key_hash = file_key_hash;
-        context.key_kind = Some(KeyKind::Chunk);
-
-        context
-    }
-
-    // a freshly issued token passes every check
+    // a freshly issued operator auth passes every check
     #[test]
-    fn accepts_valid() {
-        let token = sample(Hash([0x42; 32]));
+    fn operator_auth_accepts_valid() {
+        let (auth, tape, gateway) = sample_auth();
 
-        assert_eq!(token.verify(&context(&token), None), Ok(()));
+        assert_eq!(
+            auth.verify(tape, auth.signer, Address::default(), gateway, EXPIRY - 1),
+            Ok(()),
+        );
     }
 
-    // a token round-trips through its packed form
+    // operator auth is 168 bytes and round-trips through pack/unpack
     #[test]
-    fn pack_roundtrip() {
-        let token = sample(Hash([0x42; 32]));
+    fn operator_auth_pack_roundtrip() {
+        let (auth, _, _) = sample_auth();
 
-        assert_eq!(ShareToken::unpack(&token.pack()), Ok(token));
-        assert_eq!(token.pack().len(), 232);
+        assert_eq!(size_of::<OperatorAuth>(), 168);
+        assert_eq!(auth.pack().len(), 168);
+        assert_eq!(OperatorAuth::unpack(&auth.pack()), Ok(auth));
+        assert_eq!(OperatorAuth::unpack(&[0u8; 167]), Err(ShareError::Malformed));
     }
 
-    // the delegate can sign tokens too
+    // the delegate can sign operator auth too
     #[test]
-    fn accepts_delegate() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.tape_authority = Address::new_unique();
-        context.tape_delegate = token.signer;
+    fn operator_auth_accepts_delegate() {
+        let (auth, tape, gateway) = sample_auth();
 
-        assert_eq!(token.verify(&context, None), Ok(()));
+        assert_eq!(
+            auth.verify(tape, Address::new_unique(), auth.signer, gateway, EXPIRY - 1),
+            Ok(()),
+        );
     }
 
-    // advancing the tape's nonce revokes outstanding tokens
+    // wrong tape is refused
     #[test]
-    fn revoked() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.nonce = Hash([0x08; 32]);
+    fn operator_auth_wrong_tape() {
+        let (auth, _, gateway) = sample_auth();
 
-        assert_eq!(token.verify(&context, None), Err(ShareError::Revoked));
+        assert_eq!(
+            auth.verify(Address::new_unique(), auth.signer, Address::default(), gateway, EXPIRY - 1),
+            Err(ShareError::WrongTape),
+        );
     }
 
-    // an expired token is refused
+    // stranger signer is refused
     #[test]
-    fn expired() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.now = token.expiry;
+    fn operator_auth_stranger_signer() {
+        let (auth, tape, gateway) = sample_auth();
 
-        assert_eq!(token.verify(&context, None), Err(ShareError::Expired));
+        assert_eq!(
+            auth.verify(tape, Address::new_unique(), Address::default(), gateway, EXPIRY - 1),
+            Err(ShareError::SignerNotOperator),
+        );
     }
 
-    // a token is refused for any other reader
+    // expired operator auth is refused at and after expiry
     #[test]
-    fn wrong_reader() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.reader = NetworkTlsPubkey::new([0x99; 32]);
+    fn operator_auth_expired() {
+        let (auth, tape, gateway) = sample_auth();
 
-        assert_eq!(token.verify(&context, None), Err(ShareError::WrongReader));
+        assert_eq!(
+            auth.verify(tape, auth.signer, Address::default(), gateway, EXPIRY),
+            Err(ShareError::Expired),
+        );
     }
 
-    // a token does not open a different track on the same tape
+    // wrong gateway mTLS pubkey is refused
     #[test]
-    fn wrong_key() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.key_hash = Hash([0x01; 32]);
+    fn operator_auth_wrong_gateway() {
+        let (auth, tape, _) = sample_auth();
+        let other = NetworkTlsPubkey::new([0x99; 32]);
 
-        assert_eq!(token.verify(&context, None), Err(ShareError::WrongKey));
-    }
-
-    // a signer who does not operate the tape is refused
-    #[test]
-    fn stranger_signature() {
-        let token = sample(Hash([0x42; 32]));
-        let mut context = context(&token);
-        context.tape_authority = Address::new_unique();
-
-        assert_eq!(token.verify(&context, None), Err(ShareError::SignerNotOperator));
+        assert_eq!(
+            auth.verify(tape, auth.signer, Address::default(), other, EXPIRY - 1),
+            Err(ShareError::WrongGateway),
+        );
     }
 
     // tampering with a signed field breaks the signature
     #[test]
-    fn tampered_field() {
-        let mut token = sample(Hash([0x42; 32]));
-        let context = context(&token);
-        token.expiry += 1;
+    fn operator_auth_tampered_field() {
+        let (mut auth, tape, gateway) = sample_auth();
+        auth.expiry += 1;
 
-        assert_eq!(token.verify(&context, None), Err(ShareError::BadSignature));
-    }
-
-    // an all-tracks token opens every track on its tape, whatever its `key_kind`
-    #[test]
-    fn all_tracks() {
-        let token = sample(ALL_TRACKS);
-        let key_kinds = [
-            Some(KeyKind::Name),
-            Some(KeyKind::Value),
-            Some(KeyKind::Chunk),
-            Some(KeyKind::System),
-            None,
-        ];
-
-        for key_kind in key_kinds {
-            let mut context = context(&token);
-            context.key_hash = Hash([0x66; 32]);
-            context.key_kind = key_kind;
-
-            assert_eq!(token.verify(&context, None), Ok(()));
-        }
-    }
-
-    // a token for the `key_hash` of a `Value` or `System` leaf, or of a leaf with `key_kind` 0, opens nothing
-    #[test]
-    fn unshared_kinds() {
-        let name = b"photos/a.jpg";
-        let file = sample(hash(name));
-        let folder = sample(hash(b"photos/"));
-
-        for key_kind in [Some(KeyKind::Value), Some(KeyKind::System), None] {
-            let mut own = context(&file);
-            own.key_kind = key_kind;
-            assert_eq!(file.verify(&own, None), Err(ShareError::WrongKey));
-
-            let mut named = context(&folder);
-            named.key_hash = hash(name);
-            named.key_kind = key_kind;
-            assert_eq!(folder.verify(&named, Some(name)), Err(ShareError::WrongKey));
-        }
-    }
-
-    // a token for a track's own `key_hash` opens it whether or not a name is presented
-    #[test]
-    fn own_key() {
-        let key = hash(b"notes.txt");
-        let token = sample(key);
-
-        assert_eq!(token.verify(&context(&token), None), Ok(()));
-        assert_eq!(verify_named(&token, key, b"other.txt"), Ok(()));
-    }
-
-    // a file token opens the file's own track and its chunk tracks with no name presented, and no other file
-    #[test]
-    fn file_token() {
-        let name = b"photos/a.jpg";
-        let other = b"photos/b.jpg";
-        let token = sample(hash(name));
-
-        assert_eq!(verify_named(&token, hash(name), name), Ok(()));
-        assert_eq!(token.verify(&chunk_context(&token, hash(name)), None), Ok(()));
-        assert_eq!(verify_named(&token, hash(other), other), Err(ShareError::WrongKey));
         assert_eq!(
-            token.verify(&chunk_context(&token, hash(other)), None),
-            Err(ShareError::WrongKey),
+            auth.verify(tape, auth.signer, Address::default(), gateway, EXPIRY - 1),
+            Err(ShareError::BadSignature),
         );
     }
 
-    // a folder token opens a file in the folder, a file in a subfolder and a chunk track
+    // keyring_key_hash binds the domain, scope_hash, and encryption_index
     #[test]
-    fn folder_token() {
-        let name = b"photos/a.jpg";
-        let nested = b"photos/2024/b.jpg";
-        let token = sample(hash(b"photos/"));
+    fn keyring_key_hash_derivation() {
+        let scope_a = hash(b"photos/");
+        let scope_b = hash(b"taxes/");
 
-        assert_eq!(verify_named(&token, hash(name), name), Ok(()));
-        assert_eq!(verify_named(&token, hash(nested), nested), Ok(()));
-        assert_eq!(token.verify(&chunk_context(&token, hash(nested)), Some(nested)), Ok(()));
+        let v0 = keyring_key_hash(scope_a, 0);
+        let v1 = keyring_key_hash(scope_a, 1);
+        let other = keyring_key_hash(scope_b, 0);
+
+        assert_eq!(v0, hashv(&[b"SHARE_KEYRING", scope_a.as_ref(), &0u16.to_le_bytes()]));
+        assert_ne!(v0, v1);
+        assert_ne!(v0, other);
     }
 
-    // a folder token stops at its slash, so `photos/` leaves `photos2/a` closed
+    // is_path_covering matches exact file or parent folder with trailing slash only
     #[test]
-    fn sibling_folder() {
-        let name = b"photos2/a";
-        let token = sample(hash(b"photos/"));
-
-        assert_eq!(verify_named(&token, hash(name), name), Err(ShareError::WrongKey));
-    }
-
-    // a path with no closing slash is one file, so `photos` leaves `photos/a` closed
-    #[test]
-    fn slashless_path() {
-        let name = b"photos/a";
-        let token = sample(hash(b"photos"));
-
-        assert_eq!(verify_named(&token, hash(name), name), Err(ShareError::WrongKey));
-    }
-
-    // a folder token opens nothing until the reader presents a name
-    #[test]
-    fn folder_unnamed() {
-        let token = sample(hash(b"photos/"));
-        let mut context = context(&token);
-        context.key_hash = hash(b"photos/a.jpg");
-
-        assert_eq!(token.verify(&context, None), Err(ShareError::WrongKey));
-    }
-
-    // a name the track was never written under is refused
-    #[test]
-    fn wrong_name() {
-        let token = sample(hash(b"photos/"));
-
-        let checked = verify_named(&token, hash(b"notes/b.txt"), b"photos/a.jpg");
-
-        assert_eq!(checked, Err(ShareError::WrongName));
-    }
-
-    // an all-tracks token opens a track under any presented name
-    #[test]
-    fn all_tracks_named() {
-        let token = sample(ALL_TRACKS);
-
-        assert_eq!(verify_named(&token, Hash([0x66; 32]), b"photos/a.jpg"), Ok(()));
+    fn path_covering() {
+        assert!(is_path_covering(hash(b"photos/a.jpg"), b"photos/a.jpg"));
+        assert!(is_path_covering(hash(b"photos/"), b"photos/a.jpg"));
+        assert!(is_path_covering(hash(b"photos/"), b"photos/2024/b.jpg"));
+        assert!(!is_path_covering(hash(b"photos/"), b"photos2/a.jpg"));
+        assert!(!is_path_covering(hash(b"photos"), b"photos/a.jpg"));
     }
 
     // a signed request passes at a clock inside its window
@@ -588,7 +421,7 @@ mod tests {
         assert_eq!(checked, Err(ShareError::RequestSignature));
     }
 
-    // a request is refused from its expiry second on, matching the token's boundary
+    // a request is refused from its expiry second on, matching the auth's boundary
     #[test]
     fn stale_request() {
         let (_reader, pubkey, signature) = request();

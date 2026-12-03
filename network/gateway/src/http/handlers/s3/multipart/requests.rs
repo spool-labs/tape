@@ -68,9 +68,9 @@ where
     let store = state.context.store.as_ref();
 
     // A key too long to store once encrypted is refused here, before a part is staged.
-    if let Some(read_key) = state.encryption_keys.read_key(bucket) {
+    if let Some(keys) = state.encryption_keys.get(bucket) {
         let landing = with_tape_privacy(tape_info(state, bucket)?.as_ref(), flags);
-        StoredNames::try_new(Some(read_key), &key, landing)?;
+        StoredNames::try_new(Some(keys), &key, landing)?;
     }
 
     // Authorization chokepoint.

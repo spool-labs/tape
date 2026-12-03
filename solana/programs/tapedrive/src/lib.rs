@@ -6,6 +6,7 @@ pub mod epoch;
 pub mod error;
 pub mod node;
 pub mod pool;
+pub mod share;
 pub mod system;
 pub mod tape;
 pub mod track;
@@ -59,8 +60,11 @@ use crate::pool::{
     process_stake_with_pool,
     process_unstake_from_pool,
 };
+use crate::share::{
+    process_close_share,
+    process_create_share,
+};
 use crate::tape::{
-    process_advance_tape_nonce,
     process_close_tape,
     process_extend_tape_capacity,
     process_extend_tape_expiry,
@@ -68,6 +72,7 @@ use crate::tape::{
     process_revoke_tape_delegate,
     process_reserve_tape,
     process_rewind_tape,
+    process_rotate_tape_key,
     process_set_tape_delegate,
 };
 use crate::track::{
@@ -161,9 +166,9 @@ pub fn process_instruction(
         TapeInstruction::ExtendTapeExpiry => process_extend_tape_expiry(accounts, data)?,
         TapeInstruction::SetTapeDelegate => process_set_tape_delegate(accounts, data)?,
         TapeInstruction::RevokeTapeDelegate => process_revoke_tape_delegate(accounts, data)?,
-        TapeInstruction::AdvanceTapeNonce => process_advance_tape_nonce(accounts, data)?,
         TapeInstruction::RewindTape => process_rewind_tape(accounts, data)?,
         TapeInstruction::RenewTape => process_renew_tape(accounts, data)?,
+        TapeInstruction::RotateTapeKey => process_rotate_tape_key(accounts, data)?,
 
         // Track
         TapeInstruction::TrackWrite => process_track_write(accounts, data)?,
@@ -185,6 +190,10 @@ pub fn process_instruction(
 
         // Event
         TapeInstruction::Event => process_event(accounts, data)?,
+
+        // Share
+        TapeInstruction::CreateShare => process_create_share(accounts, data)?,
+        TapeInstruction::CloseShare => process_close_share(accounts, data)?,
     }
 
     Ok(())

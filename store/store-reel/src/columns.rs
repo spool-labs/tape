@@ -89,6 +89,8 @@ const fn tape_columns(track_data_codec: Codec) -> [ColumnSpec; ALL_COLUMN_FAMILI
     plain(33, "s3_pending_write"),
     plain(34, "s3_pending_write_data"),
     plain(35, "removal_log"),
+    plain(36, "share"),
+    plain(37, "share_by_reader"),
     ]
 }
 

@@ -34,13 +34,22 @@ impl SegmentEncryptor {
     /// is the call for input that can't be read twice.
     pub fn try_new(
         key: &ContentKey,
+        encryption_index: u16,
         metadata: &Metadata,
         segment_bytes: SegmentSize,
         plaintext_length: PlaintextLength,
     ) -> Result<Self, ObjectError> {
         let salt = Salt::try_new()?;
 
-        Self::build(key, metadata, segment_bytes, plaintext_length, salt, None)
+        Self::build(
+            key,
+            encryption_index,
+            metadata,
+            segment_bytes,
+            plaintext_length,
+            salt,
+            None,
+        )
     }
 
     /// Start an encryption under a salt derived from the content
@@ -53,6 +62,7 @@ impl SegmentEncryptor {
     /// the payload that was hashed.
     pub fn try_with_content_digest(
         key: &ContentKey,
+        encryption_index: u16,
         metadata: &Metadata,
         digest: ContentDigest,
     ) -> Result<Self, ObjectError> {
@@ -62,6 +72,7 @@ impl SegmentEncryptor {
 
         Self::build(
             key,
+            encryption_index,
             metadata,
             segment_bytes,
             plaintext_length,
@@ -74,12 +85,21 @@ impl SegmentEncryptor {
     #[cfg(test)]
     pub fn try_with_salt(
         key: &ContentKey,
+        encryption_index: u16,
         metadata: &Metadata,
         segment_bytes: SegmentSize,
         plaintext_length: PlaintextLength,
         salt: Salt,
     ) -> Result<Self, ObjectError> {
-        Self::build(key, metadata, segment_bytes, plaintext_length, salt, None)
+        Self::build(
+            key,
+            encryption_index,
+            metadata,
+            segment_bytes,
+            plaintext_length,
+            salt,
+            None,
+        )
     }
 
     /// The fixed header of the object being encrypted
@@ -154,6 +174,7 @@ impl SegmentEncryptor {
 
     fn build(
         key: &ContentKey,
+        encryption_index: u16,
         metadata: &Metadata,
         segment_bytes: SegmentSize,
         plaintext_length: PlaintextLength,
@@ -161,6 +182,7 @@ impl SegmentEncryptor {
         digest: Option<ContentDigest>,
     ) -> Result<Self, ObjectError> {
         let header = ObjectHeader::new(
+            encryption_index,
             segment_bytes,
             plaintext_length,
             key.get_hash(),
@@ -249,6 +271,7 @@ mod tests {
 
         SegmentEncryptor::try_new(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext_length,
@@ -261,6 +284,7 @@ mod tests {
         let plaintext_length = PlaintextLength(plaintext.len() as u64);
         let mut encryptor = SegmentEncryptor::try_with_salt(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext_length,
@@ -289,7 +313,7 @@ mod tests {
         let key = test_key();
         let digest = digest_of(hashed);
 
-        SegmentEncryptor::try_with_content_digest(&key, &METADATA, digest)
+        SegmentEncryptor::try_with_content_digest(&key, 0, &METADATA, digest)
             .expect("encryptor")
     }
 
@@ -490,11 +514,12 @@ mod tests {
         let small = PlaintextLength(10);
         let huge = PlaintextLength(u64::MAX);
 
-        let zero_size = SegmentEncryptor::try_new(&key, &METADATA, zero, small);
+        let zero_size =
+            SegmentEncryptor::try_new(&key, 0, &METADATA, zero, small);
         let large_size =
-            SegmentEncryptor::try_new(&key, &METADATA, large, small);
+            SegmentEncryptor::try_new(&key, 0, &METADATA, large, small);
         let huge_payload =
-            SegmentEncryptor::try_new(&key, &METADATA, SEGMENT_BYTES, huge);
+            SegmentEncryptor::try_new(&key, 0, &METADATA, SEGMENT_BYTES, huge);
 
         let bad_zero = ObjectError::BadSegmentSize {
             segment_bytes: zero,

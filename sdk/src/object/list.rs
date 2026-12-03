@@ -158,15 +158,28 @@ fn check_delimiter(delimiter: Option<&[u8]>) -> Result<(), TapedriveError> {
 ///
 /// Private objects sit under the encrypted folder of the prefix, and the
 /// rest sit under the prefix itself. A prefix with no folder lists the whole
-/// tape once, since the part it ends in can't be encrypted.
+/// tape once, since the part it ends in can't be encrypted. A single-file
+/// share queried at its own path is resolved directly by `find_own_object`.
 fn get_stored_prefixes(key: &ReadKey, prefix: &[u8]) -> Result<Vec<Vec<u8>>, PrivacyError> {
+    if !key.is_folder() {
+        let stripped = prefix.strip_suffix(&[SEPARATOR]).unwrap_or(prefix);
+        if !stripped.is_empty() && stripped == key.plain_path() {
+            return Ok(Vec::new());
+        }
+    }
+
     let folder = get_folder(prefix);
     let Some((_, parts)) = folder.split_last() else {
         return Ok(vec![Vec::new()]);
     };
 
-    let mut encrypted = key.encrypt_name(parts)?.into_bytes();
-    encrypted.push(SEPARATOR);
+    let encrypted = if key.is_folder() && !key.plain_path().is_empty() && parts == key.plain_path() {
+        key.encrypted_scope().as_bytes().to_vec()
+    } else {
+        let mut encrypted = key.encrypt_name(parts)?.into_bytes();
+        encrypted.push(SEPARATOR);
+        encrypted
+    };
     // a folder made of empty parts encrypts to itself, and one listing covers both kinds
     if prefix.starts_with(&encrypted) {
         return Ok(vec![encrypted]);
@@ -187,24 +200,25 @@ fn is_separator(byte: &u8) -> bool {
     *byte == SEPARATOR
 }
 
-/// Find the object at the key's own path, for the first page of a listing of that path as a folder
+/// Find the object at a single-file share's own path, for a listing of that path
 ///
-/// The object is stored at the key's stored path, which sits under neither
-/// stored prefix of the folder, so one row is asked for at that stored name.
+/// A single-file share covers only the exact file and has no folder key, so
+/// listing its path (with or without a trailing `/`) looks up that stored name.
 async fn find_own_object<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     key: &ReadKey,
     query: &ListObjectsQuery,
 ) -> Result<Option<Row>, TapedriveError> {
-    let Some((&SEPARATOR, path)) = query.prefix.split_last() else {
+    if key.is_folder() || query.cursor.is_some() {
         return Ok(None);
-    };
-    if query.cursor.is_some() || path.is_empty() || path != key.path() {
+    }
+    let path = query.prefix.strip_suffix(&[SEPARATOR]).unwrap_or(&query.prefix);
+    if path.is_empty() || path != key.plain_path() {
         return Ok(None);
     }
 
-    let stored = key.encrypt_name(path)?.into_bytes();
-    let lookup = ListObjectsQuery::new(&stored).with_limit(1);
+    let stored = key.encrypted_scope().as_bytes();
+    let lookup = ListObjectsQuery::new(stored).with_limit(1);
     let listed = client.list_objects(&key.tape(), lookup).await?;
     for object in listed.objects {
         if object.name == stored {
@@ -344,13 +358,15 @@ enum RowKind {
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
+    use tape_api::state::Tape;
     use tape_core::types::StorageUnits;
     use tape_crypto::hash::hash;
     use tape_privacy::object::header::get_encrypted_size;
 
     use crate::keys::operator::TapeOperator;
     use crate::keys::tape_key::TapeKey;
-    use crate::testing::{share_folder, Cluster, LIST_OBJECTS};
+    use crate::testing::{share_file, share_folder, Cluster, LIST_OBJECTS};
 
     use super::*;
 
@@ -362,11 +378,17 @@ mod tests {
     /// The tests list every public object at this stored size
     const PUBLIC_BYTES: u64 = 77;
 
-    fn read_key() -> ReadKey {
-        TapeKey::generate()
-            .derive_read_key()
+    fn cassette_and_key() -> (TapeKey, ReadKey) {
+        let cassette = TapeKey::generate();
+        let key = cassette
+            .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
-            .expect("a cassette gives a read key")
+            .expect("a cassette gives a read key");
+        (cassette, key)
+    }
+
+    fn read_key() -> ReadKey {
+        cassette_and_key().1
     }
 
     fn encrypted_size() -> StorageUnits {
@@ -558,9 +580,9 @@ mod tests {
     // the key of a shared folder lists that folder under plain names, and refuses a folder outside it
     #[tokio::test]
     async fn shared_folder() {
-        let owner = read_key();
+        let (cassette, owner) = cassette_and_key();
         let cluster = tape(&owner);
-        let key = share_folder(&owner, b"photos");
+        let key = share_folder(&cassette, &Tape::zeroed(), b"photos");
         let in_photos = ListObjectsQuery::new("photos/").with_delimiter(SLASH);
         let in_docs = ListObjectsQuery::new("docs/");
 
@@ -587,18 +609,20 @@ mod tests {
     // the key of one shared object lists that object, by folder, flat and on a page of one row
     #[tokio::test]
     async fn shared_object() {
-        let owner = read_key();
+        let (cassette, owner) = cassette_and_key();
         let cluster = tape(&owner);
-        let key = share_folder(&owner, b"photos/20.txt");
+        let key = share_file(&cassette, &Tape::zeroed(), b"photos/20.txt");
         let flat = ListObjectsQuery::new("photos/20.txt/");
+        let exact = ListObjectsQuery::new("photos/20.txt");
         let by_folder = flat.clone().with_delimiter(SLASH);
         let one = flat.clone().with_limit(1);
 
         let grouped = list(&cluster, &key, by_folder).await;
         let listed = list(&cluster, &key, flat).await;
+        let exact_page = list(&cluster, &key, exact).await;
         let single = list(&cluster, &key, one).await;
 
-        for page in [grouped, listed, single] {
+        for page in [grouped, listed, exact_page, single] {
             assert_eq!(names(&page.private_objects), [b"photos/20.txt".to_vec()]);
             assert_eq!(page.private_objects[0].size, StorageUnits::from_bytes(PLAIN_BYTES));
             assert!(page.objects.is_empty());
@@ -607,28 +631,24 @@ mod tests {
         }
     }
 
-    // an object at the key's own path leads the listing of that path as a folder, on its first page alone
+    // a folder share for `photos/` does not leak a sibling file literally named `photos`,
+    // while a single-file share for `photos` lists only that file
     #[tokio::test]
     async fn own_object() {
-        let owner = read_key();
+        let (cassette, owner) = cassette_and_key();
         let cluster = tape(&owner);
         put_private(&cluster, &owner, b"photos");
-        let key = share_folder(&owner, b"photos");
-        let one = ListObjectsQuery::new("photos/").with_limit(1);
+        let folder_key = share_folder(&cassette, &Tape::zeroed(), b"photos");
+        let file_key = share_file(&cassette, &Tape::zeroed(), b"photos");
 
-        let first = list(&cluster, &key, one.clone()).await;
-        let cursor = first.next_cursor.clone().expect("a cursor");
-        let second = list(&cluster, &key, one.with_cursor(cursor)).await;
-        let whole = list(&cluster, &key, ListObjectsQuery::new("photos/")).await;
+        let by_folder = list(&cluster, &folder_key, ListObjectsQuery::new("photos/")).await;
+        let by_file = list(&cluster, &file_key, ListObjectsQuery::new("photos")).await;
         let as_owner = list(&cluster, &owner, ListObjectsQuery::new("photos/")).await;
 
-        assert_eq!(names(&first.private_objects), [b"photos".to_vec()]);
-        assert!(first.is_truncated);
-        assert!(second.private_objects.is_empty());
-        assert_eq!(names(&second.objects), [b"photos/2020/c.jpg".to_vec()]);
-        assert_eq!(whole.private_objects[0].name, b"photos");
-        assert_eq!(whole.private_objects.len(), 4);
+        assert_eq!(by_folder.private_objects.len(), 3);
         assert_eq!(as_owner.private_objects.len(), 3);
+        assert_eq!(names(&by_file.private_objects), [b"photos".to_vec()]);
+        assert!(!by_file.is_truncated);
     }
 
     // a delimiter other than the separator is refused before any request

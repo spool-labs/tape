@@ -12,7 +12,7 @@ use tape_core::object::object_etag;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::with_share_token;
+use tape_protocol::api::with_operator_auth;
 use tape_sdk::stream::manifest::ChunkManifest;
 
 use super::decode::{coded_blob, decode_track_bytes};
@@ -53,11 +53,11 @@ pub async fn get_object<
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     let metadata = object_response_metadata(&state, track_addr)?;
-    with_share_token(
-        token,
+    with_operator_auth(
+        auth,
         read_object_response(
             state,
             track_addr,
@@ -126,10 +126,10 @@ pub async fn get_bucket_object<
     }
 
     let name = Some(key.as_bytes());
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, name)?;
+    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, name)?;
     let metadata = object_response_metadata(&state, track_addr)?;
-    with_share_token(
-        token,
+    with_operator_auth(
+        auth,
         read_object_response(
             state,
             track_addr,
@@ -257,7 +257,7 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
     match state
         .meter
@@ -270,15 +270,15 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     let metadata = object_response_metadata(&state, track_addr)?;
-    if let Some(response) = with_share_token(
-        token,
+    if let Some(response) = with_operator_auth(
+        auth,
         ranged_track_bytes(&state, track_addr, &track, &metadata, range_header(&headers)),
     )
     .await?
     {
         return Ok(response);
     }
-    let decoded = with_share_token(token, decode_track_bytes(&state, track_addr, track)).await?;
+    let decoded = with_operator_auth(auth, decode_track_bytes(&state, track_addr, track)).await?;
     state
         .context
         .metrics

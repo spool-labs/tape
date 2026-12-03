@@ -11,12 +11,13 @@ use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
-use tape_crypto::Hash;
 use tape_store::ops::{
-    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, TapeOps, TrackDataOps, TrackOps,
+    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, ShareOps, TapeOps, TrackDataOps,
+    TrackOps,
 };
 use tape_store::types::{
-    CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, SystemObjectKind, TapeInfo,
+    CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, ShareKey, ShareRecord,
+    SystemObjectKind, TapeInfo,
 };
 use tape_store::TapeStore;
 use tracing::{error, warn};
@@ -89,7 +90,6 @@ pub fn apply_event<Db: Store>(
             flags,
             authority,
             expiry_epoch,
-            nonce,
             ..
         } => {
             store
@@ -103,7 +103,8 @@ pub fn apply_event<Db: Store>(
                         tree_start: TrackNumber(0),
                         authority: *authority,
                         delegate: Address::default(),
-                        nonce: *nonce,
+                        rewind_count: 0,
+                        encryption_index: 0,
                     },
                 )
                 .map_err(store_error)?;
@@ -116,19 +117,19 @@ pub fn apply_event<Db: Store>(
             id,
             epoch,
             tree_start,
-            nonce,
+            rewind_count,
         } => {
-            rewind_tape(store, *tape, *id, *epoch, *tree_start, *nonce, deletes)?;
+            rewind_tape(store, *tape, *id, *epoch, *tree_start, *rewind_count, deletes)?;
         }
         ReplayableEvent::RenewTape {
             tape,
             id,
             expiry_epoch,
             tree_start,
-            nonce,
+            rewind_count,
             ..
         } => {
-            renew_tape(store, *tape, *id, *expiry_epoch, *tree_start, *nonce)?;
+            renew_tape(store, *tape, *id, *expiry_epoch, *tree_start, *rewind_count)?;
         }
         ReplayableEvent::ExtendTape {
             tape,
@@ -154,8 +155,29 @@ pub fn apply_event<Db: Store>(
         ReplayableEvent::SetTapeDelegate { tape, delegate } => {
             update_tape(store, *tape, "set delegate", |info| info.delegate = *delegate)?;
         }
-        ReplayableEvent::AdvanceTapeNonce { tape, nonce } => {
-            update_tape(store, *tape, "advance tape nonce", |info| info.nonce = *nonce)?;
+        ReplayableEvent::ShareCreated(share) => {
+            store
+                .put_share(
+                    ShareKey::new(share.tape, share.reader, share.key_hash),
+                    ShareRecord {
+                        tape_number: share.tape_number,
+                        tape_rewind_count: share.tape_rewind_count,
+                        signer: share.signer,
+                        rent_payer: share.rent_payer,
+                        expiry: share.expiry,
+                    },
+                )
+                .map_err(store_error)?;
+        }
+        ReplayableEvent::ShareClosed(share) => {
+            store
+                .delete_share(ShareKey::new(share.tape, share.reader, share.key_hash))
+                .map_err(store_error)?;
+        }
+        ReplayableEvent::TapeKeyRotated { tape, encryption_index } => {
+            update_tape(store, *tape, "rotate tape key", |info| {
+                info.encryption_index = *encryption_index;
+            })?;
         }
         ReplayableEvent::RegisterNode { node, id, .. } => {
             let (history, _) = history_pda(*node);
@@ -170,7 +192,8 @@ pub fn apply_event<Db: Store>(
                         tree_start: TrackNumber(0),
                         authority: SYSTEM_ADDRESS,
                         delegate: Address::default(),
-                        nonce: Hash::default(),
+                        rewind_count: 0,
+                        encryption_index: 0,
                     },
                 )
                 .map_err(store_error)?;
@@ -187,7 +210,8 @@ pub fn apply_event<Db: Store>(
                         tree_start: TrackNumber(0),
                         authority: SYSTEM_ADDRESS,
                         delegate: Address::default(),
-                        nonce: Hash::default(),
+                        rewind_count: 0,
+                        encryption_index: 0,
                     },
                 )
                 .map_err(store_error)?;
@@ -217,7 +241,8 @@ pub fn apply_event<Db: Store>(
                         tree_start: TrackNumber(0),
                         authority: SYSTEM_ADDRESS,
                         delegate: Address::default(),
-                        nonce: Hash::default(),
+                        rewind_count: 0,
+                        encryption_index: 0,
                     },
                 )
                 .map_err(store_error)?;
@@ -308,7 +333,7 @@ fn rewind_tape<Db: Store>(
     id: TapeNumber,
     epoch: EpochNumber,
     tree_start: TrackNumber,
-    nonce: Hash,
+    rewind_count: u64,
     deletes: DeletePolicy,
 ) -> Result<(), NodeError> {
     let Some(mut info) = tape_for_event(store, tape, id, "rewind")? else {
@@ -323,7 +348,8 @@ fn rewind_tape<Db: Store>(
 
     info.tree_start = info.tree_start.max(tree_start);
     info.next_track_number = info.next_track_number.max(tree_start);
-    info.nonce = nonce;
+    info.rewind_count = rewind_count;
+    info.encryption_index = 0;
     store.put_tape(tape, info).map_err(store_error)
 }
 
@@ -335,7 +361,7 @@ fn renew_tape<Db: Store>(
     id: TapeNumber,
     expiry_epoch: EpochNumber,
     tree_start: TrackNumber,
-    nonce: Hash,
+    rewind_count: u64,
 ) -> Result<(), NodeError> {
     let Some(mut info) = tape_for_event(store, tape, id, "renew")? else {
         return Ok(());
@@ -344,7 +370,8 @@ fn renew_tape<Db: Store>(
     info.end_epoch = expiry_epoch;
     info.tree_start = info.tree_start.max(tree_start);
     info.next_track_number = info.next_track_number.max(tree_start);
-    info.nonce = nonce;
+    info.rewind_count = rewind_count;
+    info.encryption_index = 0;
     store.put_tape(tape, info).map_err(store_error)
 }
 
@@ -761,7 +788,9 @@ mod tests {
     use tape_api::program::tapedrive::TrackAddress;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
-    use tape_core::snapshot::replay::{ReplayTrack, ReplayTrackObject, ReplayableEvent};
+    use tape_core::snapshot::replay::{
+        ReplayShare, ReplayShareKey, ReplayTrack, ReplayTrackObject, ReplayableEvent,
+    };
     use bytemuck::Zeroable;
     use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
     use tape_core::tape::{blacklist_tape_number, TapeFlags};
@@ -780,10 +809,12 @@ mod tests {
     use tape_recover::track::{MissingTrack, TrackOrigin};
     use tape_store::columns::ALL_COLUMN_FAMILIES;
     use tape_store::ops::{
-        ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, SliceOps, SpoolOps,
+        ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, ShareOps, SliceOps, SpoolOps,
         TapeOps, TrackDataOps, TrackOps, track_has_left,
     };
-    use tape_store::types::{CountedTrack, ObjectInfo, SystemObjectKind, TapeInfo};
+    use tape_store::types::{
+        CountedTrack, ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo,
+    };
     use tape_store::TapeStore;
     use tape_store_api::Store as _;
 
@@ -979,7 +1010,6 @@ mod tests {
         let slot = SlotNumber(55);
         let tape = Address::new_unique();
         let authority = Address::new_unique();
-        let nonce = Hash::new_unique();
         let track_number = TrackNumber(9);
         let track_event = make_blob_track(tape, track_number, EpochNumber(6));
         let track = track_address(&track_event);
@@ -996,7 +1026,6 @@ mod tests {
                 cost: TAPE(0),
                 burned: TAPE(0),
                 scheduled: TAPE(0),
-                nonce,
             },
             track_event,
             ReplayableEvent::CertifyTrack {
@@ -1017,7 +1046,8 @@ mod tests {
                 tree_start: TrackNumber(0),
                 authority,
                 delegate: Address::default(),
-                nonce,
+                rewind_count: 0,
+                encryption_index: 0,
             })
         );
 
@@ -1090,7 +1120,6 @@ mod tests {
                 cost: TAPE(0),
                 burned: TAPE(0),
                 scheduled: TAPE(0),
-                nonce: Hash::default(),
             },
             track_event,
         ];
@@ -1336,7 +1365,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -1615,7 +1645,6 @@ mod tests {
                 cost: TAPE(0),
                 burned: TAPE(0),
                 scheduled: TAPE(0),
-                nonce: Hash::default(),
             },
             make_blob_track(tape, TrackNumber(4), EpochNumber(6)),
             ReplayableEvent::ExtendTape {
@@ -1640,7 +1669,8 @@ mod tests {
                 tree_start: TrackNumber(0),
                 authority,
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             })
         );
     }
@@ -1796,7 +1826,6 @@ mod tests {
             cost: TAPE(0),
             burned: TAPE(0),
             scheduled: TAPE(0),
-            nonce: Hash::default(),
         }
     }
 
@@ -1806,7 +1835,7 @@ mod tests {
             id: TAPE_NUMBER,
             epoch,
             tree_start: TrackNumber(tree_start),
-            nonce: Hash::from([tree_start as u8; 32]),
+            rewind_count: tree_start,
         }
     }
 
@@ -1889,20 +1918,30 @@ mod tests {
         }
     }
 
-    // a rewind keeps the row, moves the tree's start to the counter and takes
-    // the new nonce. The entry holds the start the tape had before its
-    // first removal in the epoch.
+    // a rewind keeps the row, moves the tree's start to the counter, advances
+    // rewind_count, and resets encryption_index to 0. The entry holds the start the
+    // tape had before its first removal in the epoch.
     #[test]
     fn rewind_tape() {
         let store = test_store();
         let (tape, tracks) = tape_with_tracks(&store, LIVE_UNTIL, &[0, 1]);
+
+        apply(
+            &store,
+            SlotNumber(1),
+            None,
+            &[ReplayableEvent::TapeKeyRotated { tape, encryption_index: 3 }],
+        )
+        .expect("rotate key");
+        assert_eq!(store.get_tape(tape).unwrap().unwrap().encryption_index, 3);
 
         apply(&store, SlotNumber(2), None, &[rewind(tape, EPOCH, 2)]).expect("apply slot");
 
         let row = store.get_tape(tape).expect("get tape").expect("tape row");
         assert_eq!(row.tree_start, TrackNumber(2));
         assert_eq!(row.next_track_number, TrackNumber(2));
-        assert_eq!(row.nonce, Hash::from([2u8; 32]));
+        assert_eq!(row.rewind_count, 2);
+        assert_eq!(row.encryption_index, 0);
         assert_eq!(row.end_epoch, LIVE_UNTIL);
         assert!(tracks.iter().all(|track| has_left(&store, *track)));
         assert_eq!(removal(&store, tape, EPOCH), Some(TrackNumber(0)));
@@ -1976,6 +2015,7 @@ mod tests {
         let (tape, tracks) = tape_with_tracks(&store, EPOCH, &[0]);
         let delegate = Address::new_unique();
         let set_delegate = ReplayableEvent::SetTapeDelegate { tape, delegate };
+        let rotate = ReplayableEvent::TapeKeyRotated { tape, encryption_index: 4 };
         let renew = ReplayableEvent::RenewTape {
             tape,
             id: TAPE_NUMBER,
@@ -1986,19 +2026,87 @@ mod tests {
             burned: TAPE(0),
             scheduled: TAPE(0),
             tree_start: TrackNumber(1),
-            nonce: Hash::from([7u8; 32]),
+            rewind_count: 7,
         };
 
-        apply(&store, SlotNumber(2), None, &[set_delegate, renew]).expect("apply slot");
+        apply(&store, SlotNumber(2), None, &[set_delegate, rotate, renew]).expect("apply slot");
 
         let row = store.get_tape(tape).expect("get tape").expect("tape row");
         assert_eq!(row.id, TAPE_NUMBER);
         assert_eq!(row.end_epoch, LIVE_UNTIL);
         assert_eq!(row.tree_start, TrackNumber(1));
-        assert_eq!(row.nonce, Hash::from([7u8; 32]));
+        assert_eq!(row.rewind_count, 7);
+        assert_eq!(row.encryption_index, 0);
         assert_eq!(row.delegate, delegate);
         assert!(has_left(&store, tracks[0]));
         assert_eq!(removal(&store, tape, EPOCH), None);
+    }
+
+    // ShareCreated, ShareClosed, and TapeKeyRotated persist in ShareCol and TapeCol;
+    // CloseTape, RewindTape, and RenewTape leave ShareCol untouched for lazy GC.
+    #[test]
+    fn share_and_key_rotation_events() {
+        let store = test_store();
+        let (tape, _) = tape_with_tracks(&store, LIVE_UNTIL, &[0]);
+        let reader = Address::new_unique();
+        let key_hash = hash(b"photos/");
+        let signer = Address::new_unique();
+        let rent_payer = Address::new_unique();
+        let expiry = 1_900_000_000;
+        let share_key = ShareKey::new(tape, reader, key_hash);
+
+        apply(
+            &store,
+            SlotNumber(2),
+            None,
+            &[
+                ReplayableEvent::ShareCreated(ReplayShare {
+                    tape,
+                    tape_number: TAPE_NUMBER,
+                    tape_rewind_count: 0,
+                    reader,
+                    key_hash,
+                    signer,
+                    rent_payer,
+                    expiry,
+                }),
+                ReplayableEvent::TapeKeyRotated { tape, encryption_index: 2 },
+            ],
+        )
+        .expect("apply share created + rotate");
+
+        assert_eq!(
+            store.get_share(share_key).expect("get share"),
+            Some(ShareRecord {
+                tape_number: TAPE_NUMBER,
+                tape_rewind_count: 0,
+                signer,
+                rent_payer,
+                expiry,
+            })
+        );
+        assert_eq!(store.get_tape(tape).unwrap().unwrap().encryption_index, 2);
+
+        // Rewind does NOT scan/delete ShareCol rows (O(1) lazy), though is_active becomes false.
+        apply(&store, SlotNumber(3), None, &[rewind(tape, EPOCH, 1)]).expect("rewind");
+        let row = store.get_tape(tape).unwrap().unwrap();
+        let record = store.get_share(share_key).unwrap().expect("row stays for GC");
+        assert!(!record.is_active(&row, expiry - 1));
+
+        // Explicit ShareClosed removes the row from ShareCol and ShareByReaderCol.
+        apply(
+            &store,
+            SlotNumber(4),
+            None,
+            &[ReplayableEvent::ShareClosed(ReplayShareKey {
+                tape,
+                reader,
+                key_hash,
+            })],
+        )
+        .expect("close share");
+        assert_eq!(store.get_share(share_key).unwrap(), None);
+        assert!(store.iter_shares_by_reader(reader).unwrap().is_empty());
     }
 
     // an event for a tape the store does not hold, or for another tape number

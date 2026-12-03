@@ -9,8 +9,8 @@ use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_crypto::prelude::{Address, Hash};
 
 use crate::api::types::{
-    ChallengeProof, InconsistencyProof, StripeSubChunkRequest, SyncSliceEntry,
-    SyncTrackDataEntry, VoteCandidate, ObjectListItem,
+    ChallengeProof, InconsistencyProof, ObjectListItem, ShareListItem, StripeSubChunkRequest,
+    SyncSliceEntry, SyncTrackDataEntry, VoteCandidate,
 };
 use wincode_derive::{SchemaRead, SchemaWrite};
 
@@ -136,6 +136,26 @@ pub struct ListObjectsRes {
     pub common_prefixes: Vec<Vec<u8>>,
     pub next_cursor: Option<Vec<u8>>,
     pub is_truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListSharesByTapeReq {
+    pub tape: Address,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListSharesByTapeRes {
+    pub shares: Vec<ShareListItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListSharesByReaderReq {
+    pub reader: Address,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListSharesByReaderRes {
+    pub shares: Vec<ShareListItem>,
 }
 
 #[derive(Clone, Debug)]
@@ -271,6 +291,8 @@ pub enum PeerReq {
     FindTrackByName(FindTrackByNameReq),
     ListTracksByTape(ListTracksByTapeReq),
     ListObjects(ListObjectsReq),
+    ListSharesByTape(ListSharesByTapeReq),
+    ListSharesByReader(ListSharesByReaderReq),
     GetTrackData(GetTrackDataReq),
     GetTrackProof(GetTrackProofReq),
     GetTrackName(GetTrackNameReq),
@@ -293,6 +315,8 @@ pub enum PeerRes {
     FindTrackByName(Result<FindTrackByNameRes, ApiError>),
     ListTracksByTape(Result<ListTracksByTapeRes, ApiError>),
     ListObjects(Result<ListObjectsRes, ApiError>),
+    ListSharesByTape(Result<ListSharesByTapeRes, ApiError>),
+    ListSharesByReader(Result<ListSharesByReaderRes, ApiError>),
     GetTrackData(Result<GetTrackDataRes, ApiError>),
     GetTrackProof(Result<GetTrackProofRes, ApiError>),
     GetTrackName(Result<GetTrackNameRes, ApiError>),

@@ -11,10 +11,8 @@ use tape_api::errors::TapeError;
 use tape_api::instruction::build_delete_track_ix;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::ALL_TRACKS;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -29,14 +27,12 @@ use tape_rpc_client::parse_tape_error;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::config::ReadOptions;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::config::WriteOptions;
 
 const TARGET_GROUPS: u64 = 1;
 // Simnet epochs advance on wall-clock, so the tapes are reserved well past the run.
 const EPOCHS: u64 = 40;
-const SHARE_TTL: Duration = Duration::from_secs(3600);
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Client = Tapedrive<LiteSvmRpc, HttpApi>;
@@ -178,7 +174,7 @@ async fn immutable_tracks_inner() {
         .expect("reserve private immutable tape");
     assert_eq!(reserved.flags, tape_flags);
     let vault_key = vault
-        .derive_read_key()
+        .derive_read_key(&reserved)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_page = vault_key.encrypt_name(b"vault/page.bin").expect("encrypt the name");
@@ -214,19 +210,13 @@ async fn immutable_tracks_inner() {
 
     // The tape's private flag gates the bytes the way a private write does.
     assert!(owner.get_object(&vault_tape, &stored_page).await.is_err());
-    let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_tls = NetworkTlsPubkey::new(reader_identity.pubkey().to_bytes());
-    let token = owner
-        .share(&vault, ALL_TRACKS, reader_tls, SHARE_TTL)
-        .await
-        .expect("share the vault");
+    let operator_identity = Arc::new(
+        CryptoKeypair::from_keypair_bytes(vault.keypair().to_keypair_bytes())
+            .expect("copy vault keypair"),
+    );
     let reader = scenario
-        .reader_sdk(reader_identity)
-        .expect("reader sdk")
-        .with_read_options(ReadOptions {
-            share_token: Some(token),
-            ..ReadOptions::default()
-        });
+        .reader_sdk(operator_identity)
+        .expect("operator reader sdk");
     assert_eq!(read_private(&reader, &vault_key, "vault/page.bin").await, page);
     assert_eq!(read_private(&reader, &vault_key, "vault/line.txt").await, tiny);
     let read_book =

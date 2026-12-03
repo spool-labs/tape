@@ -6,4 +6,3 @@ pub mod errors;
 pub mod names_key;
 pub mod path_key;
 pub mod read_key;
-pub mod share_path_key;

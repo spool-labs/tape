@@ -37,12 +37,19 @@ impl EncryptedHeader {
         head: &[u8],
         stored_size: StorageUnits,
     ) -> Result<Self, PrivacyError> {
-        let content_key = key.content_key(name)?;
         let encrypted_length = EncryptedLength(stored_size.to_bytes());
-        let decryptor =
-            SegmentDecryptor::try_new(&content_key, head, encrypted_length)?;
+        let decryptor = SegmentDecryptor::try_new_with_resolver(
+            |index| key.content_key_for(name, index),
+            head,
+            encrypted_length,
+        )?;
 
         Ok(Self(decryptor))
+    }
+
+    /// The encryption index recorded in the object's fixed header
+    pub fn encryption_index(&self) -> u16 {
+        self.0.header().encryption_index
     }
 
     /// The plain size of the object and the content type in its head
@@ -82,35 +89,67 @@ mod tests {
         get_encrypted_size, FIXED_HEADER_BYTES, HEADER_BYTES, MARKER,
     };
     use crate::segment::types::DEFAULT_SEGMENT_BYTES;
-    use crate::share::share_file::decrypt_share;
+    use crate::share::keyring::{
+        build_keyring, decrypt_keyring_as_reader, KeyringHeader,
+    };
 
     const FOLDER: &[u8] = b"notes";
     const NAME: &[u8] = b"notes/a.txt";
     const OTHER_NAME: &[u8] = b"notes/b.txt";
     const OUTSIDE: &[u8] = b"photos/a.jpg";
     const NOTE: &[u8] = b"a short note";
-    const TOKEN: &[u8] = b"an opaque share token";
+    const TAPE_NUMBER: u64 = 7;
+    const TAPE_REWIND_COUNT: u64 = 0;
 
     // the version byte follows the marker
     const VERSION_AT: usize = MARKER.len();
 
+    fn encryption_key() -> EncryptionKey {
+        EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES])
+    }
+
     // the read key of a tape of its own, so two calls give unrelated keys
     fn read_key() -> ReadKey {
-        let key = EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES]);
-
-        ReadKey::from_encryption_key(&key, Address::new_unique())
-            .expect("tape read key")
+        ReadKey::from_encryption_key(
+            &encryption_key(),
+            Address::new_unique(),
+            TAPE_NUMBER,
+            TAPE_REWIND_COUNT,
+            0,
+        )
+        .expect("tape read key")
     }
 
     // the read key a share of a folder gives its reader
     fn share_folder(owner: &ReadKey, folder: &[u8]) -> ReadKey {
+        let operator = Keypair::from_secret(SecretKey::from_bytes([9; 32]));
         let reader = Keypair::from_secret(SecretKey::from_bytes([7; 32]));
-        let share = owner
-            .encrypt_share(TOKEN, folder, &reader.pubkey())
-            .expect("encrypt the share file");
-        let share = decrypt_share(&share, &reader).expect("decrypt the share");
+        let keyring = build_keyring(
+            &operator,
+            &encryption_key(),
+            owner.tape(),
+            owner.tape_number(),
+            owner.tape_rewind_count(),
+            owner.encryption_index(),
+            folder,
+            true,
+            &[reader.pubkey()],
+        )
+        .expect("build keyring");
+        let header = KeyringHeader::unpack(&keyring).expect("header");
 
-        ReadKey::from_share(owner.tape(), share).expect("folder read key")
+        decrypt_keyring_as_reader(
+            &keyring,
+            &reader,
+            owner.tape(),
+            owner.tape_number(),
+            owner.tape_rewind_count(),
+            owner.encryption_index(),
+            header.scope_hash,
+            operator.pubkey().address(),
+            Address::default(),
+        )
+        .expect("decrypt keyring")
     }
 
     // encrypt a payload as markdown under `NAME`, as a private write of it

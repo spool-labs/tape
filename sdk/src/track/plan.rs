@@ -72,8 +72,8 @@ where
     Data: AsRef<[u8]> + Send + 'static,
 {
     let stored = key.encrypt_name(name)?;
-    let content_key = key.content_key(name)?;
-    let encrypted = encrypt_owned(content_key, content_type, data).await?;
+    let (content_key, encryption_index) = key.write_content_key(name)?;
+    let encrypted = encrypt_owned(content_key, encryption_index, content_type, data).await?;
     let computed = content_etag_named(profile, stored.as_bytes(), encrypted).await?;
 
     Ok(computed.etag)
@@ -192,7 +192,9 @@ fn prepare_checked_plan(profile: ErasureCode, data: &[u8]) -> Result<UploadPlan,
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
     use tape_api::instruction::MAX_INLINE_WRITE;
+    use tape_api::state::Tape;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
     use tape_privacy::encrypt::object::{encrypt_object, EncryptedObject};
 
@@ -301,7 +303,7 @@ mod tests {
 
     fn read_key(cassette: &TapeKey) -> ReadKey {
         cassette
-            .derive_read_key()
+            .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
             .expect("a cassette gives a read key")
     }

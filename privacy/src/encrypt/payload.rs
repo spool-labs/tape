@@ -22,6 +22,7 @@ use crate::segment::types::{SegmentSize, DEFAULT_SEGMENT_BYTES};
 /// is written.
 pub fn encrypt_payload(
     key: &ContentKey,
+    encryption_index: u16,
     metadata: &Metadata,
     reader: impl Read,
     plaintext_length: PlaintextLength,
@@ -29,6 +30,7 @@ pub fn encrypt_payload(
 ) -> Result<EncryptedLength, ObjectError> {
     encrypt_payload_with_segment_bytes(
         key,
+        encryption_index,
         metadata,
         DEFAULT_SEGMENT_BYTES,
         reader,
@@ -40,6 +42,7 @@ pub fn encrypt_payload(
 /// Encrypt under a fresh random salt with a caller-chosen segment size
 pub fn encrypt_payload_with_segment_bytes(
     key: &ContentKey,
+    encryption_index: u16,
     metadata: &Metadata,
     segment_bytes: SegmentSize,
     reader: impl Read,
@@ -48,6 +51,7 @@ pub fn encrypt_payload_with_segment_bytes(
 ) -> Result<EncryptedLength, ObjectError> {
     let encryptor = SegmentEncryptor::try_new(
         key,
+        encryption_index,
         metadata,
         segment_bytes,
         plaintext_length,
@@ -71,13 +75,18 @@ pub fn encrypt_payload_with_segment_bytes(
 /// it are the start of the object the hashed payload encrypts to.
 pub fn encrypt_payload_with_digest(
     key: &ContentKey,
+    encryption_index: u16,
     metadata: &Metadata,
     reader: impl Read,
     digest: ContentDigest,
     writer: impl Write,
 ) -> Result<EncryptedLength, ObjectError> {
-    let encryptor =
-        SegmentEncryptor::try_with_content_digest(key, metadata, digest)?;
+    let encryptor = SegmentEncryptor::try_with_content_digest(
+        key,
+        encryption_index,
+        metadata,
+        digest,
+    )?;
 
     encrypt_segments(encryptor, reader, writer)
 }
@@ -162,6 +171,7 @@ mod tests {
         let key = test_key();
         encrypt_payload_with_segment_bytes(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             payload().as_slice(),
@@ -189,6 +199,7 @@ mod tests {
 
         encrypt_payload_with_digest(
             &key,
+            0,
             &METADATA,
             plaintext,
             digest_of(hashed),
@@ -225,6 +236,7 @@ mod tests {
 
         let encrypted = encrypt_payload(
             &key,
+            0,
             &METADATA,
             plaintext.as_slice(),
             plaintext_length(),
@@ -243,6 +255,7 @@ mod tests {
         let mut large = Vec::new();
         encrypt_payload(
             &key,
+            0,
             &METADATA,
             plaintext.as_slice(),
             plaintext_length(),
@@ -281,6 +294,7 @@ mod tests {
 
         let encrypted = encrypt_payload_with_segment_bytes(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             &plaintext[..],
@@ -311,6 +325,7 @@ mod tests {
         let key = test_key();
         let encryptor = SegmentEncryptor::try_new(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext_length(),
@@ -442,6 +457,7 @@ mod tests {
 
         let encrypted = encrypt_payload_with_segment_bytes(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             longer.as_slice(),

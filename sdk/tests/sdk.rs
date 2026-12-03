@@ -78,6 +78,8 @@ fn unexpected_peer_response(request: &PeerReq) -> PeerRes {
         PeerReq::GetTrackName(_) => PeerRes::GetTrackName(Err(unexpected_error())),
         PeerReq::ListTracksByTape(_) => PeerRes::ListTracksByTape(Err(unexpected_error())),
         PeerReq::ListObjects(_) => PeerRes::ListObjects(Err(unexpected_error())),
+        PeerReq::ListSharesByTape(_) => PeerRes::ListSharesByTape(Err(unexpected_error())),
+        PeerReq::ListSharesByReader(_) => PeerRes::ListSharesByReader(Err(unexpected_error())),
         PeerReq::GetTrackData(_) => PeerRes::GetTrackData(Err(unexpected_error())),
         PeerReq::GetTrackProof(_) => PeerRes::GetTrackProof(Err(unexpected_error())),
         PeerReq::SyncSlices(_) => PeerRes::SyncSlices(Err(unexpected_error())),
@@ -312,6 +314,8 @@ fn setup() -> Fixture {
                 None => PeerRes::GetTrackProof(Err(ApiError::NotFound)),
             },
             PeerReq::SyncSlices(_) => unexpected_peer_response(&req),
+            PeerReq::ListSharesByTape(_) => unexpected_peer_response(&req),
+            PeerReq::ListSharesByReader(_) => unexpected_peer_response(&req),
             PeerReq::SyncTrackData(_) => unexpected_peer_response(&req),
             PeerReq::Repair(_) => unexpected_peer_response(&req),
             PeerReq::Certify(_) => unexpected_peer_response(&req),
@@ -382,6 +386,8 @@ fn request_kind(request: &PeerReq) -> &'static str {
         PeerReq::GetTrackName(_) => "get_track_name",
         PeerReq::ListTracksByTape(_) => "list_tracks_by_tape",
         PeerReq::ListObjects(_) => "list_objects",
+        PeerReq::ListSharesByTape(_) => "list_shares_by_tape",
+        PeerReq::ListSharesByReader(_) => "list_shares_by_reader",
         PeerReq::GetTrackData(_) => "get_track_data",
         PeerReq::GetTrackProof(_) => "get_track_proof",
         PeerReq::SyncSlices(_) => "sync_slices",
@@ -797,13 +803,15 @@ const PLAIN_PAGE: [u8; 200] = [0x41; 200];
 fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: ContentType) -> Vec<u8> {
     let encryption_key =
         EncryptionKey::from_cassette(cassette.keypair().secret_key()).expect("encryption key");
-    let top = encryption_key.top_key(&cassette.address()).expect("top key");
+    let top = encryption_key
+        .content_top_key(&cassette.address(), 0, 0, 0)
+        .expect("top key");
     let content_key = top.descend(name).expect("path key").content_key().expect("content key");
     let mut metadata = [0u8; METADATA_BYTES];
     metadata[..size_of::<u16>()].copy_from_slice(&u16::from(content_type).to_le_bytes());
     let length = PlaintextLength(plain.len() as u64);
     let mut encrypted = Vec::new();
-    encrypt_payload(&content_key, &Metadata(metadata), plain, length, &mut encrypted).expect("encrypt");
+    encrypt_payload(&content_key, 0, &Metadata(metadata), plain, length, &mut encrypted).expect("encrypt");
 
     encrypted
 }
@@ -813,7 +821,10 @@ fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: 
 async fn private_round_trips() {
     let fixture = setup();
     let cassette = TapeKey::generate();
-    let read_key = cassette.derive_read_key().expect("derive").expect("read key");
+    let read_key = cassette
+        .derive_read_key(&Tape::zeroed())
+        .expect("derive")
+        .expect("read key");
     let stored_name = read_key.encrypt_name(PRIVATE_NAME).expect("encrypt name");
     let encrypted = encrypt_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::TextMarkdown);
     let key_hash = hash::hash(stored_name.as_bytes());
@@ -848,7 +859,10 @@ async fn private_round_trips() {
 async fn private_read_refused() {
     let fixture = setup();
     let cassette = TapeKey::generate();
-    let read_key = cassette.derive_read_key().expect("derive").expect("read key");
+    let read_key = cassette
+        .derive_read_key(&Tape::zeroed())
+        .expect("derive")
+        .expect("read key");
     let encrypted = encrypt_private(&cassette, PRIVATE_NAME, PRIVATE_NOTE, ContentType::Unknown);
     let (encrypted_track, encrypted_data) =
         make_raw_track(cassette.address(), hash::hash(b"encrypted"), 0, &encrypted);

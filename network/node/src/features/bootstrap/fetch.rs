@@ -12,7 +12,6 @@ use tape_core::tape::{snapshot_tape_number, TapeFlags};
 use tape_core::track::data::BlobData;
 use tape_core::types::{EpochNumber, TrackNumber};
 use tape_crypto::address::Address;
-use tape_crypto::Hash;
 use tape_protocol::{read_snapshot_epoch, Api, DecodedSnapshot, ReaderScores};
 use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
 use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
@@ -88,7 +87,8 @@ pub fn persist_snapshot_metadata<Db: Store>(
                 tree_start: TrackNumber(0),
                 authority: SYSTEM_ADDRESS,
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             },
         )
         .map_err(store_err)?;
@@ -204,7 +204,8 @@ mod tests {
                 tree_start: TrackNumber(0),
                 authority: SYSTEM_ADDRESS,
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             })
         );
         assert_eq!(store.get_track(track_address).unwrap(), Some(track));

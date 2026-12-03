@@ -6,11 +6,10 @@ use reqwest::StatusCode;
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
+use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::encoding::ErasureCode;
-use tape_core::share::ALL_TRACKS;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -28,7 +27,6 @@ use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::{
     ListObjectsQuery, ListedObject, ObjectBatchItem, ObjectReceipt, PlainListPage,
 };
-use tape_sdk::config::ReadOptions;
 use tape_sdk::stream::manifest::{max_track_size, ChunkManifest};
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::track::plan::private_content_etag;
@@ -142,12 +140,12 @@ async fn private_objects_inner() {
 
     let owner = scenario.sdk(harness.admin());
     let bucket = TapeKey::generate();
-    owner
+    let bucket_tape = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
         .await
         .expect("reserve bucket tape");
     let key = bucket
-        .derive_read_key()
+        .derive_read_key(&bucket_tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let writer = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
@@ -181,15 +179,13 @@ async fn private_objects_inner() {
     assert_etags(&owner, &key, &receipts).await;
     assert_head(&owner, &key, &receipts[0]).await;
 
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader = reader_client(&scenario, identity, &bucket).await;
+    let reader = operator_client(&scenario, &bucket);
     assert_reads(&reader, &key, &receipts, &tracks).await;
 
     // a delete reads a stream's manifest to find its chunks, so the deleting client reads as the owner and pays
     let payer = CryptoKeypair::from_solana_keypair(harness.admin()).expect("convert the payer");
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let deleter = reader_client(&scenario, identity, &bucket).await.with_payer(payer);
-    assert_deletes(&scenario, &deleter, &bucket).await;
+    let deleter = operator_client(&scenario, &bucket).with_payer(payer);
+    assert_deletes(&scenario, &deleter, &bucket, &bucket_tape).await;
     assert_sync(&scenario, &owner, &writer).await;
     assert_large_files(&scenario, &owner, &writer).await;
 
@@ -398,10 +394,15 @@ async fn assert_reads(
 /// A delete by plain name takes the private object and a stream's chunks, and leaves the public object
 ///
 /// `owner` reads the tape's private tracks and pays, since a stream's manifest is read to find its chunks.
-async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &TapeKey) {
+async fn assert_deletes(
+    scenario: &SimnetScenario<'_>,
+    owner: &Client,
+    bucket: &TapeKey,
+    bucket_tape: &Tape,
+) {
     let tape = bucket.address();
     let key = bucket
-        .derive_read_key()
+        .derive_read_key(bucket_tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_book = key.encrypt_name(BOOK_NAME.as_bytes()).expect("encrypt the name");
@@ -449,7 +450,7 @@ async fn assert_deletes(scenario: &SimnetScenario<'_>, owner: &Client, bucket: &
 async fn assert_sync(scenario: &SimnetScenario<'_>, owner: &Client, writer: &Client) {
     let site = TapeKey::generate();
     let tape = site.address();
-    owner
+    let site_tape = owner
         .reserve(&site, StorageUnits::mb(2), 4)
         .await
         .expect("reserve the site tape");
@@ -459,19 +460,19 @@ async fn assert_sync(scenario: &SimnetScenario<'_>, owner: &Client, writer: &Cli
         local_file(REEL_NAME, ContentType::VideoMp4, vec![0x3Cu8; REEL_BYTES]),
     ];
 
-    let first = sync(scenario, writer, &site, &files).await;
+    let first = sync(scenario, writer, &site, &site_tape, &files).await;
     assert_eq!(first, [PAGE_NAME, LOGO_NAME, REEL_NAME], "a first sync should write every file");
 
     let landed = owner.get_tape(&tape).await.expect("tape after the first sync");
-    let second = sync(scenario, writer, &site, &files).await;
+    let second = sync(scenario, writer, &site, &site_tape, &files).await;
     assert!(second.is_empty(), "a sync of unchanged files should skip them all, wrote {second:?}");
     let unchanged = owner.get_tape(&tape).await.expect("tape after the second sync");
     assert_eq!(unchanged.tracks, landed.tracks, "a skipped sync should send no write");
 
     files[2].data[0] ^= 0xFF;
-    let third = sync(scenario, writer, &site, &files).await;
+    let third = sync(scenario, writer, &site, &site_tape, &files).await;
     assert_eq!(third, [REEL_NAME], "a sync should write the changed file alone");
-    let fourth = sync(scenario, writer, &site, &files).await;
+    let fourth = sync(scenario, writer, &site, &site_tape, &files).await;
     assert!(fourth.is_empty(), "the changed file should match the listing once written, wrote {fourth:?}");
 }
 
@@ -483,10 +484,11 @@ async fn sync(
     scenario: &SimnetScenario<'_>,
     writer: &Client,
     cassette: &TapeKey,
+    tape: &Tape,
     files: &[LocalFile],
 ) -> Vec<String> {
     let key = cassette
-        .derive_read_key()
+        .derive_read_key(tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let profile = writer.params().await.expect("network params").profile;
@@ -556,7 +558,7 @@ async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, write
     let profile = owner.params().await.expect("network params").profile;
     let largest = max_track_size(profile);
     let stored = StorageUnits::from_bytes(2 * (largest + LARGE_TAIL_BYTES) as u64);
-    owner
+    let vault_tape = owner
         .reserve(&vault, stored + StorageUnits::mb(4), VAULT_EPOCHS)
         .await
         .expect("reserve the vault tape");
@@ -582,15 +584,16 @@ async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, write
         .await
         .expect("nodes ingested the large files");
 
-    // the client reads as the owner and pays, as the CLI's read and delete by address do
+    // the client reads as the owner via direct operator mTLS and pays, as the CLI's read and delete by address do
     let payer = CryptoKeypair::from_solana_keypair(scenario.harness.admin()).expect("convert the payer");
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader = reader_client(scenario, identity, &vault).await.with_payer(payer);
+    let reader = operator_client(scenario, &vault).with_payer(payer);
 
-    assert_unnamed_file(&reader, &vault, reel_track, &reel).await;
-    assert_named_file(scenario, &reader, &vault, film_track, &film, reel_track).await;
+    assert_unnamed_file(&reader, &vault, &vault_tape, reel_track, &reel).await;
+    assert_named_file(scenario, owner, &reader, &vault, &vault_tape, film_track, &film, reel_track)
+        .await;
 
     // the delete of the file with no name takes its two chunk tracks, and the named file keeps its three tracks
+    // (plus the keyring track written when sharing VAULT_FILM_NAME)
     let reel_leaf = reader.get_track(&reel_track).await.expect("the reel's file track");
     let reel_key_hash = reel_leaf.key_hash;
     reader
@@ -598,7 +601,11 @@ async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, write
         .await
         .expect("delete the file with no name by its address");
     let account = owner.get_tape(&tape).await.expect("read the tape account");
-    assert_eq!(account.tracks.num_tracks(), 3, "the delete should leave the named file's three tracks");
+    assert_eq!(
+        account.tracks.num_tracks(),
+        4,
+        "the delete should leave the named file's three tracks and its share keyring track"
+    );
     scenario
         .harness
         .wait_ingest_current(VISIBILITY_TIMEOUT)
@@ -612,10 +619,16 @@ async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, write
 ///
 /// The file track's `key_hash` is the hash of the encrypted object's header,
 /// and both chunk tracks carry it. A chunk track is refused as a file.
-async fn assert_unnamed_file(reader: &Client, vault: &TapeKey, track: Address, plain: &[u8]) {
+async fn assert_unnamed_file(
+    reader: &Client,
+    vault: &TapeKey,
+    vault_tape: &Tape,
+    track: Address,
+    plain: &[u8],
+) {
     let tape = vault.address();
     let read_key = vault
-        .derive_read_key()
+        .derive_read_key(vault_tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let profile = reader.params().await.expect("network params").profile;
@@ -668,15 +681,17 @@ async fn assert_unnamed_file(reader: &Client, vault: &TapeKey, track: Address, p
 /// opens no track with no name.
 async fn assert_named_file(
     scenario: &SimnetScenario<'_>,
+    owner: &Client,
     reader: &Client,
     vault: &TapeKey,
+    vault_tape: &Tape,
     track: Address,
     plain: &[u8],
     unnamed_track: Address,
 ) {
     let tape = vault.address();
     let read_key = vault
-        .derive_read_key()
+        .derive_read_key(vault_tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_name = read_key.encrypt_name(VAULT_FILM_NAME.as_bytes()).expect("encrypt the name");
@@ -698,20 +713,39 @@ async fn assert_named_file(
         .expect("look a chunk track up by its key_hash");
     assert_ne!(chunk.address(), track, "the lookup for a chunk track should give no file track");
 
-    // a token for the file's `key_hash` covers its file track and both chunk tracks
-    let file_reader = file_reader_client(scenario, vault, key_hash).await;
-    let (meta, read) = read_track(&file_reader, &read_key, &track).await;
-    assert!(read == plain, "the file token should open the named file by its address");
+    // an on-chain file share covers the file track and both chunk tracks
+    let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let share_info = owner
+        .share(
+            vault,
+            VAULT_FILM_NAME.as_bytes(),
+            file_identity.pubkey().address(),
+            SHARE_TTL,
+        )
+        .await
+        .expect("share the named file on-chain");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the file share");
+    let file_reader = scenario.reader_sdk(file_identity.clone()).expect("file reader sdk");
+    let file_read_key = file_reader
+        .decrypt_share(&share_info, &file_identity)
+        .await
+        .expect("decrypt file share keyring");
+    let (meta, read) = read_track(&file_reader, &file_read_key, &track).await;
+    assert!(read == plain, "the file share should open the named file by its address");
     assert_eq!(meta.content_type, ContentType::VideoMp4);
 
-    // a track with no name is shared by the whole-tape token alone
+    // a track with no name is refused for third-party shares (operator only)
     let fetched = file_reader.read(&unnamed_track).await;
-    assert!(is_refused(&fetched), "the file token should fetch no track with no name");
+    assert!(is_refused(&fetched), "the file share should fetch no track with no name");
     let mut leaked = Vec::new();
     let refused = file_reader
         .read_private_track_into(&read_key, &unnamed_track, &mut leaked)
         .await;
-    assert!(is_refused(&refused), "the file token should open no file with no name");
+    assert!(is_refused(&refused), "the file share should open no file with no name");
     assert!(leaked.is_empty(), "a refused read should write no plaintext");
 }
 
@@ -890,43 +924,12 @@ fn count_kind(tracks: &[CompressedTrack], key_kind: KeyKind) -> usize {
     count
 }
 
-/// Build a read client the way the CLI does: it presents a reader key, and the cassette signs that key a token for every track on the tape
-async fn reader_client(
-    scenario: &SimnetScenario<'_>,
-    identity: Arc<CryptoKeypair>,
-    cassette: &TapeKey,
-) -> Client {
-    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-    let client = scenario.reader_sdk(identity).expect("reader sdk");
-    let token = client
-        .share(cassette, ALL_TRACKS, reader_pubkey, SHARE_TTL)
-        .await
-        .expect("sign a token for the reader key");
-    let options = ReadOptions {
-        share_token: Some(token),
-        ..client.read_options
-    };
+/// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
+fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
+    let identity = Arc::new(
+        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
+            .expect("copy cassette keypair"),
+    );
 
-    client.with_read_options(options)
-}
-
-/// Build a read client under a new reader key, with a token for one `key_hash` alone
-async fn file_reader_client(
-    scenario: &SimnetScenario<'_>,
-    cassette: &TapeKey,
-    key_hash: Hash,
-) -> Client {
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-    let client = scenario.reader_sdk(identity).expect("reader sdk");
-    let token = client
-        .share(cassette, key_hash, reader_pubkey, SHARE_TTL)
-        .await
-        .expect("sign a token for the file");
-    let options = ReadOptions {
-        share_token: Some(token),
-        ..client.read_options
-    };
-
-    client.with_read_options(options)
+    scenario.reader_sdk(identity).expect("operator sdk")
 }

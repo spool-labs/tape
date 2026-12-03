@@ -19,8 +19,8 @@ pub use enums::{
 pub use keys::{
     AuditKey, EpochKey, EventLogKey, LedgerReservationKey,
     MultipartPartChunkKey, MultipartPartKey, PendingWriteChunkKey, PendingWriteKey,
-    ObjectListKey, PolicyRuleKey, RemovalKey, SliceKey, SnapshotArtifactKey,
-    TrackLookupKey, UnitKey, VoteSigKey,
+    ObjectListKey, PolicyRuleKey, RemovalKey, ShareByReaderKey, ShareKey, SliceKey,
+    SnapshotArtifactKey, TrackLookupKey, UnitKey, VoteSigKey,
 };
 
 // Re-export value types
@@ -29,6 +29,6 @@ pub use values::{
     CredentialCaps, InvalidationProof,
     LedgerEntry, LedgerReservation, MultipartPart, MultipartPartChunk, MultipartUpload,
     MULTIPART_CHUNK_BYTES, ObjectListEntry, ObjectMetadata, PendingOp, PendingState, PendingWrite,
-    PendingWriteChunk, PENDING_WRITE_CHUNK_BYTES, PolicyRule, SliceWrite,
+    PendingWriteChunk, PENDING_WRITE_CHUNK_BYTES, PolicyRule, ShareRecord, SliceWrite,
     SnapshotArtifact, TapeInfo,
 };

@@ -296,7 +296,7 @@ async fn private_s3_object_inner() {
     let tape_key = TapeKey::generate();
     let tape = tape_key.address();
     let owner = harness.scenario().sdk(harness.admin());
-    owner
+    let tape_account = owner
         .reserve(&tape_key, StorageUnits::mb(8), 4)
         .await
         .expect("reserve bucket tape");
@@ -349,13 +349,24 @@ async fn private_s3_object_inner() {
     let changed_plain = vec![0x66u8; QUEUED_BYTES];
 
     // The gateway holds no encryption key, so the client encrypts each marked object before it uploads.
-    let streamed_body = encrypt_object(&tape_key, STREAMED_KEY.as_bytes(), &streamed_plain);
-    let queued_body = encrypt_object(&tape_key, QUEUED_KEY.as_bytes(), &queued_plain);
-    let queued_parts_body =
-        encrypt_object(&tape_key, QUEUED_PARTS_KEY.as_bytes(), &queued_parts_plain);
-    let streamed_parts_body =
-        encrypt_object(&tape_key, STREAMED_PARTS_KEY.as_bytes(), &streamed_parts_plain);
-    let changed_body = encrypt_object(&tape_key, CHANGED_KEY.as_bytes(), &changed_plain);
+    let streamed_body =
+        encrypt_object(&tape_key, &tape_account, STREAMED_KEY.as_bytes(), &streamed_plain);
+    let queued_body =
+        encrypt_object(&tape_key, &tape_account, QUEUED_KEY.as_bytes(), &queued_plain);
+    let queued_parts_body = encrypt_object(
+        &tape_key,
+        &tape_account,
+        QUEUED_PARTS_KEY.as_bytes(),
+        &queued_parts_plain,
+    );
+    let streamed_parts_body = encrypt_object(
+        &tape_key,
+        &tape_account,
+        STREAMED_PARTS_KEY.as_bytes(),
+        &streamed_parts_plain,
+    );
+    let changed_body =
+        encrypt_object(&tape_key, &tape_account, CHANGED_KEY.as_bytes(), &changed_plain);
 
     // The gateway counts a tape it has yet to ingest as private, so an open listing means it is ready.
     bucket.wait_listed("").await;
@@ -471,7 +482,10 @@ async fn private_s3_object_inner() {
     }
 
     // What the gateway stored decrypts with the client's own key.
-    assert_eq!(decrypt_object(&tape_key, QUEUED_KEY.as_bytes(), &queued_body), queued_plain);
+    assert_eq!(
+        decrypt_object(&tape_key, &tape_account, QUEUED_KEY.as_bytes(), &queued_body),
+        queued_plain
+    );
 
     // A tape with mixed objects lists to anyone, as the chain already shows its names.
     for name in names {

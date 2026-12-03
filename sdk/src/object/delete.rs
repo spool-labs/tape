@@ -1,6 +1,8 @@
 //! Deletes a file: the chunk tracks of a large one first, then its own track
 
+use bytemuck::Zeroable;
 use tape_api::program::tapedrive::TrackAddress;
+use tape_api::state::Tape;
 use tape_core::prelude::CompressedTrack;
 use tape_core::track::types::KeyKind;
 use tape_crypto::address::Address;
@@ -61,7 +63,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         operator: &impl TapeOperator,
         name: &[u8],
     ) -> Result<(), TapedriveError> {
-        let key = operator.derive_read_key()?.ok_or(PrivacyError::MissingKey)?;
+        let key = operator
+            .derive_read_key(&Tape::zeroed())?
+            .ok_or(PrivacyError::MissingKey)?;
         let stored = key.encrypt_name(name)?;
         let tape = operator.address();
 
@@ -119,7 +123,7 @@ mod tests {
     /// A cassette's private write under `NAME` sends this name
     fn stored_name(cassette: &TapeKey) -> Vec<u8> {
         let key = cassette
-            .derive_read_key()
+            .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
             .expect("a cassette gives a read key");
 

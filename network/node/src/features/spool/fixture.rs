@@ -137,6 +137,8 @@ fn answer(track: &Coded, peers: Peers, req: PeerReq) -> PeerRes {
         | PeerReq::FindTrackByName(_)
         | PeerReq::ListTracksByTape(_)
         | PeerReq::ListObjects(_)
+        | PeerReq::ListSharesByTape(_)
+        | PeerReq::ListSharesByReader(_)
         | PeerReq::GetTrackData(_)
         | PeerReq::GetTrackProof(_)
         | PeerReq::GetTrackName(_)

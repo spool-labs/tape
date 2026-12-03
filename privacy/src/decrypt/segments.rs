@@ -32,6 +32,33 @@ impl SegmentDecryptor {
         encrypted_length: EncryptedLength,
     ) -> Result<Self, ObjectError> {
         let fixed = ObjectHeader::unpack(header)?;
+        Self::from_fixed(key, fixed, header, encrypted_length)
+    }
+
+    /// Parse the 88-byte fixed header first, resolve the object encryption key
+    /// (`ContentKey`) for `header.encryption_index`, and verify the key hash,
+    /// length, and metadata.
+    pub fn try_new_with_resolver<F, E>(
+        resolve_key: F,
+        header: &[u8],
+        encrypted_length: EncryptedLength,
+    ) -> Result<Self, E>
+    where
+        F: FnOnce(u16) -> Result<ContentKey, E>,
+        E: From<ObjectError>,
+    {
+        let fixed = ObjectHeader::unpack(header)?;
+        let key = resolve_key(fixed.encryption_index)?;
+
+        Self::from_fixed(&key, fixed, header, encrypted_length).map_err(E::from)
+    }
+
+    fn from_fixed(
+        key: &ContentKey,
+        fixed: ObjectHeader,
+        header: &[u8],
+        encrypted_length: EncryptedLength,
+    ) -> Result<Self, ObjectError> {
         if fixed.content_key_hash != key.get_hash() {
             return Err(ObjectError::WrongKey);
         }
@@ -120,6 +147,30 @@ pub fn decrypt_metadata(
     header: &[u8],
 ) -> Result<Metadata, ObjectError> {
     let fixed = ObjectHeader::unpack(header)?;
+    decrypt_metadata_from_fixed(key, fixed, header)
+}
+
+/// Parse the 88-byte fixed header first, resolve the object encryption key
+/// (`ContentKey`) for `header.encryption_index`, and decrypt the metadata.
+pub fn decrypt_metadata_with_resolver<F, E>(
+    resolve_key: F,
+    header: &[u8],
+) -> Result<Metadata, E>
+where
+    F: FnOnce(u16) -> Result<ContentKey, E>,
+    E: From<ObjectError>,
+{
+    let fixed = ObjectHeader::unpack(header)?;
+    let key = resolve_key(fixed.encryption_index)?;
+
+    decrypt_metadata_from_fixed(&key, fixed, header).map_err(E::from)
+}
+
+fn decrypt_metadata_from_fixed(
+    key: &ContentKey,
+    fixed: ObjectHeader,
+    header: &[u8],
+) -> Result<Metadata, ObjectError> {
     if fixed.content_key_hash != key.get_hash() {
         return Err(ObjectError::WrongKey);
     }
@@ -181,6 +232,7 @@ mod tests {
         let plaintext_length = PlaintextLength(plaintext.len() as u64);
         let encryptor = SegmentEncryptor::try_new(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext_length,
@@ -195,6 +247,7 @@ mod tests {
         let plaintext_length = PlaintextLength(plaintext.len() as u64);
         let encryptor = SegmentEncryptor::try_with_salt(
             &key,
+            0,
             &METADATA,
             SEGMENT_BYTES,
             plaintext_length,

@@ -243,7 +243,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         }
     }
 
@@ -321,7 +322,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -363,7 +365,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         }
     }
 

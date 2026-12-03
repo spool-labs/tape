@@ -1,17 +1,20 @@
 //! The encryption of a whole name, one part per folder step
 
-use crate::keys::path_key::{is_separator, PathKey, SEPARATOR};
+use crate::keys::path_key::{is_separator, NamesPathKey, SEPARATOR};
 use crate::names::errors::NameError;
 use crate::names::part::{decrypt_part, encrypt_part};
 
-/// Encrypt a name that starts at this path key's folder
+/// Encrypt a name that starts at this names path key's folder
 ///
 /// The top key encrypts a whole name, and a folder key encrypts the rest of
 /// a name under that folder. Each part is encrypted under the names key of
 /// its parent folder, and the slashes stay.
-pub fn encrypt_name(key: &PathKey, name: &[u8]) -> Result<String, NameError> {
+pub fn encrypt_name(
+    key: &NamesPathKey,
+    name: &[u8],
+) -> Result<String, NameError> {
     let mut encrypted = String::new();
-    let mut child: Option<PathKey> = None;
+    let mut child: Option<NamesPathKey> = None;
     for (position, part) in name.split(is_separator).enumerate() {
         let folder = child.as_ref().unwrap_or(key);
         let names_key = folder.names_key()?;
@@ -27,16 +30,16 @@ pub fn encrypt_name(key: &PathKey, name: &[u8]) -> Result<String, NameError> {
     Ok(encrypted)
 }
 
-/// Decrypt an encrypted name that starts at this path key's folder
+/// Decrypt an encrypted name that starts at this names path key's folder
 ///
 /// A reader with a folder key passes the encrypted name with the folder's
 /// own encrypted path and one slash taken off the front.
 pub fn decrypt_name(
-    key: &PathKey,
+    key: &NamesPathKey,
     encrypted: &[u8],
 ) -> Result<Vec<u8>, NameError> {
     let mut name = Vec::new();
-    let mut child: Option<PathKey> = None;
+    let mut child: Option<NamesPathKey> = None;
     let encrypted_parts = encrypted.split(is_separator);
     for (position, encrypted_part) in encrypted_parts.enumerate() {
         let folder = child.as_ref().unwrap_or(key);
@@ -61,8 +64,8 @@ mod tests {
 
     const NAME: &[u8] = b"photos/2024/a.jpg";
 
-    fn top() -> PathKey {
-        PathKey::new([0x21; PATH_KEY_BYTES])
+    fn top() -> NamesPathKey {
+        NamesPathKey::new([0x21; PATH_KEY_BYTES])
     }
 
     fn encrypt(name: &[u8]) -> String {

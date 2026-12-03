@@ -67,32 +67,16 @@ pub fn process_close_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_account::Account;
     use tape_core::spooler::VirtualGroup;
     use tape_core::tape::{user_tape_number, TapeFlags};
     use tape_core::track::types::{
         CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind,
     };
-    use tape_crypto::hash::hashv;
     use tape_test::*;
 
     use crate::tape::helpers::schedule_capacity;
 
     const CURRENT_EPOCH: EpochNumber = EpochNumber(60);
-    const SLOT_HASH: Hash = Hash([0x5A; 32]);
-
-    fn slot_hashes_account() -> (Pubkey, Account) {
-        let mut data = vec![0u8; 48];
-        data[0] = 1;
-        data[16..48].copy_from_slice(&SLOT_HASH.to_bytes());
-        (sysvar::slot_hashes::ID, Account {
-            lamports: 1,
-            data,
-            owner: sysvar::ID,
-            executable: false,
-            rent_epoch: 0,
-        })
-    }
 
     fn system() -> System {
         System {
@@ -110,7 +94,8 @@ mod tests {
             capacity: StorageUnits::mb(100),
             active_epoch: EpochNumber(40),
             expiry_epoch: EpochNumber(80),
-            nonce: Hash([0x04; 32]),
+            rewind_count: 2,
+            encryption_index: 3,
             ..Tape::zeroed()
         };
 
@@ -296,7 +281,6 @@ mod tests {
             token_program(),
             system_program(),
             rent_sysvar(),
-            slot_hashes_account(),
         ];
 
         let mut expected_archive = archive;
@@ -311,7 +295,8 @@ mod tests {
             capacity: storage_units,
             active_epoch: CURRENT_EPOCH,
             expiry_epoch,
-            nonce: hashv(&[&SLOT_HASH.to_bytes(), &new_id.pack()]),
+            rewind_count: 0,
+            encryption_index: 0,
             ..Tape::zeroed()
         };
 

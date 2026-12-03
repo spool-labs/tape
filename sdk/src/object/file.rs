@@ -114,7 +114,7 @@ async fn put_file_track<Blockchain: Rpc, Cluster: Api>(
     data: Vec<u8>,
 ) -> Result<Address, TapedriveError> {
     let flags = client.write_options.flags;
-    let stored = encrypt_if_private(operator, flags, name, content_type, data).await?;
+    let stored = encrypt_if_private(client, operator, flags, name, content_type, data).await?;
     let payload = stored.payload.as_slice();
     let track =
         store_file_track(client, operator, &stored.name, stored.content_type, payload).await?;

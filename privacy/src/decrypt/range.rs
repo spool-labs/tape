@@ -186,7 +186,7 @@ mod tests {
     fn read_key() -> ReadKey {
         let key = EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES]);
 
-        ReadKey::from_encryption_key(&key, Address::new_unique())
+        ReadKey::from_encryption_key(&key, Address::new_unique(), 1, 0, 0)
             .expect("tape read key")
     }
 
@@ -199,12 +199,14 @@ mod tests {
         bytes
     }
 
-    // encrypt a payload under the content key of `NAME`, in small segments
+    // encrypt a payload under the object encryption key of `NAME`, in small segments
     fn encrypt(key: &ReadKey, payload: &[u8]) -> Vec<u8> {
-        let content_key = key.content_key(NAME).expect("content key");
+        let (content_key, encryption_index) =
+            key.write_content_key(NAME).expect("object encryption key");
         let mut encrypted = Vec::new();
         encrypt_payload_with_segment_bytes(
             &content_key,
+            encryption_index,
             &to_metadata(ContentType::TextPlain),
             SEGMENT_BYTES,
             payload,

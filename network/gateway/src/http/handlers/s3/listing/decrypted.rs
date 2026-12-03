@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
 use tape_privacy::keys::path_key::SEPARATOR;
-use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::header::get_plain_size;
 use tape_protocol::Api;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 
+use crate::encryption_keys::TapeKeys;
 use crate::http::state::AppState;
 use crate::http::handlers::s3::error::S3Error;
 use super::merged::{MergedListing, find_subslice, list_objects_merged};
@@ -33,13 +33,13 @@ const EVERY_ROW: usize = usize::MAX;
 
 /// List one page of a bucket under plain names
 ///
-/// `read_key` is the tape's read key, which a caller gets by passing the
-/// private-read check. The stored rows come from the index with the write
+/// `keys` holds the tape's static names path key, which a caller gets by passing
+/// the private-read check. The stored rows come from the index with the write
 /// queue merged in, as every listing's do. `start` is where the page begins,
 /// itself included, and `max_keys` holds objects and folders together.
 pub fn list_objects_decrypted<Db, Cluster, Blockchain>(
     state: &AppState<Db, Cluster, Blockchain>,
-    read_key: &ReadKey,
+    keys: &TapeKeys,
     bucket: Address,
     prefix: &str,
     delimiter: Option<&str>,
@@ -52,7 +52,7 @@ where
     Blockchain: Rpc + 'static,
 {
     let mut stored_rows = Vec::new();
-    for stored_prefix in get_stored_prefixes(read_key, prefix)? {
+    for stored_prefix in get_stored_prefixes(keys, prefix)? {
         let stored_prefix = stored_prefix.as_bytes();
         let stored = list_objects_merged(state, bucket, stored_prefix, None, None, EVERY_ROW)?;
         stored_rows.extend(stored.contents);
@@ -60,7 +60,7 @@ where
 
     let prefix = prefix.as_bytes();
     let delimiter = delimiter.map(str::as_bytes);
-    let rows = decrypt_rows(read_key, stored_rows, prefix);
+    let rows = decrypt_rows(keys, stored_rows, prefix);
     Ok(take_page(rows, prefix, delimiter, start, max_keys))
 }
 
@@ -78,12 +78,12 @@ struct ShownRow {
 /// under the prefix itself. A prefix with no folder ends inside the first
 /// name part, which can't be encrypted, so the whole tape is read. A folder
 /// too long to store once encrypted holds no private object.
-fn get_stored_prefixes(read_key: &ReadKey, prefix: &str) -> Result<Vec<String>, S3Error> {
+fn get_stored_prefixes(keys: &TapeKeys, prefix: &str) -> Result<Vec<String>, S3Error> {
     let separator = char::from(SEPARATOR);
     let Some((folder, _)) = prefix.rsplit_once(separator) else {
         return Ok(vec![String::new()]);
     };
-    let Some(mut encrypted) = encrypt_key(read_key, folder)? else {
+    let Some(mut encrypted) = encrypt_key(keys, folder)? else {
         return Ok(vec![prefix.to_string()]);
     };
     encrypted.push(separator);
@@ -99,13 +99,13 @@ fn get_stored_prefixes(read_key: &ReadKey, prefix: &str) -> Result<Vec<String>, 
 ///
 /// When one plain name holds an object of each kind, the private one is listed.
 fn decrypt_rows(
-    read_key: &ReadKey,
+    keys: &TapeKeys,
     stored_rows: Vec<ObjectEntry>,
     prefix: &[u8],
 ) -> BTreeMap<Vec<u8>, ShownRow> {
     let mut rows = BTreeMap::new();
     for stored in stored_rows {
-        let (name, row) = decrypt_row(read_key, stored);
+        let (name, row) = decrypt_row(keys, stored);
         if !name.starts_with(prefix) {
             continue;
         }
@@ -126,9 +126,9 @@ fn decrypt_rows(
 /// A row whose stored name the key decrypts shows its plain name and its plain
 /// size. Any other row shows as it is stored: one that was never encrypted,
 /// one another key encrypted, and one too small to hold an encrypted object.
-fn decrypt_row(read_key: &ReadKey, stored: ObjectEntry) -> (Vec<u8>, ShownRow) {
+fn decrypt_row(keys: &TapeKeys, stored: ObjectEntry) -> (Vec<u8>, ShownRow) {
     let stored_name = stored.key.as_bytes();
-    let decrypted = read_key.decrypt_listed_name(stored_name);
+    let decrypted = keys.decrypt_listed_name(stored_name);
     let plain_size = get_plain_size(StorageUnits::from_bytes(stored.size));
     let (Some(plain_name), Ok(plain_size)) = (decrypted, plain_size) else {
         let row = ShownRow {
@@ -232,16 +232,18 @@ mod tests {
 
     /// The stored rows of one tape, and the key that decrypts its private names
     struct Tape {
-        read_key: ReadKey,
+        read_key: TapeKeys,
         stored: Vec<ObjectEntry>,
     }
 
     impl Tape {
         fn new() -> Self {
-            let read_key = TapeKey::generate()
-                .derive_read_key()
-                .expect("derive the read key")
-                .expect("a cassette gives a read key");
+            let cassette = TapeKey::generate();
+            let enc_key = cassette
+                .encryption_key()
+                .expect("derive encryption key")
+                .expect("a cassette gives an encryption key");
+            let read_key = TapeKeys::try_new(cassette.address(), enc_key).expect("tape keys");
 
             Self {
                 read_key,

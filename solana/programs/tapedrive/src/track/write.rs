@@ -61,6 +61,17 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
     let tape_address = verified_tape_address(tape_info, tape)?;
     authorize_tape_operator(tape, (*authority_info.key).into())?;
 
+    if key_hash == Hash::default() {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+
+    if key_kind == KeyKind::Share {
+        let effective_flags = flags | TapeFlags::track_flags(tape.flags);
+        if !TrackFlags::is_private(effective_flags) {
+            return Err(ProgramError::InvalidInstructionData);
+        }
+    }
+
     append_track(
         system,
         tape,
@@ -256,10 +267,76 @@ mod tests {
         key_case(KeyInput::Chunk(GIVEN), BlobData::Coded(blob), KeyKind::Chunk, GIVEN);
     }
 
+    // a keyring track (`KeyKind::Share`) succeeds when marked private via track flags or tape flags
+    #[test]
+    fn share_key_requires_private_and_nonzero_hash() {
+        let inline = BlobData::Inline(PAYLOAD.to_vec());
+        let coded = BlobData::Coded(blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE));
+
+        // Explicit TrackFlags::PRIVATE on public tape (inline and coded)
+        blob_write_case(
+            fifty_groups(permissionless_system()),
+            BlobInfo { key_input: KeyInput::Share(GIVEN), data: inline.clone() },
+            KeyKind::Share,
+            GIVEN,
+            TapeFlags::NONE,
+            TrackFlags::PRIVATE,
+            None,
+        );
+        blob_write_case(
+            fifty_groups(permissionless_system()),
+            BlobInfo { key_input: KeyInput::Share(GIVEN), data: coded },
+            KeyKind::Share,
+            GIVEN,
+            TapeFlags::NONE,
+            TrackFlags::PRIVATE,
+            None,
+        );
+
+        // Inherited TapeFlags::PRIVATE with TrackFlags::NONE succeeds
+        blob_write_case(
+            fifty_groups(permissionless_system()),
+            BlobInfo { key_input: KeyInput::Share(GIVEN), data: inline.clone() },
+            KeyKind::Share,
+            GIVEN,
+            TapeFlags::PRIVATE,
+            TrackFlags::NONE,
+            None,
+        );
+
+        // Missing PRIVATE flag on public tape is refused
+        blob_write_case(
+            fifty_groups(permissionless_system()),
+            BlobInfo { key_input: KeyInput::Share(GIVEN), data: inline.clone() },
+            KeyKind::Share,
+            GIVEN,
+            TapeFlags::NONE,
+            TrackFlags::NONE,
+            Some(ProgramError::InvalidInstructionData),
+        );
+
+        // Zero key_hash is refused for any KeyKind (Share, Value, Chunk)
+        for (key_input, key_kind) in [
+            (KeyInput::Share(Hash::default()), KeyKind::Share),
+            (KeyInput::Value(Some(Hash::default())), KeyKind::Value),
+            (KeyInput::Chunk(Hash::default()), KeyKind::Chunk),
+        ] {
+            blob_write_case(
+                fifty_groups(permissionless_system()),
+                BlobInfo { key_input, data: inline.clone() },
+                key_kind,
+                Hash::default(),
+                TapeFlags::PRIVATE,
+                TrackFlags::PRIVATE,
+                Some(ProgramError::InvalidInstructionData),
+            );
+        }
+    }
+
     // a `key_kind` of 0, `System` or an unknown byte is refused, with a trailer or with none
     #[test]
     fn refused_key_kinds() {
-        let unknown = KeyKind::System as u8 + 1;
+        let unknown = KeyKind::Share as u8 + 1;
 
         for key_kind in [0, KeyKind::System as u8, unknown, u8::MAX] {
             refused_case(key_kind, &[]);
@@ -280,6 +357,9 @@ mod tests {
             (KeyKind::Chunk, &bytes[..0]),
             (KeyKind::Chunk, &bytes[..short]),
             (KeyKind::Chunk, &bytes[..]),
+            (KeyKind::Share, &bytes[..0]),
+            (KeyKind::Share, &bytes[..short]),
+            (KeyKind::Share, &bytes[..]),
         ];
 
         for (key_kind, trailer) in cases {

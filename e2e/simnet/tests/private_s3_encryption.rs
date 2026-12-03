@@ -10,11 +10,10 @@ use tempfile::tempdir;
 
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
+use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::ALL_TRACKS;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::{KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -28,14 +27,12 @@ use tape_privacy::keys::encryption_key::EncryptionKey;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::header::MARKER;
 use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
-use tape_privacy::share::share_file::open_share_file;
 use tape_protocol::api::ApiError;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::save_encryption_key;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::config::ReadOptions;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::config::WriteOptions;
@@ -473,11 +470,11 @@ async fn private_s3_encryption_inner() {
 
     let owner = harness.scenario().sdk(harness.admin());
     let delegate = Address::from(gateway.authority());
-    owner
+    let vault_tape = owner
         .reserve_with_flags(&vault_key, StorageUnits::mb(512), RESERVE_EPOCHS, TapeFlags::PRIVATE)
         .await
         .expect("reserve the private tape");
-    owner
+    let shelf_tape = owner
         .reserve(&shelf_key, StorageUnits::mb(4), RESERVE_EPOCHS)
         .await
         .expect("reserve the ordinary tape");
@@ -521,8 +518,8 @@ async fn private_s3_encryption_inner() {
 
     let vault_bucket = Bucket::new(&gateway, vault);
     let shelf_bucket = Bucket::new(&gateway, shelf);
-    let vault_read_key = read_key(&vault_key);
-    let reader = reader_client(&harness.scenario(), &vault_key).await;
+    let vault_read_key = read_key(&vault_key, &vault_tape);
+    let reader = operator_client(&harness.scenario(), &vault_key);
 
     assert_vault_writes(&gateway, &vault_bucket).await;
     // SDK reads go to whichever node answers first, so every node must hold the gateway's writes.
@@ -531,11 +528,11 @@ async fn private_s3_encryption_inner() {
         .await
         .expect("nodes ingested the gateway's writes");
     assert_encrypted_at_rest(&owner, &reader, &vault_read_key).await;
-    assert_interop(&harness.scenario(), &reader, &vault_bucket, &vault_key).await;
-    assert_shared_folder(&harness.scenario(), &owner, &vault_key).await;
+    assert_interop(&harness.scenario(), &reader, &vault_bucket, &vault_key, &vault_tape).await;
+    assert_shared_folder(&harness.scenario(), &owner, &vault_key, &vault_tape).await;
     assert_vault_listing(&vault_bucket).await;
     assert_refused_caller(&vault_bucket, &vault_read_key).await;
-    assert_shelf(&shelf_bucket, &read_key(&shelf_key)).await;
+    assert_shelf(&shelf_bucket, &read_key(&shelf_key, &shelf_tape)).await;
 
     gateway.stop().await.expect("stop gateway");
     harness.stop_all().await.expect("stop runtimes");
@@ -660,8 +657,9 @@ async fn assert_interop(
     reader: &Client,
     bucket: &Bucket,
     cassette: &TapeKey,
+    tape: &Tape,
 ) {
-    let read_key = read_key(cassette);
+    let read_key = read_key(cassette, tape);
     let reel = payload(REEL_BYTES, 2);
     let large_parts = payload(LARGE_PARTS_BYTES, 4);
     let letter = payload(LETTER_BYTES, 6);
@@ -707,28 +705,38 @@ async fn assert_interop(
     assert!(got.bytes().await.expect("body").as_ref() == letter.as_slice());
 }
 
-/// A reader with a share file for one folder lists and opens what the gateway wrote into it, and opens nothing outside it
+/// A reader with an on-chain share for one folder lists and opens what the gateway wrote into it, and opens nothing outside it
 ///
-/// The folder holds a queued multipart upload and one past a track, whose chunks the folder's token has to cover.
-async fn assert_shared_folder(scenario: &SimnetScenario<'_>, owner: &Client, cassette: &TapeKey) {
+/// The folder holds a queued multipart upload and one past a track, whose chunks the folder's share has to cover.
+async fn assert_shared_folder(
+    scenario: &SimnetScenario<'_>,
+    owner: &Client,
+    cassette: &TapeKey,
+    tape: &Tape,
+) {
     let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-    let share_file = owner
-        .share_path(cassette, SHARED_FOLDER.as_bytes(), reader_pubkey, SHARE_TTL)
+    let share_info = owner
+        .share(
+            cassette,
+            SHARED_FOLDER.as_bytes(),
+            identity.pubkey().address(),
+            SHARE_TTL,
+        )
         .await
         .expect("share the folder");
-    let share = open_share_file(&share_file, &identity).expect("open the share file");
-    let options = ReadOptions {
-        share_token: Some(share.token),
-        ..ReadOptions::default()
-    };
-    let reader = scenario
-        .reader_sdk(identity)
-        .expect("reader sdk")
-        .with_read_options(options);
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested the folder share");
+    let reader = scenario.reader_sdk(identity.clone()).expect("reader sdk");
+    let shared_key = reader
+        .decrypt_share(&share_info, &identity)
+        .await
+        .expect("decrypt the folder share keyring");
 
     let listed = reader
-        .list_objects_with_key(&share.read_key, ListObjectsQuery::new(SHARED_FOLDER))
+        .list_objects_with_key(&shared_key, ListObjectsQuery::new(SHARED_FOLDER))
         .await
         .expect("list the shared folder");
     let mut names = Vec::new();
@@ -740,7 +748,7 @@ async fn assert_shared_folder(scenario: &SimnetScenario<'_>, owner: &Client, cas
 
     let mut small = Vec::new();
     let meta = reader
-        .get_private_object_into(&share.read_key, SMALL_PARTS_KEY.as_bytes(), &mut small)
+        .get_private_object_into(&shared_key, SMALL_PARTS_KEY.as_bytes(), &mut small)
         .await
         .expect("the share should open the gateway's queued write");
     assert!(small == payload(SMALL_PARTS_BYTES, 3), "the reader should read the queued object as it was uploaded");
@@ -748,24 +756,24 @@ async fn assert_shared_folder(scenario: &SimnetScenario<'_>, owner: &Client, cas
 
     let mut large = Vec::new();
     reader
-        .get_private_object_into(&share.read_key, LARGE_PARTS_KEY.as_bytes(), &mut large)
+        .get_private_object_into(&shared_key, LARGE_PARTS_KEY.as_bytes(), &mut large)
         .await
         .expect("the share should open the gateway's large multipart write");
     assert!(large == payload(LARGE_PARTS_BYTES, 4), "the reader should read the large object as it was uploaded");
 
-    // the folder's key decrypts no name outside it, and with the tape's key in hand the folder's token still fetches nothing there
+    // the folder's key decrypts no name outside it, and with the tape's key in hand the folder's share still fetches nothing there
     let mut outside = Vec::new();
     let by_key = reader
-        .get_private_object_into(&share.read_key, NOTE_KEY.as_bytes(), &mut outside)
+        .get_private_object_into(&shared_key, NOTE_KEY.as_bytes(), &mut outside)
         .await;
     assert!(
         matches!(by_key, Err(TapedriveError::Privacy(PrivacyError::OutsidePath))),
         "the folder's key should decrypt no name outside it"
     );
-    let by_token = reader
-        .get_private_object_into(&read_key(cassette), NOTE_KEY.as_bytes(), &mut outside)
+    let by_share = reader
+        .get_private_object_into(&read_key(cassette, tape), NOTE_KEY.as_bytes(), &mut outside)
         .await;
-    assert!(is_refused(&by_token), "nodes should refuse the folder's token outside the folder");
+    assert!(is_refused(&by_share), "nodes should refuse the folder's share outside the folder");
     assert!(outside.is_empty(), "a refused read should write no plaintext");
 }
 
@@ -957,9 +965,9 @@ fn payload(length: usize, seed: u64) -> Vec<u8> {
 }
 
 /// The read key of a cassette's whole tape
-fn read_key(cassette: &TapeKey) -> ReadKey {
+fn read_key(cassette: &TapeKey, tape: &Tape) -> ReadKey {
     cassette
-        .derive_read_key()
+        .derive_read_key(tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key")
 }
@@ -1018,21 +1026,14 @@ fn common_prefixes(xml: &str) -> Vec<String> {
     prefixes
 }
 
-/// Build a read client the way the CLI does: it presents a reader key, and the cassette signs that key a token for every track on the tape
-async fn reader_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-    let client = scenario.reader_sdk(identity).expect("reader sdk");
-    let token = client
-        .share(cassette, ALL_TRACKS, reader_pubkey, SHARE_TTL)
-        .await
-        .expect("sign a token for the reader key");
-    let options = ReadOptions {
-        share_token: Some(token),
-        ..client.read_options
-    };
+/// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
+fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
+    let identity = Arc::new(
+        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
+            .expect("copy cassette keypair"),
+    );
 
-    client.with_read_options(options)
+    scenario.reader_sdk(identity).expect("operator sdk")
 }
 
 /// Wait until the gateway's store holds the tape, so its writes know whether the tape is private

@@ -2,10 +2,12 @@
 
 use std::io::Cursor;
 
+use bytemuck::Zeroable;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::spawn_blocking;
 
 use tape_api::instruction::MAX_NAME_LEN;
+use tape_api::state::Tape;
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::hash::{hash, Hash};
@@ -21,10 +23,13 @@ use tape_privacy::object::header::{
 use tape_privacy::object::metadata::to_metadata;
 use tape_privacy::object::types::{EncryptedLength, PlaintextLength};
 use tape_privacy::segment::types::DEFAULT_SEGMENT_BYTES;
+use tape_protocol::Api;
+use tape_rpc::Rpc;
 
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::stream::privacy::{EncryptingReader, StoredReader};
+use crate::tapedrive::Tapedrive;
 
 /// The privacy crate and the program share one limit on a stored name
 const _: () = assert!(MAX_NAME_BYTES == MAX_NAME_LEN);
@@ -113,12 +118,58 @@ pub(crate) fn is_encrypted_write(
     flags: u64,
     name: &[u8],
 ) -> Result<bool, PrivacyError> {
-    let Some(read_key) = find_read_key(operator, flags)? else {
+    let Some(read_key) = find_name_key(operator, flags)? else {
         return Ok(false);
     };
     read_key.encrypt_name(name)?;
 
     Ok(true)
+}
+
+/// Resolve the live write `ReadKey` (bound to on-chain `(tape.id, tape.rewind_count, tape.encryption_index)`)
+/// when the write is private and the operator holds an encryption key.
+///
+/// Validates `name` before touching RPC so invalid names fail without a network round-trip.
+pub(crate) async fn resolve_write_read_key<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    flags: u64,
+    name: &[u8],
+) -> Result<Option<ReadKey>, TapedriveError> {
+    let Some(probe) = find_name_key(operator, flags)? else {
+        return Ok(None);
+    };
+    probe.encrypt_name(name)?;
+    let tape = client.get_tape(&operator.address()).await?;
+
+    Ok(operator.derive_read_key(&tape)?)
+}
+
+/// Resolve the live write `ReadKey` once for a batch of objects.
+pub(crate) async fn resolve_batch_read_key<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    flags: u64,
+) -> Result<Option<ReadKey>, TapedriveError> {
+    if find_name_key(operator, flags)?.is_none() {
+        return Ok(None);
+    }
+    let tape = client.get_tape(&operator.address()).await?;
+
+    Ok(operator.derive_read_key(&tape)?)
+}
+
+/// Derive a write `ReadKey` from an already-fetched `Tape` when the write is private.
+pub(crate) fn derive_write_read_key(
+    operator: &impl TapeOperator,
+    tape: &Tape,
+    flags: u64,
+) -> Result<Option<ReadKey>, PrivacyError> {
+    if !TrackFlags::is_private(flags) {
+        return Ok(None);
+    }
+
+    operator.derive_read_key(tape)
 }
 
 /// Get the size a write of this plain size takes on a tape, which is its encrypted size when the SDK encrypts it
@@ -148,18 +199,9 @@ pub(crate) fn can_store_name(name: &[u8]) -> Result<(), TapedriveError> {
     Ok(())
 }
 
-/// Encrypt a private write the SDK holds whole, and return a public one as given
-///
-/// A private write is encrypted when the operator gives a read key, and a
-/// name that key can't store is refused. With no read key the bytes are
-/// stored as given, and a private write is refused unless they are an
-/// encrypted object already. A name stored as given is refused when it is
-/// too long.
-///
-/// A large file takes the hash of its name as its `file_key_hash`. With no
-/// name, an object the SDK encrypted takes the hash of its fixed header, and
-/// bytes stored as given have none until their caller hashes them.
-pub(crate) async fn encrypt_if_private<Data>(
+/// Encrypt a private write the SDK holds whole, fetching the live `Tape` when encrypting
+pub(crate) async fn encrypt_if_private<Blockchain: Rpc, Cluster: Api, Data>(
+    client: &Tapedrive<Blockchain, Cluster>,
     operator: &impl TapeOperator,
     flags: u64,
     name: &[u8],
@@ -169,7 +211,32 @@ pub(crate) async fn encrypt_if_private<Data>(
 where
     Data: AsRef<[u8]> + Into<Vec<u8>> + Send,
 {
-    let Some(read_key) = find_read_key(operator, flags)? else {
+    let read_key = resolve_write_read_key(client, operator, flags, name).await?;
+
+    encrypt_if_private_with_key(read_key.as_ref(), flags, name, content_type, data).await
+}
+
+/// Encrypt a private write the SDK holds whole using a resolved `ReadKey`, and return a public one as given
+///
+/// A private write is encrypted when `read_key` is present, and a name that
+/// key can't store is refused. With no read key the bytes are stored as given,
+/// and a private write is refused unless they are an encrypted object already.
+/// A name stored as given is refused when it is too long.
+///
+/// A large file takes the hash of its name as its `file_key_hash`. With no
+/// name, an object the SDK encrypted takes the hash of its fixed header, and
+/// bytes stored as given have none until their caller hashes them.
+pub(crate) async fn encrypt_if_private_with_key<Data>(
+    read_key: Option<&ReadKey>,
+    flags: u64,
+    name: &[u8],
+    content_type: ContentType,
+    data: Data,
+) -> Result<StoredWrite<StoredBytes<Data>>, TapedriveError>
+where
+    Data: AsRef<[u8]> + Into<Vec<u8>> + Send,
+{
+    let Some(read_key) = read_key else {
         can_store_name(name)?;
         let encrypted_by = to_encrypted_by(flags, is_encrypted_object(data.as_ref()))?;
         let file_key_hash = match name.is_empty() {
@@ -186,9 +253,9 @@ where
             file_key_hash,
         });
     };
-    let key = read_key.content_key(name)?;
+    let (key, encryption_index) = read_key.write_content_key(name)?;
     let name = read_key.encrypt_name(name)?.into_bytes();
-    let object = encrypt_owned(key, content_type, data.into()).await?;
+    let object = encrypt_owned(key, encryption_index, content_type, data.into()).await?;
     // the plain payload's hash would let anyone confirm a guess at it, so the fixed header stands for the object
     let file_key_hash = match name.is_empty() {
         true => hash(&object[..FIXED_HEADER_BYTES]),
@@ -205,7 +272,44 @@ where
     })
 }
 
-/// Encrypt a private write that comes from a reader of `size` plain bytes, and return a public one as given
+/// Encrypt a private write from a reader, fetching the live `Tape` when encrypting
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn encrypt_reader_if_private<Blockchain: Rpc, Cluster: Api, Reader>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+    flags: u64,
+    name: &[u8],
+    content_type: ContentType,
+    size: StorageUnits,
+    digest: Option<ContentDigest>,
+    reader: Reader,
+) -> Result<StoredWrite<StoredReader<Reader>>, TapedriveError>
+where
+    Reader: AsyncRead + Unpin,
+{
+    if let Some(digest) = &digest {
+        if digest.payload_length().0 != size.to_bytes() {
+            return Err(TapedriveError::InvalidArgument(
+                "the content digest was taken over a payload of another size".into(),
+            ));
+        }
+    }
+    let read_key = resolve_write_read_key(client, operator, flags, name).await?;
+
+    encrypt_reader_if_private_with_key(
+        read_key.as_ref(),
+        flags,
+        name,
+        content_type,
+        size,
+        digest,
+        reader,
+    )
+    .await
+}
+
+/// Encrypt a private write that comes from a reader of `size` plain bytes using a resolved `ReadKey`,
+/// and return a public one as given
 ///
 /// An encrypted write takes its salt from `digest` when one came and a
 /// random salt otherwise, and is stored at its encrypted size. A private
@@ -216,8 +320,8 @@ where
 /// name it takes one only when a digest came: the hash of the payload for
 /// bytes stored as given, and the hash of the encrypted object's fixed
 /// header for a write the SDK encrypts.
-pub(crate) async fn encrypt_reader_if_private<Reader>(
-    operator: &impl TapeOperator,
+pub(crate) async fn encrypt_reader_if_private_with_key<Reader>(
+    read_key: Option<&ReadKey>,
     flags: u64,
     name: &[u8],
     content_type: ContentType,
@@ -235,7 +339,7 @@ where
             ));
         }
     }
-    let Some(read_key) = find_read_key(operator, flags)? else {
+    let Some(read_key) = read_key else {
         can_store_name(name)?;
         let head = read_head(&mut reader).await?;
         let is_encrypted = is_well_formed(&head, EncryptedLength(size.to_bytes()));
@@ -256,16 +360,24 @@ where
             file_key_hash,
         });
     };
-    let key = read_key.content_key(name)?;
+    let (key, encryption_index) = read_key.write_content_key(name)?;
     let name = read_key.encrypt_name(name)?.into_bytes();
 
     let metadata = to_metadata(content_type);
     let is_repeatable = digest.is_some();
     let encryptor = match digest {
-        Some(digest) => SegmentEncryptor::try_with_content_digest(&key, &metadata, digest),
+        Some(digest) => {
+            SegmentEncryptor::try_with_content_digest(&key, encryption_index, &metadata, digest)
+        }
         None => {
             let length = PlaintextLength(size.to_bytes());
-            SegmentEncryptor::try_new(&key, &metadata, DEFAULT_SEGMENT_BYTES, length)
+            SegmentEncryptor::try_new(
+                &key,
+                encryption_index,
+                &metadata,
+                DEFAULT_SEGMENT_BYTES,
+                length,
+            )
         }
     }
     .map_err(PrivacyError::Object)?;
@@ -289,17 +401,18 @@ where
 
 /// Hash and encrypt a whole payload on a blocking thread
 ///
-/// The salt comes from the content, so the same bytes under the same name
-/// and content type encrypt to the same bytes every time.
+/// The salt comes from the content, so the same bytes under the same name,
+/// encryption index, and content type encrypt to the same bytes every time.
 pub(crate) async fn encrypt_owned<Data>(
     key: ContentKey,
+    encryption_index: u16,
     content_type: ContentType,
     data: Data,
 ) -> Result<Vec<u8>, TapedriveError>
 where
     Data: AsRef<[u8]> + Send + 'static,
 {
-    let encrypt = move || encrypt_whole(&key, content_type, data.as_ref());
+    let encrypt = move || encrypt_whole(&key, encryption_index, content_type, data.as_ref());
     match spawn_blocking(encrypt).await {
         Ok(encrypted) => Ok(encrypted?),
         Err(join) => Err(TapedriveError::Encoding(format!("encrypt task failed: {join}"))),
@@ -314,8 +427,9 @@ pub(crate) fn sent_content_type(flags: u64, content_type: ContentType) -> Conten
     }
 }
 
-/// Find the read key the SDK encrypts a write under, which is none for a public write and for an operator that gives none
-fn find_read_key(
+/// Find a read key sufficient for name encryption and presence checks (static per tape address,
+/// independent of live `tape.id`, `rewind_count`, and `encryption_index`).
+fn find_name_key(
     operator: &impl TapeOperator,
     flags: u64,
 ) -> Result<Option<ReadKey>, PrivacyError> {
@@ -323,7 +437,7 @@ fn find_read_key(
         return Ok(None);
     }
 
-    operator.derive_read_key()
+    operator.derive_read_key(&Tape::zeroed())
 }
 
 /// Tell who encrypted bytes the SDK stores as given, and refuse plain bytes on a private write
@@ -357,6 +471,7 @@ mod tests {
 
     use bytemuck::Zeroable;
     use tape_core::encoding::TAPENET_PROFILE;
+    use tape_core::types::TapeNumber;
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::{Keypair, Pubkey};
     use tape_digest::content_digest::hash_content;
@@ -396,8 +511,17 @@ mod tests {
             self.0.address()
         }
 
-        fn derive_read_key(&self) -> Result<Option<ReadKey>, PrivacyError> {
-            Ok(Some(share_folder(&read_key(&self.0), FOLDER)))
+        fn derive_read_key(&self, tape: &Tape) -> Result<Option<ReadKey>, PrivacyError> {
+            Ok(Some(share_folder(&self.0, tape, FOLDER)))
+        }
+    }
+
+    fn sample_tape() -> Tape {
+        Tape {
+            id: TapeNumber(7),
+            rewind_count: 1,
+            encryption_index: 2,
+            ..Tape::zeroed()
         }
     }
 
@@ -411,7 +535,7 @@ mod tests {
 
     fn read_key(cassette: &TapeKey) -> ReadKey {
         cassette
-            .derive_read_key()
+            .derive_read_key(&sample_tape())
             .expect("derive the read key")
             .expect("a cassette gives a read key")
     }
@@ -441,7 +565,7 @@ mod tests {
 
     /// An object some other holder of a key encrypted
     async fn encrypted_object() -> Vec<u8> {
-        encrypt_owned(content_key(), ContentType::Unknown, PLAIN.to_vec())
+        encrypt_owned(content_key(), 0, ContentType::Unknown, PLAIN.to_vec())
             .await
             .expect("encrypt")
     }
@@ -453,7 +577,15 @@ mod tests {
         name: &[u8],
         bytes: &[u8],
     ) -> Result<StoredWrite<StoredBytes<Vec<u8>>>, TapedriveError> {
-        encrypt_if_private(operator, flags, name, ContentType::TextPlain, bytes.to_vec()).await
+        let key = derive_write_read_key(operator, &sample_tape(), flags)?;
+        encrypt_if_private_with_key(
+            key.as_ref(),
+            flags,
+            name,
+            ContentType::TextPlain,
+            bytes.to_vec(),
+        )
+        .await
     }
 
     /// Pass a text payload that a write reads from a reader through the write helper
@@ -467,8 +599,18 @@ mod tests {
         let content_type = ContentType::TextPlain;
         let size = to_size(bytes);
         let reader = Cursor::new(bytes.to_vec());
+        let key = derive_write_read_key(operator, &sample_tape(), flags)?;
 
-        encrypt_reader_if_private(operator, flags, name, content_type, size, digest, reader).await
+        encrypt_reader_if_private_with_key(
+            key.as_ref(),
+            flags,
+            name,
+            content_type,
+            size,
+            digest,
+            reader,
+        )
+        .await
     }
 
     /// Read everything a stored reader gives
@@ -485,17 +627,16 @@ mod tests {
     // a public write passes through: the caller's own bytes, lent or given, under the plain name and type
     #[tokio::test]
     async fn public_bytes() {
-        let owner = TapeKey::generate();
         let flags = TrackFlags::NONE;
         let content_type = ContentType::TextPlain;
         let source = PLAIN.to_vec();
         let given = PLAIN.to_vec();
         let given_at = given.as_ptr();
 
-        let lent = encrypt_if_private(&owner, flags, NAME, content_type, source.as_slice())
+        let lent = encrypt_if_private_with_key(None, flags, NAME, content_type, source.as_slice())
             .await
             .expect("lent bytes");
-        let owned = encrypt_if_private(&owner, flags, NAME, content_type, given)
+        let owned = encrypt_if_private_with_key(None, flags, NAME, content_type, given)
             .await
             .expect("given bytes");
 
@@ -526,6 +667,10 @@ mod tests {
         assert_eq!(stored.encrypted_by, EncryptedBy::Sdk);
         assert_eq!(to_size(stored.payload.as_slice()), encrypted_size);
         assert!(is_encrypted_object(stored.payload.as_slice()));
+        let header =
+            tape_privacy::object::header::ObjectHeader::unpack(stored.payload.as_slice())
+                .expect("object header");
+        assert_eq!(header.encryption_index, 2);
     }
 
     // an object encrypts to the stored name and stored bytes a one-track private write of it stores
@@ -534,9 +679,10 @@ mod tests {
         let cassette = TapeKey::generate();
         let key = read_key(&cassette);
         let flags = TrackFlags::PRIVATE;
-        let written = encrypt_if_private(&cassette, flags, NAME, ContentType::TextPlain, PLAIN)
-            .await
-            .expect("encrypt the write");
+        let written =
+            encrypt_if_private_with_key(Some(&key), flags, NAME, ContentType::TextPlain, PLAIN)
+                .await
+                .expect("encrypt the write");
         let etag = private_content_etag(TAPENET_PROFILE, &key, NAME, ContentType::TextPlain, PLAIN)
             .await
             .expect("the etag of the write");
@@ -873,9 +1019,17 @@ mod tests {
         let sized_outside = get_write_size(&folder, private, OUTSIDE, size);
         let bytes_long = encrypt_bytes(&owner, private, &long, PLAIN).await;
         let bytes_outside = encrypt_bytes(&folder, private, OUTSIDE, PLAIN).await;
-        let reader_long =
-            encrypt_reader_if_private(&owner, private, &long, content_type, size, None, &mut unread)
-                .await;
+        let owner_key = derive_write_read_key(&owner, &sample_tape(), private).expect("key");
+        let reader_long = encrypt_reader_if_private_with_key(
+            owner_key.as_ref(),
+            private,
+            &long,
+            content_type,
+            size,
+            None,
+            &mut unread,
+        )
+        .await;
         let reader_outside = encrypt_reader(&folder, private, OUTSIDE, None, PLAIN).await;
         let inside = is_encrypted_write(&folder, private, NAME);
         let public = is_encrypted_write(&owner, TrackFlags::NONE, &long);
@@ -923,9 +1077,16 @@ mod tests {
         let asked_long = can_store_name(&long);
         let bytes_long = encrypt_bytes(&owner, public, &long, PLAIN).await;
         let given_long = encrypt_bytes(&keyless, TrackFlags::PRIVATE, &long, &object).await;
-        let reader_long =
-            encrypt_reader_if_private(&owner, public, &long, content_type, size, None, &mut unread)
-                .await;
+        let reader_long = encrypt_reader_if_private_with_key(
+            None,
+            public,
+            &long,
+            content_type,
+            size,
+            None,
+            &mut unread,
+        )
+        .await;
 
         assert!(fits.is_ok());
         assert!(can_store_name(UNNAMED_TRACK).is_ok());

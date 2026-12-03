@@ -55,7 +55,6 @@ mod tests {
     use super::*;
     use tape_core::types::{EpochNumber, TapeNumber, TrackNumber};
     use tape_store_memory::MemoryStore;
-    use tape_crypto::Hash;
 
     fn test_store() -> TapeStore<MemoryStore> {
         TapeStore::new(MemoryStore::new())
@@ -74,7 +73,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         };
 
         assert!(store.get_tape(tape).unwrap().is_none());
@@ -117,7 +117,8 @@ mod tests {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         };
 
         store.put_tape(tape, info).unwrap();

@@ -531,7 +531,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -799,7 +800,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .unwrap();
@@ -1109,7 +1111,7 @@ mod tests {
             id: USER_TAPE_NUMBER,
             epoch,
             tree_start: TrackNumber(2),
-            nonce: Hash::new_unique(),
+            rewind_count: 1,
         }
     }
 

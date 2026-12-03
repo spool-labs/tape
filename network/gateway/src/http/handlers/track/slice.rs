@@ -12,7 +12,7 @@ use tape_core::track::data::BlobData;
 use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::{with_share_token, BINARY_CONTENT, GetSliceReq};
+use tape_protocol::api::{with_operator_auth, BINARY_CONTENT, GetSliceReq};
 use tape_sdk::bootstrap::counts_against_peer;
 use tracing::debug;
 
@@ -33,9 +33,9 @@ pub async fn get_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
     // Authorize ahead of the slice cache, whose entries are shared across callers.
-    let token = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
 
-    let read = with_share_token(token, read_cached_slice(&state, track_addr, track.tape, spool_id)).await?;
+    let read = with_operator_auth(auth, read_cached_slice(&state, track_addr, track.tape, spool_id)).await?;
     let data = read.data;
     state.context.metrics.add_downloaded(data.len() as u64);
     if read.source == CacheSource::Hit {

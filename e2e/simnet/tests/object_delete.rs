@@ -468,6 +468,7 @@ fn describe_tracks(tracks: &[CompressedTrack]) -> String {
             Some(KeyKind::Value) => "value",
             Some(KeyKind::Chunk) => "chunk",
             Some(KeyKind::System) => "system",
+            Some(KeyKind::Share) => "share",
             None => "unknown",
         };
         let size = track.size.human();

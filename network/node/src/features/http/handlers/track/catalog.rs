@@ -12,7 +12,7 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::tape::TapeFlags;
 use tape_core::track::TRACK_TREE_HEIGHT;
-use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_core::types::TrackNumber;
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -36,7 +36,7 @@ use crate::features::http::error::RouteError;
 use crate::features::http::handlers::track::{
     parse_tape, parse_track, resolve_tape_track, resolve_track,
 };
-use crate::features::http::share::check_share_token;
+use crate::features::http::share::check_private_access;
 use crate::features::http::peer_identity::PeerIdentity;
 use crate::features::http::state::AppState;
 use crate::features::store::util::is_responsible_for_group;
@@ -107,7 +107,7 @@ pub async fn get_track_data<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BlacklistedObject);
     }
 
-    check_share_token(&state, &track, identity, active_peer, &headers)?;
+    check_private_access(&state, &track, identity, active_peer, &headers)?;
 
     let data = match state.context.pending.track_data(track_addr) {
         Some(data) => data,
@@ -353,11 +353,14 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
         None => Vec::new(),
     };
     // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
+    // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
+    // an in-progress `Prepare` (`K_next`) is never exposed before certification.
     let mut matches =
         merge_pending_tape_tracks(&state, tape_row.as_ref(), disk_tracks, pending_tracks)?
         .into_iter()
         .filter(|track| track.key_hash == request.key_hash)
         .filter(|track| track.key_kind_enum() == Some(key_kind))
+        .filter(|track| key_kind != KeyKind::Share || track.is_certified())
         .collect::<Vec<_>>();
 
     matches.sort_by_key(|track| track.track_number.0);
@@ -742,7 +745,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("put tape");
@@ -864,7 +868,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("put tape");
@@ -1095,7 +1100,8 @@ mod tests {
                 tree_start: TrackNumber(0),
                 authority: Address::default(),
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             },
         );
         assert!(
@@ -1223,7 +1229,7 @@ mod tests {
         let tape_number = tracks[0].tape_number;
         let written = CompressedTrack { track_number: TrackNumber(5), ..tracks[4] };
 
-        ctx.pending.apply_rewind(SlotNumber(10), tape, tape_number, TrackNumber(5), Hash::default());
+        ctx.pending.apply_rewind(SlotNumber(10), tape, tape_number, TrackNumber(5), 1);
         ctx.pending.apply_register(SlotNumber(11), written.address(), written, BlobData::Inline(vec![]));
 
         assert_eq!(listed_numbers(&ctx, tape).await, vec![5]);
@@ -1642,5 +1648,110 @@ mod tests {
 
         assert!(matches!(by_name, Err(RouteError::Forbidden(_))));
         assert!(matches!(name, Err(RouteError::Forbidden(_))));
+    }
+
+    // find_track ignores uncertified KeyKind::Share tracks so staged keyrings stay hidden until certified
+    #[tokio::test]
+    async fn find_track_ignores_uncertified_share_keyrings() {
+        let ctx = test_context().await;
+        let (tape, tracks) = seed_tape(&ctx);
+        let keyring_hash = Hash::from([0x77; 32]);
+
+        // Uncertified KeyKind::Share in store alone -> NotFound.
+        let uncertified_only_hash = Hash::from([0x88; 32]);
+        let uncertified_only = CompressedTrack {
+            track_number: TrackNumber(5),
+            key_hash: uncertified_only_hash,
+            key_kind: KeyKind::Share as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::PRIVATE as u8,
+            ..tracks[0]
+        };
+        ctx.store
+            .put_track(uncertified_only.address(), uncertified_only)
+            .expect("put uncertified share");
+
+        // Certified v0 + newer uncertified replacement at the same keyring_hash.
+        let certified_share = CompressedTrack {
+            track_number: TrackNumber(6),
+            key_hash: keyring_hash,
+            key_kind: KeyKind::Share as u8,
+            state: TrackState::Certified as u8,
+            flags: TrackFlags::PRIVATE as u8,
+            ..tracks[0]
+        };
+        ctx.store
+            .put_track(certified_share.address(), certified_share)
+            .expect("put certified share");
+
+        let pending_uncertified = CompressedTrack {
+            track_number: TrackNumber(7),
+            key_hash: keyring_hash,
+            key_kind: KeyKind::Share as u8,
+            state: TrackState::Registered as u8,
+            flags: TrackFlags::PRIVATE as u8,
+            ..tracks[0]
+        };
+        ctx.pending.apply_register(
+            SlotNumber(20),
+            pending_uncertified.address(),
+            pending_uncertified,
+            BlobData::Inline(vec![1, 2, 3]),
+        );
+
+        let call_find = |key_hash, version| {
+            let ctx = ctx.clone();
+            async move {
+                let request = wincode::serialize(&FindTrackRequest {
+                    key_hash,
+                    key_kind: KeyKind::Share as u8,
+                    version,
+                })
+                .expect("encode");
+                let response = find_track::<_, _, _>(
+                    State(AppState { context: ctx }),
+                    MaybeStakedPeer(None),
+                    Path(tape.to_string()),
+                    Bytes::from(request),
+                )
+                .await?
+                .into_response();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let found: TrackResponse = wincode::deserialize(&body).expect("decode");
+                Ok::<_, RouteError>(CompressedTrack::unpack(found.track))
+            }
+        };
+
+        // Uncertified-only keyring returns NotFound for both Latest and explicit Number.
+        assert!(matches!(
+            call_find(uncertified_only_hash, FindTrackVersion::Latest).await,
+            Err(RouteError::NotFound)
+        ));
+        assert!(matches!(
+            call_find(uncertified_only_hash, FindTrackVersion::Number(TrackNumber(5))).await,
+            Err(RouteError::NotFound)
+        ));
+
+        // Latest returns the certified track (6), skipping uncertified pending track (7).
+        assert_eq!(
+            call_find(keyring_hash, FindTrackVersion::Latest)
+                .await
+                .expect("certified share")
+                .track_number,
+            TrackNumber(6)
+        );
+
+        // Once pending track (7) certifies, Latest returns track (7).
+        ctx.pending
+            .apply_certify(SlotNumber(21), pending_uncertified.address());
+        assert_eq!(
+            call_find(keyring_hash, FindTrackVersion::Latest)
+                .await
+                .expect("newly certified share")
+                .track_number,
+            TrackNumber(7)
+        );
     }
 }

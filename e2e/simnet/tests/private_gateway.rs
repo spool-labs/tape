@@ -3,22 +3,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE};
 
+use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{unix_now, ReadRequest, ShareToken, ALL_TRACKS};
+use tape_core::share::{unix_now, ReadRequest};
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::TrackFlags;
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
-use tape_crypto::hash::hash;
 use tape_e2e_simnet::fixtures::store_scan::find_in_store;
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, TestGateway, run_simnet_test,
 };
 use tape_protocol::api::{
-    encode_read_expiry, encode_read_signature, encode_share_token, read_request_headers,
-    READ_EXPIRY_HEADER, READ_SIGNATURE_HEADER, SHARE_TOKEN_HEADER,
+    encode_read_expiry, encode_read_signature, encode_reader, read_request_headers,
+    READER_HEADER, READ_EXPIRY_HEADER, READ_SIGNATURE_HEADER,
 };
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -110,22 +109,27 @@ async fn private_gateway_inner() {
     let bucket = TapeKey::generate();
     let name = "private/gated.txt";
     let payload = vec![0x77u8; 32 * 1024];
-    // The owner's client encrypts the object under an encrypted name, and every route below goes by that name.
-    let stored_name = encrypt_name(&bucket, name);
     let track_address;
-    let gateway_token;
+    let bucket_tape;
+    let stored_name;
     let reader = CryptoKeypair::new(&mut rand::thread_rng());
-    let reader_token;
+    let reader_addr = reader.pubkey().address();
     let private_bucket = TapeKey::generate();
-    let queued_name = encrypt_name(&private_bucket, QUEUED_KEY);
-    let queued_token;
+    let private_bucket_tape;
+    let queued_name;
     {
         let scenario = harness.scenario();
         let owner = scenario.sdk(harness.admin());
-        owner
+        bucket_tape = owner
             .reserve(&bucket, StorageUnits::mb(1), 4)
             .await
             .expect("reserve bucket tape");
+        stored_name = encrypt_name(&bucket, &bucket_tape, name);
+        // Delegate bucket to the gateway so it can sign OperatorAuth for upstream reads.
+        owner
+            .set_tape_delegate(&bucket, Address::from(gateway.authority()))
+            .await
+            .expect("delegate bucket to the gateway");
 
         let writer = scenario.sdk(harness.admin()).with_write_options(WriteOptions {
             flags: TrackFlags::PRIVATE,
@@ -136,43 +140,26 @@ async fn private_gateway_inner() {
             .await
             .expect("private write");
 
-        // The gateway fetches slices with an all-tracks token for its own mTLS
-        // identity; the reader holds a token for its own key.
-        gateway_token = owner
-            .share(&bucket, ALL_TRACKS, gateway.tls_pubkey(), SHARE_TTL)
-            .await
-            .expect("share with the gateway");
-        reader_token = owner
-            .share(
-                &bucket,
-                hash(stored_name.as_bytes()),
-                NetworkTlsPubkey::new(reader.pubkey().to_bytes()),
-                SHARE_TTL,
-            )
+        owner
+            .share(&bucket, name.as_bytes(), reader_addr, SHARE_TTL)
             .await
             .expect("share with the reader");
 
         // Every track on this tape lands private, and the gateway writes to it as delegate.
-        owner
+        private_bucket_tape = owner
             .reserve_with_flags(&private_bucket, StorageUnits::mb(1), 4, TapeFlags::PRIVATE)
             .await
             .expect("reserve private bucket tape");
+        queued_name = encrypt_name(&private_bucket, &private_bucket_tape, QUEUED_KEY);
         owner
             .set_tape_delegate(&private_bucket, Address::from(gateway.authority()))
             .await
             .expect("delegate private bucket writes to the gateway");
-        queued_token = owner
-            .share(
-                &private_bucket,
-                hash(queued_name.as_bytes()),
-                NetworkTlsPubkey::new(reader.pubkey().to_bytes()),
-                SHARE_TTL,
-            )
+        owner
+            .share(&private_bucket, QUEUED_KEY.as_bytes(), reader_addr, SHARE_TTL)
             .await
             .expect("share the queued object with the reader");
     }
-
-    gateway.set_share_tokens(vec![encode_share_token(&gateway_token)]);
 
     {
         let scenario = harness.scenario();
@@ -228,22 +215,22 @@ async fn private_gateway_inner() {
         let url = format!("{}{path}", gateway.base_url());
         let client = reqwest::Client::new();
 
-        let token_only = client
+        let reader_only = client
             .get(&url)
-            .header(SHARE_TOKEN_HEADER, encode_share_token(&reader_token))
+            .header(READER_HEADER, encode_reader(&reader_addr))
             .send()
             .await
-            .expect("token-only read");
+            .expect("reader-only read");
         assert_eq!(
-            token_only.status(),
+            reader_only.status(),
             StatusCode::FORBIDDEN,
-            "a share token with no signature should be refused on {path}"
+            "a reader header with no signature should be refused on {path}"
         );
 
         let stranger = CryptoKeypair::new(&mut rand::thread_rng());
         let borrowed = client
             .get(&url)
-            .headers(signed_headers(&reader_token, &stranger, &path, unix_now() + 30))
+            .headers(signed_headers(&reader_addr, &stranger, &path, unix_now() + 30))
             .send()
             .await
             .expect("wrong-key read");
@@ -255,7 +242,7 @@ async fn private_gateway_inner() {
 
         let stale = client
             .get(&url)
-            .headers(signed_headers(&reader_token, &reader, &path, unix_now() - 30))
+            .headers(signed_headers(&reader_addr, &reader, &path, unix_now() - 30))
             .send()
             .await
             .expect("expired read");
@@ -266,9 +253,7 @@ async fn private_gateway_inner() {
         );
 
         let mut headers = HeaderMap::new();
-        for (name, value) in
-            read_request_headers(&reader_token, &reader, "GET", &path, REQUEST_TTL)
-        {
+        for (name, value) in read_request_headers(&reader, "GET", &path, REQUEST_TTL) {
             headers.insert(
                 HeaderName::from_static(name),
                 HeaderValue::from_str(&value).expect("header value"),
@@ -283,13 +268,13 @@ async fn private_gateway_inner() {
         assert_eq!(
             opened.status(),
             StatusCode::OK,
-            "a signed share token should open {path}"
+            "a signed reader request should open {path}"
         );
         // The gateway holds no encryption key, so it serves the encrypted object and the owner's key decrypts it.
         let stored = opened.bytes().await.expect("body");
         assert!(is_encrypted_object(&stored), "{path} should serve an encrypted object");
         assert_eq!(
-            decrypt_object(&bucket, name.as_bytes(), &stored),
+            decrypt_object(&bucket, &bucket_tape, name.as_bytes(), &stored),
             payload,
             "{path} should serve bytes that decrypt to the object"
         );
@@ -297,7 +282,14 @@ async fn private_gateway_inner() {
     assert_store_encrypted(&gateway, &[name.as_bytes(), &payload[..RUN_BYTES]], &stored_name);
 
     wait_tape_known(&gateway, private_bucket.address()).await;
-    assert_queued_private(&gateway, &private_bucket, &queued_name, &queued_token, &reader).await;
+    assert_queued_private(
+        &gateway,
+        &private_bucket,
+        &private_bucket_tape,
+        &queued_name,
+        &reader,
+    )
+    .await;
 
     gateway.stop().await.expect("stop gateway");
     harness.stop_all().await.expect("stop runtimes");
@@ -310,8 +302,8 @@ async fn private_gateway_inner() {
 async fn assert_queued_private(
     gateway: &TestGateway,
     cassette: &TapeKey,
+    tape_account: &Tape,
     stored_name: &str,
-    token: &ShareToken,
     reader: &CryptoKeypair,
 ) {
     let client = reqwest::Client::new();
@@ -320,7 +312,7 @@ async fn assert_queued_private(
     let path = format!("/{}/{stored_name}", cassette.address());
     let s3_url = format!("{s3_base}{path}");
     let plain = vec![0x5au8; 16 * 1024];
-    let payload = encrypt_object(cassette, QUEUED_KEY.as_bytes(), &plain);
+    let payload = encrypt_object(cassette, tape_account, QUEUED_KEY.as_bytes(), &plain);
 
     let refused = client
         .put(&s3_url)
@@ -397,16 +389,17 @@ async fn assert_queued_private(
         "an unsigned native read of a queued private object should be refused"
     );
 
+    let reader_addr = reader.pubkey().address();
     let opened = client
         .get(&native_url)
-        .headers(signed_headers(token, reader, &native_path, unix_now() + 30))
+        .headers(signed_headers(&reader_addr, reader, &native_path, unix_now() + 30))
         .send()
         .await
         .expect("signed native read");
     assert_eq!(
         opened.status(),
         StatusCode::OK,
-        "a share token for the object's name should open the queued object"
+        "an on-chain share for the object's name should open the queued object"
     );
     assert_eq!(opened.bytes().await.expect("body").as_ref(), payload.as_slice());
 
@@ -424,7 +417,7 @@ async fn assert_queued_private(
     let stored = signed.bytes().await.expect("body");
     assert_eq!(stored.as_ref(), payload.as_slice());
     assert_eq!(
-        decrypt_object(cassette, QUEUED_KEY.as_bytes(), &stored),
+        decrypt_object(cassette, tape_account, QUEUED_KEY.as_bytes(), &stored),
         plain,
         "the client's own key should decrypt what the gateway serves"
     );
@@ -446,9 +439,9 @@ fn assert_store_encrypted(gateway: &TestGateway, plain: &[&[u8]], stored_name: &
 }
 
 /// The name a cassette's client stores a plain name under
-fn encrypt_name(cassette: &TapeKey, name: &str) -> String {
+fn encrypt_name(cassette: &TapeKey, tape: &Tape, name: &str) -> String {
     cassette
-        .derive_read_key()
+        .derive_read_key(tape)
         .expect("derive the read key")
         .expect("a cassette gives a read key")
         .encrypt_name(name.as_bytes())
@@ -533,7 +526,7 @@ fn format_amz_datetime(secs: i64) -> String {
 
 /// The three reader headers, signed with the given key and expiry
 fn signed_headers(
-    token: &ShareToken,
+    reader: &Address,
     signer: &CryptoKeypair,
     path: &str,
     expiry: i64,
@@ -541,8 +534,8 @@ fn signed_headers(
     let signature = ReadRequest::sign(signer, "GET", path, expiry);
     let mut headers = HeaderMap::new();
     headers.insert(
-        HeaderName::from_static(SHARE_TOKEN_HEADER),
-        HeaderValue::from_str(&encode_share_token(token)).expect("token header"),
+        HeaderName::from_static(READER_HEADER),
+        HeaderValue::from_str(&encode_reader(reader)).expect("reader header"),
     );
     headers.insert(
         HeaderName::from_static(READ_EXPIRY_HEADER),

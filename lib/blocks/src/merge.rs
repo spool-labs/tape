@@ -4,6 +4,7 @@ use crate::error::ParseError;
 use crate::event::TapedriveEvent;
 use crate::instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
 use std::collections::VecDeque;
+use tape_api::program::tapedrive::share_pda;
 use tape_core::cert::{eviction_vote_hash, standby_vote_hash};
 use tape_core::system::VoteKind;
 
@@ -375,20 +376,64 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 ParsedInstruction::SetTapeDelegate { tape, delegate }
             }
 
-            RawInstruction::AdvanceTapeNonce { tape } => {
+            RawInstruction::CreateShare {
+                signer,
+                tape,
+                reader,
+                key_hash,
+                expiry,
+            } => {
                 let event = match events.pop_front() {
-                    Some(TapedriveEvent::TapeNonceAdvanced(e)) => e,
-                    None => return Err(ParseError::MissingEvent("TapeNonceAdvanced")),
+                    Some(TapedriveEvent::ShareCreated(e)) => e,
+                    None => return Err(ParseError::MissingEvent("ShareCreated")),
                     _ => {
                         return Err(ParseError::EventMismatch(
-                            "expected TapeNonceAdvanced event",
+                            "expected ShareCreated event",
+                        ))
+                    }
+                };
+                if event.tape != tape
+                    || event.signer != signer
+                    || event.reader != reader
+                    || event.key_hash != key_hash
+                    || event.expiry != expiry
+                {
+                    return Err(ParseError::EventMismatch("unexpected ShareCreated event"));
+                }
+                ParsedInstruction::CreateShare { signer, tape, event }
+            }
+
+            RawInstruction::CloseShare { signer, tape, share } => {
+                let event = match events.pop_front() {
+                    Some(TapedriveEvent::ShareClosed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("ShareClosed")),
+                    _ => {
+                        return Err(ParseError::EventMismatch(
+                            "expected ShareClosed event",
+                        ))
+                    }
+                };
+                let (expected_share, _) = share_pda(event.tape, event.reader, event.key_hash);
+                if event.tape != tape || expected_share != share {
+                    return Err(ParseError::EventMismatch("unexpected ShareClosed event"));
+                }
+                ParsedInstruction::CloseShare { signer, tape, event }
+            }
+
+            RawInstruction::RotateTapeKey { signer, tape } => {
+                let event = match events.pop_front() {
+                    Some(TapedriveEvent::TapeKeyRotated(e)) => e,
+                    None => return Err(ParseError::MissingEvent("TapeKeyRotated")),
+                    _ => {
+                        return Err(ParseError::EventMismatch(
+                            "expected TapeKeyRotated event",
                         ))
                     }
                 };
                 if event.tape != tape {
-                    return Err(ParseError::EventMismatch("unexpected TapeNonceAdvanced event"));
+                    return Err(ParseError::EventMismatch("unexpected TapeKeyRotated event"));
                 }
-                ParsedInstruction::AdvanceTapeNonce { tape, event }
+                ParsedInstruction::RotateTapeKey { signer, tape, event }
             }
 
             RawInstruction::CloseTape { authority, tape } => {
@@ -617,9 +662,10 @@ mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{
         AssignmentFinalized, EpochAdvanced, EpochCommitted, NodeEvicted, NodeJoinedCommittee,
-        NodeRegistered, PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, TapeClosed,
-        TapeExtended, TapeNonceAdvanced, TapeRenewed, TapeReserved, TapeRewound, TrackCertified,
-        TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
+        NodeRegistered, PoolAdvanced, ShareClosed, ShareCreated, SnapshotFinalized, SpoolSynced,
+        StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved,
+        TapeRewound, TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed,
+        VoteRecorded,
     };
     use tape_core::bls::BlsPubkey;
     use tape_core::erasure::MAX_GROUP_SIZE;
@@ -1233,7 +1279,20 @@ mod tests {
                     leaves: [Hash::default(); MAX_GROUP_SIZE],
                 }),
             },
-            RawInstruction::AdvanceTapeNonce {
+            RawInstruction::CreateShare {
+                signer: Address::new_unique(),
+                tape: Address::new_unique(),
+                reader: Address::new_unique(),
+                key_hash: Hash::new_unique(),
+                expiry: 1_900_000_000,
+            },
+            RawInstruction::CloseShare {
+                signer: Address::new_unique(),
+                tape: Address::new_unique(),
+                share: Address::new_unique(),
+            },
+            RawInstruction::RotateTapeKey {
+                signer: Address::new_unique(),
                 tape: Address::new_unique(),
             },
             RawInstruction::DeleteTrack {
@@ -1346,7 +1405,6 @@ mod tests {
                     cost: TAPE(0),
                     burned: TAPE(0),
                     scheduled: TAPE(0),
-                    nonce: Hash::default(),
                 }),
             ),
             (
@@ -1419,28 +1477,90 @@ mod tests {
         }
     }
 
-    // Pairing a tape nonce advance with its event keeps the new nonce.
+    // Pairing share create/close and tape key rotation with their events keeps all fields.
     #[test]
-    fn merge_tape_nonce() {
+    fn merge_share_and_key_rotation() {
+        let signer = Address::new_unique();
         let tape = Address::new_unique();
-        let event = TapeNonceAdvanced {
+        let reader = Address::new_unique();
+        let key_hash = Hash::new_unique();
+        let rent_payer = Address::new_unique();
+        let expiry = 1_900_000_000;
+        let (share, _) = share_pda(tape, reader, key_hash);
+
+        let created = ShareCreated {
             tape,
-            nonce: Hash::new_unique(),
+            tape_number: TapeNumber(7),
+            tape_rewind_count: 2,
+            reader,
+            key_hash,
+            signer,
+            rent_payer,
+            expiry,
+        };
+        let closed = ShareClosed {
+            tape,
+            reader,
+            key_hash,
+        };
+        let rotated = TapeKeyRotated {
+            tape,
+            encryption_index: 3,
         };
 
-        let merged = merge(vec![emitted(
-            RawInstruction::AdvanceTapeNonce { tape },
-            vec![TapedriveEvent::TapeNonceAdvanced(event)],
-        )])
+        let merged = merge(vec![
+            emitted(
+                RawInstruction::CreateShare {
+                    signer,
+                    tape,
+                    reader,
+                    key_hash,
+                    expiry,
+                },
+                vec![TapedriveEvent::ShareCreated(created)],
+            ),
+            emitted(
+                RawInstruction::CloseShare { signer, tape, share },
+                vec![TapedriveEvent::ShareClosed(closed)],
+            ),
+            emitted(
+                RawInstruction::RotateTapeKey { signer, tape },
+                vec![TapedriveEvent::TapeKeyRotated(rotated)],
+            ),
+        ])
         .expect("merge succeeds");
 
         match &merged[..] {
-            [ParsedInstruction::AdvanceTapeNonce { tape: t, event: e }] => {
-                assert_eq!(*t, tape);
-                assert_eq!(e.nonce, event.nonce);
+            [
+                ParsedInstruction::CreateShare { signer: s1, tape: t1, event: e1 },
+                ParsedInstruction::CloseShare { signer: s2, tape: t2, event: e2 },
+                ParsedInstruction::RotateTapeKey { signer: s3, tape: t3, event: e3 },
+            ] => {
+                assert_eq!(*s1, signer);
+                assert_eq!(*t1, tape);
+                assert_eq!(e1.tape_number, TapeNumber(7));
+                assert_eq!(e1.tape_rewind_count, 2);
+                assert_eq!(*s2, signer);
+                assert_eq!(*t2, tape);
+                assert_eq!(e2.reader, reader);
+                assert_eq!(e2.key_hash, key_hash);
+                assert_eq!(*s3, signer);
+                assert_eq!(*t3, tape);
+                assert_eq!(e3.encryption_index, 3);
             }
-            _ => panic!("Expected AdvanceTapeNonce"),
+            _ => panic!("Expected CreateShare, CloseShare, RotateTapeKey"),
         }
+
+        // Mismatched share PDA on CloseShare is rejected.
+        let bad_close = merge(vec![emitted(
+            RawInstruction::CloseShare {
+                signer,
+                tape,
+                share: Address::new_unique(),
+            },
+            vec![TapedriveEvent::ShareClosed(closed)],
+        )]);
+        assert!(matches!(bad_close, Err(ParseError::EventMismatch(_))));
     }
 
     // a close, a rewind and a renew each pair with the event for their tape
@@ -1454,13 +1574,14 @@ mod tests {
             id: TapeNumber(3),
             epoch: EpochNumber(5),
             tree_start: TrackNumber(9),
-            nonce: Hash::new_unique(),
+            rewind_count: 2,
         };
         let renewed = TapeRenewed {
             tape,
             id: TapeNumber(3),
             expiry_epoch: EpochNumber(8),
             tree_start: TrackNumber(9),
+            rewind_count: 3,
             ..TapeRenewed::zeroed()
         };
 
@@ -1487,10 +1608,11 @@ mod tests {
                 ParsedInstruction::RenewTape { event: renew, .. },
             ] => {
                 assert_eq!(rewind.tree_start, TrackNumber(9));
-                assert_eq!(rewind.nonce, rewound.nonce);
+                assert_eq!(rewind.rewind_count, 2);
                 assert_eq!(*closer, authority);
                 assert_eq!(close.id, TapeNumber(3));
                 assert_eq!(renew.expiry_epoch, EpochNumber(8));
+                assert_eq!(renew.rewind_count, 3);
             }
             _ => panic!("Expected a rewind, a close and a renew"),
         }

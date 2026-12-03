@@ -4,7 +4,9 @@ use bytemuck::bytes_of;
 use tape_api::event::{TapeExtended, TapeReserved, TrackDeleted, TrackWritten};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
-use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack, ReplayTrackObject, ReplayableEvent};
+use tape_core::snapshot::replay::{
+    ReplayRecord, ReplayShare, ReplayShareKey, ReplayTrack, ReplayTrackObject, ReplayableEvent,
+};
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::data::BlobDataSlice;
 use tape_core::track::types::{CompressedTrack, KeyKind};
@@ -324,14 +326,45 @@ fn capture_instruction(
             ),
             raw_track: None,
         },
-        ParsedInstruction::AdvanceTapeNonce { event, .. } => Captured {
+        ParsedInstruction::CreateShare { event, .. } => Captured {
             event: captured_event(
                 *current_epoch,
                 tx_id,
                 actor,
-                ReplayableEvent::AdvanceTapeNonce {
+                ReplayableEvent::ShareCreated(ReplayShare {
                     tape: event.tape,
-                    nonce: event.nonce,
+                    tape_number: event.tape_number,
+                    tape_rewind_count: event.tape_rewind_count,
+                    reader: event.reader,
+                    key_hash: event.key_hash,
+                    signer: event.signer,
+                    rent_payer: event.rent_payer,
+                    expiry: event.expiry,
+                }),
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::CloseShare { event, .. } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::ShareClosed(ReplayShareKey {
+                    tape: event.tape,
+                    reader: event.reader,
+                    key_hash: event.key_hash,
+                }),
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::RotateTapeKey { event, .. } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::TapeKeyRotated {
+                    tape: event.tape,
+                    encryption_index: event.encryption_index as u16,
                 },
             ),
             raw_track: None,
@@ -359,7 +392,7 @@ fn capture_instruction(
                     id: event.id,
                     epoch: event.epoch,
                     tree_start: event.tree_start,
-                    nonce: event.nonce,
+                    rewind_count: event.rewind_count,
                 },
             ),
             raw_track: None,
@@ -379,7 +412,7 @@ fn capture_instruction(
                     burned: event.burned,
                     scheduled: event.scheduled,
                     tree_start: event.tree_start,
-                    nonce: event.nonce,
+                    rewind_count: event.rewind_count,
                 },
             ),
             raw_track: None,
@@ -579,7 +612,6 @@ fn capture_tape(
                 cost: event.cost,
                 burned: event.burned,
                 scheduled: event.scheduled,
-                nonce: event.nonce,
             },
         ),
         raw_track: None,
@@ -658,6 +690,10 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         ParsedInstruction::VoteSnapshot { submitter, .. }
         | ParsedInstruction::VoteAssignment { submitter, .. } => Some(*submitter),
 
+        ParsedInstruction::CreateShare { signer, .. }
+        | ParsedInstruction::CloseShare { signer, .. }
+        | ParsedInstruction::RotateTapeKey { signer, .. } => Some(*signer),
+
         ParsedInstruction::CreateEpoch { .. }
         | ParsedInstruction::CommitEpoch { .. }
         | ParsedInstruction::AdvanceEpoch { .. }
@@ -672,7 +708,6 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         | ParsedInstruction::SetNetworkTls { .. }
         | ParsedInstruction::SetBlsPubkey { .. }
         | ParsedInstruction::SetTapeDelegate { .. }
-        | ParsedInstruction::AdvanceTapeNonce { .. }
         | ParsedInstruction::StartNetwork => None,
     }
 }
@@ -681,13 +716,14 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
 mod tests {
     use bytemuck::{bytes_of, Zeroable};
     use tape_api::event::{
-        EpochAdvanced, SnapshotFinalized, StandbyVoted, TapeClosed, TapeExtended, TapeRenewed,
-        TapeReserved, TapeRewound, TrackCertified, TrackWritten, VoteProposed,
+        EpochAdvanced, ShareClosed, ShareCreated, SnapshotFinalized, StandbyVoted, TapeClosed,
+        TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound, TrackCertified,
+        TrackWritten, VoteProposed,
     };
     use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress};
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::{MAX_GROUP_SIZE, SLICE_TREE_HEIGHT, slice_root};
-    use tape_core::snapshot::replay::ReplayableEvent;
+    use tape_core::snapshot::replay::{ReplayShare, ReplayShareKey, ReplayableEvent};
     use tape_core::spooler::VirtualGroup;
     use tape_core::system::{BlacklistEntry, NodePreferences, VoteKind};
     use tape_core::track::blob::BlobEncoding;
@@ -706,8 +742,6 @@ mod tests {
 
     use super::{capture_block, CaptureOutput};
     use crate::{ParseError, ParsedInstruction};
-
-    const TAPE_NONCE: Hash = Hash([7u8; 32]);
 
     fn blob_encoding(slices: &[Vec<u8>]) -> BlobEncoding {
         let leaves =
@@ -877,7 +911,6 @@ mod tests {
                 cost: TAPE(11),
                 burned: TAPE(1),
                 scheduled: TAPE(10),
-                nonce: TAPE_NONCE,
             },
         }
     }
@@ -946,7 +979,7 @@ mod tests {
         ));
         assert!(matches!(
             captured.events[2].record.event,
-            ReplayableEvent::ReserveTape { nonce, .. } if nonce == TAPE_NONCE
+            ReplayableEvent::ReserveTape { id: TapeNumber(1), .. }
         ));
     }
 
@@ -1224,7 +1257,6 @@ mod tests {
         let authority = Address::new_unique();
         let tape = Address::new_unique();
         let id = TapeNumber(3);
-        let nonce = Hash::new_unique();
 
         let captured = capture(
             EpochNumber(7),
@@ -1238,7 +1270,7 @@ mod tests {
                         id,
                         epoch: EpochNumber(7),
                         tree_start: TrackNumber(9),
-                        nonce,
+                        rewind_count: 1,
                     },
                 },
                 ParsedInstruction::CloseTape {
@@ -1259,7 +1291,7 @@ mod tests {
                         burned: TAPE(1),
                         scheduled: TAPE(10),
                         tree_start: TrackNumber(9),
-                        nonce,
+                        rewind_count: 2,
                     },
                 },
             ],
@@ -1282,7 +1314,7 @@ mod tests {
                     id,
                     epoch: EpochNumber(7),
                     tree_start: TrackNumber(9),
-                    nonce,
+                    rewind_count: 1,
                 },
                 ReplayableEvent::CloseTape { tape, id, epoch: EpochNumber(7) },
                 ReplayableEvent::RenewTape {
@@ -1295,9 +1327,90 @@ mod tests {
                     burned: TAPE(1),
                     scheduled: TAPE(10),
                     tree_start: TrackNumber(9),
-                    nonce,
+                    rewind_count: 2,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn captures_share_and_key_rotation() {
+        let signer = Address::new_unique();
+        let tape = Address::new_unique();
+        let reader = Address::new_unique();
+        let key_hash = Hash::new_unique();
+        let rent_payer = Address::new_unique();
+        let expiry = 1_900_000_000;
+
+        let captured = capture(
+            EpochNumber(7),
+            SlotNumber(42),
+            vec![
+                ParsedInstruction::CreateShare {
+                    signer,
+                    tape,
+                    event: ShareCreated {
+                        tape,
+                        tape_number: TapeNumber(5),
+                        tape_rewind_count: 1,
+                        reader,
+                        key_hash,
+                        signer,
+                        rent_payer,
+                        expiry,
+                    },
+                },
+                ParsedInstruction::CloseShare {
+                    signer,
+                    tape,
+                    event: ShareClosed {
+                        tape,
+                        reader,
+                        key_hash,
+                    },
+                },
+                ParsedInstruction::RotateTapeKey {
+                    signer,
+                    tape,
+                    event: TapeKeyRotated {
+                        tape,
+                        encryption_index: 2,
+                    },
+                },
+            ],
+        );
+
+        assert_eq!(captured.events.len(), 3);
+        for item in &captured.events {
+            assert_eq!(item.record.actor, Some(signer));
+        }
+        assert_eq!(
+            captured.events[0].record.event,
+            ReplayableEvent::ShareCreated(ReplayShare {
+                tape,
+                tape_number: TapeNumber(5),
+                tape_rewind_count: 1,
+                reader,
+                key_hash,
+                signer,
+                rent_payer,
+                expiry,
+            })
+        );
+        assert_eq!(
+            captured.events[1].record.event,
+            ReplayableEvent::ShareClosed(ReplayShareKey {
+                tape,
+                reader,
+                key_hash,
+            })
+        );
+        assert_eq!(
+            captured.events[2].record.event,
+            ReplayableEvent::TapeKeyRotated {
+                tape,
+                encryption_index: 2,
+            }
         );
     }
 

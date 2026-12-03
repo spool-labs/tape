@@ -24,7 +24,7 @@ use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
 
 /// Wire-format version for the framed snapshot binary.
-pub const SNAPSHOT_VERSION: u8 = 3;
+pub const SNAPSHOT_VERSION: u8 = 4;
 
 #[cfg(feature = "wincode")]
 const SNAPSHOT_FRAME_LIMIT: usize = 4 * 1024 * 1024;
@@ -92,7 +92,6 @@ pub enum ReplayableEvent {
         cost: Coin<TAPE>,
         burned: Coin<TAPE>,
         scheduled: Coin<TAPE>,
-        nonce: Hash,
     },
 
     /// Tape account was closed. Every track on it is gone, and its tape number
@@ -210,12 +209,6 @@ pub enum ReplayableEvent {
         delegate: Address,
     },
 
-    /// Tape's nonce advanced, revoking every outstanding share token.
-    AdvanceTapeNonce {
-        tape: Address,
-        nonce: Hash,
-    },
-
     /// Tape was rewound. Every track numbered below `tree_start` is gone and
     /// the reservation stays.
     RewindTape {
@@ -223,7 +216,7 @@ pub enum ReplayableEvent {
         id: TapeNumber,
         epoch: EpochNumber,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
     },
 
     /// Expired tape was reserved again under its tape number. Every track
@@ -238,7 +231,7 @@ pub enum ReplayableEvent {
         burned: Coin<TAPE>,
         scheduled: Coin<TAPE>,
         tree_start: TrackNumber,
-        nonce: Hash,
+        rewind_count: u64,
     },
 
     /// Standby node was voted for a live spool in the voting epoch
@@ -247,6 +240,41 @@ pub enum ReplayableEvent {
         spool: SpoolIndex,
         epoch: EpochNumber,
     },
+
+    /// On-chain share grant was created or updated.
+    ShareCreated(ReplayShare),
+
+    /// On-chain share grant was closed.
+    ShareClosed(ReplayShareKey),
+
+    /// Tape's encryption index was incremented.
+    TapeKeyRotated {
+        tape: Address,
+        encryption_index: u16,
+    },
+}
+
+/// Replayable on-chain share grant payload for `ReplayableEvent::ShareCreated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
+pub struct ReplayShare {
+    pub tape: Address,
+    pub tape_number: TapeNumber,
+    pub tape_rewind_count: u64,
+    pub reader: Address,
+    pub key_hash: Hash,
+    pub signer: Address,
+    pub rent_payer: Address,
+    pub expiry: i64,
+}
+
+/// Replayable share PDA key for `ReplayableEvent::ShareClosed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
+pub struct ReplayShareKey {
+    pub tape: Address,
+    pub reader: Address,
+    pub key_hash: Hash,
 }
 
 /// Replayable track metadata for the track-write flow.
@@ -515,7 +543,6 @@ mod tests {
                 cost: TAPE(0),
                 burned: TAPE(0),
                 scheduled: TAPE(0),
-                nonce: Hash::default(),
             },
             ReplayableEvent::CloseTape {
                 tape: Address::from([8u8; 32]),
@@ -726,19 +753,61 @@ mod tests {
         assert_eq!(recovered, log);
     }
 
-    // standby vote event roundtrips through wincode
+    // standby, share, rewind, renew, and key rotation events roundtrip through wincode
     #[cfg(feature = "wincode")]
     #[test]
     fn standby_roundtrip() {
-        let event = ReplayableEvent::StandbyVoted {
-            standby: Address::from([0x77; 32]),
-            spool: SpoolIndex(19),
-            epoch: EpochNumber(12),
-        };
+        let events = [
+            ReplayableEvent::StandbyVoted {
+                standby: Address::from([0x77; 32]),
+                spool: SpoolIndex(19),
+                epoch: EpochNumber(12),
+            },
+            ReplayableEvent::RewindTape {
+                tape: Address::from([0x11; 32]),
+                id: TapeNumber(3),
+                epoch: EpochNumber(12),
+                tree_start: TrackNumber(9),
+                rewind_count: 2,
+            },
+            ReplayableEvent::RenewTape {
+                tape: Address::from([0x12; 32]),
+                id: TapeNumber(4),
+                capacity: StorageUnits::from_bytes(4096),
+                active_epoch: EpochNumber(12),
+                expiry_epoch: EpochNumber(20),
+                cost: TAPE(100),
+                burned: TAPE(10),
+                scheduled: TAPE(90),
+                tree_start: TrackNumber(5),
+                rewind_count: 1,
+            },
+            ReplayableEvent::ShareCreated(ReplayShare {
+                tape: Address::from([0x21; 32]),
+                tape_number: TapeNumber(3),
+                tape_rewind_count: 2,
+                reader: Address::from([0x22; 32]),
+                key_hash: Hash::from([0x23; 32]),
+                signer: Address::from([0x24; 32]),
+                rent_payer: Address::from([0x25; 32]),
+                expiry: 1_900_000_000,
+            }),
+            ReplayableEvent::ShareClosed(ReplayShareKey {
+                tape: Address::from([0x21; 32]),
+                reader: Address::from([0x22; 32]),
+                key_hash: Hash::from([0x23; 32]),
+            }),
+            ReplayableEvent::TapeKeyRotated {
+                tape: Address::from([0x21; 32]),
+                encryption_index: 7,
+            },
+        ];
 
-        let bytes = wincode::serialize(&event).expect("serialize");
-        let recovered: ReplayableEvent = wincode::deserialize(&bytes).expect("deserialize");
+        for event in events {
+            let bytes = wincode::serialize(&event).expect("serialize");
+            let recovered: ReplayableEvent = wincode::deserialize(&bytes).expect("deserialize");
 
-        assert_eq!(recovered, event);
+            assert_eq!(recovered, event);
+        }
     }
 }

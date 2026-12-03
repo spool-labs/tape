@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::share::{unix_now, ShareToken, ALL_TRACKS};
+use tape_core::share::{unix_now, OperatorAuth};
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -19,13 +19,11 @@ use tape_crypto::Hash;
 use tape_digest::content_digest::ContentDigest;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
-use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
-use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::Api;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::load_ed25519_keypair;
-use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
+use tape_sdk::keys::operator::TapeDelegate;
 use tape_sdk::bootstrap::Reputation;
 use tape_sdk::object::{ObjectBatchItem, ObjectReceipt};
 use tape_sdk::track::plan::UploadPlan;
@@ -35,7 +33,7 @@ use tape_store::ops::TapeOps;
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;
 
-use crate::http::handlers::share::{with_tape_privacy, SELF_SHARE_TTL};
+use crate::http::handlers::share::{with_tape_privacy, SELF_OPERATOR_AUTH_TTL};
 
 /// Delegate signing context for the S3 write path.
 pub struct S3WriteContext {
@@ -77,23 +75,19 @@ impl S3WriteContext {
         })
     }
 
-    /// Sign a share token as the tape's delegate, for one reader on one `key_hash`
+    /// Sign a short-lived `OperatorAuth` as the configured signer, bound to `(tape, gateway)`.
     ///
-    /// Nodes accept it only for tapes that delegate to this key; the caller checks that first.
-    pub fn issue_share_token(
+    /// Nodes accept it only for tapes whose `authority` or `delegate` matches this key.
+    pub fn issue_operator_auth(
         &self,
         tape: Address,
-        key_hash: Hash,
-        reader: NetworkTlsPubkey,
-        nonce: Hash,
+        gateway: NetworkTlsPubkey,
         expiry: i64,
-    ) -> Result<ShareToken, TapedriveError> {
-        Ok(ShareToken::issue(
+    ) -> Result<OperatorAuth, TapedriveError> {
+        Ok(OperatorAuth::issue(
             &self.delegate_keypair()?,
             tape,
-            key_hash,
-            reader,
-            nonce,
+            gateway,
             expiry,
         ))
     }
@@ -134,18 +128,6 @@ impl S3WriteContext {
         operator.set_encryption_key(EncryptionKey::new(*encryption_key.as_bytes()));
 
         Ok(operator)
-    }
-
-    /// Derive the read key of a whole tape from the tape's encryption key
-    pub fn derive_read_key(
-        &self,
-        tape: Address,
-        encryption_key: &EncryptionKey,
-    ) -> Result<ReadKey, TapedriveError> {
-        let operator = self.operator_with_encryption_key(tape, encryption_key)?;
-        let read_key = operator.derive_read_key()?;
-
-        Ok(read_key.ok_or(PrivacyError::MissingKey)?)
     }
 
     /// The options of one write to `tape`: its own `flags`, and the private flag when the store shows the tape as private
@@ -337,7 +319,7 @@ impl S3WriteContext {
     /// Delete the file at `track` on `tape` as the delegate, with the chunk tracks of a large one
     ///
     /// A large private file's manifest sits behind the read gate, so the
-    /// delegate signs this gateway a share token for the read.
+    /// delegate signs this gateway an `OperatorAuth` for the read.
     pub async fn delete_object<Db, Cluster, Blockchain>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
@@ -350,23 +332,14 @@ impl S3WriteContext {
         Blockchain: Rpc,
     {
         let client = self.client(context)?;
-        let in_store = context
-            .store
-            .get_tape(tape)
-            .map_err(|error| TapedriveError::InvalidArgument(format!("get tape: {error}")))?;
-        let client = match context.pending.apply_to_tape(tape, in_store) {
-            Some(info) => {
-                let expiry = unix_now().saturating_add(SELF_SHARE_TTL.as_secs() as i64);
-                let reader = context.tls_pubkey();
-                let token = self.issue_share_token(tape, ALL_TRACKS, reader, info.nonce, expiry)?;
-                let options = ReadOptions {
-                    share_token: Some(token),
-                    ..client.read_options
-                };
-                client.with_read_options(options)
-            }
-            None => client,
+        let expiry = unix_now().saturating_add(SELF_OPERATOR_AUTH_TTL.as_secs() as i64);
+        let gateway = context.tls_pubkey();
+        let auth = self.issue_operator_auth(tape, gateway, expiry)?;
+        let options = ReadOptions {
+            operator_auth: Some(auth),
+            ..client.read_options
         };
+        let client = client.with_read_options(options);
         let operator = self.operator(tape)?;
 
         client.delete_object_as(&operator, track).await

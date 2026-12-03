@@ -1,5 +1,6 @@
 //! Tape operator abstraction.
 
+use tape_api::state::Tape;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_privacy::errors::PrivacyError;
@@ -19,9 +20,26 @@ pub trait TapeOperator: Send + Sync {
     /// On-chain address of the tape being operated on.
     fn address(&self) -> Address;
 
-    /// Read key for the whole tape, when this operator holds the tape's encryption key
-    fn derive_read_key(&self) -> Result<Option<ReadKey>, PrivacyError> {
+    /// Encryption key for the tape, when this operator holds one.
+    fn encryption_key(&self) -> Result<Option<EncryptionKey>, PrivacyError> {
         Ok(None)
+    }
+
+    /// Read key for the whole tape at the given live tape state, when this operator holds the tape's encryption key.
+    fn derive_read_key(&self, tape: &Tape) -> Result<Option<ReadKey>, PrivacyError> {
+        let Some(key) = self.encryption_key()? else {
+            return Ok(None);
+        };
+        let encryption_index = u16::try_from(tape.encryption_index)
+            .map_err(|_| PrivacyError::UnknownEncryptionIndex { index: u16::MAX })?;
+
+        Ok(Some(ReadKey::from_encryption_key(
+            &key,
+            self.address(),
+            tape.id.as_u64(),
+            tape.rewind_count,
+            encryption_index,
+        )?))
     }
 }
 
@@ -38,12 +56,9 @@ impl TapeOperator for TapeKey {
         TapeKey::address(self)
     }
 
-    /// The read key covers the whole tape and comes from the tape's encryption key
-    fn derive_read_key(&self) -> Result<Option<ReadKey>, PrivacyError> {
-        let tape = TapeKey::address(self);
-        let key = self.get_encryption_key()?;
-
-        Ok(Some(ReadKey::from_encryption_key(&key, tape)?))
+    /// The cassette derives or holds the tape's encryption key
+    fn encryption_key(&self) -> Result<Option<EncryptionKey>, PrivacyError> {
+        Ok(Some(self.get_encryption_key()?))
     }
 }
 
@@ -88,13 +103,9 @@ impl TapeOperator for TapeDelegate {
         self.tape
     }
 
-    /// A delegate holds no cassette, so it has a read key only once an encryption key was supplied
-    fn derive_read_key(&self) -> Result<Option<ReadKey>, PrivacyError> {
-        let Some(supplied) = &self.encryption_key else {
-            return Ok(None);
-        };
-
-        Ok(Some(ReadKey::from_encryption_key(supplied, self.tape)?))
+    /// A delegate holds no cassette, so it has an encryption key only once one was supplied
+    fn encryption_key(&self) -> Result<Option<EncryptionKey>, PrivacyError> {
+        Ok(self.encryption_key.clone())
     }
 }
 
@@ -102,6 +113,8 @@ impl TapeOperator for TapeDelegate {
 mod tests {
     use super::*;
 
+    use bytemuck::Zeroable;
+    use tape_core::types::TapeNumber;
     use tape_privacy::keys::encryption_key::ENCRYPTION_KEY_BYTES;
 
     const NAME: &[u8] = b"notes/a.txt";
@@ -110,9 +123,18 @@ mod tests {
         EncryptionKey::new([7; ENCRYPTION_KEY_BYTES])
     }
 
+    fn sample_tape() -> Tape {
+        Tape {
+            id: TapeNumber(42),
+            rewind_count: 1,
+            encryption_index: 2,
+            ..Tape::zeroed()
+        }
+    }
+
     fn stored_name(operator: &impl TapeOperator) -> String {
         operator
-            .derive_read_key()
+            .derive_read_key(&sample_tape())
             .expect("derive")
             .expect("read key")
             .encrypt_name(NAME)
@@ -161,11 +183,23 @@ mod tests {
         owner.set_encryption_key(supplied_key());
         let delegate_keypair = Keypair::new(&mut rand::thread_rng());
         let mut delegate = TapeDelegate::new(delegate_keypair, owner.address());
+        let tape = sample_tape();
 
-        assert!(delegate.derive_read_key().expect("derive").is_none());
+        assert!(delegate.encryption_key().expect("enc").is_none());
+        assert!(delegate.derive_read_key(&tape).expect("derive").is_none());
 
         delegate.set_encryption_key(supplied_key());
 
+        assert!(delegate.encryption_key().expect("enc").is_some());
         assert_eq!(stored_name(&delegate), stored_name(&owner));
+        let owner_key = owner.derive_read_key(&tape).unwrap().unwrap();
+        let delegate_key = delegate.derive_read_key(&tape).unwrap().unwrap();
+        assert_eq!(delegate_key.tape_number(), 42);
+        assert_eq!(delegate_key.tape_rewind_count(), 1);
+        assert_eq!(delegate_key.encryption_index(), 2);
+        assert_eq!(
+            delegate_key.content_key(NAME).unwrap().get_hash(),
+            owner_key.content_key(NAME).unwrap().get_hash(),
+        );
     }
 }

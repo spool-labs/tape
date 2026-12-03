@@ -270,7 +270,6 @@ mod tests {
                         cost: TAPE(0),
                         burned: TAPE(0),
                         scheduled: TAPE(0),
-                        nonce: Hash::default(),
                     }),
                     record(written),
                 ],
@@ -289,7 +288,8 @@ mod tests {
                 tree_start: TrackNumber(0),
                 authority,
                 delegate: Address::default(),
-                nonce: Hash::default(),
+                rewind_count: 0,
+                encryption_index: 0,
             })
         );
 
@@ -333,7 +333,6 @@ mod tests {
                             cost: TAPE(0),
                             burned: TAPE(0),
                             scheduled: TAPE(0),
-                            nonce: Hash::default(),
                         }),
                         record(written_a),
                     ],
@@ -393,7 +392,6 @@ mod tests {
                         cost: TAPE(0),
                         burned: TAPE(0),
                         scheduled: TAPE(0),
-                        nonce: Hash::default(),
                     }),
                     record(written),
                     record(ReplayableEvent::CertifyTrack {
@@ -456,7 +454,6 @@ mod tests {
                         cost: TAPE(0),
                         burned: TAPE(0),
                         scheduled: TAPE(0),
-                        nonce: Hash::default(),
                     }),
                     record(written),
                 ],
@@ -543,7 +540,6 @@ mod tests {
                         cost: TAPE(0),
                         burned: TAPE(0),
                         scheduled: TAPE(0),
-                        nonce: Hash::default(),
                     }),
                     record(inline_event),
                     record(sliced_event),

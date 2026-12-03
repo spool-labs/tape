@@ -20,6 +20,7 @@ pub mod track;
 pub mod transfer;
 
 pub use gateway::Gateway;
+pub use tape::ShareInfo;
 pub use tapedrive::Tapedrive;
 pub use config::ReadOptions;
 pub use config::WriteOptions;

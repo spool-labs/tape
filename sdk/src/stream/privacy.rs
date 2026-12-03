@@ -166,14 +166,14 @@ mod tests {
     }
 
     fn random_encryptor() -> SegmentEncryptor {
-        SegmentEncryptor::try_new(&key(), &METADATA, SEGMENT_BYTES, length()).expect("encryptor")
+        SegmentEncryptor::try_new(&key(), 0, &METADATA, SEGMENT_BYTES, length()).expect("encryptor")
     }
 
     fn digest_encryptor(hashed: &[u8]) -> SegmentEncryptor {
         let digest = hash_content(hashed, BLOCK_BYTES, PayloadLength(hashed.len() as u64))
             .expect("hash pass");
 
-        SegmentEncryptor::try_with_content_digest(&key(), &METADATA, digest).expect("encryptor")
+        SegmentEncryptor::try_with_content_digest(&key(), 0, &METADATA, digest).expect("encryptor")
     }
 
     async fn read_all(mut reader: EncryptingReader<&[u8]>) -> Result<Vec<u8>, TapedriveError> {
@@ -210,7 +210,7 @@ mod tests {
         let digest = hash_content(payload.as_slice(), BLOCK_BYTES, PayloadLength(length().0))
             .expect("hash pass");
         let mut expected = Vec::new();
-        encrypt_payload_with_digest(&key(), &METADATA, payload.as_slice(), digest, &mut expected)
+        encrypt_payload_with_digest(&key(), 0, &METADATA, payload.as_slice(), digest, &mut expected)
             .expect("crate encrypt");
 
         let reader = EncryptingReader::new(payload.as_slice(), digest_encryptor(&payload));

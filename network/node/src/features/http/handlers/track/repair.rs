@@ -21,7 +21,7 @@ use crate::features::blacklist::refuses_object;
 use crate::features::http::auth::{MaybeActivePeer, StakedPeer};
 use crate::features::http::error::RouteError;
 use crate::features::http::handlers::track::parse_track;
-use crate::features::http::share::check_share_token;
+use crate::features::http::share::check_private_access;
 use crate::features::http::peer_identity::PeerIdentity;
 use crate::features::http::state::AppState;
 
@@ -70,7 +70,7 @@ pub async fn repair<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BlacklistedObject);
     }
 
-    check_share_token(&state, &track, identity, active_peer, &headers)?;
+    check_private_access(&state, &track, identity, active_peer, &headers)?;
 
     let track_data = state
         .context
@@ -239,7 +239,8 @@ mod tests {
                     tree_start: TrackNumber(0),
                     authority: Address::default(),
                     delegate: Address::default(),
-                    nonce: Hash::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
                 },
             )
             .expect("seed snapshot tape");

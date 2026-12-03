@@ -1,4 +1,4 @@
-//! The lock that encrypts a path key to a reader's Ed25519 public key
+//! The lock that encrypts a 32-byte key to a reader's Ed25519 public key
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
@@ -12,7 +12,6 @@ use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::hash::hashv;
 
 use crate::keys::errors::KeyError;
-use crate::keys::path_key::{PathKey, PATH_KEY_BYTES};
 use crate::share::errors::ShareError;
 use crate::share::lock_secret::LockSecret;
 
@@ -25,21 +24,24 @@ pub const X25519_KEY_BYTES: usize = 32;
 /// A lock carries an AES-GCM nonce of this many bytes
 pub const LOCK_NONCE_BYTES: usize = 12;
 
+/// A lock encrypts a 32-byte key (e.g., a keyring key)
+pub const LOCK_KEY_BYTES: usize = 32;
+
 /// A lock ends with an AES-GCM tag of this many bytes
 pub const LOCK_TAG_BYTES: usize = 16;
 
-/// A lock is this many bytes: public key, nonce, encrypted path key and tag
+/// A lock is this many bytes: ephemeral public key, nonce, encrypted key, and tag
 pub const LOCK_BYTES: usize = TAG_AT + LOCK_TAG_BYTES;
 
 const NONCE_AT: usize = X25519_KEY_BYTES;
 const KEY_AT: usize = NONCE_AT + LOCK_NONCE_BYTES;
-const TAG_AT: usize = KEY_AT + PATH_KEY_BYTES;
+const TAG_AT: usize = KEY_AT + LOCK_KEY_BYTES;
 
-/// Encrypt a path key to a reader's public key, with no help from the reader
+/// Encrypt a 32-byte key to a reader's Ed25519 public key with explicit AAD
 ///
-/// The secret is used up, so each lock has its own.
+/// The secret is consumed so each lock uses a fresh ephemeral key and nonce.
 pub fn encrypt_key(
-    key: &PathKey,
+    secret_key: &[u8; LOCK_KEY_BYTES],
     reader: &Pubkey,
     associated_data: &[u8],
     secret: LockSecret,
@@ -52,7 +54,7 @@ pub fn encrypt_key(
     }
     let cipher = derive_cipher(&shared, &ephemeral, &reader)?;
 
-    let mut encrypted_key = Zeroizing::new(*key.as_bytes());
+    let mut encrypted_key = Zeroizing::new(*secret_key);
     let tag = cipher
         .encrypt_in_place_detached(
             Nonce::from_slice(secret.nonce()),
@@ -70,12 +72,12 @@ pub fn encrypt_key(
     Ok(lock)
 }
 
-/// Decrypt a lock with the reader's keypair
+/// Decrypt a 32-byte key with the reader's Ed25519 keypair and explicit AAD
 pub fn decrypt_key(
     lock: &[u8; LOCK_BYTES],
     reader: &Keypair,
     associated_data: &[u8],
-) -> Result<PathKey, ShareError> {
+) -> Result<Zeroizing<[u8; LOCK_KEY_BYTES]>, ShareError> {
     let mut ephemeral = [0u8; X25519_KEY_BYTES];
     ephemeral.copy_from_slice(&lock[..NONCE_AT]);
     let ephemeral = PublicKey::from(ephemeral);
@@ -87,7 +89,7 @@ pub fn decrypt_key(
     }
     let cipher = derive_cipher(&shared, &ephemeral, &PublicKey::from(&secret))?;
 
-    let mut key = Zeroizing::new([0u8; PATH_KEY_BYTES]);
+    let mut key = Zeroizing::new([0u8; LOCK_KEY_BYTES]);
     key.copy_from_slice(&lock[KEY_AT..TAG_AT]);
     cipher
         .decrypt_in_place_detached(
@@ -98,12 +100,11 @@ pub fn decrypt_key(
         )
         .or(Err(ShareError::DecryptionFailed))?;
 
-    Ok(PathKey::new(*key))
+    Ok(key)
 }
 
 /// Convert an Ed25519 public key to the X25519 public key of the same point
 fn convert_public(reader: &Pubkey) -> Result<PublicKey, ShareError> {
-    // a `Pubkey` holds only bytes that decompress, so the error is never seen
     let point = CompressedEdwardsY(reader.to_bytes())
         .decompress()
         .ok_or(ShareError::Encryption)?;
@@ -113,8 +114,6 @@ fn convert_public(reader: &Pubkey) -> Result<PublicKey, ShareError> {
 
 /// Convert an Ed25519 keypair to the X25519 secret of the same point
 fn convert_secret(reader: &Keypair) -> StaticSecret {
-    // Ed25519 takes its scalar from the first half of the SHA-512 of the
-    // seed, and X25519 clamps those bytes the same way
     let mut digest = Sha512::digest(reader.secret_key().as_bytes());
     let mut scalar = Zeroizing::new([0u8; X25519_KEY_BYTES]);
     scalar.copy_from_slice(&digest[..X25519_KEY_BYTES]);
@@ -132,7 +131,7 @@ fn derive_cipher(
     let failed = ShareError::Key(KeyError::Derivation);
     let salt = hashv(&[ephemeral.as_bytes(), reader.as_bytes()]);
     let hkdf = Hkdf::<Sha256>::new(Some(&salt.0), shared.as_bytes());
-    let mut derived = Zeroizing::new([0u8; PATH_KEY_BYTES]);
+    let mut derived = Zeroizing::new([0u8; LOCK_KEY_BYTES]);
     hkdf.expand(LOCK_LABEL, derived.as_mut()).or(Err(failed))?;
 
     Aes256Gcm::new_from_slice(derived.as_ref()).or(Err(failed))
@@ -146,7 +145,7 @@ mod tests {
 
     use tape_crypto::ed25519::SecretKey;
 
-    const ASSOCIATED: &[u8] = b"front of the share file";
+    const ASSOCIATED: &[u8] = b"keyring header + reader + alg";
     const EPHEMERAL: [u8; X25519_KEY_BYTES] = [0x55; X25519_KEY_BYTES];
     const NONCE: [u8; LOCK_NONCE_BYTES] = [0x66; LOCK_NONCE_BYTES];
     const RUN_BYTES: usize = 4;
@@ -167,13 +166,13 @@ mod tests {
         Keypair::from_secret(SecretKey::from_bytes([byte; 32]))
     }
 
-    fn path_key() -> PathKey {
-        let mut bytes = [0u8; PATH_KEY_BYTES];
+    fn sample_key() -> [u8; LOCK_KEY_BYTES] {
+        let mut bytes = [0u8; LOCK_KEY_BYTES];
         for (at, byte) in bytes.iter_mut().enumerate() {
             *byte = 0xA0 + at as u8;
         }
 
-        PathKey::new(bytes)
+        bytes
     }
 
     fn fixed_secret() -> LockSecret {
@@ -181,14 +180,14 @@ mod tests {
     }
 
     fn encrypt_fixed(reader: &Keypair) -> [u8; LOCK_BYTES] {
-        let key = path_key();
+        let key = sample_key();
         let pubkey = reader.pubkey();
 
         encrypt_key(&key, &pubkey, ASSOCIATED, fixed_secret()).expect("encrypt")
     }
 
     fn encrypt_fresh(reader: &Keypair) -> [u8; LOCK_BYTES] {
-        let key = path_key();
+        let key = sample_key();
         let pubkey = reader.pubkey();
         let secret = LockSecret::try_new().expect("secret");
 
@@ -201,10 +200,9 @@ mod tests {
         let reader = reader(1);
         let lock = encrypt_fresh(&reader);
 
-        let decrypted =
-            decrypt_key(&lock, &reader, ASSOCIATED).expect("decrypt");
+        let decrypted = decrypt_key(&lock, &reader, ASSOCIATED).expect("decrypt");
 
-        assert_eq!(decrypted.as_bytes(), path_key().as_bytes());
+        assert_eq!(*decrypted, sample_key());
     }
 
     // a lock is 92 bytes and starts with the ephemeral key, then the nonce
@@ -290,13 +288,13 @@ mod tests {
         assert_eq!(encrypt_fixed(&reader), encrypt_fixed(&reader));
     }
 
-    // no run of four path key bytes shows anywhere in the lock
+    // no run of four secret key bytes shows anywhere in the lock
     #[test]
     fn encrypted_bytes() {
         let lock = encrypt_fixed(&reader(1));
-        let key = path_key();
+        let key = sample_key();
 
-        for run in key.as_bytes().windows(RUN_BYTES) {
+        for run in key.windows(RUN_BYTES) {
             for window in lock.windows(RUN_BYTES) {
                 assert_ne!(window, run);
             }
@@ -309,7 +307,7 @@ mod tests {
         for point in EIGHT_TORSION {
             let bytes = point.compress().to_bytes();
             let pubkey = Pubkey::from_bytes(bytes).expect("curve point");
-            let key = path_key();
+            let key = sample_key();
 
             let lock = encrypt_key(&key, &pubkey, ASSOCIATED, fixed_secret());
 

@@ -24,9 +24,6 @@ pub enum ObjectError {
     #[error("unsupported cipher {cipher}")]
     BadCipher { cipher: u8 },
 
-    #[error("header reserved bytes are not zero")]
-    BadReserved,
-
     #[error("segment size {} is zero or above the cap", .segment_bytes.0)]
     BadSegmentSize { segment_bytes: SegmentSize },
 

@@ -164,6 +164,8 @@ pub enum KeyInput {
     Value(Option<Hash>),
     /// The `file_key_hash` of the file track a chunk track belongs to.
     Chunk(Hash),
+    /// The keyring track key hash.
+    Share(Hash),
 }
 
 impl KeyInput {
@@ -173,6 +175,7 @@ impl KeyInput {
             Self::Name(object) => KeyInputSlice::Name(object.as_slice()),
             Self::Value(key_hash) => KeyInputSlice::Value(*key_hash),
             Self::Chunk(file_key_hash) => KeyInputSlice::Chunk(*file_key_hash),
+            Self::Share(key_hash) => KeyInputSlice::Share(*key_hash),
         }
     }
 }
@@ -183,6 +186,7 @@ pub enum KeyInputSlice<'source> {
     Name(TrackObjectInfoSlice<'source>),
     Value(Option<Hash>),
     Chunk(Hash),
+    Share(Hash),
 }
 
 impl<'source> KeyInputSlice<'source> {
@@ -192,6 +196,7 @@ impl<'source> KeyInputSlice<'source> {
             Self::Name(object) => KeyInput::Name(object.to_owned()),
             Self::Value(key_hash) => KeyInput::Value(key_hash),
             Self::Chunk(file_key_hash) => KeyInput::Chunk(file_key_hash),
+            Self::Share(key_hash) => KeyInput::Share(key_hash),
         }
     }
 }
@@ -239,6 +244,7 @@ pub fn get_key_hash(key_input: KeyInputSlice<'_>, value_hash: Hash) -> (KeyKind,
         KeyInputSlice::Value(None) => (KeyKind::Value, value_hash),
         KeyInputSlice::Value(Some(key_hash)) => (KeyKind::Value, key_hash),
         KeyInputSlice::Chunk(file_key_hash) => (KeyKind::Chunk, file_key_hash),
+        KeyInputSlice::Share(key_hash) => (KeyKind::Share, key_hash),
     }
 }
 
@@ -302,9 +308,11 @@ mod tests {
 
         let file = get_key_hash(KeyInputSlice::Value(Some(given)), value_hash);
         let chunk = get_key_hash(KeyInputSlice::Chunk(given), value_hash);
+        let share = get_key_hash(KeyInputSlice::Share(given), value_hash);
 
         assert_eq!(file, (KeyKind::Value, given));
         assert_eq!(chunk, (KeyKind::Chunk, given));
+        assert_eq!(share, (KeyKind::Share, given));
     }
 
     #[cfg(feature = "wincode")]
@@ -325,6 +333,7 @@ mod tests {
             KeyInput::Value(None),
             KeyInput::Value(Some(Hash::from([0x55; 32]))),
             KeyInput::Chunk(Hash::from([0x66; 32])),
+            KeyInput::Share(Hash::from([0x77; 32])),
         ];
 
         for key_input in key_inputs {

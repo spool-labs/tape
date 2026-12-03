@@ -102,7 +102,7 @@ where
         principal,
     )?;
     upload.flags = with_tape_privacy(tape_info(state, bucket)?.as_ref(), upload.flags);
-    let names = StoredNames::try_new(state.encryption_keys.read_key(bucket), &key, upload.flags)?;
+    let names = StoredNames::try_new(state.encryption_keys.get(bucket), &key, upload.flags)?;
 
     // On a tape whose encryption key this gateway holds, a private upload's parts are plain and
     // the write encrypts them. Any other private object is whole here, so one that is no encrypted
@@ -361,7 +361,24 @@ where
             .await;
     };
 
-    let read_key = keys.read_key.clone();
+    let info = match tape_info(state, bucket) {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            permit.refund(state);
+            return Err(S3Error::NoSuchBucket);
+        }
+        Err(error) => {
+            permit.refund(state);
+            return Err(S3Error::from(error));
+        }
+    };
+    let read_key = match keys.read_key(&info) {
+        Ok(read_key) => read_key,
+        Err(error) => {
+            permit.refund(state);
+            return Err(s3_write_error(error.into()));
+        }
+    };
     let name = upload.key.as_bytes().to_vec();
     let content_type = upload.content_type;
     let encrypt = move || encrypt_object(&read_key, &name, content_type, data);

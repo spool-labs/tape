@@ -84,7 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tree_start: TrackNumber(0),
         authority: Address::default(),
         delegate: Address::default(),
-        nonce: Hash::default(),
+        rewind_count: 0,
+        encryption_index: 0,
     };
     store.put_tape(tape_address, tape_info)?;
     println!("Stored tape info");

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use tape_core::bls::BlsSignature;
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
 use tape_core::track::blob::BlobEncoding;
+use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
     WallTime,
@@ -104,8 +105,12 @@ pub struct TapeInfo {
     /// Delegate allowed to operate on the tape, default when none is set
     pub delegate: Address,
 
-    /// Every shared token on this tape uses this nonce
-    pub nonce: Hash,
+    /// Number of times this tape has been rewound or renewed; invalidates older
+    /// `Share` PDAs and rotates encryption keys.
+    pub rewind_count: u64,
+
+    /// Current encryption index; increments on key rotation and resets to 0 on rewind/renew
+    pub encryption_index: u16,
 }
 
 impl TapeInfo {
@@ -119,8 +124,39 @@ impl TapeInfo {
             tree_start: TrackNumber(0),
             authority: Address::default(),
             delegate: Address::default(),
-            nonce: Hash::default(),
+            rewind_count: 0,
+            encryption_index: 0,
         }
+    }
+
+    /// Whether `key` matches the tape's `authority` or its non-default `delegate`.
+    pub fn is_operator(&self, key: NetworkTlsPubkey) -> bool {
+        let caller = Address::new(*key.as_bytes());
+        caller != Address::default() && (caller == self.authority || caller == self.delegate)
+    }
+}
+
+/// Stored metadata for an active on-chain `Share` PDA.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct ShareRecord {
+    /// Tape's monotonic `Tape.id` when the share was created.
+    pub tape_number: TapeNumber,
+    /// Tape's `Tape.rewind_count` when the share was created.
+    pub tape_rewind_count: u64,
+    /// Operator (`authority` or `delegate`) who signed `CreateShare`.
+    pub signer: Address,
+    /// Account that paid rent for the Share PDA and receives the refund on close.
+    pub rent_payer: Address,
+    /// Unix timestamp (seconds) after which this share is expired (`now >= expiry`).
+    pub expiry: i64,
+}
+
+impl ShareRecord {
+    /// Whether this share grant is still active for `tape` at unix timestamp `now`.
+    pub fn is_active(&self, tape: &TapeInfo, now: i64) -> bool {
+        self.tape_number == tape.id
+            && self.tape_rewind_count == tape.rewind_count
+            && now < self.expiry
     }
 }
 
@@ -872,23 +908,52 @@ mod tests {
         assert_eq!(entry, decoded);
     }
 
-    // a tape info round-trips through serialization
+    // a tape info round-trips through serialization and checks operators
     #[test]
     fn tape_info() {
+        let authority = Address::new_unique();
+        let delegate = Address::new_unique();
+        let stranger = Address::new_unique();
         let info = TapeInfo {
             id: TapeNumber(1),
             flags: 0,
             end_epoch: EpochNumber(200),
             next_track_number: TrackNumber(0),
             tree_start: TrackNumber(0),
-            authority: Address::new_unique(),
+            authority,
             delegate: Address::default(),
-            nonce: Hash::new_unique(),
+            rewind_count: 3,
+            encryption_index: 5,
         };
 
         let bytes = wincode::serialize(&info).unwrap();
         let decoded: TapeInfo = wincode::deserialize(&bytes).unwrap();
         assert_eq!(info, decoded);
+
+        assert!(info.is_operator(NetworkTlsPubkey::new(authority.to_bytes())));
+        assert!(!info.is_operator(NetworkTlsPubkey::new(delegate.to_bytes())));
+        assert!(!info.is_operator(NetworkTlsPubkey::default()));
+
+        let delegated = TapeInfo { delegate, ..info };
+        assert!(delegated.is_operator(NetworkTlsPubkey::new(authority.to_bytes())));
+        assert!(delegated.is_operator(NetworkTlsPubkey::new(delegate.to_bytes())));
+        assert!(!delegated.is_operator(NetworkTlsPubkey::new(stranger.to_bytes())));
+        assert!(!delegated.is_operator(NetworkTlsPubkey::default()));
+
+        let record = ShareRecord {
+            tape_number: TapeNumber(1),
+            tape_rewind_count: 3,
+            signer: delegate,
+            rent_payer: authority,
+            expiry: 1_900_000_000,
+        };
+        let bytes = wincode::serialize(&record).unwrap();
+        let decoded_rec: ShareRecord = wincode::deserialize(&bytes).unwrap();
+        assert_eq!(record, decoded_rec);
+        assert!(record.is_active(&delegated, 1_899_999_999));
+        assert!(!record.is_active(&delegated, 1_900_000_000));
+        let rewound = TapeInfo { rewind_count: 4, ..delegated };
+        assert!(!record.is_active(&rewound, 1_899_999_999));
     }
 
     // a packed track round-trips through serialization

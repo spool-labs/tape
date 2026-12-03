@@ -50,6 +50,7 @@ pub const SETTLE_SPOOL_CU:        u32 =  50_000;
 pub const SYNC_SPOOL_CU:          u32 =  30_000;
 pub const JOIN_COMMITTEE_CU:      u32 =  50_000;
 pub const CREATE_EPOCH_CU:        u32 =  50_000;
+
 // Proposing allocates a Vote account for every live group: ~15k CU measured
 // for an assignment proposal and ~13k for a standby proposal.
 pub const PROPOSE_SNAPSHOT_CU:    u32 = 100_000;
@@ -62,3 +63,6 @@ pub const RESIZE_ARCHIVE_CU:      u32 =  30_000;
 pub const REQUEST_STAKE_UNLOCK_CU: u32 = 25_000;
 pub const CLAIM_COMMISSION_CU:     u32 = 15_000;
 pub const SET_COMMISSION_RATE_CU:  u32 = 10_000;
+pub const CREATE_SHARE_CU:         u32 = 50_000;
+pub const CLOSE_SHARE_CU:          u32 = 25_000;
+pub const ROTATE_TAPE_KEY_CU:      u32 = 20_000;

@@ -193,78 +193,80 @@ mod tests {
         );
     }
 
-    // an immutable track can't be deleted in any state, and the tape is left as it was
+    // an immutable track can't be deleted in any state or key kind (including KeyKind::Share), and the tape is left as it was
     #[test]
     fn immutable_refused() {
-        for state in [TrackState::Registered, TrackState::Certified, TrackState::Invalidated] {
-            let fee_payer = Pubkey::new_unique();
-            let authority = Pubkey::new_unique();
+        for key_kind in [KeyKind::Name, KeyKind::Share] {
+            for state in [TrackState::Registered, TrackState::Certified, TrackState::Invalidated] {
+                let fee_payer = Pubkey::new_unique();
+                let authority = Pubkey::new_unique();
 
-            let (tape_address, _) = tape_pda(authority.into());
-            let track_number = TrackNumber(0);
-            let track = CompressedTrack {
-                tape: tape_address,
-                tape_number: TapeNumber(0),
-                track_number,
-                size: StorageUnits::mb(250),
-                group: VirtualGroup(7),
-                key_hash: Hash::new_unique(),
-                value_hash: Hash::new_unique(),
-                key_kind: KeyKind::Name as u8,
-                value_kind: ValueKind::Coded as u8,
-                state: state as u8,
-                flags: TrackFlags::IMMUTABLE as u8,
-                reserved: [0; 4],
-            };
-            let track_hash = track.get_hash();
-            let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
-            track_tree.add_leaf_hash(track_hash).unwrap();
-            let proof: [Hash; TRACK_TREE_HEIGHT] = create_proof_from_leaf_hashes::<TRACK_TREE_HEIGHT>(
-                    &[track_hash],
-                    track_number.0 as usize,
-                )
-                .expect("track proof is valid")
-                .try_into()
-                .expect("proof has correct length");
+                let (tape_address, _) = tape_pda(authority.into());
+                let track_number = TrackNumber(0);
+                let track = CompressedTrack {
+                    tape: tape_address,
+                    tape_number: TapeNumber(0),
+                    track_number,
+                    size: StorageUnits::mb(250),
+                    group: VirtualGroup(7),
+                    key_hash: Hash::new_unique(),
+                    value_hash: Hash::new_unique(),
+                    key_kind: key_kind as u8,
+                    value_kind: ValueKind::Coded as u8,
+                    state: state as u8,
+                    flags: (TrackFlags::PRIVATE | TrackFlags::IMMUTABLE) as u8,
+                    reserved: [0; 4],
+                };
+                let track_hash = track.get_hash();
+                let mut track_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
+                track_tree.add_leaf_hash(track_hash).unwrap();
+                let proof: [Hash; TRACK_TREE_HEIGHT] = create_proof_from_leaf_hashes::<TRACK_TREE_HEIGHT>(
+                        &[track_hash],
+                        track_number.0 as usize,
+                    )
+                    .expect("track proof is valid")
+                    .try_into()
+                    .expect("proof has correct length");
 
-            let tape = Tape {
-                authority: authority.into(),
-                capacity: StorageUnits::mb(1000),
-                used: track.size,
-                active_epoch: EpochNumber(15),
-                expiry_epoch: EpochNumber(100),
-                tracks: TrackArchive {
-                    tree: track_tree,
-                    next_number: TrackNumber(1),
-                    num_tracks: 1,
-                },
-                ..Tape::zeroed()
-            };
+                let tape = Tape {
+                    authority: authority.into(),
+                    capacity: StorageUnits::mb(1000),
+                    used: track.size,
+                    active_epoch: EpochNumber(15),
+                    expiry_epoch: EpochNumber(100),
+                    tracks: TrackArchive {
+                        tree: track_tree,
+                        next_number: TrackNumber(1),
+                        num_tracks: 1,
+                    },
+                    ..Tape::zeroed()
+                };
 
-            let instruction = build_delete_track_ix(
-                fee_payer.into(),
-                authority.into(),
-                CompressedTrackProof { state: track, proof },
-            );
+                let instruction = build_delete_track_ix(
+                    fee_payer.into(),
+                    authority.into(),
+                    CompressedTrackProof { state: track, proof },
+                );
 
-            let accounts = vec![
-                sol(fee_payer, 1_000_000_000),
-                sol(authority, 0),
+                let accounts = vec![
+                    sol(fee_payer, 1_000_000_000),
+                    sol(authority, 0),
 
-                pda(tape_address, tape.pack(), tapedrive::ID),
-            ];
+                    pda(tape_address, tape.pack(), tapedrive::ID),
+                ];
 
-            let env = test_env();
-            env.process_instruction(
-                &instruction,
-                &accounts,
-                &[
-                    Check::err(TapeError::TrackImmutable.into()),
-                    Check::account(&Pubkey::from(tape_address))
-                        .data(tape.pack().as_ref())
-                        .build(),
-                ],
-            );
+                let env = test_env();
+                env.process_instruction(
+                    &instruction,
+                    &accounts,
+                    &[
+                        Check::err(TapeError::TrackImmutable.into()),
+                        Check::account(&Pubkey::from(tape_address))
+                            .data(tape.pack().as_ref())
+                            .build(),
+                    ],
+                );
+            }
         }
     }
 

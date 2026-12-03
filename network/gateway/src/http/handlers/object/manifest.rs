@@ -6,12 +6,14 @@ use std::future::Future;
 use futures::stream::{self, Stream, StreamExt};
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::share::ShareToken;
+use tape_core::share::OperatorAuth;
 use tape_core::track::types::CompressedTrack;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::{current_request_id, current_share_token, with_request_id, with_share_token};
+use tape_protocol::api::{
+    current_operator_auth, current_request_id, with_operator_auth, with_request_id,
+};
 use tape_sdk::stream::manifest::ChunkManifest;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -133,7 +135,7 @@ where
         state,
         chunks,
         current_request_id(),
-        current_share_token(),
+        current_operator_auth(),
     ));
     Ok((status, headers, body).into_response())
 }
@@ -145,7 +147,7 @@ fn manifest_chunk_stream<Db, Cluster, Blockchain>(
     state: AppState<Db, Cluster, Blockchain>,
     chunks: Vec<StreamChunk>,
     request_id: Option<String>,
-    share_token: Option<ShareToken>,
+    operator_auth: Option<OperatorAuth>,
 ) -> impl Stream<Item = Result<Bytes, RouteError>> + Send + 'static
 where
     Db: Store + 'static,
@@ -153,7 +155,7 @@ where
     Blockchain: Rpc + 'static,
 {
     let decodes = chunks.into_iter().map(move |chunk| {
-        decode_chunk(state.clone(), chunk, request_id.clone(), share_token)
+        decode_chunk(state.clone(), chunk, request_id.clone(), operator_auth)
     });
     read_ahead(decodes)
 }
@@ -178,16 +180,16 @@ async fn decode_chunk<Db, Cluster, Blockchain>(
     state: AppState<Db, Cluster, Blockchain>,
     chunk: StreamChunk,
     request_id: Option<String>,
-    share_token: Option<ShareToken>,
+    operator_auth: Option<OperatorAuth>,
 ) -> Result<Bytes, RouteError>
 where
     Db: Store + 'static,
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    // The body runs after the request middleware, so the segment decode re-enters the request id and share token
-    let decode = with_share_token(
-        share_token,
+    // The body runs after the request middleware, so the segment decode re-enters the request id and operator auth
+    let decode = with_operator_auth(
+        operator_auth,
         decode_track_bytes(&state, chunk.track_addr, chunk.track),
     );
     let decoded = match request_id {

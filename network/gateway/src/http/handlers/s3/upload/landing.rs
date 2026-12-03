@@ -360,6 +360,7 @@ mod tests {
     use tape_store::types::{ObjectListEntry, PendingOp, PendingWrite, TapeInfo};
     use tape_store_memory::MemoryStore;
 
+    use crate::encryption_keys::TapeKeys;
     use crate::http::handlers::s3::listing::merged::find_subslice;
     use crate::http::handlers::s3::upload::private::get_encrypted_upload_size;
     use super::*;
@@ -411,11 +412,18 @@ mod tests {
             .expect("index entry");
     }
 
-    fn tape_read_key() -> ReadKey {
-        TapeKey::generate()
-            .derive_read_key()
-            .expect("derive the read key")
-            .expect("a cassette gives a read key")
+    fn tape_keys() -> TapeKeys {
+        let cassette = TapeKey::generate();
+        let enc_key = cassette
+            .encryption_key()
+            .expect("derive encryption key")
+            .expect("a cassette gives an encryption key");
+        TapeKeys::try_new(cassette.address(), enc_key).expect("tape keys")
+    }
+
+    fn read_key_at(keys: &TapeKeys, encryption_index: u16) -> ReadKey {
+        keys.read_key_for(TAPE_NUMBER.as_u64(), 0, encryption_index)
+            .expect("read key")
     }
 
     async fn put(
@@ -444,11 +452,12 @@ mod tests {
     /// under its S3 key, under its encrypted name
     async fn put_encrypted(
         stores: &Stores,
+        keys: &TapeKeys,
         read_key: &ReadKey,
         body: &[u8],
         preconditions: &Preconditions,
     ) -> Result<Hash, S3Error> {
-        let names = StoredNames::try_new(Some(read_key), S3_KEY, TrackFlags::PRIVATE)?;
+        let names = StoredNames::try_new(Some(keys), S3_KEY, TrackFlags::PRIVATE)?;
         let encrypted =
             encrypt_object(read_key, S3_KEY.as_bytes(), ContentType::TextPlain, body.to_vec())
                 .map_err(TapedriveError::from)
@@ -514,11 +523,12 @@ mod tests {
     #[tokio::test]
     async fn encrypted_put_decrypts() {
         let stores = stores();
-        let read_key = tape_read_key();
-        let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
+        let keys = tape_keys();
+        let read_key = read_key_at(&keys, 0);
+        let stored_name = keys.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
         let preconditions = Preconditions::default();
 
-        let etag = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions)
+        let etag = put_encrypted(&stores, &keys, &read_key, PLAIN_NOTE, &preconditions)
             .await
             .expect("queue the encrypted put");
 
@@ -539,12 +549,40 @@ mod tests {
         assert!(stores.staging.entry(stores.tape, S3_KEY.as_bytes()).expect("entry").is_none());
     }
 
+    // bumping encryption_index stamps the new index on write while keeping the same stored name and decrypting across indices
+    #[tokio::test]
+    async fn encrypted_put_across_encryption_indices() {
+        let stores = stores();
+        let keys = tape_keys();
+        let rk_v0 = read_key_at(&keys, 0);
+        let rk_v1 = read_key_at(&keys, 1);
+        let stored_name = keys.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
+        let preconditions = Preconditions::default();
+
+        let etag_v0 = put_encrypted(&stores, &keys, &rk_v0, PLAIN_NOTE, &preconditions)
+            .await
+            .expect("v0 put");
+        let (_, stored_v0) = queued_row(&stores, &stored_name);
+
+        let etag_v1 = put_encrypted(&stores, &keys, &rk_v1, PLAIN_NOTE, &preconditions)
+            .await
+            .expect("v1 put");
+        let (_, stored_v1) = queued_row(&stores, &stored_name);
+
+        // Same plaintext produces distinct ciphertext/ETag across key versions, while v1 ReadKey decrypts both.
+        assert_ne!(etag_v0, etag_v1);
+        assert_ne!(stored_v0, stored_v1);
+        assert_eq!(decrypt_stored(&rk_v1, S3_KEY, &stored_v0).0, PLAIN_NOTE);
+        assert_eq!(decrypt_stored(&rk_v1, S3_KEY, &stored_v1).0, PLAIN_NOTE);
+    }
+
     // the same plain upload queues the same stored bytes and gets the ETag a private write of it stores
     #[tokio::test]
     async fn encrypted_put_repeats() {
         let stores = stores();
-        let read_key = tape_read_key();
-        let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
+        let keys = tape_keys();
+        let read_key = read_key_at(&keys, 0);
+        let stored_name = keys.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
         let preconditions = Preconditions::default();
         let expected = private_content_etag(
             TAPENET_PROFILE,
@@ -556,11 +594,12 @@ mod tests {
         .await
         .expect("the etag of a private write");
 
-        let first = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
+        let first = put_encrypted(&stores, &keys, &read_key, PLAIN_NOTE, &preconditions).await;
         let (_, first_stored) = queued_row(&stores, &stored_name);
-        let again = put_encrypted(&stores, &read_key, PLAIN_NOTE, &preconditions).await;
+        let again = put_encrypted(&stores, &keys, &read_key, PLAIN_NOTE, &preconditions).await;
         let (_, again_stored) = queued_row(&stores, &stored_name);
-        let changed = put_encrypted(&stores, &read_key, b"another plan", &preconditions).await;
+        let changed =
+            put_encrypted(&stores, &keys, &read_key, b"another plan", &preconditions).await;
 
         assert_eq!(first.expect("first put"), expected);
         assert_eq!(again.expect("second put"), expected);
@@ -573,14 +612,15 @@ mod tests {
     async fn put_replaces_twin() {
         let private_over_public = stores();
         let public_over_private = stores();
-        let read_key = tape_read_key();
-        let stored_name = read_key.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
-        let public = StoredNames::try_new(Some(&read_key), S3_KEY, TrackFlags::NONE).expect("names");
+        let keys = tape_keys();
+        let read_key = read_key_at(&keys, 0);
+        let stored_name = keys.encrypt_name(S3_KEY.as_bytes()).expect("encrypt the key");
+        let public = StoredNames::try_new(Some(&keys), S3_KEY, TrackFlags::NONE).expect("names");
         let preconditions = Preconditions::default();
         index_object(&private_over_public, S3_KEY, Hash([1u8; 32]));
         index_object(&public_over_private, &stored_name, Hash([1u8; 32]));
 
-        put_encrypted(&private_over_public, &read_key, PLAIN_NOTE, &preconditions)
+        put_encrypted(&private_over_public, &keys, &read_key, PLAIN_NOTE, &preconditions)
             .await
             .expect("private put");
         put(&public_over_private, &public, TrackFlags::NONE, PLAIN_NOTE.to_vec(), &preconditions)
@@ -618,14 +658,15 @@ mod tests {
     #[tokio::test]
     async fn conditional_twin() {
         let stores = stores();
-        let read_key = tape_read_key();
+        let keys = tape_keys();
+        let read_key = read_key_at(&keys, 0);
         let create_only = Preconditions {
             if_none_match: Some("*".to_string()),
             ..Default::default()
         };
         index_object(&stores, S3_KEY, Hash([1u8; 32]));
 
-        let refused = put_encrypted(&stores, &read_key, PLAIN_NOTE, &create_only).await;
+        let refused = put_encrypted(&stores, &keys, &read_key, PLAIN_NOTE, &create_only).await;
 
         assert!(matches!(refused, Err(S3Error::PreconditionFailed)));
         assert!(stores.staging.entries(stores.tape).expect("entries").is_empty());

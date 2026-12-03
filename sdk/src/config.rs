@@ -1,13 +1,13 @@
 //! Client-level knobs for the read and write paths.
 
 use tape_core::erasure::MAX_GROUP_SIZE;
-use tape_core::share::ShareToken;
+use tape_core::share::OperatorAuth;
 use tape_core::track::types::TrackFlags;
 
 /// Peers asked at once before a metadata query widens.
 pub const DEFAULT_QUERY_FAN_OUT: usize = 3;
 
-/// Read pacing knobs and the share token for private tracks; defaults are the tuned fast path.
+/// Read pacing knobs and optional operator authorization for delegated gateways; defaults are the tuned fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
     /// In-flight slice downloads per track read. Anything above `k` is a hedge
@@ -19,8 +19,8 @@ pub struct ReadOptions {
     /// full race can raise this past the committee size.
     pub query_fan_out: usize,
 
-    /// Share token presented to nodes on slice and track-data fetches.
-    pub share_token: Option<ShareToken>,
+    /// Short-lived operator authorization presented by a delegated gateway on slice and track-data fetches.
+    pub operator_auth: Option<OperatorAuth>,
 }
 
 /// Write pacing knobs; defaults are the tuned fast path.
@@ -45,7 +45,7 @@ impl Default for ReadOptions {
         Self {
             slice_concurrency: None,
             query_fan_out: DEFAULT_QUERY_FAN_OUT,
-            share_token: None,
+            operator_auth: None,
         }
     }
 }
@@ -70,7 +70,7 @@ mod tests {
         let options = ReadOptions::default();
         assert!(options.slice_concurrency.is_none());
         assert_eq!(options.query_fan_out, DEFAULT_QUERY_FAN_OUT);
-        assert!(options.share_token.is_none());
+        assert!(options.operator_auth.is_none());
     }
 
     #[test]

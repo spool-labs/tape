@@ -4,7 +4,6 @@ use tape_core::track::types::{CompressedTrack, KeyKind};
 use tape_crypto::prelude::Address;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
-use tape_privacy::object::content_key::ContentKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_protocol::Api;
 use tape_protocol::api::with_file_name;
@@ -82,7 +81,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Read a private object by its plain name and write its plaintext into an async sink
     ///
     /// The object is found by its encrypted name on the key's tape. Nodes
-    /// get the client's share token and the object's stored name.
+    /// get the object's stored name for share prefix matching.
     pub async fn get_private_object_into<Writer: AsyncWrite + Unpin>(
         &self,
         key: &ReadKey,
@@ -90,12 +89,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         writer: Writer,
     ) -> Result<PlainObjectMeta, TapedriveError> {
         let stored = key.encrypt_name(name)?.into_bytes();
-        let content_key = key.content_key(name)?;
         let tape = key.tape();
         let file_name = to_file_name(stored.clone());
         let read = async {
             let track = self.find_track_by_name(&tape, &stored).await?;
-            decrypt_track(self, track, content_key, writer).await
+            decrypt_track(self, track, key, name, writer).await
         };
 
         with_file_name(file_name, read).await
@@ -114,13 +112,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         writer: Writer,
     ) -> Result<PlainObjectMeta, TapedriveError> {
         let stored = key.encrypt_name(name)?.into_bytes();
-        let content_key = key.content_key(name)?;
         let read = async {
             let record = self.get_track(track).await?;
             if record.key_kind_enum() == Some(KeyKind::Chunk) {
                 return Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into()));
             }
-            decrypt_track(self, record, content_key, writer).await
+            decrypt_track(self, record, key, name, writer).await
         };
 
         with_file_name(to_file_name(stored), read).await
@@ -145,8 +142,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let record = self.get_track(track).await?;
         let stored = get_stored_name(self, &record).await?;
         let name = key.decrypt_name(&stored)?;
-        let content_key = key.content_key(&name)?;
-        let read = decrypt_track(self, record, content_key, writer);
+        let read = decrypt_track(self, record, key, &name, writer);
 
         with_file_name(to_file_name(stored), read).await
     }
@@ -164,7 +160,8 @@ fn to_file_name(stored: Vec<u8>) -> Option<Vec<u8>> {
 async fn decrypt_track<Blockchain: Rpc, Cluster: Api, Writer: AsyncWrite + Unpin>(
     client: &Tapedrive<Blockchain, Cluster>,
     record: CompressedTrack,
-    key: ContentKey,
+    key: &ReadKey,
+    name: &[u8],
     writer: Writer,
 ) -> Result<PlainObjectMeta, TapedriveError> {
     let address = record.address();
@@ -175,14 +172,22 @@ async fn decrypt_track<Blockchain: Rpc, Cluster: Api, Writer: AsyncWrite + Unpin
     let profile = client.params().await?.profile;
     let Ok(manifest) = ChunkManifest::from_bytes(&bytes, profile) else {
         let encrypted_length = EncryptedLength(bytes.len() as u64);
-        let mut decrypting = DecryptingWriter::new(writer, key, encrypted_length);
+        let mut decrypting = DecryptingWriter::new(
+            writer,
+            |version| key.content_key_for(name, version),
+            encrypted_length,
+        );
         decrypting.write_all(&bytes).await.map_err(from_io_error)?;
         decrypting.flush().await.map_err(from_io_error)?;
         return Ok(decrypting.finish().map_err(PrivacyError::Object)?);
     };
 
     let encrypted_length = EncryptedLength(manifest.total_size.to_bytes());
-    let mut decrypting = DecryptingWriter::new(writer, key, encrypted_length);
+    let mut decrypting = DecryptingWriter::new(
+        writer,
+        |version| key.content_key_for(name, version),
+        encrypted_length,
+    );
     let timer = client.timer(Operation::ReadStream, Phase::Total);
     let result = read_manifest_into(client, &manifest, &record, &mut decrypting).await;
     timer.finish_result(&result);
@@ -200,7 +205,7 @@ async fn get_stored_name<Blockchain: Rpc, Cluster: Api>(
         Some(KeyKind::Value) => Ok(UNNAMED_TRACK.to_vec()),
         Some(KeyKind::Name) => get_track_name(client, record).await,
         Some(KeyKind::Chunk) => Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into())),
-        Some(KeyKind::System) | None => Err(TapedriveError::InvalidArgument(
+        Some(KeyKind::Share | KeyKind::System) | None => Err(TapedriveError::InvalidArgument(
             "the track's `key_kind` is neither `Name` nor `Value`, so no content key opens it".into(),
         )),
     }
@@ -220,6 +225,8 @@ async fn get_track_name<Blockchain: Rpc, Cluster: Api>(
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
+    use tape_api::state::Tape;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::TrackFlags;
     use tape_core::types::{ContentType, StorageUnits, TrackNumber};
@@ -231,7 +238,8 @@ mod tests {
     use crate::keys::tape_key::TapeKey;
     use crate::stream::manifest::{max_track_size, ChunkEntry, MANIFEST_VERSION};
     use crate::testing::{
-        inline_track, share_folder, Cluster, GET_TRACK_DATA, GET_TRACK_NAME, LIST_OBJECTS,
+        inline_track, share_file, share_folder, Cluster, GET_TRACK_DATA, GET_TRACK_NAME,
+        LIST_OBJECTS,
     };
 
     use super::*;
@@ -242,7 +250,7 @@ mod tests {
 
     fn read_key(cassette: &TapeKey) -> ReadKey {
         cassette
-            .derive_read_key()
+            .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
             .expect("a cassette gives a read key")
     }
@@ -328,8 +336,8 @@ mod tests {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let address = hold_named(&cluster, &cassette, NAME);
-        let folder = share_folder(&read_key(&cassette), FOLDER);
-        let file = share_folder(&read_key(&cassette), NAME);
+        let folder = share_folder(&cassette, &Tape::zeroed(), FOLDER);
+        let file = share_file(&cassette, &Tape::zeroed(), NAME);
         let mut by_folder = Vec::new();
         let mut by_file = Vec::new();
 
@@ -478,7 +486,7 @@ mod tests {
         let cassette = TapeKey::generate();
         let address = hold_named(&cluster, &cassette, NAME);
         let unnamed_address = hold_unnamed(&cluster, &cassette);
-        let key = share_folder(&read_key(&cassette), FOLDER);
+        let key = share_folder(&cassette, &Tape::zeroed(), FOLDER);
         let mut plain = Vec::new();
 
         cluster
@@ -565,11 +573,14 @@ mod tests {
         let object = encrypt(&cassette, NAME);
         let mut system = named_leaf(&cassette, &object);
         system.key_kind = KeyKind::System as u8;
+        let mut share = named_leaf(&cassette, &object);
+        share.key_kind = KeyKind::Share as u8;
+        share.track_number = TrackNumber(1);
         let mut unset = named_leaf(&cassette, &object);
         unset.key_kind = 0;
-        unset.track_number = TrackNumber(1);
+        unset.track_number = TrackNumber(2);
 
-        for track in [system, unset] {
+        for track in [system, share, unset] {
             let address = cluster.hold(track, &object.data);
             cluster.hold_name(address, object.name.as_bytes());
 
@@ -581,5 +592,107 @@ mod tests {
             assert!(matches!(refused, Err(TapedriveError::InvalidArgument(_))));
         }
         assert_eq!(cluster.count(GET_TRACK_DATA), 0);
+    }
+
+    // owner and updated folder reader decrypt both v0 and v1 objects; a revoked v0-only reader fails on v1
+    #[tokio::test]
+    async fn decrypts_across_key_rotations() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let tape_v0 = Tape {
+            id: tape_core::types::TapeNumber(11),
+            rewind_count: 0,
+            encryption_index: 0,
+            ..Tape::zeroed()
+        };
+        let tape_v1 = Tape {
+            encryption_index: 1,
+            ..tape_v0
+        };
+        let owner_v0 = cassette.derive_read_key(&tape_v0).unwrap().unwrap();
+        let owner_v1 = cassette.derive_read_key(&tape_v1).unwrap().unwrap();
+        let reader_v0 = share_folder(&cassette, &tape_v0, FOLDER);
+        let reader_v1 = share_folder(&cassette, &tape_v1, FOLDER);
+
+        let obj_v0 = encrypt_object(&owner_v0, b"notes/v0.txt", ContentType::TextPlain, b"old data")
+            .expect("encrypt v0");
+        let obj_v1 = encrypt_object(&owner_v1, b"notes/v1.txt", ContentType::TextPlain, b"new data")
+            .expect("encrypt v1");
+
+        let addr_v0 = cluster.hold(
+            inline_track(
+                cassette.address(),
+                KeyKind::Name,
+                hash(obj_v0.name.as_bytes()),
+                0,
+                TrackFlags::PRIVATE,
+                &obj_v0.data,
+            ),
+            &obj_v0.data,
+        );
+        cluster.hold_name(addr_v0, obj_v0.name.as_bytes());
+        let addr_v1 = cluster.hold(
+            inline_track(
+                cassette.address(),
+                KeyKind::Name,
+                hash(obj_v1.name.as_bytes()),
+                1,
+                TrackFlags::PRIVATE,
+                &obj_v1.data,
+            ),
+            &obj_v1.data,
+        );
+        cluster.hold_name(addr_v1, obj_v1.name.as_bytes());
+
+        // Owner at v1 reads both v0 and v1 objects
+        let mut out = Vec::new();
+        cluster
+            .client
+            .get_private_object_into(&owner_v1, b"notes/v0.txt", &mut out)
+            .await
+            .expect("owner v1 reads v0");
+        assert_eq!(out, b"old data");
+        out.clear();
+        cluster
+            .client
+            .get_private_object_into(&owner_v1, b"notes/v1.txt", &mut out)
+            .await
+            .expect("owner v1 reads v1");
+        assert_eq!(out, b"new data");
+
+        // Folder reader at v1 reads both v0 and v1 objects
+        out.clear();
+        cluster
+            .client
+            .get_private_object_into(&reader_v1, b"notes/v0.txt", &mut out)
+            .await
+            .expect("reader v1 reads v0");
+        assert_eq!(out, b"old data");
+        out.clear();
+        cluster
+            .client
+            .get_private_object_into(&reader_v1, b"notes/v1.txt", &mut out)
+            .await
+            .expect("reader v1 reads v1");
+        assert_eq!(out, b"new data");
+
+        // Revoked reader holding only index 0 reads index 0, but fails with UnknownEncryptionIndex(1) on index 1
+        out.clear();
+        cluster
+            .client
+            .get_private_object_into(&reader_v0, b"notes/v0.txt", &mut out)
+            .await
+            .expect("reader v0 reads v0");
+        assert_eq!(out, b"old data");
+        out.clear();
+        let refused = cluster
+            .client
+            .get_private_object_into(&reader_v0, b"notes/v1.txt", &mut out)
+            .await;
+        assert!(matches!(
+            refused,
+            Err(TapedriveError::Privacy(PrivacyError::UnknownEncryptionIndex { index: 1 }))
+        ));
+        assert!(out.is_empty());
     }
 }

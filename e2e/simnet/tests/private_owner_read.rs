@@ -6,10 +6,9 @@ use tokio::io::{duplex, AsyncWriteExt};
 
 use tape_peer_http::HttpApi;
 use rpc_litesvm::LiteSvmRpc;
+use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::ALL_TRACKS;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -28,13 +27,11 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::{TapeDelegate, TapeOperator};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ListObjectsQuery;
-use tape_sdk::config::ReadOptions;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_sdk::config::WriteOptions;
 
 const TARGET_GROUPS: u64 = 1;
-const SHARE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The tape stays reserved through every epoch the test runs into
 const RESERVE_EPOCHS: u64 = 32;
@@ -112,12 +109,12 @@ async fn private_owner_read_inner() {
     let owner = scenario.sdk(harness.admin());
     let bucket = TapeKey::generate();
     let tape = bucket.address();
-    owner
+    let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(96), RESERVE_EPOCHS)
         .await
         .expect("reserve bucket tape");
     let read_key = bucket
-        .derive_read_key()
+        .derive_read_key(&tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
 
@@ -148,8 +145,7 @@ async fn private_owner_read_inner() {
         .await
         .expect("nodes ingested the private writes");
 
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader = reader_client(&scenario, identity, &bucket).await;
+    let reader = operator_client(&scenario, &bucket);
 
     let (note_meta, read_note) = read_private(&reader, &read_key, NOTE_NAME)
         .await
@@ -198,17 +194,14 @@ async fn private_owner_read_inner() {
     assert!(read_private(&owner, &read_key, NOTE_NAME).await.is_err());
     assert!(read_private(&owner, &read_key, PAGE_NAME).await.is_err());
 
-    // the reader's token presented under another reader key is refused
+    // a stranger presenting another mTLS identity is refused even with the read key
     let stranger = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let borrowed = scenario
-        .reader_sdk(stranger)
-        .expect("stranger sdk")
-        .with_read_options(reader.read_options);
+    let borrowed = scenario.reader_sdk(stranger).expect("stranger sdk");
     assert!(read_private(&borrowed, &read_key, PAGE_NAME).await.is_err());
 
-    assert_second_machine(&scenario, &reader, &bucket, &note, &page, &book).await;
-    assert_repeatable_stream(&scenario, &owner, &writer, &reader, &bucket).await;
-    assert_resumed_upload(&scenario, &owner, &writer, &reader, &bucket).await;
+    assert_second_machine(&scenario, &reader, &bucket, &tape_account, &note, &page, &book).await;
+    assert_repeatable_stream(&scenario, &owner, &writer, &reader, &bucket, &tape_account).await;
+    assert_resumed_upload(&scenario, &owner, &writer, &reader, &bucket, &tape_account).await;
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -220,6 +213,7 @@ async fn assert_second_machine(
     scenario: &SimnetScenario<'_>,
     first: &Client,
     bucket: &TapeKey,
+    tape_account: &Tape,
     note: &[u8],
     page: &[u8],
     book: &[u8],
@@ -230,16 +224,15 @@ async fn assert_second_machine(
     let cassette = TapeKey::load(&path).expect("load the cassette");
     assert_eq!(cassette.address(), bucket.address(), "the loaded cassette should control the same tape");
     let first_key = bucket
-        .derive_read_key()
+        .derive_read_key(tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let read_key = cassette
-        .derive_read_key()
+        .derive_read_key(tape_account)
         .expect("derive the read key")
         .expect("a loaded cassette gives a read key");
 
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let second = reader_client(scenario, identity, &cassette).await;
+    let second = operator_client(scenario, &cassette);
 
     let listed = second
         .list_objects_with_key(&read_key, ListObjectsQuery::default())
@@ -286,10 +279,11 @@ async fn assert_repeatable_stream(
     writer: &Client,
     reader: &Client,
     bucket: &TapeKey,
+    tape_account: &Tape,
 ) {
     let tape = bucket.address();
     let read_key = bucket
-        .derive_read_key()
+        .derive_read_key(tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_name = read_key.encrypt_name(LEDGER_NAME.as_bytes()).expect("encrypt the name");
@@ -418,10 +412,11 @@ async fn assert_resumed_upload(
     writer: &Client,
     reader: &Client,
     bucket: &TapeKey,
+    tape_account: &Tape,
 ) {
     let tape = bucket.address();
     let read_key = bucket
-        .derive_read_key()
+        .derive_read_key(tape_account)
         .expect("derive the read key")
         .expect("a cassette gives a read key");
     let stored_name = read_key.encrypt_name(FILM_NAME.as_bytes()).expect("encrypt the name");
@@ -577,22 +572,12 @@ async fn read_track(client: &Client, read_key: &ReadKey, track: &Address, name: 
     plain
 }
 
-/// Build a read client the way the CLI does: it presents a reader key, and the cassette signs that key a token for every track on the tape
-async fn reader_client(
-    scenario: &SimnetScenario<'_>,
-    identity: Arc<CryptoKeypair>,
-    cassette: &TapeKey,
-) -> Client {
-    let reader_pubkey = NetworkTlsPubkey::new(identity.pubkey().to_bytes());
-    let client = scenario.reader_sdk(identity).expect("reader sdk");
-    let token = client
-        .share(cassette, ALL_TRACKS, reader_pubkey, SHARE_TTL)
-        .await
-        .expect("sign a token for the reader key");
-    let options = ReadOptions {
-        share_token: Some(token),
-        ..client.read_options
-    };
+/// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
+fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
+    let identity = Arc::new(
+        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
+            .expect("copy cassette keypair"),
+    );
 
-    client.with_read_options(options)
+    scenario.reader_sdk(identity).expect("operator sdk")
 }

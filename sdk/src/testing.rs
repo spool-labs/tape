@@ -9,9 +9,8 @@ use bytemuck::Zeroable;
 use peer_memory::MemoryApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_api::state::{Epoch, Group, System};
+use tape_api::state::{Epoch, Group, System, Tape};
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
-use tape_core::share::ShareToken;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::Spool;
 use tape_core::thresholds::TrustModel;
@@ -25,14 +24,19 @@ use tape_crypto::ed25519::Keypair;
 use tape_crypto::hash::{hash, Hash};
 use tape_peer_manager::PeerManager;
 use tape_privacy::keys::read_key::ReadKey;
-use tape_privacy::share::share_file::open_share_file;
+use tape_privacy::share::keyring::{build_keyring, decrypt_keyring_as_reader, KeyringHeader};
 use tape_protocol::api::{
     ApiError, FindTrackByNameReq, FindTrackByNameRes, FindTrackReq, FindTrackRes,
     FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes, ListObjectsReq,
-    ListObjectsRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem, PeerReq, PeerRes,
+    ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq,
+    ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem, PeerReq,
+    PeerRes, ShareListItem,
 };
 use tape_protocol::{EpochBundle, ProtocolState};
 use tape_rpc_client::RpcClient;
+
+use crate::keys::operator::TapeOperator;
+use crate::keys::tape_key::TapeKey;
 
 use crate::stream::layout::chunk_entry;
 use crate::stream::manifest::ChunkEntry;
@@ -49,6 +53,8 @@ pub const FIND_TRACK: &str = "find_track";
 pub const FIND_TRACK_BY_NAME: &str = "find_track_by_name";
 pub const GET_TRACK_NAME: &str = "get_track_name";
 pub const GET_TRACK_DATA: &str = "get_track_data";
+pub const LIST_SHARES_BY_TAPE: &str = "list_shares_by_tape";
+pub const LIST_SHARES_BY_READER: &str = "list_shares_by_reader";
 pub const OTHER: &str = "other";
 
 /// The liar's first answer took this long, so a query ranks it ahead of a peer never timed
@@ -66,6 +72,7 @@ pub struct Shelf {
     pub tracks: Vec<CompressedTrack>,
     pub data: HashMap<Address, BlobData>,
     pub names: HashMap<Address, Vec<u8>>,
+    pub shares: Vec<ShareListItem>,
     pub requests: Vec<&'static str>,
     /// A peer that is down times out on every listing
     pub is_down: bool,
@@ -170,15 +177,49 @@ impl Cluster {
     }
 }
 
-/// The read key a share of a folder gives its reader, from the read key of the folder's tape
-pub fn share_folder(owner: &ReadKey, folder: &[u8]) -> ReadKey {
-    let reader = Keypair::new(&mut rand::thread_rng());
-    let token = ShareToken::zeroed().pack();
-    let share = owner
-        .encrypt_share(&token, folder, &reader.pubkey())
-        .expect("encrypt the share file");
+/// The read key a share of a folder gives its reader, built via a keyring
+pub fn share_folder(cassette: &TapeKey, tape: &Tape, folder: &[u8]) -> ReadKey {
+    share_scope(cassette, tape, folder, true)
+}
 
-    open_share_file(&share, &reader).expect("open the share file").read_key
+/// The read key a share of a single file gives its reader, built via a keyring
+pub fn share_file(cassette: &TapeKey, tape: &Tape, file: &[u8]) -> ReadKey {
+    share_scope(cassette, tape, file, false)
+}
+
+fn share_scope(cassette: &TapeKey, tape: &Tape, path: &[u8], is_folder: bool) -> ReadKey {
+    let reader = Keypair::new(&mut rand::thread_rng());
+    let enc = cassette
+        .encryption_key()
+        .expect("enc")
+        .expect("cassette has encryption key");
+    let encryption_index = u16::try_from(tape.encryption_index).expect("encryption_index fits u16");
+    let keyring = build_keyring(
+        cassette.keypair(),
+        &enc,
+        cassette.address(),
+        tape.id.as_u64(),
+        tape.rewind_count,
+        encryption_index,
+        path,
+        is_folder,
+        &[reader.pubkey()],
+    )
+    .expect("build keyring");
+    let header = KeyringHeader::unpack(&keyring).expect("header");
+
+    decrypt_keyring_as_reader(
+        &keyring,
+        &reader,
+        cassette.address(),
+        tape.id.as_u64(),
+        tape.rewind_count,
+        encryption_index,
+        header.scope_hash,
+        cassette.pubkey().address(),
+        Address::default(),
+    )
+    .expect("decrypt keyring")
 }
 
 /// An object as a node lists it, with an etag made from its name
@@ -330,6 +371,12 @@ fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
         PeerReq::GetTrackData(request) => {
             PeerRes::GetTrackData(get_track_data(&shelf.data, request.track))
         }
+        PeerReq::ListSharesByTape(request) => {
+            PeerRes::ListSharesByTape(Ok(list_shares_by_tape(&shelf.shares, &request)))
+        }
+        PeerReq::ListSharesByReader(request) => {
+            PeerRes::ListSharesByReader(Ok(list_shares_by_reader(&shelf.shares, &request)))
+        }
         PeerReq::PutSlice(_)
         | PeerReq::GetSlice(_)
         | PeerReq::GetTrackByNumber(_)
@@ -358,6 +405,8 @@ fn get_kind(request: &PeerReq) -> &'static str {
         PeerReq::FindTrackByName(_) => FIND_TRACK_BY_NAME,
         PeerReq::GetTrackName(_) => GET_TRACK_NAME,
         PeerReq::GetTrackData(_) => GET_TRACK_DATA,
+        PeerReq::ListSharesByTape(_) => LIST_SHARES_BY_TAPE,
+        PeerReq::ListSharesByReader(_) => LIST_SHARES_BY_READER,
         PeerReq::PutSlice(_)
         | PeerReq::GetSlice(_)
         | PeerReq::GetTrackByNumber(_)
@@ -544,4 +593,28 @@ fn get_track_data(
         Some(data) => Ok(GetTrackDataRes { data: data.clone() }),
         None => Err(ApiError::NotFound),
     }
+}
+
+fn list_shares_by_tape(
+    shares: &[ShareListItem],
+    request: &ListSharesByTapeReq,
+) -> ListSharesByTapeRes {
+    let shares = shares
+        .iter()
+        .copied()
+        .filter(|item| item.tape == request.tape)
+        .collect();
+    ListSharesByTapeRes { shares }
+}
+
+fn list_shares_by_reader(
+    shares: &[ShareListItem],
+    request: &ListSharesByReaderReq,
+) -> ListSharesByReaderRes {
+    let shares = shares
+        .iter()
+        .copied()
+        .filter(|item| item.reader == request.reader)
+        .collect();
+    ListSharesByReaderRes { shares }
 }

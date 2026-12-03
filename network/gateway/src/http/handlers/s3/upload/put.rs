@@ -79,8 +79,8 @@ where
     let content_type = content_type_from_headers(headers);
     let marked = track_flags_from_headers(headers)?;
     let flags = with_tape_privacy(tape_info(&state, tape)?.as_ref(), marked);
-    let read_key = state.encryption_keys.read_key(tape);
-    let names = StoredNames::try_new(read_key, &key, flags)?;
+    let keys = state.encryption_keys.get(tape);
+    let names = StoredNames::try_new(keys, &key, flags)?;
 
     // A private upload to a tape whose encryption key this gateway holds arrives plain and is encrypted here.
     if let Some(keys) = get_encryption_keys(&state, tape, flags) {
@@ -305,7 +305,24 @@ where
     }
 
     let permit = authorize_write(state, auth, tape, key, WriteOp::Put, stored_size).await?;
-    let read_key = keys.read_key.clone();
+    let info = match tape_info(state, tape) {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            permit.refund(state);
+            return Err(S3Error::NoSuchBucket);
+        }
+        Err(error) => {
+            permit.refund(state);
+            return Err(S3Error::from(error));
+        }
+    };
+    let read_key = match keys.read_key(&info) {
+        Ok(read_key) => read_key,
+        Err(error) => {
+            permit.refund(state);
+            return Err(s3_write_error(error.into()));
+        }
+    };
     let name = key.as_bytes().to_vec();
     let encrypt = move || encrypt_object(&read_key, &name, content_type, data);
     let encrypted = match spawn_blocking(encrypt).await {

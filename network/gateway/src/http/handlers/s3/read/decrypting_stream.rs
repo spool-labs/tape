@@ -156,10 +156,13 @@ mod tests {
     type Frame = Result<Bytes, RouteError>;
 
     fn read_key() -> ReadKey {
-        TapeKey::generate()
-            .derive_read_key()
+        let cassette = TapeKey::generate();
+        let enc_key = cassette
+            .encryption_key()
+            .expect("derive encryption key")
+            .expect("a cassette gives an encryption key");
+        ReadKey::from_encryption_key(&enc_key, cassette.address(), 1, 0, 0)
             .expect("derive the read key")
-            .expect("a cassette gives a read key")
     }
 
     fn payload() -> Vec<u8> {

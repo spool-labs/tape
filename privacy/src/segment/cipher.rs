@@ -196,6 +196,7 @@ mod tests {
 
     fn header() -> ObjectHeader {
         ObjectHeader::new(
+            0,
             SegmentSize(64),
             PlaintextLength(128),
             test_key().get_hash(),
@@ -279,7 +280,9 @@ mod tests {
     }
 
     // every header with one field changed and the salt kept
-    fn altered_headers() -> [ObjectHeader; 3] {
+    fn altered_headers() -> [ObjectHeader; 4] {
+        let mut encryption_index = header();
+        encryption_index.encryption_index = 1;
         let mut segment_bytes = header();
         segment_bytes.segment_bytes = SegmentSize(65);
         let mut plaintext_length = header();
@@ -287,7 +290,12 @@ mod tests {
         let mut content_key_hash = header();
         content_key_hash.content_key_hash = Hash([0x77; 32]);
 
-        [segment_bytes, plaintext_length, content_key_hash]
+        [
+            encryption_index,
+            segment_bytes,
+            plaintext_length,
+            content_key_hash,
+        ]
     }
 
     // the cipher is AES-256-GCM-SIV as RFC 8452 appendix C.2 and C.3 pin it

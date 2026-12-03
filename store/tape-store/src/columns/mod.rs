@@ -61,6 +61,7 @@ pub mod policy;
 pub mod removal_log;
 pub mod s3_multipart;
 pub mod s3_pending;
+pub mod share;
 pub mod snapshot;
 pub mod slice;
 pub mod spool;
@@ -87,6 +88,7 @@ pub use policy::PolicyRuleCol;
 pub use removal_log::RemovalLogCol;
 pub use s3_multipart::{S3MultipartPartCol, S3MultipartPartDataCol, S3MultipartUploadCol};
 pub use s3_pending::{S3PendingWriteCol, S3PendingWriteDataCol};
+pub use share::{ShareByReaderCol, ShareCol};
 pub use snapshot::SnapshotArtifactCol;
 pub use slice::SliceCol;
 pub use spool::{SpoolMissingTrackCol, SpoolOwnerHistoryCol, SpoolStateCol};
@@ -130,4 +132,6 @@ pub const ALL_COLUMN_FAMILIES: &[&str] = &[
     "s3_pending_write",
     "s3_pending_write_data",
     "removal_log",
+    "share",
+    "share_by_reader",
 ];

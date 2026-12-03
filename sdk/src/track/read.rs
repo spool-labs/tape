@@ -11,7 +11,7 @@ use tape_core::track::types::CompressedTrack;
 use tape_crypto::prelude::{Address, Hash};
 use tape_crypto::hash::hash;
 use tape_peer_manager::PeerNode;
-use tape_protocol::api::{with_share_token, ApiError, GetTrackDataReq};
+use tape_protocol::api::{with_operator_auth, ApiError, GetTrackDataReq};
 use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tokio::task::spawn_blocking;
 
@@ -35,7 +35,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         operation: Operation,
     ) -> Result<Vec<u8>, TapedriveError> {
         let read = read_track(self, track, None, operation, ReadRole::Lone);
-        with_share_token(self.read_options.share_token, read).await
+        with_operator_auth(self.read_options.operator_auth, read).await
     }
 
     /// Read a track whose record the caller already holds
@@ -47,7 +47,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         role: ReadRole,
     ) -> Result<Vec<u8>, TapedriveError> {
         let read = read_track(self, track, Some(record), operation, role);
-        with_share_token(self.read_options.share_token, read).await
+        with_operator_auth(self.read_options.operator_auth, read).await
     }
 
     /// Verify that `data` matches the on-chain commitment for a track.

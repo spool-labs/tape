@@ -5,7 +5,6 @@ use crate::tape::helpers::{
     authorize_tape_authority,
     verified_tape_address,
 };
-use crate::track::helpers::slot_hash_seed;
 
 pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let _args = RewindTape::try_from_bytes(data)?;
@@ -14,7 +13,6 @@ pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         authority_info,
         tape_info,
         system_info,
-        slot_hashes_info,
         event_info,
         program_info,
     ] = accounts else {
@@ -58,14 +56,14 @@ pub fn process_rewind_tape(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         return Err(TapeError::TapeExpired.into());
     }
 
-    tape.rewind(slot_hash_seed(slot_hashes_info)?);
+    tape.rewind()?;
 
     TapeRewound {
         tape: tape_address,
         id: tape.id,
         epoch,
         tree_start: tape.tracks.tree_start(),
-        nonce: tape.nonce,
+        rewind_count: tape.rewind_count,
     }
     .emit(event_info, program_info)?;
 
@@ -92,7 +90,7 @@ mod tests {
     };
     use tape_core::track::TRACK_TREE_HEIGHT;
     use tape_core::types::ContentType;
-    use tape_crypto::hash::{hash, hashv};
+    use tape_crypto::hash::hash;
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes, MerkleTree};
     use tape_test::*;
 
@@ -133,7 +131,8 @@ mod tests {
             capacity: StorageUnits::mb(100),
             active_epoch: EpochNumber(40),
             expiry_epoch: EpochNumber(80),
-            nonce: Hash([0x04; 32]),
+            rewind_count: 2,
+            encryption_index: 5,
             ..Tape::zeroed()
         };
 
@@ -160,11 +159,12 @@ mod tests {
     }
 
     /// The tape a rewind leaves: no tracks, nothing used, the counter where it
-    /// was and the next nonce
+    /// was, rewind_count incremented, and encryption_index reset to 0
     fn after_rewind(tape: Tape) -> Tape {
         Tape {
             used: StorageUnits::zero(),
-            nonce: hashv(&[&tape.nonce.to_bytes(), &SLOT_HASH.to_bytes()]),
+            rewind_count: tape.rewind_count + 1,
+            encryption_index: 0,
             tracks: TrackArchive {
                 tree: MerkleTree::zeroed(),
                 next_number: tape.tracks.next_number(),

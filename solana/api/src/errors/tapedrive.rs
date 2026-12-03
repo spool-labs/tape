@@ -31,6 +31,8 @@ pub enum TapeError {
     MidRow = 0x25,
     #[error("tape immutable")]
     TapeImmutable = 0x26,
+    #[error("encryption index overflow")]
+    EncryptionIndexOverflow = 0x27,
 
     // Epoch
     #[error("bad epoch state")]
@@ -183,6 +185,7 @@ impl TapeError {
             Self::NotEmpty => "Tape is not empty",
             Self::MidRow => "Epoch falls inside a schedule row",
             Self::TapeImmutable => "Tape is immutable and can't be rewound, or closed before it expires",
+            Self::EncryptionIndexOverflow => "Tape encryption index reached its maximum",
             Self::BadEpochState => "Epoch is not in the expected phase",
             Self::TooSoon => "Please wait - epoch duration has not elapsed",
             Self::BadSchedule => "Invalid schedule",

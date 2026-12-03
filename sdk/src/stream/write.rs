@@ -89,7 +89,7 @@ pub async fn write_bytes<Blockchain: Rpc, Cluster: Api>(
     data: &[u8],
 ) -> Result<StreamReceipt, TapedriveError> {
     let flags = client.write_options.flags;
-    let stored = encrypt_if_private(tape_key, flags, name, content_type, data).await?;
+    let stored = encrypt_if_private(client, tape_key, flags, name, content_type, data).await?;
     let payload = stored.payload.as_slice();
     // bytes with no name that are stored as given are hashed whole: they are public, or ciphertext their caller made
     let file_key_hash = match stored.file_key_hash {
@@ -193,10 +193,24 @@ where
     Cluster: Api,
     Reader: AsyncRead + Unpin,
 {
+    // a reader that is read once gives its chunk tracks no `file_key_hash` ahead of its bytes
+    if name.is_empty() && digest.is_none() {
+        return Err(TapedriveError::InvalidArgument(
+            "a stream with no name is written from memory or from a file on disk".into(),
+        ));
+    }
     let flags = client.write_options.flags;
-    let stored =
-        encrypt_reader_if_private(tape_key, flags, name, content_type, size, digest, reader)
-            .await?;
+    let stored = encrypt_reader_if_private(
+        client,
+        tape_key,
+        flags,
+        name,
+        content_type,
+        size,
+        digest,
+        reader,
+    )
+    .await?;
     // a reader that is read once gives its chunk tracks no `file_key_hash` ahead of its bytes
     let Some(file_key_hash) = stored.file_key_hash else {
         return Err(TapedriveError::InvalidArgument(

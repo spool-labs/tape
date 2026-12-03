@@ -107,7 +107,7 @@ mod tests {
         let key = ContentKey::new([0x11; CONTENT_KEY_BYTES]);
         let length = PlaintextLength(PLAIN_BODY.len() as u64);
         let mut encrypted = Vec::new();
-        encrypt_payload(&key, &Metadata::default(), PLAIN_BODY, length, &mut encrypted)
+        encrypt_payload(&key, 0, &Metadata::default(), PLAIN_BODY, length, &mut encrypted)
             .expect("encrypt");
 
         encrypted
