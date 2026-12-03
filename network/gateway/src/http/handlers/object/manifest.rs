@@ -199,10 +199,10 @@ where
     Blockchain: Rpc + 'static,
 {
     // The body runs after the request handler returns Response, so each spawned chunk
-    // decode task explicitly enters request_id, read_auth, and object_name.
+    // decode task explicitly enters request_id, read_auth, and (for KeyKind::Chunk) object_name.
     let decoded = run_in_chunk_scope(
         request_id,
-        auth,
+        auth.for_track(&chunk.track),
         decode_track_bytes(&state, chunk.track_addr, chunk.track),
     )
     .await?;

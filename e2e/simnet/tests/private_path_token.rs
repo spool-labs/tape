@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
@@ -37,7 +37,7 @@ const OUTSIDE_FILE: &str = "notes/c.txt";
 /// The tape's listing once its names are decrypted and sorted, with no entry for a chunk track or a track with no name
 const LISTED: [&str; 3] = [OUTSIDE_FILE, NESTED_FILE, FILE];
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 // a folder token and a file token open the private files they cover with their chunk tracks and leave a track with no name closed, and the listing holds `Name` tracks only
 #[test]

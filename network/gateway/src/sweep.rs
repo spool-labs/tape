@@ -3,7 +3,7 @@
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::encoding::ErasureCode;
-use tape_core::share::unix_now;
+use tape_core::types::unix_now;
 use tape_core::types::EpochNumber;
 use tape_node::config::store::GcConfig;
 use tape_node::context::NodeContext;
@@ -244,7 +244,7 @@ mod tests {
     async fn sweeps_stale_shares() {
         let store = TapeStore::new(MemoryStore::new());
         let config = GcConfig::default();
-        let now = tape_core::share::unix_now();
+        let now = tape_core::types::unix_now();
         let (live_tape, _) = put_tape(&store, TapeNumber(1), EpochNumber(10));
         let mut live_info = store.get_tape(live_tape).expect("get tape").expect("live tape");
         live_info.rewind_count = 2;

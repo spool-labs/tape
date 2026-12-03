@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::io::{duplex, AsyncWriteExt};
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
@@ -51,7 +51,7 @@ const FILM_TAIL_BYTES: usize = 1024 * 1024;
 /// The dying upload's source holds this many bytes ahead of the write
 const FEED_BUFFER_BYTES: usize = 1024 * 1024;
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 // an owner opens its own encrypted objects through a client that presents a reader key, under a token the cassette signs for that key
 #[test]

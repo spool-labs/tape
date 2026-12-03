@@ -35,7 +35,8 @@ use tape_store_api::Store;
 
 use crate::encryption_keys::TapeKeys;
 use crate::http::error::RouteError;
-use crate::http::handlers::auth::{UpstreamAuth, delegate_read_auth, tape_info, unknown_tape};
+use crate::http::handlers::auth::{UpstreamAuth, delegate_read_auth, unknown_tape};
+use crate::http::handlers::track::tape_with_pending;
 use crate::http::handlers::object::{
     CachePolicy, ObjectResponseMetadata, ranged_object_headers, read_object_response,
     resolve_range,
@@ -132,7 +133,7 @@ where
         }));
     }
 
-    let info = tape_info(state, tape)?.ok_or_else(unknown_tape)?;
+    let info = tape_with_pending(state, tape)?.ok_or_else(unknown_tape)?;
     let read_key = keys.read_key(&info).map_err(to_decrypt_error)?;
     let source = StoredSource::try_new(state, tape, &info, &object)?;
     let head = source.read_head(state, caller, object.readable.size()).await?;

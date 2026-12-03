@@ -15,7 +15,7 @@ use tape_node::features::challenge::board::{BoardRound, Outcome, Seen};
 use tape_node::features::challenge::holders::{bundle_at, own_spools};
 use tape_node::features::challenge::prover::build_batches;
 use tape_node::features::challenge::wire::to_req;
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_protocol::api::{Api, ChallengeBoard, CHALLENGE_BOARD_PATH};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
@@ -44,7 +44,7 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(120);
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(300);
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 /// What a set of boards holds for a set of rounds
 #[derive(Debug, Default)]

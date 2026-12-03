@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_api::state::Tape;
@@ -68,7 +68,7 @@ const VAULT_FILM_NAME: &str = "vault/film.bin";
 /// A large file is one full track and this much of a second
 const LARGE_TAIL_BYTES: usize = 1024 * 1024;
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 /// The tracks of the private writes that go by address
 struct Tracks {

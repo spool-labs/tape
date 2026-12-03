@@ -175,7 +175,7 @@ pub async fn read_object_response<
             let total = blob.size.to_bytes();
             if let Some(range) = resolve_range(range.as_deref(), total)? {
                 let bytes = auth
-                    .clone()
+                    .for_track(&track)
                     .scope(decode_track_range(&state, track_addr, &track, blob, range))
                     .await?;
                 let etag = object_etag(&track, Some(&blob));
@@ -185,7 +185,7 @@ pub async fn read_object_response<
     }
 
     let decoded = auth
-        .clone()
+        .for_track(&track)
         .scope(decode_track_bytes(&state, track_addr, track))
         .await?;
     let Ok(manifest) = ChunkManifest::from_bytes(&decoded.bytes, state.context.params().profile) else {
@@ -270,7 +270,8 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     let metadata = object_response_metadata(&state, track_addr)?;
-    if let Some(response) = auth
+    let track_auth = auth.for_track(&track);
+    if let Some(response) = track_auth
         .clone()
         .scope(ranged_track_bytes(
             &state,
@@ -283,7 +284,7 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     {
         return Ok(response);
     }
-    let decoded = auth
+    let decoded = track_auth
         .scope(decode_track_bytes(&state, track_addr, track))
         .await?;
     state

@@ -10,6 +10,7 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use tape_crypto::address::Address;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_node::config::gateway::S3Config;
@@ -43,7 +44,7 @@ use crate::http::handlers::s3::{
     sigv4::{verifier_from_config, shape_request},
     write::S3WriteContext,
 };
-use crate::http::handlers::{auth, health, object, site, track};
+use crate::http::handlers::{health, object, share, site, track};
 use crate::meter::GatewayMeter;
 use crate::staging::StagingStore;
 
@@ -53,6 +54,7 @@ pub struct GatewayHttpServer<Db: Store, Cluster: Api, Blockchain: Rpc> {
     meter: Arc<GatewayMeter>,
     staging: Arc<StagingStore<Db>>,
     blacklists: Arc<GatewayBlacklists>,
+    s3_delegate: Option<Address>,
     http_config: HttpConfig,
     cancel: CancellationToken,
 }
@@ -66,12 +68,14 @@ where
     /// Build the native read listener over a slice cache and meter shared with
     /// the S3 listener, so the disk-cache budget and read rate limits are each
     /// enforced once across both listeners rather than twice.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context: Arc<NodeContext<Db, Cluster, Blockchain>>,
         slice_cache: Arc<GatewaySliceCache<Db>>,
         meter: Arc<GatewayMeter>,
         staging: Arc<StagingStore<Db>>,
         blacklists: Arc<GatewayBlacklists>,
+        s3_delegate: Option<Address>,
         http_config: HttpConfig,
         cancel: CancellationToken,
     ) -> Self {
@@ -81,19 +85,18 @@ where
             meter,
             staging,
             blacklists,
+            s3_delegate,
             http_config,
             cancel,
         }
     }
 
     pub(crate) fn build_router(&self) -> Router {
-        // No route on this listener writes. Native private reads forward the client's
-        // `Authorization: Tapedrive <ReadAuth>` verbatim; the optional delegate key is
-        // loaded for consistency with S3 delegated reads.
-        let write_ctx = load_delegate(&self.context.config.gateway.s3);
+        // No route on this listener writes, and native private reads forward the client's
+        // `Authorization: Tapedrive <ReadAuth>` verbatim, so keep `write_ctx: None` and
+        // expose only the public `s3_delegate` address for `/v1/s3`.
         let state = AppState {
-            s3_delegate: write_ctx.as_ref().map(|ctx| ctx.delegate_address()),
-            write_ctx,
+            s3_delegate: self.s3_delegate,
             site_hosts: SiteHostBindings::from_config(self.context.config.gateway.site.txt_domains),
             ..AppState::reader(
                 self.context.clone(),
@@ -192,11 +195,11 @@ where
             )
             .route(
                 tape_protocol::api::TAPE_SHARES_LIST_PATH,
-                get(auth::list_shares_by_tape::<Db, Cluster, Blockchain>),
+                get(share::list_shares_by_tape::<Db, Cluster, Blockchain>),
             )
             .route(
                 tape_protocol::api::READER_SHARES_LIST_PATH,
-                get(auth::list_shares_by_reader::<Db, Cluster, Blockchain>),
+                get(share::list_shares_by_reader::<Db, Cluster, Blockchain>),
             )
             .route(
                 tape_protocol::api::TAPE_TRACK_FIND_PATH,
@@ -599,8 +602,7 @@ mod tests {
 
     use super::gateway_api_cors;
 
-    // CORS preflight on native gateway routes allows Authorization and x-tape-object-name,
-    // and no longer advertises any of the deleted x-tape-* auth/file-name headers
+    // CORS preflight on native gateway routes allows Authorization, x-tape-object-name, Range, and Content-Type
     #[tokio::test]
     async fn cors_preflight_allows_authorization_and_object_name() {
         let app = Router::new()

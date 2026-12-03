@@ -18,7 +18,7 @@ use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::hash;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_protocol::api::FindTrackVersion;
 use rpc_litesvm::LiteSvmRpc;
@@ -35,7 +35,7 @@ const TARGET_GROUPS: u64 = 1;
 const EPOCHS: u64 = 40;
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 // immutable inline, coded and stream objects refuse every delete, and an immutable tape makes its tracks the same
 #[test]

@@ -7,7 +7,7 @@ use tape_core::prelude::CompressedTrack;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::Address;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::metrics::{InMemory, Operation, Phase};
 use tape_sdk::object::ObjectBatchItem;
@@ -160,7 +160,7 @@ fn batch_phase_count(metrics: &InMemory, phase: Phase) -> u64 {
 }
 
 async fn wait_for_certified_track(
-    sdk: &Tapedrive<LiteSvmRpc, HttpApi>,
+    sdk: &Tapedrive<LiteSvmRpc, HybridApi>,
     track: &Address,
     timeout: Duration,
 ) -> CompressedTrack {

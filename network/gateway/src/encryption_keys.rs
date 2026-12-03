@@ -122,6 +122,24 @@ impl EncryptionKeys {
         // Validate the delegate key file up front, before binding listeners.
         let _write_ctx = S3WriteContext::load(delegate_key)?;
 
+        Self::try_load_with_delegate(s3_config, true)
+    }
+
+    /// Load every key file listed under `gateway.s3.encryption_keys` when the
+    /// caller has already loaded (and validated) the optional delegate signer.
+    pub fn try_load_with_delegate(
+        s3_config: &S3Config,
+        has_delegate: bool,
+    ) -> Result<Self, NodeError> {
+        if s3_config.encryption_keys.is_empty() {
+            return Ok(Self::default());
+        }
+        if !has_delegate {
+            return Err(NodeError::Config(
+                "gateway.s3.encryption_keys needs gateway.s3.delegate_key".to_string(),
+            ));
+        }
+
         let mut by_tape = HashMap::new();
         for (tape, file) in &s3_config.encryption_keys {
             let keys = load_tape_keys(*tape, file)?;

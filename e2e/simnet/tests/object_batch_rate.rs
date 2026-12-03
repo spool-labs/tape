@@ -13,7 +13,7 @@ use tape_crypto::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::tx::Txid;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_rpc::{
     CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, LatestBlockhash, Rpc, RpcError,
     RpcProgramAccountsConfig, SentTransaction, SimulationResult, TransactionError, async_trait,
@@ -293,7 +293,7 @@ async fn object_batch_rate_inner() {
 
 async fn run_batch<Blockchain: Rpc>(
     label: &str,
-    sdk: &Tapedrive<Blockchain, HttpApi>,
+    sdk: &Tapedrive<Blockchain, HybridApi>,
     metrics: &InMemory,
 ) {
     let prefix = label;
@@ -357,7 +357,7 @@ async fn run_batch<Blockchain: Rpc>(
 
 /// Peers learn of a certify a little after the chain, so poll for it
 async fn is_certified<Blockchain: Rpc>(
-    sdk: &Tapedrive<Blockchain, HttpApi>,
+    sdk: &Tapedrive<Blockchain, HybridApi>,
     track: &Address,
     timeout: Duration,
 ) -> bool {

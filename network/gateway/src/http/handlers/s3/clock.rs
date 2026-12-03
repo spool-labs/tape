@@ -1,6 +1,6 @@
 //! Wall-clock helpers and time constants shared across the S3 subsystem
 
-use std::time::{SystemTime, UNIX_EPOCH};
+pub use tape_core::types::unix_now as now_unix;
 
 /// Seconds in a minute.
 pub const SECONDS_PER_MINUTE: i64 = 60;
@@ -16,14 +16,6 @@ pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
 pub const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-
-/// Current wall-clock time as unix seconds, saturating to 0 before the epoch
-pub fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// Days since the Unix epoch (1970-01-01) for a proleptic-Gregorian date, via
 /// Howard Hinnant's branch-free `days_from_civil`. Valid for any in-range date.

@@ -36,7 +36,8 @@ use crate::http::handlers::s3::write_error::s3_write_error;
 use crate::http::handlers::s3::xml::{
     complete_multipart_upload_element, parse_complete_multipart_upload,
 };
-use crate::http::handlers::auth::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::with_tape_privacy;
+use crate::http::handlers::track::tape_with_pending;
 use crate::http::request_id::next_request_id;
 use crate::http::state::AppState;
 use super::registry::{self, Answer, Registration};
@@ -101,7 +102,7 @@ where
         max_object_bytes,
         principal,
     )?;
-    upload.flags = with_tape_privacy(tape_info(state, bucket)?.as_ref(), upload.flags);
+    upload.flags = with_tape_privacy(tape_with_pending(state, bucket)?.as_ref(), upload.flags);
     let names = StoredNames::try_new(state.encryption_keys.get(bucket), &key, upload.flags)?;
 
     // On a tape whose encryption key this gateway holds, a private upload's parts are plain and
@@ -361,7 +362,7 @@ where
             .await;
     };
 
-    let info = match tape_info(state, bucket) {
+    let info = match tape_with_pending(state, bucket) {
         Ok(Some(info)) => info,
         Ok(None) => {
             permit.refund(state);

@@ -13,7 +13,7 @@ use tape_store::ops::CredentialOps;
 use tape_store_api::Store;
 
 use crate::http::handlers::auth::{
-    UpstreamAuth, delegate_read_auth, is_private_queued, tape_for_track, tape_info,
+    UpstreamAuth, delegate_read_auth, is_private_queued, tape_for_track,
 };
 use crate::http::handlers::object::{CachePolicy, ObjectResponseMetadata, read_object_response};
 use crate::http::handlers::object::response::object_response_ranged;
@@ -25,7 +25,7 @@ use crate::http::handlers::s3::resolve::parse_bucket;
 use crate::http::handlers::s3::response::{
     head_response, head_response_parts, not_modified_response, set_last_modified,
 };
-use crate::http::handlers::track::track_with_pending;
+use crate::http::handlers::track::{tape_with_pending, track_with_pending};
 use crate::http::state::AppState;
 use crate::meter::{GatewayMeterDecision, MeterCaller};
 use super::decrypted::prepare_decrypted_read;
@@ -238,7 +238,7 @@ fn authorize_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
 ) -> Result<(), S3Error> {
     let is_private = match readable {
         Readable::Queued(object) => {
-            is_private_queued(tape_info(state, bucket)?.as_ref(), object.flags)
+            is_private_queued(tape_with_pending(state, bucket)?.as_ref(), object.flags)
         }
         Readable::Track(_) => track.is_some_and(CompressedTrack::is_private),
     };

@@ -12,8 +12,7 @@ use rand::RngCore;
 use zeroize::Zeroizing;
 
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::consts::ED25519_SIG_LEN;
-use tape_crypto::ed25519::{sig_verify, Keypair, Pubkey};
+use tape_crypto::ed25519::{Keypair, Pubkey, Signature};
 use tape_crypto::hash::{hash, Hash, HASH_BYTES};
 
 use crate::keys::encryption_key::{EncryptionKey, KeyringOwnerKey};
@@ -56,7 +55,7 @@ pub const OWNER_ENCRYPTED_KEYRING_KEY_BYTES: usize =
     LOCK_NONCE_BYTES + KEYRING_KEY_BYTES + LOCK_TAG_BYTES;
 
 /// Size of the trailing Ed25519 signature in bytes
-pub const KEYRING_SIGNATURE_BYTES: usize = ED25519_SIG_LEN;
+pub const KEYRING_SIGNATURE_BYTES: usize = Signature::LEN;
 
 const ADDRESS_BYTES: usize = 32;
 const ENTRY_AAD_BYTES: usize = KEYRING_HEADER_BYTES + ADDRESS_BYTES + 1;
@@ -389,7 +388,7 @@ pub(crate) fn build_keyring_with_randomness(
     out.extend_from_slice(&scope_ciphertext);
 
     let sig = sign_keyring_payload(signer, &out);
-    out.extend_from_slice(&sig);
+    out.extend_from_slice(&sig.to_bytes());
 
     Ok(out)
 }
@@ -561,45 +560,6 @@ pub fn decrypt_keyring_as_owner(
     })
 }
 
-/// Rebuild and re-sign an existing keyring under `new_signer` (e.g., during
-/// routine delegate rotation), preserving its scope, `encryption_index`, and
-/// active reader set while rotating the envelope `keyring_key`.
-pub fn resign_keyring(
-    bytes: &[u8],
-    encryption_key: &EncryptionKey,
-    new_signer: &Keypair,
-    expected_tape: Address,
-    expected_tape_number: u64,
-    expected_tape_rewind_count: u64,
-) -> Result<Vec<u8>, ShareError> {
-    let info = decrypt_keyring_as_owner(
-        bytes,
-        encryption_key,
-        expected_tape,
-        expected_tape_number,
-        expected_tape_rewind_count,
-    )?;
-
-    let mut readers = Vec::with_capacity(info.readers.len());
-    for addr in info.readers {
-        let pubkey = Pubkey::from_bytes(addr.to_bytes())
-            .map_err(|_| ShareError::Malformed)?;
-        readers.push(pubkey);
-    }
-
-    build_keyring(
-        new_signer,
-        encryption_key,
-        expected_tape,
-        expected_tape_number,
-        expected_tape_rewind_count,
-        info.encryption_index,
-        &info.plain_path,
-        info.is_folder,
-        &readers,
-    )
-}
-
 struct ParsedEntry<'a> {
     reader: Address,
     key_alg: u8,
@@ -613,7 +573,7 @@ struct ParsedKeyring<'a> {
     entries: Vec<ParsedEntry<'a>>,
     scope_ciphertext: &'a [u8],
     payload: &'a [u8],
-    signature: &'a [u8; KEYRING_SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 struct DecodedScopeInfo {
@@ -690,12 +650,13 @@ fn parse_keyring(bytes: &[u8]) -> Result<ParsedKeyring<'_>, ShareError> {
         .ok_or(ShareError::Truncated)?;
 
     let payload_len = bytes.len() - rest.len();
-    let (signature, trailing) = rest
+    let (signature_bytes, trailing) = rest
         .split_first_chunk::<KEYRING_SIGNATURE_BYTES>()
         .ok_or(ShareError::Truncated)?;
     if !trailing.is_empty() {
         return Err(ShareError::TrailingBytes);
     }
+    let signature = Signature::from_bytes(*signature_bytes).map_err(|_| ShareError::BadSignature)?;
 
     Ok(ParsedKeyring {
         header,
@@ -954,21 +915,20 @@ fn signing_message(payload: &[u8]) -> Vec<u8> {
     msg
 }
 
-fn sign_keyring_payload(
-    signer: &Keypair,
-    payload: &[u8],
-) -> [u8; KEYRING_SIGNATURE_BYTES] {
+fn sign_keyring_payload(signer: &Keypair, payload: &[u8]) -> Signature {
     let msg = signing_message(payload);
-    signer.sign(&msg).to_bytes()
+    signer.sign(&msg)
 }
 
 fn verify_keyring_signature(
     signer: &Address,
-    signature: &[u8; KEYRING_SIGNATURE_BYTES],
+    signature: Signature,
     payload: &[u8],
 ) -> Result<(), ShareError> {
     let msg = signing_message(payload);
-    sig_verify(signer.as_bytes(), signature, &msg)
+    let pk = Pubkey::try_from(*signer).map_err(|_| ShareError::BadSignature)?;
+    signature
+        .verify(&msg, &pk)
         .map_err(|_| ShareError::BadSignature)
 }
 
@@ -1370,19 +1330,17 @@ mod tests {
         );
     }
 
-    // owner can decrypt keyring via owner-encrypted keyring key and re-sign under a new delegate
+    // owner can decrypt keyring via owner-encrypted keyring key
     #[test]
-    fn owner_decrypt_and_resign() {
+    fn owner_decrypt() {
         let tape = Address::new_unique();
-        let authority = kp(1);
-        let old_delegate = kp(2);
-        let new_delegate = kp(3);
+        let delegate = kp(2);
         let alice = kp(10);
         let bob = kp(11);
         let ek = enc_key();
 
         let keyring = build_keyring(
-            &old_delegate,
+            &delegate,
             &ek,
             tape,
             TAPE_NUM,
@@ -1400,7 +1358,7 @@ mod tests {
         assert!(info.is_folder);
         assert!(info.encrypted_scope.ends_with('/'));
         assert_eq!(info.encryption_index, 2);
-        assert_eq!(info.signer, old_delegate.pubkey().address());
+        assert_eq!(info.signer, delegate.pubkey().address());
         assert_eq!(info.readers.len(), 2);
         assert!(info.readers.contains(&alice.pubkey().address()));
         assert!(info.readers.contains(&bob.pubkey().address()));
@@ -1412,54 +1370,6 @@ mod tests {
                 .err(),
             Some(ShareError::DecryptionFailed)
         );
-
-        // Re-sign under new_delegate
-        let resigned = resign_keyring(
-            &keyring,
-            &ek,
-            &new_delegate,
-            tape,
-            TAPE_NUM,
-            TAPE_REWIND,
-        )
-        .expect("resign");
-        let hdr = KeyringHeader::unpack(&resigned).expect("hdr");
-        assert_eq!(hdr.signer, new_delegate.pubkey().address());
-        assert_eq!(hdr.scope_hash, info.scope_hash);
-        assert_eq!(hdr.encryption_index, 2);
-
-        // Old keyring fails once delegate is rotated
-        assert_eq!(
-            decrypt_keyring_as_reader(
-                &keyring,
-                &alice,
-                tape,
-                TAPE_NUM,
-                TAPE_REWIND,
-                2,
-                info.scope_hash,
-                authority.pubkey().address(),
-                new_delegate.pubkey().address(),
-            )
-            .err(),
-            Some(ShareError::SignerNotOperator)
-        );
-
-        // Re-signed keyring decrypts cleanly for Alice under new_delegate
-        let rk = decrypt_keyring_as_reader(
-            &resigned,
-            &alice,
-            tape,
-            TAPE_NUM,
-            TAPE_REWIND,
-            2,
-            info.scope_hash,
-            authority.pubkey().address(),
-            new_delegate.pubkey().address(),
-        )
-        .expect("decrypt resigned");
-        assert_eq!(rk.plain_path(), b"taxes/2025");
-        assert_eq!(rk.encryption_index(), 2);
     }
 
     // wrong signer, wrong tape, wrong version, wrong scope, tampered bytes,

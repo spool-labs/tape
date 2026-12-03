@@ -20,7 +20,7 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestGateway,
     run_simnet_test,
 };
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::stream::manifest::MAX_TRACK_SIZE;
 use tape_sdk::tapedrive::Tapedrive;
@@ -61,7 +61,7 @@ const SMALL_TRACKS: u64 = 1;
 /// No tape in this test lists more tracks than this
 const TRACK_LIMIT: u32 = 16;
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 /// A caller of one bucket on the gateway's S3 listener
 struct Bucket {

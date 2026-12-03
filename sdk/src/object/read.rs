@@ -20,7 +20,7 @@ use crate::track::{query_track_name, ReadRole};
 
 /// A private read refuses a chunk track with this reason
 const CHUNK_TRACK_REFUSED: &str =
-    "a chunk track holds one piece of a large file, read the file by its file track";
+    "a chunk track holds one piece of a large object, read the object by its object track";
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Read a named object from a bucket.
@@ -80,8 +80,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     /// Read a private object by its plain name and write its plaintext into an async sink
     ///
-    /// The object is found by its encrypted name on the key's tape. Nodes
-    /// get the object's stored name for folder-share chunk verification.
+    /// The object is found by its encrypted name on the key's tape. For
+    /// folder-shared chunked objects, the stored name is attached as
+    /// `x-tape-object-name` only on `KeyKind::Chunk` fetches.
     pub async fn get_private_object_into<Writer: AsyncWrite + Unpin>(
         &self,
         key: &ReadKey,
@@ -91,13 +92,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let stored = key.encrypt_name(name)?.into_bytes();
         let tape = key.tape();
         let auth = self.effective_read_auth(tape);
-        let object_name = to_object_name(stored.clone());
         let read = async {
             let track = self.find_track_by_name(&tape, &stored).await?;
-            decrypt_track(self, track, key, name, writer).await
+            decrypt_track(self, track, key, name, &stored, writer).await
         };
 
-        with_read_auth(auth, with_object_name(object_name, read)).await
+        with_read_auth(auth, read).await
     }
 
     /// Read a private track by its address and write its plaintext into an async sink
@@ -119,19 +119,19 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             if record.key_kind_enum() == Some(KeyKind::Chunk) {
                 return Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into()));
             }
-            decrypt_track(self, record, key, name, writer).await
+            decrypt_track(self, record, key, name, &stored, writer).await
         };
 
-        with_read_auth(auth, with_object_name(to_object_name(stored), read)).await
+        with_read_auth(auth, read).await
     }
 
     /// Read a private track by its address alone and write its plaintext into an async sink
     ///
     /// The leaf's `key_kind` says how the track is opened. A `Value` track
-    /// was written with no name and takes the content key of an unnamed
+    /// was written with no name and takes the object encryption key of an unnamed
     /// object. A `Name` track takes its name from a node, and the read fails
     /// with `PrivacyError::NameNotListed` when a node holds none. A stream
-    /// is read by its file track, and a `Chunk` track is refused.
+    /// is read by its object track, and a `Chunk` track is refused.
     ///
     /// A read key that covers only a path decrypts no track written with
     /// no name, so its read of one fails with `PrivacyError::OutsidePath`.
@@ -146,20 +146,20 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             let record = self.get_track(track).await?;
             let stored = get_stored_name(self, &record).await?;
             let name = key.decrypt_name(&stored)?;
-            let read = decrypt_track(self, record, key, &name, writer);
-
-            with_object_name(to_object_name(stored), read).await
+            decrypt_track(self, record, key, &name, &stored, writer).await
         })
         .await
     }
 }
 
-/// The stored name a read presents to nodes, nothing for a write with no name
-fn to_object_name(stored: Vec<u8>) -> Option<Vec<u8>> {
-    match stored.is_empty() {
-        true => None,
-        false => Some(stored),
-    }
+/// Stored name hint for `KeyKind::Chunk` fetches under a folder-scoped reader key.
+///
+/// Owners/operators pass `tape.is_operator`, single-object shares match
+/// `share.key_hash == track.key_hash` directly, and `KeyKind::Name` tracks
+/// resolve their stored name on the node/gateway — none of those need
+/// `x-tape-object-name`.
+fn chunk_object_name(key: &ReadKey, stored: &[u8]) -> Option<Vec<u8>> {
+    (!key.is_owner() && key.is_folder() && !stored.is_empty()).then(|| stored.to_vec())
 }
 
 /// Fetch a track, follow it when it is a stream's manifest, and decrypt what it holds
@@ -168,6 +168,7 @@ async fn decrypt_track<Blockchain: Rpc, Cluster: Api, Writer: AsyncWrite + Unpin
     record: CompressedTrack,
     key: &ReadKey,
     name: &[u8],
+    stored: &[u8],
     writer: Writer,
 ) -> Result<PlainObjectMeta, TapedriveError> {
     let address = record.address();
@@ -195,7 +196,11 @@ async fn decrypt_track<Blockchain: Rpc, Cluster: Api, Writer: AsyncWrite + Unpin
         encrypted_length,
     );
     let timer = client.timer(Operation::ReadStream, Phase::Total);
-    let result = read_manifest_into(client, &manifest, &record, &mut decrypting).await;
+    let result = with_object_name(
+        chunk_object_name(key, stored),
+        read_manifest_into(client, &manifest, &record, &mut decrypting),
+    )
+    .await;
     timer.finish_result(&result);
     result.map_err(restore_object_error)?;
 
@@ -212,7 +217,7 @@ async fn get_stored_name<Blockchain: Rpc, Cluster: Api>(
         Some(KeyKind::Name) => get_track_name(client, record).await,
         Some(KeyKind::Chunk) => Err(TapedriveError::InvalidArgument(CHUNK_TRACK_REFUSED.into())),
         Some(KeyKind::Share | KeyKind::System) | None => Err(TapedriveError::InvalidArgument(
-            "the track's `key_kind` is neither `Name` nor `Value`, so no content key opens it".into(),
+            "the track's `key_kind` is neither `Name` nor `Value`, so no object encryption key opens it".into(),
         )),
     }
 }
@@ -364,7 +369,7 @@ mod tests {
         assert_eq!(cluster.count(LIST_OBJECTS), 0);
     }
 
-    // a `Value` track decrypts under the content key of an unnamed object, and no node is asked for a name
+    // a `Value` track decrypts under the object encryption key of an unnamed object, and no node is asked for a name
     #[tokio::test]
     async fn unnamed_track() {
         let cluster = Cluster::new();
@@ -383,7 +388,7 @@ mod tests {
         assert_eq!(cluster.count(LIST_OBJECTS), 0);
     }
 
-    // the file track of a large file with no name reads by address, with the `key_hash` its writer gave
+    // the object track of a large object with no name reads by address, with the `key_hash` its writer gave
     #[tokio::test]
     async fn unnamed_file() {
         let cluster = Cluster::new();
@@ -702,11 +707,13 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    // private reads auto-sign ReadAuth from client.identity (or honor explicit ReadOptions::read_auth) and attach x-tape-object-name
+    // private reads auto-sign ReadAuth from client.identity (or honor explicit ReadOptions::read_auth),
+    // omit x-tape-object-name for owner / single-object / KeyKind::Name reads, and attach it ONLY
+    // on KeyKind::Chunk fetches using a folder-scoped ReadKey
     #[tokio::test]
     async fn private_reads_attach_read_auth_and_object_name() {
         use std::sync::Arc;
-        use tape_core::share::unix_now;
+        use tape_core::types::unix_now;
         use tape_crypto::ed25519::Keypair;
         use tape_protocol::api::ReadAuth;
 
@@ -714,14 +721,17 @@ mod tests {
         let cassette = TapeKey::generate();
         let identity = Arc::new(Keypair::new(&mut rand::thread_rng()));
         cluster.client.identity = Some(identity.clone());
-        let expected_stored = read_key(&cassette).encrypt_name(NAME).unwrap().into_bytes();
+        let owner_key = read_key(&cassette);
+        let folder_key = share_folder(&cassette, &Tape::zeroed(), FOLDER);
+        let file_key = share_file(&cassette, &Tape::zeroed(), NAME);
+        let expected_stored = owner_key.encrypt_name(NAME).unwrap().into_bytes();
         let addr = hold_named(&cluster, &cassette, NAME);
 
-        // 1. Auto-signed from client.identity on get_private_object_into
+        // 1. Owner read of KeyKind::Name auto-signs ReadAuth and sends object_name == None
         let mut plain = Vec::new();
         cluster
             .client
-            .get_private_object_into(&read_key(&cassette), NAME, &mut plain)
+            .get_private_object_into(&owner_key, NAME, &mut plain)
             .await
             .expect("auto-signed get_private_object_into");
         assert_eq!(plain, NOTE);
@@ -735,17 +745,32 @@ mod tests {
                 .expect("ReadAuth stamped on get_track_data");
             assert_eq!(data_auth.signer, identity.pubkey().address());
             assert!(data_auth.verify(cassette.address(), unix_now()).is_ok());
-
-            let data_name = shelf
-                .seen_object_names
-                .iter()
-                .find(|(k, _)| *k == GET_TRACK_DATA)
-                .and_then(|(_, n)| n.clone())
-                .expect("object name stamped on get_track_data");
-            assert_eq!(data_name, expected_stored);
+            assert!(
+                shelf.seen_object_names.iter().all(|(_, n)| n.is_none()),
+                "owner KeyKind::Name read must send object_name == None, got {:?}",
+                shelf.seen_object_names
+            );
         }
 
-        // 2. Explicit ReadOptions::read_auth overrides client.identity on read_private_track_into
+        // 2. Folder-share and single-object-share reads of a single-track KeyKind::Name also send object_name == None
+        for key in [&folder_key, &file_key] {
+            cluster.shelf.lock().unwrap().seen_object_names.clear();
+            let mut out = Vec::new();
+            cluster
+                .client
+                .get_private_object_into(key, NAME, &mut out)
+                .await
+                .expect("share single-track read");
+            assert_eq!(out, NOTE);
+            let shelf = cluster.shelf.lock().unwrap();
+            assert!(
+                shelf.seen_object_names.iter().all(|(_, n)| n.is_none()),
+                "KeyKind::Name read must send object_name == None, got {:?}",
+                shelf.seen_object_names
+            );
+        }
+
+        // 3. Explicit ReadOptions::read_auth overrides client.identity on read_private_track_into
         let explicit_signer = Keypair::new(&mut rand::thread_rng());
         let explicit_auth = ReadAuth::issue_default(&explicit_signer, cassette.address());
         cluster.client.read_options.read_auth = Some(explicit_auth);
@@ -755,7 +780,7 @@ mod tests {
         let mut plain2 = Vec::new();
         cluster
             .client
-            .read_private_track_into(&read_key(&cassette), &addr, &mut plain2)
+            .read_private_track_into(&owner_key, &addr, &mut plain2)
             .await
             .expect("explicit read_auth read_private_track_into");
         assert_eq!(plain2, NOTE);
@@ -768,6 +793,74 @@ mod tests {
                 .and_then(|(_, a)| *a)
                 .expect("explicit ReadAuth stamped");
             assert_eq!(data_auth, explicit_auth);
+            assert!(shelf.seen_object_names.iter().all(|(_, n)| n.is_none()));
+        }
+
+        // 4. Chunked object: owner & single-object share send object_name == None on chunk fetches;
+        //    folder-scoped ReadKey sends None on manifest/find_track_by_name and Some(stored) on chunk fetches!
+        let chunked_cluster = Cluster::new();
+        let tape = cassette.address();
+        let object = encrypt(&cassette, NAME);
+        let stored_bytes = object.name.as_bytes().to_vec();
+        let key_hash = hash(&stored_bytes);
+        let size = StorageUnits::from_bytes(object.data.len() as u64);
+        let chunk = inline_track(tape, KeyKind::Chunk, key_hash, 0, TrackFlags::PRIVATE, &object.data);
+        let manifest = ChunkManifest {
+            version: MANIFEST_VERSION,
+            total_size: size,
+            chunk_count: TrackNumber(1),
+            chunk_size: StorageUnits::from_bytes(max_track_size(TAPENET_PROFILE) as u64),
+            file_key_hash: key_hash,
+            chunks: vec![ChunkEntry {
+                track: chunk.address(),
+                offset: StorageUnits::zero(),
+                size,
+            }],
+        };
+        let manifest_bytes = manifest.to_bytes().expect("manifest bytes");
+        let manifest_track =
+            inline_track(tape, KeyKind::Name, key_hash, 1, TrackFlags::PRIVATE, &manifest_bytes);
+        chunked_cluster.hold(chunk, &object.data);
+        let manifest_addr = chunked_cluster.hold(manifest_track, &manifest_bytes);
+        chunked_cluster.hold_name(manifest_addr, &stored_bytes);
+
+        // Owner and single-object share send object_name == None even on chunk fetches
+        for key in [&owner_key, &file_key] {
+            chunked_cluster.shelf.lock().unwrap().seen_object_names.clear();
+            let mut out = Vec::new();
+            chunked_cluster
+                .client
+                .get_private_object_into(key, NAME, &mut out)
+                .await
+                .expect("chunked read");
+            assert_eq!(out, NOTE);
+            let shelf = chunked_cluster.shelf.lock().unwrap();
+            assert!(
+                shelf.seen_object_names.iter().all(|(_, n)| n.is_none()),
+                "owner/single-object chunked read must send object_name == None, got {:?}",
+                shelf.seen_object_names
+            );
+        }
+
+        // Folder-scoped ReadKey sends None on manifest read and Some(stored) on chunk fetch
+        chunked_cluster.shelf.lock().unwrap().seen_object_names.clear();
+        let mut out = Vec::new();
+        chunked_cluster
+            .client
+            .get_private_object_into(&folder_key, NAME, &mut out)
+            .await
+            .expect("folder chunked read");
+        assert_eq!(out, NOTE);
+        {
+            let shelf = chunked_cluster.shelf.lock().unwrap();
+            let data_names: Vec<Option<Vec<u8>>> = shelf
+                .seen_object_names
+                .iter()
+                .filter(|(k, _)| *k == GET_TRACK_DATA)
+                .map(|(_, n)| n.clone())
+                .collect();
+            // First GET_TRACK_DATA is the KeyKind::Name manifest (None); second is the KeyKind::Chunk (Some(stored))
+            assert_eq!(data_names, vec![None, Some(expected_stored)]);
         }
     }
 }

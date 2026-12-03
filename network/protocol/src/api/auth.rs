@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem::size_of;
 
-use tape_core::share::unix_now;
+use tape_core::types::unix_now;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey, Signature};
 

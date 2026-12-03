@@ -625,7 +625,7 @@ mod tests {
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::hash::hash;
     use tape_crypto::tx::Txid;
-    use tape_peer_http::HttpApi;
+    use tape_peer_http::HybridApi;
 
     use crate::keys::tape_key::TapeKey;
     use crate::testing::blob;
@@ -754,13 +754,13 @@ mod tests {
         to_key_input(name, ContentType::Unknown, StorageUnits::zero())
     }
 
-    fn packing_client() -> Tapedrive<LiteSvmRpc, HttpApi> {
+    fn packing_client() -> Tapedrive<LiteSvmRpc, HybridApi> {
         Tapedrive::new(LiteSvmRpc::new(), Keypair::new(&mut rand::thread_rng()))
     }
 
     // Each packed run signs into one transaction, in input order.
     fn check_packed(
-        client: &Tapedrive<LiteSvmRpc, HttpApi>,
+        client: &Tapedrive<LiteSvmRpc, HybridApi>,
         tape_key: &TapeKey,
         packed: &[Vec<PreparedRegister>],
         count: usize,
@@ -842,7 +842,7 @@ mod tests {
     const NOTE: &[u8] = b"a short note";
 
     /// One inline register of the note, as it stands once its transaction is sent
-    fn sent_note(client: &Tapedrive<LiteSvmRpc, HttpApi>, tape_key: &TapeKey) -> SentInline {
+    fn sent_note(client: &Tapedrive<LiteSvmRpc, HybridApi>, tape_key: &TapeKey) -> SentInline {
         let size = StorageUnits::from_bytes(NOTE.len() as u64);
         let key_input = to_key_input(NOTE_NAME, ContentType::TextPlain, size);
 
@@ -851,7 +851,7 @@ mod tests {
 
     /// One inline register with a key input, as it stands once its transaction is sent
     fn sent_inline(
-        client: &Tapedrive<LiteSvmRpc, HttpApi>,
+        client: &Tapedrive<LiteSvmRpc, HybridApi>,
         tape_key: &TapeKey,
         key_input: KeyInput,
         raw: &[u8],
@@ -869,7 +869,7 @@ mod tests {
 
     /// One coded register with a key input, as it stands once its transaction is sent
     fn sent_coded(
-        client: &Tapedrive<LiteSvmRpc, HttpApi>,
+        client: &Tapedrive<LiteSvmRpc, HybridApi>,
         tape_key: &TapeKey,
         key_input: KeyInput,
         data: &[u8],

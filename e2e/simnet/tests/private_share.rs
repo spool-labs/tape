@@ -25,7 +25,7 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, SimnetScenario, TAPENET_GROUP_SIZE,
     TestGateway, run_simnet_test,
 };
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_privacy::decrypt::payload::decrypt_payload_with_resolver;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
@@ -67,7 +67,7 @@ const PLANTED_NAME: &str = "photos/planted.jpg";
 const NOTE: &[u8] = b"a short note";
 const LATER: &[u8] = b"a note added after the share";
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 /// The tracks of the owner's writes that Scenario 1 accesses by address
 struct Tracks {
@@ -1124,7 +1124,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
     let expired_share = ShareInfo {
         address: expiring_share_addr,
         tape: rewind_key.address(),
-        tape_number: rewound.id.as_u64(),
+        tape_number: rewound.id,
         tape_rewind_count: rewound.rewind_count,
         reader: expiring_reader_addr,
         key_hash: rewind_share.key_hash,

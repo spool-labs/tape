@@ -14,9 +14,10 @@ use tape_api::instruction::{
 };
 use tape_api::program::tapedrive::{self, share_pda, TrackAddress};
 use tape_api::state::{Share, Tape};
-use tape_core::share::{keyring_key_hash, unix_now, FOLDER_END};
+use tape_core::share::{keyring_key_hash, FOLDER_END};
 use tape_core::track::data::KeyInput;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
+use tape_core::types::{unix_now, TapeNumber};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::hash::Hash;
@@ -59,7 +60,7 @@ const MAX_CLOSES_PER_TX: usize = 16;
 pub struct ShareInfo {
     pub address: Address,
     pub tape: Address,
-    pub tape_number: u64,
+    pub tape_number: TapeNumber,
     pub tape_rewind_count: u64,
     pub reader: Address,
     pub key_hash: Hash,
@@ -73,7 +74,7 @@ impl ShareInfo {
         Self {
             address,
             tape: share.tape,
-            tape_number: share.tape_number.as_u64(),
+            tape_number: share.tape_number,
             tape_rewind_count: share.tape_rewind_count,
             reader: share.reader,
             key_hash: share.key_hash,
@@ -211,7 +212,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     && share.reader != reader
                     && share.is_active(created.tape_number, created.tape_rewind_count, now)
                 {
-                    if let Ok(pubkey) = Pubkey::from_bytes(share.reader.to_bytes()) {
+                    if let Ok(pubkey) = Pubkey::try_from(share.reader) {
                         active_readers.push(pubkey);
                     }
                 }
@@ -333,7 +334,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 if *addr == target_addr {
                     continue;
                 }
-                if let Ok(pubkey) = Pubkey::from_bytes(share.reader.to_bytes()) {
+                if let Ok(pubkey) = Pubkey::try_from(share.reader) {
                     surviving_by_scope
                         .entry(share.key_hash)
                         .or_default()
@@ -615,7 +616,7 @@ async fn decrypt_share_with_tape<Blockchain: Rpc, Cluster: Api>(
     share: &ShareInfo,
     reader: &Keypair,
 ) -> Result<ReadKey, TapedriveError> {
-    if share.tape_number != tape.id.as_u64() {
+    if share.tape_number != tape.id {
         return Err(PrivacyError::Share(ShareError::WrongTapeNumber).into());
     }
     if share.tape_rewind_count != tape.rewind_count {
@@ -1075,7 +1076,7 @@ fn validate_reader_address(reader: Address) -> Result<Pubkey, TapedriveError> {
             "reader address cannot be zero".into(),
         ));
     }
-    Pubkey::from_bytes(reader.to_bytes()).map_err(|_| {
+    Pubkey::try_from(reader).map_err(|_| {
         TapedriveError::InvalidArgument("reader key is not a valid ed25519 public key".into())
     })
 }
@@ -1286,7 +1287,7 @@ mod tests {
         assert_eq!(by_tape.len(), 1);
         assert_eq!(by_tape[0].address, active_addr);
         assert_eq!(by_tape[0].reader, alice);
-        assert_eq!(by_tape[0].tape_number, 42);
+        assert_eq!(by_tape[0].tape_number, TapeNumber(42));
         assert_eq!(by_tape[0].tape_rewind_count, 2);
 
         let by_reader = cluster

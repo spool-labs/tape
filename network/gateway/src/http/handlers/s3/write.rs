@@ -314,9 +314,9 @@ impl S3WriteContext {
         Ok((receipt.etag, receipt.manifest))
     }
 
-    /// Delete the file at `track` on `tape` as the delegate, with the chunk tracks of a large one.
+    /// Delete the object at `track` on `tape` as the delegate, with the chunk tracks of a large one.
     ///
-    /// A large private file's manifest sits behind the read gate, so the
+    /// A large private object's manifest sits behind the read gate, so the
     /// delegate signs a short-lived `ReadAuth` for the read.
     pub async fn delete_object<Db, Cluster, Blockchain>(
         &self,

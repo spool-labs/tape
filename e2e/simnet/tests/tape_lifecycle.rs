@@ -11,7 +11,7 @@ use tape_core::track::types::CompressedTrack;
 use tape_core::types::{BasisPoints, ContentType, EpochNumber, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_sdk::balance::sol_balance_of;
 use tape_sdk::error::TapedriveError;
@@ -30,7 +30,7 @@ const CAPACITY_MB: u64 = 8;
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(120);
 const RESTARTED_NODE: usize = 0;
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 #[test]
 fn tape_lifecycle() {

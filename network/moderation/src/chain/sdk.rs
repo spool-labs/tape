@@ -1,6 +1,6 @@
 //! The chain through `tape-sdk`: inline writes and deletes, reservations and extensions
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use tape_rpc::RpcError;
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_api::program::tapedrive::TrackAddress;
@@ -23,7 +23,7 @@ use crate::types::ids::TrackCount;
 
 /// A Tapedrive client paying with the configured payer
 pub struct SdkChain {
-    client: Tapedrive<SolanaRpc, HttpApi>,
+    client: Tapedrive<SolanaRpc, HybridApi>,
 }
 
 impl SdkChain {

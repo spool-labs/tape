@@ -8,7 +8,7 @@ use reqwest::header::{
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use tempfile::tempdir;
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
@@ -98,7 +98,7 @@ const README_KEY: &str = "docs/readme.txt";
 const ZETA_KEY: &str = "zeta.bin";
 const SHELF_BYTES: usize = 2_000;
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 /// A caller of one bucket on the gateway's S3 listener
 struct Bucket {

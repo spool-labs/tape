@@ -1,4 +1,4 @@
-//! Share keyring addressing, path-scope matching, and local clock helpers.
+//! Share keyring addressing and path-scope matching.
 
 use tape_crypto::hash::{hash, hashv, Hash};
 
@@ -30,15 +30,6 @@ pub fn is_path_covering(path_key: Hash, name: &[u8]) -> bool {
     }
 
     false
-}
-
-/// Current unix time in seconds; expiry is judged by the local clock.
-#[cfg(not(target_os = "solana"))]
-pub fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

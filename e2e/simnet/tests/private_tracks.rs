@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_blocks::wire::Block;
@@ -42,7 +42,7 @@ const NAME: &str = "private/notes.txt";
 const TINY_NAME: &str = "private/tiny.txt";
 const COPY_NAME: &str = "private/copy.txt";
 
-type Client = Tapedrive<LiteSvmRpc, HttpApi>;
+type Client = Tapedrive<LiteSvmRpc, HybridApi>;
 
 // an owner's private objects are encrypted under encrypted names, serve only to a reader with a share token, and decrypt only with the read key
 #[test]

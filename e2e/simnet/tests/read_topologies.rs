@@ -260,9 +260,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
         .expect("nodes ingested reader 2 share");
 
     // Verify reader 2 can discover & decrypt via a bare read-only client + identity.
-    let reader2_client = Tapedrive::new_read_only(rpc.clone())
-        .with_identity(reader2.clone())
-        .expect("reader 2 client");
+    let reader2_client = Tapedrive::new_read_only(rpc.clone()).with_identity(reader2.clone());
     let reader2_keys = reader2_client
         .decrypt_shares(&tape, &reader2)
         .await
@@ -284,9 +282,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
         .expect("nodes ingested reader 1 unshare");
 
     // Reader 1 is cut off; reader 2 still has access.
-    let reader1_client = Tapedrive::new_read_only(rpc)
-        .with_identity(reader1.clone())
-        .expect("reader 1 client");
+    let reader1_client = Tapedrive::new_read_only(rpc).with_identity(reader1.clone());
     assert!(
         reader1_client
             .decrypt_shares(&tape, &reader1)
@@ -326,7 +322,6 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     let owner_kp = Arc::new(copy_keypair(tape_key.keypair()));
     let owner_hybrid = Tapedrive::new(rpc.clone(), admin_payer(harness))
         .with_identity(owner_kp.clone())
-        .expect("owner identity")
         .with_gateway(gw_url.clone())
         .expect("owner hybrid gateway")
         .with_write_options(WriteOptions {
@@ -472,7 +467,6 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     // Unstaked reader Bob uses `Tapedrive::new_read_only(rpc).with_identity(bob).with_gateway(gw_url)`.
     let bob_hybrid = Tapedrive::new_read_only(rpc.clone())
         .with_identity(bob_kp.clone())
-        .expect("bob identity")
         .with_gateway(gw_url.clone())
         .expect("bob hybrid gateway");
 
@@ -635,7 +629,6 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     // Carol (still shared) can still decrypt her updated K1 keyring and read via gateway.
     let carol_hybrid = Tapedrive::new_read_only(rpc)
         .with_identity(carol_kp.clone())
-        .expect("carol identity")
         .with_gateway(gw_url)
         .expect("carol hybrid gateway");
     let carol_keys = carol_hybrid

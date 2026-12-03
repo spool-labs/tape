@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use solana_keypair::Keypair;
 use tape_api::program::tapedrive::TrackAddress;
@@ -17,7 +17,7 @@ use crate::scenario::SimnetScenario;
 
 impl SimnetScenario<'_> {
     /// Create an SDK client backed by the simnet chain using an arbitrary keypair.
-    pub fn sdk(&self, keypair: &Keypair) -> Tapedrive<LiteSvmRpc, HttpApi> {
+    pub fn sdk(&self, keypair: &Keypair) -> Tapedrive<LiteSvmRpc, HybridApi> {
         let rpc = self.harness.chain().rpc().clone();
         let payer = CryptoKeypair::from_solana_keypair(keypair)
             .expect("convert simnet payer to crypto keypair");
@@ -28,7 +28,7 @@ impl SimnetScenario<'_> {
     pub fn reader_sdk(
         &self,
         identity: Arc<CryptoKeypair>,
-    ) -> Result<Tapedrive<LiteSvmRpc, HttpApi>> {
+    ) -> Result<Tapedrive<LiteSvmRpc, HybridApi>> {
         let rpc = self.harness.chain().rpc().clone();
 
         Tapedrive::new_with_identity(rpc, identity).context("build reader sdk")

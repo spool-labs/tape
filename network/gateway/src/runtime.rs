@@ -32,12 +32,14 @@ use crate::drain::health::DrainStatus;
 use crate::drain::run::WriteDrain;
 use crate::encryption_keys::EncryptionKeys;
 use crate::http::handlers::s3::accounting::Accounting;
+use crate::http::handlers::s3::write::S3WriteContext;
 use crate::http::server::{load_delegate, GatewayHttpServer, GatewayS3AdminServer, GatewayS3Server};
 use crate::meter::GatewayMeter;
 use crate::staging::StagingStore;
 use crate::store::GatewayStoreManager;
 
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise_with_context<Db, Cluster, Blockchain>(
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
     config: NodeConfig,
@@ -46,6 +48,7 @@ async fn supervise_with_context<Db, Cluster, Blockchain>(
     meter: Arc<GatewayMeter>,
     staging: Arc<StagingStore<Db>>,
     blacklists: Arc<GatewayBlacklists>,
+    write_ctx: Option<Arc<S3WriteContext>>,
     encryption_keys: Arc<EncryptionKeys>,
     start: LiveStart,
     cancel: CancellationToken,
@@ -87,7 +90,6 @@ where
             .saturating_add(1);
         accounting.seed_audit_sequence(next_audit_sequence);
 
-        let write_ctx = load_delegate(&config.gateway.s3);
         let s3_server = GatewayS3Server::new(
             context.clone(),
             slice_cache.clone(),
@@ -217,8 +219,28 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
+    // Load the optional S3 delegate key once at startup. When encryption_keys are
+    // configured, a missing or unreadable delegate key stops the gateway before a
+    // listener binds; otherwise a failed delegate load degrades to read-only.
+    let write_ctx = if !config.gateway.s3.encryption_keys.is_empty() {
+        let delegate_key = config.gateway.s3.delegate_key.as_deref().ok_or_else(|| {
+            NodeError::Config(
+                "gateway.s3.encryption_keys needs gateway.s3.delegate_key".to_string(),
+            )
+        })?;
+        let ctx = S3WriteContext::load(delegate_key)?;
+        info!(delegate = %ctx.delegate_address(), "s3 delegate signer loaded");
+        Some(Arc::new(ctx))
+    } else {
+        load_delegate(&config.gateway.s3)
+    };
+    let s3_delegate = write_ctx.as_ref().map(|ctx| ctx.delegate_address());
+
     // A key file that can't be loaded stops the gateway here, before a listener binds.
-    let encryption_keys = Arc::new(EncryptionKeys::try_load(&config.gateway.s3)?);
+    let encryption_keys = Arc::new(EncryptionKeys::try_load_with_delegate(
+        &config.gateway.s3,
+        write_ctx.is_some(),
+    )?);
 
     // The slice cache and per-IP meter are built once and shared by the native
     // read listener and the S3 listener, so the disk-cache budget and the rate
@@ -248,6 +270,7 @@ where
         meter.clone(),
         staging.clone(),
         blacklists.clone(),
+        s3_delegate,
         config.http.clone(),
         cancel.clone(),
     );
@@ -266,6 +289,7 @@ where
         meter,
         staging,
         blacklists,
+        write_ctx,
         encryption_keys,
         start,
         cancel,

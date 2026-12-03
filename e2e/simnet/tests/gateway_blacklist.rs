@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use reqwest::header::{HOST, IF_NONE_MATCH, RANGE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -42,7 +42,7 @@ const LATE_BODY: &[u8] = b"written after the unlisting";
 const EXPIRING_BODY: &[u8] = b"content an expiring blacklist tape removes";
 const INDEX_BODY: &[u8] = b"<html><body>unlisted site</body></html>";
 
-type Writer = Tapedrive<LiteSvmRpc, HttpApi>;
+type Writer = Tapedrive<LiteSvmRpc, HybridApi>;
 
 // gateways deny what followed blacklists remove or unlist, across restarts and instances
 #[test]

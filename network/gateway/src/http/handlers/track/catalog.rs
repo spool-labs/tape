@@ -59,7 +59,7 @@ pub async fn get_track_data<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let track_addr = parse_address(&track_id, "track id")?;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
-    // This gateway's own store serves the blob metadata, so an admitted caller needs no node token.
+    // Served from this gateway's own store, so no upstream forwarding context is needed.
     authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
     let data = track_data_with_pending(&state, track_addr, track.tape)?.ok_or(RouteError::NotFound)?;
@@ -212,7 +212,7 @@ fn find_track_in<Db: Store>(
         )?,
         None => Vec::new(),
     };
-    // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
+    // An object track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
     // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
     // an in-progress `Prepare` (`K_next`) is never exposed before certification.
     let mut matches =

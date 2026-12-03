@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use tape_core::bls::BlsSignature;
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
 use tape_core::track::blob::BlobEncoding;
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
     WallTime,
@@ -129,10 +128,9 @@ impl TapeInfo {
         }
     }
 
-    /// Whether `key` matches the tape's `authority` or its non-default `delegate`.
-    pub fn is_operator(&self, key: NetworkTlsPubkey) -> bool {
-        let caller = Address::new(*key.as_bytes());
-        caller != Address::default() && (caller == self.authority || caller == self.delegate)
+    /// Whether `signer` matches the tape's `authority` or its non-default `delegate`.
+    pub fn is_operator(&self, signer: Address) -> bool {
+        signer != Address::default() && (signer == self.authority || signer == self.delegate)
     }
 }
 
@@ -930,15 +928,15 @@ mod tests {
         let decoded: TapeInfo = wincode::deserialize(&bytes).unwrap();
         assert_eq!(info, decoded);
 
-        assert!(info.is_operator(NetworkTlsPubkey::new(authority.to_bytes())));
-        assert!(!info.is_operator(NetworkTlsPubkey::new(delegate.to_bytes())));
-        assert!(!info.is_operator(NetworkTlsPubkey::default()));
+        assert!(info.is_operator(authority));
+        assert!(!info.is_operator(delegate));
+        assert!(!info.is_operator(Address::default()));
 
         let delegated = TapeInfo { delegate, ..info };
-        assert!(delegated.is_operator(NetworkTlsPubkey::new(authority.to_bytes())));
-        assert!(delegated.is_operator(NetworkTlsPubkey::new(delegate.to_bytes())));
-        assert!(!delegated.is_operator(NetworkTlsPubkey::new(stranger.to_bytes())));
-        assert!(!delegated.is_operator(NetworkTlsPubkey::default()));
+        assert!(delegated.is_operator(authority));
+        assert!(delegated.is_operator(delegate));
+        assert!(!delegated.is_operator(stranger));
+        assert!(!delegated.is_operator(Address::default()));
 
         let record = ShareRecord {
             tape_number: TapeNumber(1),

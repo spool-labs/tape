@@ -17,7 +17,7 @@ use tape_crypto::Address;
 use tape_protocol::api::{SLICE_BODY_LIMIT, SLICE_BYTES_LIMIT, SYNC_MAX_BYTES, SYNC_MAX_TRACKS};
 use tape_protocol::ApiError;
 
-use crate::client::map_reqwest;
+use crate::http_util::map_reqwest;
 use crate::watch::{SliceWatch, Watch};
 
 /// Most bytes a body read reserves before any arrive

@@ -34,6 +34,7 @@ pub async fn get_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
     let read = auth
+        .for_track(&track)
         .scope(read_cached_slice(&state, track_addr, track.tape, spool_id))
         .await?;
     let data = read.data;

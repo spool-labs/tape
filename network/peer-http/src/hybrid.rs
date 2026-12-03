@@ -1,15 +1,10 @@
-//! Hybrid `Api` transport combining a gateway for read/catalog/proof/share queries
-//! with direct `HttpApi` connections to storage nodes for writes and node-protocol calls.
+//! Hybrid `Api` transport combining an optional gateway for read/catalog/proof/share
+//! queries with direct `HttpApi` connections to storage nodes for writes and node-protocol calls.
 //!
-//! When storage nodes enable `local_access_threshold > 0`, unstaked SDK clients cannot
-//! read slices, inline track data, catalogs, proofs, or share listings directly from
-//! storage nodes, while direct writes (`put_slice`, `certify`) remain open. `HybridApi`
-//! lets a single `Tapedrive` client handle both seamlessly:
-//! - Reads, catalog queries, proofs, share listings, and health route through `gateway`
-//!   (carrying `Authorization: Tapedrive <base64(ReadAuth)>` and `x-tape-object-name`).
-//! - Writes (`put_slice`, `certify`) and node-protocol calls (`get_slice_window`,
-//!   `invalidate`, `sync_*`, `repair`, `vote`, `challenge`) go directly to storage nodes
-//!   via `direct`.
+//! When a gateway is configured, reads, catalog queries, proofs, share listings, and health
+//! route through `gateway` while writes (`put_slice`, `certify`) and node-protocol calls
+//! (`get_slice_window`, `invalidate`, `sync_*`, `repair`, `vote`, `challenge`) go directly
+//! to storage nodes via `direct`. When `gateway` is `None`, all calls go through `direct`.
 
 use std::sync::Arc;
 
@@ -21,17 +16,26 @@ use tape_protocol::api::*;
 use crate::client::HttpApi;
 use crate::gateway::GatewayApi;
 
-/// Routes read/catalog/proof/share calls to a `GatewayApi` and write/node-protocol
-/// calls directly to storage nodes via `HttpApi`.
+/// Routes read/catalog/proof/share calls to an optional `GatewayApi` (falling back
+/// to `direct` when no gateway is configured) and write/node-protocol calls directly
+/// to storage nodes via `HttpApi`.
 #[derive(Clone)]
 pub struct HybridApi {
     direct: Arc<HttpApi>,
-    gateway: GatewayApi,
+    gateway: Option<GatewayApi>,
 }
 
 impl HybridApi {
-    /// Wrap an existing direct `HttpApi` and `GatewayApi`.
-    pub fn new(direct: Arc<HttpApi>, gateway: GatewayApi) -> Self {
+    /// Wrap a direct `HttpApi` with no gateway (`is_gateway() == false`).
+    pub fn direct_only(direct: Arc<HttpApi>) -> Self {
+        Self {
+            direct,
+            gateway: None,
+        }
+    }
+
+    /// Wrap an existing direct `HttpApi` and optional `GatewayApi`.
+    pub fn new(direct: Arc<HttpApi>, gateway: Option<GatewayApi>) -> Self {
         Self { direct, gateway }
     }
 
@@ -41,7 +45,32 @@ impl HybridApi {
         gateway_url: impl Into<String>,
     ) -> Result<Self, ApiError> {
         let gateway = GatewayApi::new(gateway_url)?;
-        Ok(Self { direct, gateway })
+        Ok(Self {
+            direct,
+            gateway: Some(gateway),
+        })
+    }
+
+    /// Return a copy configured to route read/catalog/proof/share calls through `gateway`.
+    pub fn with_gateway(&self, gateway: GatewayApi) -> Self {
+        Self {
+            direct: self.direct.clone(),
+            gateway: Some(gateway),
+        }
+    }
+
+    /// Return a copy configured to route read/catalog/proof/share calls through `gateway_url`.
+    pub fn with_gateway_url(&self, gateway_url: impl Into<String>) -> Result<Self, ApiError> {
+        Ok(self.with_gateway(GatewayApi::new(gateway_url)?))
+    }
+
+    /// Return a copy using a replacement direct `HttpApi` (for example after setting a
+    /// local mTLS identity) while preserving any configured gateway client.
+    pub fn with_direct(&self, direct: Arc<HttpApi>) -> Self {
+        Self {
+            direct,
+            gateway: self.gateway.clone(),
+        }
     }
 
     /// Access the underlying direct storage-node client.
@@ -49,18 +78,9 @@ impl HybridApi {
         &self.direct
     }
 
-    /// Access the underlying gateway client.
-    pub fn gateway(&self) -> &GatewayApi {
-        &self.gateway
-    }
-
-    /// Return a copy using a replacement direct `HttpApi` (for example after setting a
-    /// local mTLS identity) while reusing the gateway client.
-    pub fn with_direct(&self, direct: Arc<HttpApi>) -> Self {
-        Self {
-            direct,
-            gateway: self.gateway.clone(),
-        }
+    /// Access the underlying gateway client, if configured.
+    pub fn gateway(&self) -> Option<&GatewayApi> {
+        self.gateway.as_ref()
     }
 }
 
@@ -71,7 +91,7 @@ impl Api for HybridApi {
     }
 
     fn is_gateway(&self) -> bool {
-        true
+        self.gateway.is_some()
     }
 
     async fn put_slice(&self, node: Address, req: &PutSliceReq) -> Result<PutSliceRes, ApiError> {
@@ -79,7 +99,10 @@ impl Api for HybridApi {
     }
 
     async fn get_slice(&self, node: Address, req: &GetSliceReq) -> Result<GetSliceRes, ApiError> {
-        self.gateway.get_slice(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_slice(node, req).await,
+            None => self.direct.get_slice(node, req).await,
+        }
     }
 
     async fn get_slice_window(
@@ -91,7 +114,10 @@ impl Api for HybridApi {
     }
 
     async fn get_track(&self, node: Address, req: &GetTrackReq) -> Result<GetTrackRes, ApiError> {
-        self.gateway.get_track(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_track(node, req).await,
+            None => self.direct.get_track(node, req).await,
+        }
     }
 
     async fn get_track_by_number(
@@ -99,7 +125,10 @@ impl Api for HybridApi {
         node: Address,
         req: &GetTrackByNumberReq,
     ) -> Result<GetTrackByNumberRes, ApiError> {
-        self.gateway.get_track_by_number(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_track_by_number(node, req).await,
+            None => self.direct.get_track_by_number(node, req).await,
+        }
     }
 
     async fn find_track(
@@ -107,7 +136,10 @@ impl Api for HybridApi {
         node: Address,
         req: &FindTrackReq,
     ) -> Result<FindTrackRes, ApiError> {
-        self.gateway.find_track(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.find_track(node, req).await,
+            None => self.direct.find_track(node, req).await,
+        }
     }
 
     async fn find_track_by_name(
@@ -115,7 +147,10 @@ impl Api for HybridApi {
         node: Address,
         req: &FindTrackByNameReq,
     ) -> Result<FindTrackByNameRes, ApiError> {
-        self.gateway.find_track_by_name(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.find_track_by_name(node, req).await,
+            None => self.direct.find_track_by_name(node, req).await,
+        }
     }
 
     async fn list_tracks_by_tape(
@@ -123,7 +158,10 @@ impl Api for HybridApi {
         node: Address,
         req: &ListTracksByTapeReq,
     ) -> Result<ListTracksByTapeRes, ApiError> {
-        self.gateway.list_tracks_by_tape(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.list_tracks_by_tape(node, req).await,
+            None => self.direct.list_tracks_by_tape(node, req).await,
+        }
     }
 
     async fn list_objects(
@@ -131,7 +169,10 @@ impl Api for HybridApi {
         node: Address,
         req: &ListObjectsReq,
     ) -> Result<ListObjectsRes, ApiError> {
-        self.gateway.list_objects(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.list_objects(node, req).await,
+            None => self.direct.list_objects(node, req).await,
+        }
     }
 
     async fn list_shares_by_tape(
@@ -139,7 +180,10 @@ impl Api for HybridApi {
         node: Address,
         req: &ListSharesByTapeReq,
     ) -> Result<ListSharesByTapeRes, ApiError> {
-        self.gateway.list_shares_by_tape(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.list_shares_by_tape(node, req).await,
+            None => self.direct.list_shares_by_tape(node, req).await,
+        }
     }
 
     async fn list_shares_by_reader(
@@ -147,7 +191,10 @@ impl Api for HybridApi {
         node: Address,
         req: &ListSharesByReaderReq,
     ) -> Result<ListSharesByReaderRes, ApiError> {
-        self.gateway.list_shares_by_reader(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.list_shares_by_reader(node, req).await,
+            None => self.direct.list_shares_by_reader(node, req).await,
+        }
     }
 
     async fn get_track_data(
@@ -155,7 +202,10 @@ impl Api for HybridApi {
         node: Address,
         req: &GetTrackDataReq,
     ) -> Result<GetTrackDataRes, ApiError> {
-        self.gateway.get_track_data(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_track_data(node, req).await,
+            None => self.direct.get_track_data(node, req).await,
+        }
     }
 
     async fn get_track_proof(
@@ -163,7 +213,10 @@ impl Api for HybridApi {
         node: Address,
         req: &GetTrackProofReq,
     ) -> Result<GetTrackProofRes, ApiError> {
-        self.gateway.get_track_proof(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_track_proof(node, req).await,
+            None => self.direct.get_track_proof(node, req).await,
+        }
     }
 
     async fn get_track_name(
@@ -171,7 +224,10 @@ impl Api for HybridApi {
         node: Address,
         req: &GetTrackNameReq,
     ) -> Result<GetTrackNameRes, ApiError> {
-        self.gateway.get_track_name(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_track_name(node, req).await,
+            None => self.direct.get_track_name(node, req).await,
+        }
     }
 
     async fn sync_slices(
@@ -223,7 +279,10 @@ impl Api for HybridApi {
         node: Address,
         req: &GetHealthReq,
     ) -> Result<GetHealthRes, ApiError> {
-        self.gateway.get_health(node, req).await
+        match &self.gateway {
+            Some(gw) => gw.get_health(node, req).await,
+            None => self.direct.get_health(node, req).await,
+        }
     }
 }
 
@@ -402,6 +461,7 @@ mod tests {
         let hybrid = HybridApi::from_gateway_url(direct, gw_base).expect("hybrid");
 
         assert!(hybrid.is_gateway());
+        assert!(hybrid.gateway().is_some());
 
         // Write: put_slice + certify go to direct storage node, and accepted_bytes updates.
         let payload = vec![0xabu8; 128];
@@ -453,5 +513,123 @@ mod tests {
             decode_object_name(gw_name.lock().unwrap().as_deref().unwrap()),
             Ok(object_name)
         );
+    }
+
+    // direct-only HybridApi routes both reads and writes to direct storage nodes,
+    // reports is_gateway() == false, and supports upgrading via with_gateway_url
+    #[tokio::test]
+    async fn hybrid_direct_only_routes_all_calls_to_direct() {
+        install_default_provider();
+        let mut rng = thread_rng();
+        let node_tls = EdKeypair::new(&mut rng);
+        let node_tls_pubkey = NetworkTlsPubkey::new(node_tls.pubkey().to_bytes());
+        let node_addr = Address::new_unique();
+        let track = Address::new_unique();
+
+        let receipt = wincode::serialize(&BlsSignResponse {
+            signature: BlsPrivateKey::from_random().sign(b"cert").unwrap(),
+            node: node_addr,
+            epoch: EpochNumber(1),
+        })
+        .unwrap();
+
+        let direct_puts = Arc::new(AtomicUsize::new(0));
+        let direct_gets = Arc::new(AtomicUsize::new(0));
+        let direct_health = Arc::new(AtomicUsize::new(0));
+        let direct_router = Router::new()
+            .route(
+                "/v1/tracks/{track}/slices/{spool}",
+                put({
+                    let direct_puts = direct_puts.clone();
+                    let receipt = receipt.clone();
+                    move |_body: Bytes| {
+                        let direct_puts = direct_puts.clone();
+                        let receipt = receipt.clone();
+                        async move {
+                            direct_puts.fetch_add(1, Ordering::Relaxed);
+                            receipt
+                        }
+                    }
+                })
+                .get({
+                    let direct_gets = direct_gets.clone();
+                    move || {
+                        let direct_gets = direct_gets.clone();
+                        async move {
+                            direct_gets.fetch_add(1, Ordering::Relaxed);
+                            b"direct-slice".to_vec()
+                        }
+                    }
+                }),
+            )
+            .route(
+                NODE_HEALTH_PATH,
+                get({
+                    let direct_health = direct_health.clone();
+                    move || {
+                        let direct_health = direct_health.clone();
+                        async move {
+                            direct_health.fetch_add(1, Ordering::Relaxed);
+                            axum::http::StatusCode::OK
+                        }
+                    }
+                }),
+            );
+        let (node_sock, node_handle) = serve_tls(node_tls, direct_router).await;
+
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(PeerNode {
+            node: node_addr,
+            bls_pubkey: BlsPubkey::new_unique(),
+            tls_pubkey: node_tls_pubkey,
+            network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], node_sock.port()),
+            preferences: test_preferences(),
+            stake: TAPE(0),
+            name: [0u8; 32],
+        });
+        let direct = Arc::new(HttpApi::with_default_timeouts(peer_manager));
+        let hybrid = HybridApi::direct_only(direct);
+
+        assert!(!hybrid.is_gateway());
+        assert!(hybrid.gateway().is_none());
+
+        let payload = vec![0x55u8; 64];
+        hybrid
+            .put_slice(
+                node_addr,
+                &PutSliceReq {
+                    track,
+                    spool: SpoolIndex(0),
+                    body: Bytes::from(payload.clone()),
+                },
+            )
+            .await
+            .expect("put_slice");
+        let slice = hybrid
+            .get_slice(node_addr, &GetSliceReq { track, spool: SpoolIndex(0) })
+            .await
+            .expect("get_slice");
+        let health = hybrid
+            .get_health(node_addr, &GetHealthReq)
+            .await
+            .expect("get_health");
+
+        assert_eq!(slice.data.as_ref(), b"direct-slice");
+        assert!(health.ok);
+        assert_eq!(hybrid.accepted_bytes(), payload.len() as u64);
+        assert_eq!(direct_puts.load(Ordering::Relaxed), 1);
+        assert_eq!(direct_gets.load(Ordering::Relaxed), 1);
+        assert_eq!(direct_health.load(Ordering::Relaxed), 1);
+
+        let upgraded = hybrid
+            .with_gateway_url("http://127.0.0.1:9999")
+            .expect("with_gateway_url");
+        assert!(upgraded.is_gateway());
+        assert_eq!(
+            upgraded.gateway().map(|g| g.base_url()),
+            Some("http://127.0.0.1:9999")
+        );
+
+        node_handle.abort();
     }
 }

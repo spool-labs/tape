@@ -48,9 +48,9 @@ impl<Blockchain: Rpc> Gateway<Blockchain> {
     }
 
     /// Set the default signing identity used to auto-sign `ReadAuth` on private reads.
-    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Result<Self, TapedriveError> {
-        self.inner = self.inner.with_identity(identity)?;
-        Ok(self)
+    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Self {
+        self.inner = self.inner.with_identity(identity);
+        self
     }
 
     /// Replace the read concurrency knobs and optional `ReadAuth`.
@@ -175,7 +175,13 @@ impl<Blockchain: Rpc> Gateway<Blockchain> {
         result
     }
 
-    /// Copy an object from a bucket by key into a sink as its bytes arrive
+    /// Copy an object from a bucket by key into a sink as its bytes arrive.
+    ///
+    /// Because `/bucket/{tape}/{key}` is a single-request fetch with no prior
+    /// metadata lookup, setting [`Self::with_identity`] attaches a signed
+    /// `ReadAuth` for `bucket` unconditionally (even if the bucket is public).
+    /// Track-addressed methods such as [`Self::read_track`] only auto-sign when
+    /// `track.is_private()`.
     pub async fn get_object_into<Writer: AsyncWrite + Unpin>(
         &self,
         bucket: &Address,
@@ -199,6 +205,12 @@ impl<Blockchain: Rpc> Gateway<Blockchain> {
     }
 
     /// Read a named object from a bucket through the gateway.
+    ///
+    /// Because `/bucket/{tape}/{key}` is a single-request fetch with no prior
+    /// metadata lookup, setting [`Self::with_identity`] attaches a signed
+    /// `ReadAuth` for `bucket` unconditionally (even if the bucket is public).
+    /// Track-addressed methods such as [`Self::read_track`] only auto-sign when
+    /// `track.is_private()`.
     pub async fn get_object(&self, bucket: &Address, name: &str) -> Result<Vec<u8>, TapedriveError> {
         let auth = self.inner.effective_read_auth(*bucket);
         with_read_auth(
@@ -249,9 +261,9 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, GatewayApi> {
     }
 
     /// Set the default signing identity used to auto-sign `ReadAuth` on private reads.
-    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Result<Self, TapedriveError> {
+    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Self {
         self.identity = Some(identity);
-        Ok(self)
+        self
     }
 }
 
@@ -341,7 +353,7 @@ mod tests {
     }
 
     // Gateway::with_identity and ReadOptions::read_auth stamp Authorization: Tapedrive <ReadAuth>
-    // on decoded endpoints and on Deref private object reads (with x-tape-object-name)
+    // on decoded endpoints and on Deref private object reads (without x-tape-object-name for owner KeyKind::Name reads)
     #[tokio::test]
     async fn gateway_private_reads_stamp_read_auth_and_object_name() {
         use std::sync::Mutex;
@@ -349,7 +361,7 @@ mod tests {
         use axum::http::HeaderMap;
         use tape_api::program::tapedrive::TrackAddress;
         use tape_api::state::Tape;
-        use tape_core::share::unix_now;
+        use tape_core::types::unix_now;
         use tape_core::track::data::BlobData;
         use tape_core::track::types::{TrackFlags, TrackState, ValueKind};
         use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
@@ -497,8 +509,7 @@ mod tests {
         };
         let gateway = Tapedrive::new_gateway_read_only(LiteSvmRpc::new(), base.clone())
             .expect("gateway")
-            .with_identity(reader.clone())
-            .expect("with_identity");
+            .with_identity(reader.clone());
         gateway.store_state(state);
 
         // 1. Decoded bucket read auto-signs ReadAuth for bucket
@@ -509,7 +520,7 @@ mod tests {
         let track_raw = gateway.read_track(&track_addr).await.expect("read_track");
         assert_eq!(track_raw, b"track bytes");
 
-        // 3. Deref get_private_object_into stamps ReadAuth + x-tape-object-name and decrypts
+        // 3. Deref get_private_object_into stamps ReadAuth (and omits x-tape-object-name for owner KeyKind::Name reads)
         let mut out = Vec::new();
         gateway
             .get_private_object_into(&read_key, plain_name, &mut out)
@@ -526,7 +537,7 @@ mod tests {
                 assert!(auth.verify(tape_addr, unix_now()).is_ok());
             }
             let names = captured_names.lock().unwrap();
-            assert_eq!(names.as_slice(), &[Some(encrypted.name.as_bytes().to_vec())]);
+            assert_eq!(names.as_slice(), &[None]);
         }
 
         // 4. Explicit ReadOptions::read_auth works without identity

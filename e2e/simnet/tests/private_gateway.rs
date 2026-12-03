@@ -5,7 +5,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_MODIF
 
 use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::unix_now;
+use tape_core::types::unix_now;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::TrackFlags;
 use tape_core::types::{BasisPoints, StorageUnits};

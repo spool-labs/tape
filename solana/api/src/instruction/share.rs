@@ -16,10 +16,6 @@ pub struct CreateShare {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct CloseShare {}
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct RotateTapeKey {}
-
 pub fn build_create_share_ix(
     fee_payer: Address,
     signer: Address,
@@ -77,28 +73,6 @@ pub fn build_close_share_ix(
     }
 }
 
-pub fn build_rotate_tape_key_ix(
-    fee_payer: Address,
-    signer: Address,
-    tape: Address,
-) -> Instruction {
-    let (system_address, _) = system_pda();
-    let (event_address, _) = event_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(signer.into(), true),
-            AccountMeta::new(tape.into(), false),
-            AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(event_address.into(), false),
-            AccountMeta::new_readonly(tapedrive::ID, false),
-        ],
-        data: RotateTapeKey {}.to_bytes(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,9 +100,5 @@ mod tests {
         let close_ix = build_close_share_ix(fee_payer, signer, tape, share, fee_payer);
         assert_eq!(close_ix.data[0], TapeInstruction::CloseShare as u8);
         CloseShare::try_from_bytes(&close_ix.data[1..]).expect("decode CloseShare");
-
-        let rotate_ix = build_rotate_tape_key_ix(fee_payer, signer, tape);
-        assert_eq!(rotate_ix.data[0], TapeInstruction::RotateTapeKey as u8);
-        RotateTapeKey::try_from_bytes(&rotate_ix.data[1..]).expect("decode RotateTapeKey");
     }
 }

@@ -33,7 +33,8 @@ use crate::http::handlers::s3::xml::{
     PartEntry, UploadEntry, initiate_multipart_upload_body, list_multipart_uploads_body,
     list_parts_body,
 };
-use crate::http::handlers::auth::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::with_tape_privacy;
+use crate::http::handlers::track::tape_with_pending;
 use crate::http::state::AppState;
 use super::upload_state::{self, MIN_PART_SIZE, PartLimits};
 
@@ -69,7 +70,7 @@ where
 
     // A key too long to store once encrypted is refused here, before a part is staged.
     if let Some(keys) = state.encryption_keys.get(bucket) {
-        let landing = with_tape_privacy(tape_info(state, bucket)?.as_ref(), flags);
+        let landing = with_tape_privacy(tape_with_pending(state, bucket)?.as_ref(), flags);
         StoredNames::try_new(Some(keys), &key, landing)?;
     }
 

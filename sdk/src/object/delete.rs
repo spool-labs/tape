@@ -224,7 +224,7 @@ mod tests {
     #[tokio::test]
     async fn delete_private_manifest_auto_signs_operator_read_auth() {
         use tape_core::encoding::TAPENET_PROFILE;
-        use tape_core::share::unix_now;
+        use tape_core::types::unix_now;
         use tape_core::types::{StorageUnits, TrackNumber};
         use crate::stream::manifest::{max_track_size, ChunkEntry, ChunkManifest, MANIFEST_VERSION};
 

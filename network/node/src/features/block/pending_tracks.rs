@@ -4,11 +4,11 @@
 //! the pending queue, so SDK reads, peer queries, `put_slice`, and `certify`
 //! see new tracks at confirmed latency rather than waiting for finalization.
 //!
-//! Only `Reserve`, `Register`, `Certify` and a tape's `Close`, `Rewind` and
-//! `Renew` flow through pending state. `Invalidate` and `Delete` are
-//! destructive and remain on the finalized path — exposing them from confirmed
-//! state risks showing a track as gone when the block that removed it gets
-//! reorged out.
+//! `Reserve`, `Register`, `Certify`, a tape's `Close`, `Rewind`, `Renew`,
+//! `RotateKey`, `SetDelegate`, and `ShareCreated` / `ShareClosed` flow through
+//! pending state. `Invalidate` and `Delete` are destructive and remain on the
+//! finalized path — exposing them from confirmed state risks showing a track as
+//! gone when the block that removed it gets reorged out.
 //!
 //! Reservations are here because a track without its tape is not servable: a
 //! proof needs the tape's track set, so a fresh tape's first track would be

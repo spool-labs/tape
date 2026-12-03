@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tape_peer_http::HttpApi;
+use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_api::program::tapedrive::{history_pda, TrackAddress};
@@ -157,7 +157,7 @@ async fn run() {
 }
 
 async fn wait_span(
-    sdk: &Tapedrive<LiteSvmRpc, HttpApi>,
+    sdk: &Tapedrive<LiteSvmRpc, HybridApi>,
     pool: Address,
     epoch: EpochNumber,
     timeout: Duration,
@@ -187,7 +187,7 @@ async fn wait_span(
 }
 
 async fn find_span(
-    sdk: &Tapedrive<LiteSvmRpc, HttpApi>,
+    sdk: &Tapedrive<LiteSvmRpc, HybridApi>,
     pool: Address,
     epoch: EpochNumber,
 ) -> Result<bool, TapedriveError> {

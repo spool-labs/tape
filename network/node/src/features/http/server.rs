@@ -434,7 +434,6 @@ async fn handle_http_error(_error: BoxError) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-/// Service routes 503 until bootstrap catch-up completes; status routes are
 /// Streams a peer may have open at once, and resets it may leave pending.
 ///
 /// Hyper's defaults are sized against hostile traffic: twenty pending resets
@@ -459,6 +458,7 @@ fn tune_h2<A>(server: &mut axum_server::Server<A>) {
         .initial_connection_window_size(H2_CONNECTION_WINDOW);
 }
 
+/// Service routes 503 until bootstrap catch-up completes; status routes are
 /// registered outside this layer and serve throughout.
 async fn require_ready<Db: Store, Cluster: Api, Blockchain: Rpc>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,

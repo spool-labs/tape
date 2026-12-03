@@ -352,7 +352,7 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
             .map_err(store_error)?,
         None => Vec::new(),
     };
-    // A file track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
+    // An object track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
     // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
     // an in-progress `Prepare` (`K_next`) is never exposed before certification.
     let mut matches =

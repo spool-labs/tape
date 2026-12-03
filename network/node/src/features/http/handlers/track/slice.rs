@@ -325,7 +325,7 @@ mod tests {
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
     };
-    use tape_core::share::unix_now;
+    use tape_core::types::unix_now;
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_crypto::Hash;

@@ -1,6 +1,5 @@
 //! Private-read authorization (`Authorization: Tapedrive <ReadAuth>`),
-//! verbatim upstream forwarding context, delegated S3 `ReadAuth` issuance,
-//! and on-chain share listing routes.
+//! verbatim upstream forwarding context, and delegated S3 `ReadAuth` issuance.
 //!
 //! End-user gateway clients present `Authorization: Tapedrive <base64(ReadAuth)>`
 //! (and, only for raw chunk slice fetches under a folder share, `x-tape-object-name`).
@@ -11,35 +10,29 @@
 
 use std::future::Future;
 
-use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
-use tape_core::share::{is_path_covering, unix_now};
+use tape_core::share::is_path_covering;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
+use tape_core::types::unix_now;
 use tape_crypto::address::Address;
 use tape_node::features::block::pending_tracks::PendingTracks;
-use tape_node::features::http::handlers::share::{
-    active_share_items_by_reader, active_share_items_by_tape,
-};
 use tape_node::features::http::privacy::{lookup_track_object_name, share_covers_track};
 use tape_protocol::Api;
 use tape_protocol::api::{
-    AUTHORIZATION_HEADER, AuthError, ListSharesResponse, OBJECT_NAME_HEADER,
-    READ_AUTH_DEFAULT_TTL_SECS, ReadAuth, decode_object_name, parse_authorization_header,
-    with_object_name, with_read_auth,
+    AUTHORIZATION_HEADER, AuthError, OBJECT_NAME_HEADER, READ_AUTH_DEFAULT_TTL_SECS, ReadAuth,
+    decode_object_name, parse_authorization_header, with_object_name, with_read_auth,
 };
 use tape_rpc::Rpc;
 use tape_store::TapeStore;
-use tape_store::ops::{TapeOps, track_has_left};
+use tape_store::ops::track_has_left;
 use tape_store::types::TapeInfo;
 use tape_store_api::Store;
 
 use crate::http::error::RouteError;
 use crate::http::handlers::s3::write::S3WriteContext;
-use crate::http::handlers::track::parse_address;
-use crate::http::handlers::{binary_response, store_error};
+use crate::http::handlers::store_error;
+use crate::http::handlers::track::tape_with_pending;
 use crate::http::state::AppState;
 
 /// Verified upstream forwarding context produced by gateway edge authorization
@@ -60,11 +53,23 @@ pub struct UpstreamAuth {
 }
 
 impl UpstreamAuth {
-    /// Wrap a delegated `ReadAuth` (used by S3 Flow #4; operators never need `x-tape-object-name`).
+    /// Wrap a delegated S3 `ReadAuth` (operators never need `x-tape-object-name`).
     pub fn for_read_auth(read_auth: Option<ReadAuth>) -> Self {
         Self {
             read_auth,
             object_name: None,
+        }
+    }
+
+    /// Return a forwarding context scoped to `track`: `object_name` is kept only
+    /// for `KeyKind::Chunk` fetches, since `KeyKind::Name`, `KeyKind::Value`, and
+    /// `KeyKind::Share` tracks never need `x-tape-object-name` upstream.
+    pub fn for_track(&self, track: &CompressedTrack) -> Self {
+        Self {
+            read_auth: self.read_auth,
+            object_name: (track.key_kind_enum() == Some(KeyKind::Chunk))
+                .then(|| self.object_name.clone())
+                .flatten(),
         }
     }
 
@@ -123,7 +128,7 @@ pub fn authorize_signed_queued_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
     name: &[u8],
     flags: u64,
 ) -> Result<(), RouteError> {
-    let info = tape_info(state, tape)?;
+    let info = tape_with_pending(state, tape)?;
     admit_signed_queued_read(
         state.context.store.as_ref(),
         state.context.pending.as_ref(),
@@ -134,54 +139,6 @@ pub fn authorize_signed_queued_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
         name,
         unix_now(),
     )
-}
-
-/// Active, unexpired share grants on a tape (`GET /v1/tapes/{tape_id}/shares`).
-pub async fn list_shares_by_tape<Db: Store, Cluster: Api, Blockchain: Rpc>(
-    State(state): State<AppState<Db, Cluster, Blockchain>>,
-    Path(tape_id): Path<String>,
-) -> Result<impl IntoResponse, RouteError> {
-    list_shares_by_tape_at(
-        state.context.store.as_ref(),
-        state.context.pending.as_ref(),
-        &tape_id,
-        unix_now(),
-    )
-}
-
-/// Active, unexpired share grants issued to a reader (`GET /v1/readers/{reader_id}/shares`).
-pub async fn list_shares_by_reader<Db: Store, Cluster: Api, Blockchain: Rpc>(
-    State(state): State<AppState<Db, Cluster, Blockchain>>,
-    Path(reader_id): Path<String>,
-) -> Result<impl IntoResponse, RouteError> {
-    list_shares_by_reader_at(
-        state.context.store.as_ref(),
-        state.context.pending.as_ref(),
-        &reader_id,
-        unix_now(),
-    )
-}
-
-fn list_shares_by_tape_at<Db: Store>(
-    store: &TapeStore<Db>,
-    pending: &PendingTracks,
-    tape_id: &str,
-    now: i64,
-) -> Result<Response, RouteError> {
-    let tape = parse_address(tape_id, "tape id")?;
-    let shares = active_share_items_by_tape(store, pending, tape, now).map_err(store_error)?;
-    Ok(binary_response(&ListSharesResponse { shares })?.into_response())
-}
-
-fn list_shares_by_reader_at<Db: Store>(
-    store: &TapeStore<Db>,
-    pending: &PendingTracks,
-    reader_id: &str,
-    now: i64,
-) -> Result<Response, RouteError> {
-    let reader = parse_address(reader_id, "reader id")?;
-    let shares = active_share_items_by_reader(store, pending, reader, now).map_err(store_error)?;
-    Ok(binary_response(&ListSharesResponse { shares })?.into_response())
 }
 
 /// Whether a tape's writes land private. A tape this gateway hasn't seen counts as private.
@@ -202,29 +159,15 @@ pub fn with_tape_privacy(info: Option<&TapeInfo>, flags: u64) -> u64 {
     }
 }
 
-/// Load a tape with pending writes applied.
-pub fn tape_info<Db: Store, Cluster: Api, Blockchain: Rpc>(
-    state: &AppState<Db, Cluster, Blockchain>,
-    tape: Address,
-) -> Result<Option<TapeInfo>, RouteError> {
-    let in_store = state
-        .context
-        .store
-        .get_tape(tape)
-        .map_err(|error| RouteError::Internal(format!("get tape: {error}")))?;
-
-    Ok(state.context.pending.apply_to_tape(tape, in_store))
-}
-
 /// Load a track's tape with pending writes applied.
 pub fn tape_for_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     track: &CompressedTrack,
 ) -> Result<TapeInfo, RouteError> {
-    tape_info(state, track.tape)?.ok_or_else(unknown_tape)
+    tape_with_pending(state, track.tape)?.ok_or_else(unknown_tape)
 }
 
-/// Sign a short-lived `ReadAuth` for this gateway's delegated S3 upstream fetches (Flow #4).
+/// Sign a short-lived `ReadAuth` for this gateway's delegated S3 upstream fetches.
 ///
 /// A tape whose authority or delegate matches this gateway's configured `write_ctx`
 /// signer lets it issue a `ReadAuth` scoped to `tape`.
@@ -243,8 +186,7 @@ fn issue_delegate_read_auth(
     now: i64,
 ) -> Option<ReadAuth> {
     let write_ctx = write_ctx?;
-    let signer_tls = NetworkTlsPubkey::new(write_ctx.delegate_address().to_bytes());
-    if !info.is_operator(signer_tls) {
+    if !info.is_operator(write_ctx.delegate_address()) {
         return None;
     }
 
@@ -278,7 +220,28 @@ fn admit_signed_track_read<Db: Store>(
     }
 
     let auth = verify_read_auth(headers, track.tape, now)?;
+
+    // Operators pass `tape.is_operator` directly on storage nodes and never need `x-tape-object-name`.
+    if info.is_operator(auth.signer) {
+        return Ok(UpstreamAuth {
+            read_auth: Some(auth),
+            object_name: None,
+        });
+    }
+
     let header_name = read_object_name(headers)?;
+    let shares = pending
+        .active_shares_for_tape_and_reader(store, track.tape, info, auth.signer, now)
+        .map_err(store_error)?;
+
+    // Exact object shares and active keyring tracks match `key_hash` directly and never need `x-tape-object-name`.
+    if share_covers_track(&shares, info, track, None) {
+        return Ok(UpstreamAuth {
+            read_auth: Some(auth),
+            object_name: None,
+        });
+    }
+
     let resolved_name = match name {
         Some(name) => Some(name.to_vec()),
         None if matches!(track.key_kind_enum(), Some(KeyKind::Name)) => {
@@ -288,18 +251,6 @@ fn admit_signed_track_read<Db: Store>(
         }
         None => header_name,
     };
-
-    let signer_tls = NetworkTlsPubkey::new(auth.signer.to_bytes());
-    if info.is_operator(signer_tls) {
-        return Ok(UpstreamAuth {
-            read_auth: Some(auth),
-            object_name: resolved_name,
-        });
-    }
-
-    let shares = pending
-        .active_shares_for_tape_and_reader(store, track.tape, info, auth.signer, now)
-        .map_err(store_error)?;
 
     if share_covers_track(&shares, info, track, resolved_name.as_deref()) {
         Ok(UpstreamAuth {
@@ -329,7 +280,7 @@ fn admit_signed_queued_read<Db: Store>(
     let info = info.ok_or_else(unknown_tape)?;
     let auth = verify_read_auth(headers, tape, now)?;
 
-    if info.is_operator(NetworkTlsPubkey::new(auth.signer.to_bytes())) {
+    if info.is_operator(auth.signer) {
         return Ok(());
     }
 
@@ -389,8 +340,6 @@ fn forbidden(error: AuthError) -> RouteError {
 mod tests {
     use super::*;
 
-    use axum::body::to_bytes;
-    use axum::http::StatusCode;
     use tape_core::share::keyring_key_hash;
     use tape_core::snapshot::replay::ReplayTrackObject;
     use tape_core::spooler::VirtualGroup;
@@ -621,14 +570,20 @@ mod tests {
     }
 
     // authority and delegate can read any private track (including Value/System) and queued object,
-    // and the exact client ReadAuth is returned verbatim for upstream forwarding (no delegate key needed on gateway!)
+    // forward the exact client ReadAuth verbatim, and NEVER attach object_name (even when a name or header is present)
     #[test]
     fn operator_reads_any_private_track_and_forwards_read_auth_verbatim() {
         let env = Env::new();
         let info = tape_row(TapeFlags::PRIVATE);
 
         for op in [authority(), delegate()] {
-            let (expected_auth, headers) = signed_headers_at(&op, env.tape, NOW + 60);
+            let (expected_auth, mut headers) = signed_headers_at(&op, env.tape, NOW + 60);
+            headers.insert(
+                OBJECT_NAME_HEADER,
+                encode_object_name(FOLDER_FILE)
+                    .parse()
+                    .expect("header value"),
+            );
             for kind in [
                 KeyKind::Name,
                 KeyKind::Chunk,
@@ -638,9 +593,20 @@ mod tests {
             ] {
                 let track = private_track(env.tape, Hash::new_unique(), kind);
                 let forwarded = env
-                    .admit_track(&info, &headers, Address::new_unique(), &track, None, NOW)
+                    .admit_track(
+                        &info,
+                        &headers,
+                        Address::new_unique(),
+                        &track,
+                        Some(FOLDER_FILE),
+                        NOW,
+                    )
                     .expect("operator admitted");
                 assert_eq!(forwarded.read_auth, Some(expected_auth));
+                assert_eq!(
+                    forwarded.object_name, None,
+                    "operators must never populate UpstreamAuth.object_name"
+                );
             }
             assert!(
                 env.admit_queued(Some(&info), TrackFlags::NONE, &headers, b"notes.txt", NOW)
@@ -831,12 +797,15 @@ mod tests {
             Some(NOW),
         );
 
-        // By-name route passes name directly and returns both ReadAuth and object_name for chunk fetches.
+        // By-name route passes name directly and returns ReadAuth + object_name for chunk fetches,
+        // while `for_track` strips object_name for KeyKind::Name and keeps it for KeyKind::Chunk.
         let by_name = env
             .admit_track(&info, &headers, unindexed_photo_addr, &photo, Some(FOLDER_FILE), NOW)
             .expect("by-name allowed");
         assert_eq!(by_name.read_auth, Some(bob_auth));
         assert_eq!(by_name.object_name.as_deref(), Some(FOLDER_FILE));
+        assert_eq!(by_name.for_track(&photo).object_name, None);
+        assert_eq!(by_name.for_track(&chunk).object_name.as_deref(), Some(FOLDER_FILE));
 
         assert!(matches!(
             env.admit_track(
@@ -916,9 +885,10 @@ mod tests {
         for allowed in [KeyKind::Name, KeyKind::Chunk] {
             let track = private_track(env.tape, scope, allowed);
             let upstream = env
-                .admit_track(&info, &headers, Address::new_unique(), &track, None, NOW)
+                .admit_track(&info, &headers, Address::new_unique(), &track, Some(FOLDER_FILE), NOW)
                 .expect("exact file share allowed");
             assert_eq!(upstream.read_auth, Some(bob_auth));
+            assert_eq!(upstream.object_name, None);
         }
         let other = private_track(env.tape, hash(b"photos/b.jpg"), KeyKind::Chunk);
         assert!(matches!(
@@ -1091,96 +1061,5 @@ mod tests {
         };
         assert!(issue_delegate_read_auth(Some(&write_ctx), tape, &other_info, NOW).is_none());
         assert!(issue_delegate_read_auth(None, tape, &delegated_info, NOW).is_none());
-    }
-
-    // share list endpoints return active store+pending shares and reject invalid addresses
-    #[tokio::test]
-    async fn share_list_routes() {
-        let env = Env::new();
-        let tape_b = Address::new_unique();
-        let alice = Address::new_unique();
-        let bob = Address::new_unique();
-
-        env.store
-            .put_tape(env.tape, tape_row(TapeFlags::PRIVATE))
-            .expect("put tape");
-        env.pending.apply_reserve(
-            SlotNumber(2),
-            tape_b,
-            TapeInfo {
-                id: TapeNumber(2),
-                rewind_count: 0,
-                ..tape_row(TapeFlags::PRIVATE)
-            },
-        );
-
-        let scope_a = hash(b"notes.txt");
-        let scope_b = hash(FOLDER);
-        let expired_scope = hash(b"expired.txt");
-        env.grant_store(alice, scope_a, active_share(NOW + 300));
-        env.grant_store(alice, expired_scope, active_share(NOW - 1));
-        env.grant_pending(3, bob, scope_b, active_share(NOW + 300));
-        env.pending.apply_share_created(
-            SlotNumber(3),
-            ShareKey::new(tape_b, alice, scope_b),
-            ShareRecord {
-                tape_number: TapeNumber(2),
-                tape_rewind_count: 0,
-                ..active_share(NOW + 300)
-            },
-        );
-
-        let by_tape_resp =
-            list_shares_by_tape_at(&env.store, &env.pending, &env.tape.to_string(), NOW)
-                .expect("by tape");
-        assert_eq!(by_tape_resp.status(), StatusCode::OK);
-        let bytes = to_bytes(by_tape_resp.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let by_tape: ListSharesResponse = wincode::deserialize(&bytes).expect("decode");
-        assert_eq!(by_tape.shares.len(), 2);
-        assert!(
-            by_tape
-                .shares
-                .iter()
-                .any(|s| s.reader == alice && s.key_hash == scope_a)
-        );
-        assert!(
-            by_tape
-                .shares
-                .iter()
-                .any(|s| s.reader == bob && s.key_hash == scope_b)
-        );
-
-        let by_reader_resp =
-            list_shares_by_reader_at(&env.store, &env.pending, &alice.to_string(), NOW)
-                .expect("by reader");
-        assert_eq!(by_reader_resp.status(), StatusCode::OK);
-        let bytes = to_bytes(by_reader_resp.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let by_reader: ListSharesResponse = wincode::deserialize(&bytes).expect("decode");
-        assert_eq!(by_reader.shares.len(), 2);
-        assert!(
-            by_reader
-                .shares
-                .iter()
-                .any(|s| s.tape == env.tape && s.key_hash == scope_a)
-        );
-        assert!(
-            by_reader
-                .shares
-                .iter()
-                .any(|s| s.tape == tape_b && s.key_hash == scope_b)
-        );
-
-        assert!(matches!(
-            list_shares_by_tape_at(&env.store, &env.pending, "not-a-tape", NOW),
-            Err(RouteError::BadRequest(_))
-        ));
-        assert!(matches!(
-            list_shares_by_reader_at(&env.store, &env.pending, "not-a-reader", NOW),
-            Err(RouteError::BadRequest(_))
-        ));
     }
 }

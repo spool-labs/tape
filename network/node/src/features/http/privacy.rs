@@ -2,10 +2,10 @@
 
 use axum::http::HeaderMap;
 
-use tape_core::share::{is_path_covering, keyring_key_hash, unix_now};
+use tape_core::share::{is_path_covering, keyring_key_hash};
 use tape_core::spooler::GroupIndex;
 use tape_core::track::types::{CompressedTrack, KeyKind};
-use tape_core::types::tls::NetworkTlsPubkey;
+use tape_core::types::unix_now;
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash;
 use tape_protocol::Api;
@@ -140,7 +140,7 @@ fn authorize_actor<Db: Store, Cluster: Api, Blockchain: Rpc>(
     headers: &HeaderMap,
     now: i64,
 ) -> Result<(), RouteError> {
-    if tape.is_operator(NetworkTlsPubkey::new(*actor.as_bytes())) {
+    if tape.is_operator(actor) {
         return Ok(());
     }
 
@@ -178,7 +178,7 @@ fn authorize_actor<Db: Store, Cluster: Api, Blockchain: Rpc>(
         )
         .map_err(|error| RouteError::Internal(format!("list reader shares: {error}")))?;
 
-    // Fast path: exact file share or active keyring track needs no metadata lookup.
+    // Fast path: exact object share or active keyring track needs no metadata lookup.
     if share_covers_track(&shares, tape, track, None) {
         return Ok(());
     }

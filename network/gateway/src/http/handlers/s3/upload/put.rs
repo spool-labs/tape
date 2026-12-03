@@ -26,7 +26,8 @@ use crate::http::handlers::s3::sigv4::{ChunkSigning, SignedPayloadHash};
 use crate::http::handlers::s3::stored_names::StoredNames;
 use crate::http::handlers::s3::write::S3WriteContext;
 use crate::http::handlers::s3::write_error::{s3_write_error, write_not_implemented};
-use crate::http::handlers::auth::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::with_tape_privacy;
+use crate::http::handlers::track::tape_with_pending;
 use crate::http::state::AppState;
 use super::body::{
     body_framing, buffer_put_body, declared_object_size, signed_digest, stop_producer,
@@ -78,7 +79,7 @@ where
 
     let content_type = content_type_from_headers(headers);
     let marked = track_flags_from_headers(headers)?;
-    let flags = with_tape_privacy(tape_info(&state, tape)?.as_ref(), marked);
+    let flags = with_tape_privacy(tape_with_pending(&state, tape)?.as_ref(), marked);
     let keys = state.encryption_keys.get(tape);
     let names = StoredNames::try_new(keys, &key, flags)?;
 
@@ -305,7 +306,7 @@ where
     }
 
     let permit = authorize_write(state, auth, tape, key, WriteOp::Put, stored_size).await?;
-    let info = match tape_info(state, tape) {
+    let info = match tape_with_pending(state, tape) {
         Ok(Some(info)) => info,
         Ok(None) => {
             permit.refund(state);

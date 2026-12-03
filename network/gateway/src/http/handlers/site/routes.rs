@@ -23,6 +23,7 @@ use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_node::config::gateway::GatewaySiteConfig;
 use tape_protocol::Api;
+use tape_protocol::api::OBJECT_NAME_HEADER;
 
 use super::policy::{TapeSitePolicy, tape_site_policy};
 use crate::http::error::RouteError;
@@ -550,10 +551,11 @@ where
                 header::ACCESS_CONTROL_ALLOW_METHODS,
                 HeaderValue::from_static("GET, HEAD, OPTIONS"),
             );
-            headers.insert(
-                header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("authorization, x-tape-object-name, range, content-type"),
-            );
+            if let Ok(allow_headers) = HeaderValue::from_str(&format!(
+                "authorization, {OBJECT_NAME_HEADER}, range, content-type"
+            )) {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+            }
         }
     }
     // A selective allow list answers some origins and not others, so a shared

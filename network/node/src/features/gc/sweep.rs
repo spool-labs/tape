@@ -3,7 +3,7 @@ use tokio::task::yield_now;
 
 use tape_store_api::Store;
 use tape_core::encoding::ErasureCode;
-use tape_core::share::unix_now;
+use tape_core::types::unix_now;
 use tape_core::spooler::VirtualGroup;
 use tape_core::types::SpoolIndex;
 use tape_core::types::EpochNumber;

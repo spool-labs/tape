@@ -1,6 +1,6 @@
 [package]
 name = "tape-privacy"
-description = "Client-side encryption for tapedrive: an encrypted object format, key derivation, name encryption and share files"
+description = "Client-side encryption for tapedrive: an encrypted object format, key derivation, name encryption, and share keyrings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

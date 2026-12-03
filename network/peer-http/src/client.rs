@@ -14,9 +14,12 @@ use tape_crypto::Address;
 use tape_crypto::ed25519::Keypair;
 
 use crate::builder::HttpApiBuilder;
+use crate::http_util::{
+    check_status, map_reqwest, stamp_private_read_headers, stamp_request_id,
+};
 use crate::metrics::ApiMetrics;
 use crate::body::{
-    get_object_list_limit, get_track_list_limit, read_body, read_error_text, touched_body,
+    get_object_list_limit, get_track_list_limit, read_body, touched_body,
     watched_body, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT, SMALL_ANSWER_LIMIT,
     SYNC_ANSWER_LIMIT,
 };
@@ -293,15 +296,17 @@ impl Api for HttpApi {
         let start = Instant::now();
         // A slow link moves the push along slowly, so only a push that goes quiet gives up
         let exchange = async {
-            let resp = client
-                .put(&url)
-                .timeout(TRANSFER_CEILING)
-                .header("content-type", BINARY_CONTENT)
-                .header("content-length", bytes_sent)
-                .body(body)
-                .send()
-                .await
-                .map_err(map_reqwest)?;
+            let resp = stamp_request_id(
+                client
+                    .put(&url)
+                    .timeout(TRANSFER_CEILING)
+                    .header("content-type", BINARY_CONTENT)
+                    .header("content-length", bytes_sent)
+                    .body(body),
+            )
+            .send()
+            .await
+            .map_err(map_reqwest)?;
             watch.touch();
             self.record(node, "put_slice", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
@@ -333,7 +338,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", slice_url(&track_id, req.spool));
 
         let start = Instant::now();
-        let resp = stamp_request_scope(client.get(&url).timeout(self.get_slice_timeout))
+        let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -358,7 +363,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", slice_window_url(&track_id, req.spool, req.offset, req.len));
 
         let start = Instant::now();
-        let resp = stamp_request_scope(client.get(&url).timeout(self.get_slice_timeout))
+        let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -377,8 +382,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", track_url(&track_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -405,8 +409,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", tape_track_url(&tape_id, req.track_number));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -438,13 +441,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "find_track", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -475,13 +480,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "find_track_by_name", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -513,13 +520,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "list_tracks_by_tape", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -558,13 +567,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "list_objects", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -591,8 +602,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", list_shares_by_tape_url(&tape_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -619,8 +629,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", list_shares_by_reader_url(&reader_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -647,7 +656,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", track_data_url(&track_id));
 
         let start = Instant::now();
-        let resp = stamp_request_scope(client.get(&url))
+        let resp = stamp_private_read_headers(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -673,8 +682,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", track_proof_url(&track_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -702,8 +710,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", track_name_url(&track_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -744,14 +751,16 @@ impl Api for HttpApi {
         let start = Instant::now();
         // A slow owner moves the response along slowly, so only one that goes quiet gives up
         let exchange = async {
-            let resp = client
-                .post(&url)
-                .timeout(TRANSFER_CEILING)
-                .header("content-type", BINARY_CONTENT)
-                .body(body)
-                .send()
-                .await
-                .map_err(map_reqwest)?;
+            let resp = stamp_request_id(
+                client
+                    .post(&url)
+                    .timeout(TRANSFER_CEILING)
+                    .header("content-type", BINARY_CONTENT)
+                    .body(body),
+            )
+            .send()
+            .await
+            .map_err(map_reqwest)?;
             watch.touch();
             self.record(node, "sync_slices", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
@@ -792,14 +801,16 @@ impl Api for HttpApi {
         let start = Instant::now();
         // A slow holder moves the response along slowly, so only one that goes quiet gives up
         let exchange = async {
-            let resp = client
-                .post(&url)
-                .timeout(TRANSFER_CEILING)
-                .header("content-type", BINARY_CONTENT)
-                .body(body)
-                .send()
-                .await
-                .map_err(map_reqwest)?;
+            let resp = stamp_request_id(
+                client
+                    .post(&url)
+                    .timeout(TRANSFER_CEILING)
+                    .header("content-type", BINARY_CONTENT)
+                    .body(body),
+            )
+            .send()
+            .await
+            .map_err(map_reqwest)?;
             watch.touch();
             self.record(node, "sync_track_data", &resp, start, bytes_sent);
             let resp = check_status(resp).await?;
@@ -835,13 +846,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "repair", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -858,8 +871,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", sign_url(&track_id));
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -893,14 +905,16 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .timeout(VOTE_TIMEOUT)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .timeout(VOTE_TIMEOUT)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "vote", &resp, start, bytes_sent);
         check_status(resp).await?;
@@ -920,14 +934,16 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .timeout(CHALLENGE_TIMEOUT)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .timeout(CHALLENGE_TIMEOUT)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "challenge", &resp, start, bytes_sent);
         check_status(resp).await?;
@@ -951,13 +967,15 @@ impl Api for HttpApi {
 
         let bytes_sent = body.len() as u64;
         let start = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
 
         self.record(node, "invalidate", &resp, start, bytes_sent);
         let resp = check_status(resp).await?;
@@ -983,8 +1001,7 @@ impl Api for HttpApi {
         let url = format!("{base}{}", NODE_HEALTH_PATH);
 
         let start = Instant::now();
-        let resp = client
-            .get(&url)
+        let resp = stamp_request_id(client.get(&url))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -995,82 +1012,6 @@ impl Api for HttpApi {
         })
     }
 
-}
-
-/// Stamp the in-scope correlation id, `Authorization: Tapedrive <base64(ReadAuth)>`, and
-/// `x-tape-object-name` hint on an outbound request, so node/gateway logs tie back to the
-/// originating request and private reads authenticate cleanly.
-/// A no-op outside a request scope (background sync, repair, votes).
-pub(crate) fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let request = match current_request_id() {
-        Some(id) => request.header(REQUEST_ID_HEADER, id),
-        None => request,
-    };
-
-    let request = match current_read_auth() {
-        Some(auth) => request.header(AUTHORIZATION_HEADER, format_authorization_header(&auth)),
-        None => request,
-    };
-
-    match current_object_name() {
-        Some(name) => request.header(OBJECT_NAME_HEADER, encode_object_name(&name)),
-        None => request,
-    }
-}
-
-pub(crate) fn map_reqwest(e: reqwest::Error) -> ApiError {
-    let msg = error_chain(&e);
-    if e.is_timeout() {
-        ApiError::Timeout
-    } else if e.is_connect() {
-        ApiError::ConnectionFailed(msg)
-    } else {
-        ApiError::Other(msg)
-    }
-}
-
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut msg = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        msg.push_str(": ");
-        msg.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    msg
-}
-
-async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, ApiError> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    match status.as_u16() {
-        404 => Err(ApiError::NotFound),
-        429 => Err(crate::rate_limited_error(&resp)),
-        403 => {
-            let body = read_error_text(resp).await;
-            if body.contains("not responsible") {
-                Err(ApiError::NotResponsible)
-            } else if body.contains("blacklisted object") {
-                Err(ApiError::BlacklistedObject)
-            } else if body.contains("not in committee") {
-                Err(ApiError::NotInCommittee)
-            } else {
-                Err(ApiError::ServerError {
-                    status: 403,
-                    message: body,
-                })
-            }
-        }
-        s => {
-            let body = read_error_text(resp).await;
-            Err(ApiError::ServerError {
-                status: s,
-                message: body,
-            })
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1736,10 +1677,12 @@ mod tests {
         assert!(body.is_empty());
     }
 
-    // read auth and object name in task scope are stamped onto private read requests
+    // read auth and object name are stamped on private reads, while non-private endpoints
+    // (health, catalog) carry x-request-id only and never leak Authorization or x-tape-object-name
     #[tokio::test]
     async fn stamps_read_auth_and_object_name_headers() {
         use axum::http::HeaderMap;
+        use axum::routing::get;
         use tape_protocol::api::ReadAuth;
 
         install_default_provider();
@@ -1749,47 +1692,136 @@ mod tests {
         let signer = EdKeypair::new(&mut thread_rng());
         let auth = ReadAuth::issue(&signer, address(4), 1_900_000_000);
         let object_name = b"photos/vacation.jpg".to_vec();
+        let track = leaf(address(4));
+        let track_body =
+            wincode::serialize(&TrackResponse { track: track.pack() }).expect("encode");
+        let track_data_body = wincode::serialize(&TrackDataResponse {
+            data: tape_core::prelude::BlobData::Inline(b"inline".to_vec()),
+        })
+        .expect("encode");
 
-        let seen_headers = Arc::new(std::sync::Mutex::new((None::<String>, None::<String>)));
-        let router = Router::new().fallback({
-            let seen_headers = seen_headers.clone();
-            move |headers: HeaderMap| {
-                let seen_headers = seen_headers.clone();
-                async move {
-                    let auth_val = headers
-                        .get(AUTHORIZATION_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let name_val = headers
-                        .get(OBJECT_NAME_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    *seen_headers.lock().expect("header lock") = (auth_val, name_val);
-                    Bytes::from_static(b"slice-bytes")
-                }
+        type CapturedHeaders = (Option<String>, Option<String>, Option<String>);
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(&'static str, CapturedHeaders)>::new()));
+        let record = {
+            let captured = captured.clone();
+            move |tag: &'static str, headers: &HeaderMap| {
+                let req_id = headers
+                    .get(REQUEST_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let auth_val = headers
+                    .get(AUTHORIZATION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let name_val = headers
+                    .get(OBJECT_NAME_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                captured
+                    .lock()
+                    .expect("header lock")
+                    .push((tag, (req_id, auth_val, name_val)));
             }
-        });
+        };
+
+        let r1 = record.clone();
+        let r2 = record.clone();
+        let r3 = record.clone();
+        let r4 = record.clone();
+        let router = Router::new()
+            .route(
+                "/v1/tracks/{track}/slices/{spool}",
+                get(move |headers: HeaderMap| async move {
+                    r1("get_slice", &headers);
+                    Bytes::from_static(b"slice-bytes")
+                }),
+            )
+            .route(
+                "/v1/tracks/{track}/data",
+                get(move |headers: HeaderMap| {
+                    let body = track_data_body.clone();
+                    async move {
+                        r2("get_track_data", &headers);
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/v1/tracks/{track}",
+                get(move |headers: HeaderMap| {
+                    let body = track_body.clone();
+                    async move {
+                        r3("get_track", &headers);
+                        body
+                    }
+                }),
+            )
+            .route(
+                NODE_HEALTH_PATH,
+                get(move |headers: HeaderMap| async move {
+                    r4("get_health", &headers);
+                    StatusCode::OK
+                }),
+            );
         let (addr, _handle) = serve_tls(tls, router).await;
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
         let api = HttpApi::with_default_timeouts(peer_manager);
 
-        let res = with_read_auth(
-            Some(auth),
-            with_object_name(
-                Some(object_name.clone()),
-                api.get_slice(target, &GetSliceReq { track: address(9), spool: SpoolIndex(0) }),
+        with_request_id(
+            "req-123".to_string(),
+            with_read_auth(
+                Some(auth),
+                with_object_name(Some(object_name.clone()), async {
+                    let res = api
+                        .get_slice(target, &GetSliceReq { track: address(9), spool: SpoolIndex(0) })
+                        .await
+                        .expect("get_slice");
+                    assert_eq!(res.data, Bytes::from_static(b"slice-bytes"));
+
+                    let data = api
+                        .get_track_data(target, &GetTrackDataReq { track: address(9) })
+                        .await
+                        .expect("get_track_data");
+                    assert_eq!(
+                        data.data,
+                        tape_core::prelude::BlobData::Inline(b"inline".to_vec())
+                    );
+
+                    let found = api
+                        .get_track(target, &GetTrackReq { track: address(9) })
+                        .await
+                        .expect("get_track");
+                    assert_eq!(found.track, track);
+
+                    let health = api
+                        .get_health(target, &GetHealthReq)
+                        .await
+                        .expect("get_health");
+                    assert!(health.ok);
+                }),
             ),
         )
-        .await
-        .expect("get_slice");
-        assert_eq!(res.data, Bytes::from_static(b"slice-bytes"));
+        .await;
 
-        let (auth_header, name_header) = seen_headers.lock().expect("header lock").clone();
-        let auth_header = auth_header.expect("Authorization header present");
-        let name_header = name_header.expect("x-tape-object-name header present");
-        assert_eq!(parse_authorization_header(&auth_header), Ok(Some(auth)));
-        assert_eq!(decode_object_name(&name_header), Ok(object_name));
+        let seen = captured.lock().expect("header lock");
+        assert_eq!(seen.len(), 4);
+        for (tag, (req_id, auth_hdr, name_hdr)) in seen.iter() {
+            assert_eq!(req_id.as_deref(), Some("req-123"), "{tag} missing x-request-id");
+            match *tag {
+                "get_slice" | "get_track_data" => {
+                    let auth_hdr = auth_hdr.as_deref().expect("Authorization present");
+                    let name_hdr = name_hdr.as_deref().expect("x-tape-object-name present");
+                    assert_eq!(parse_authorization_header(auth_hdr), Ok(Some(auth)));
+                    assert_eq!(decode_object_name(name_hdr), Ok(object_name.clone()));
+                }
+                "get_track" | "get_health" => {
+                    assert!(auth_hdr.is_none(), "{tag} must not leak Authorization");
+                    assert!(name_hdr.is_none(), "{tag} must not leak x-tape-object-name");
+                }
+                other => panic!("unexpected tag {other}"),
+            }
+        }
     }
 
     // Plain-TcpListener warning suppression — tokio's import can otherwise go

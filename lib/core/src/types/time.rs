@@ -29,3 +29,12 @@ impl Add<Duration> for WallTime {
         WallTime(self.0.saturating_add(millis))
     }
 }
+
+/// Current unix time in seconds; expiry is judged by the local clock.
+#[cfg(not(target_os = "solana"))]
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
