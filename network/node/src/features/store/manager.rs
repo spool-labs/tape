@@ -3,11 +3,9 @@ use std::time::Duration;
 
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
-use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
+use tape_core::snapshot::replay::ReplayRecord;
 use tape_core::track::data::BlobData;
-use tape_core::track::types::KeyKind;
 use tape_core::types::SlotNumber;
 use tape_protocol::Api;
 use tape_store::ops::{MetaOps, TrackDataOps};
@@ -19,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::context::NodeContext;
-use crate::core::atlas::short_label;
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
 use crate::features::replay::types::{RawTrack, ReplayBatch};
@@ -151,7 +148,6 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> StoreManager<Db, Cluste
         if let Some(epoch) = batch.advanced_epoch {
             self.context.store_epoch.reach(epoch);
         }
-        self.feed_atlas(batch);
         self.context.pending.drop_slot(batch.slot);
         Ok(())
     }
@@ -163,31 +159,6 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> StoreManager<Db, Cluste
             self.store_batch(&batch)?;
         }
         Ok(())
-    }
-
-    /// Surface freshly stored user objects to the atlas display. This runs on
-    /// the live tail only, so bootstrap replay never floods the feed.
-    fn feed_atlas(&self, batch: &ReplayBatch) {
-        if !self.context.atlas.enabled() {
-            return;
-        }
-        for record in &batch.records {
-            let ReplayableEvent::Track(replay) = &record.event else {
-                continue;
-            };
-            let Some(object) = replay.object.as_ref() else {
-                continue;
-            };
-            if !matches!(replay.state.key_kind_enum(), Some(KeyKind::Name)) {
-                continue;
-            }
-            let track = replay.state.address();
-            self.context.atlas.push_object(
-                short_label(&track.to_string()),
-                object.logical_size.0,
-                object.content_type.to_str(),
-            );
-        }
     }
 }
 

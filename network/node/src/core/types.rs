@@ -16,7 +16,6 @@ pub enum ServiceName {
     StoreManager,
     StateManager,
     GcManager,
-    AtlasObserve,
     BalanceMonitor,
     ObserveStream,
 }
@@ -40,7 +39,6 @@ impl ServiceName {
             Self::StoreManager => "StoreManager",
             Self::StateManager => "StateManager",
             Self::GcManager => "GcManager",
-            Self::AtlasObserve => "AtlasObserve",
             Self::BalanceMonitor => "BalanceMonitor",
             Self::ObserveStream => "ObserveStream",
         }

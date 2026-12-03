@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::Extension;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use tape_rpc::Rpc;
@@ -12,7 +12,6 @@ use tape_core::object::object_etag;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::with_operator_auth;
 use tape_sdk::stream::manifest::ChunkManifest;
 
 use super::decode::{coded_blob, decode_track_bytes};
@@ -23,9 +22,11 @@ use super::response::{
     range_header, ranged_object_headers, resolve_range,
 };
 use crate::http::error::RouteError;
+use crate::http::handlers::auth::{
+    UpstreamAuth, authorize_signed_queued_read, authorize_signed_read,
+};
 use crate::http::handlers::resolve::{Readable, resolve_readable_with_pending};
 use crate::http::handlers::store_error;
-use crate::http::handlers::share::{authorize_signed_queued_read, authorize_signed_read};
 use crate::http::handlers::track::{ensure_readable, parse_address, track_with_pending};
 use crate::http::state::AppState;
 use crate::meter::{GatewayMeterDecision, MeterCaller, rate_limited_response};
@@ -42,8 +43,6 @@ pub async fn get_object<
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Extension(caller): Extension<MeterCaller>,
     Path(track_id): Path<String>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, RouteError> {
     let track_addr = parse_address(&track_id, "track id")?;
@@ -53,21 +52,19 @@ pub async fn get_object<
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
     let metadata = object_response_metadata(&state, track_addr)?;
-    with_operator_auth(
+    read_object_response(
+        state,
+        track_addr,
+        track,
+        metadata,
+        StatusCode::OK,
+        &caller,
+        range_header(&headers).map(str::to_string),
         auth,
-        read_object_response(
-            state,
-            track_addr,
-            track,
-            metadata,
-            StatusCode::OK,
-            &caller,
-            range_header(&headers).map(str::to_string),
-            rate_limited_response,
-        ),
+        rate_limited_response,
     )
     .await
 }
@@ -81,8 +78,6 @@ pub async fn get_bucket_object<
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Extension(caller): Extension<MeterCaller>,
     Path((tape_id, key)): Path<(String, String)>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, RouteError> {
     let tape = parse_address(&tape_id, "tape id")?;
@@ -102,7 +97,7 @@ pub async fn get_bucket_object<
     let resolved = match readable {
         Readable::Queued(object) => {
             let name = key.as_bytes();
-            authorize_signed_queued_read(&state, &headers, &method, uri.path(), tape, name, object.flags)?;
+            authorize_signed_queued_read(&state, &headers, tape, name, object.flags)?;
             let bytes = state
                 .staging
                 .bytes(tape, key.as_bytes())
@@ -126,20 +121,18 @@ pub async fn get_bucket_object<
     }
 
     let name = Some(key.as_bytes());
-    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, name)?;
+    let auth = authorize_signed_read(&state, &headers, track_addr, &track, name)?;
     let metadata = object_response_metadata(&state, track_addr)?;
-    with_operator_auth(
+    read_object_response(
+        state,
+        track_addr,
+        track,
+        metadata,
+        StatusCode::OK,
+        &caller,
+        range_header(&headers).map(str::to_string),
         auth,
-        read_object_response(
-            state,
-            track_addr,
-            track,
-            metadata,
-            StatusCode::OK,
-            &caller,
-            range_header(&headers).map(str::to_string),
-            rate_limited_response,
-        ),
+        rate_limited_response,
     )
     .await
 }
@@ -152,6 +145,7 @@ pub async fn get_bucket_object<
 /// chunks the range touches. Either way a satisfied range answers `206` and an
 /// unsatisfiable one `416`. `status` is the serve status; a non-OK body, like
 /// a site's 404 page, is served whole and never range-sliced.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_object_response<
     Db: Store + 'static,
     Cluster: Api + 'static,
@@ -164,6 +158,7 @@ pub async fn read_object_response<
     status: StatusCode,
     caller: &MeterCaller,
     range: Option<String>,
+    auth: UpstreamAuth,
     rate_limited: impl Fn(Duration) -> Response,
 ) -> Result<Response, RouteError> {
     match state.meter.check_object_bytes(caller, track.size.to_bytes()) {
@@ -179,14 +174,20 @@ pub async fn read_object_response<
         if is_rangeable(&blob) && !ChunkManifest::is_size(blob.size) {
             let total = blob.size.to_bytes();
             if let Some(range) = resolve_range(range.as_deref(), total)? {
-                let bytes = decode_track_range(&state, track_addr, &track, blob, range).await?;
+                let bytes = auth
+                    .clone()
+                    .scope(decode_track_range(&state, track_addr, &track, blob, range))
+                    .await?;
                 let etag = object_etag(&track, Some(&blob));
                 return ranged_response(&state, bytes, range, total, &metadata, etag);
             }
         }
     }
 
-    let decoded = decode_track_bytes(&state, track_addr, track).await?;
+    let decoded = auth
+        .clone()
+        .scope(decode_track_bytes(&state, track_addr, track))
+        .await?;
     let Ok(manifest) = ChunkManifest::from_bytes(&decoded.bytes, state.context.params().profile) else {
         state
             .context
@@ -239,6 +240,7 @@ pub async fn read_object_response<
         total_size,
         range,
         status,
+        auth,
     )
 }
 
@@ -246,8 +248,6 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Extension(caller): Extension<MeterCaller>,
     Path(track_id): Path<String>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, RouteError> {
     let track_addr = parse_address(&track_id, "track id")?;
@@ -257,7 +257,7 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BadRequest("track is not certified".into()));
     }
 
-    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
     match state
         .meter
@@ -270,15 +270,22 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     let metadata = object_response_metadata(&state, track_addr)?;
-    if let Some(response) = with_operator_auth(
-        auth,
-        ranged_track_bytes(&state, track_addr, &track, &metadata, range_header(&headers)),
-    )
-    .await?
+    if let Some(response) = auth
+        .clone()
+        .scope(ranged_track_bytes(
+            &state,
+            track_addr,
+            &track,
+            &metadata,
+            range_header(&headers),
+        ))
+        .await?
     {
         return Ok(response);
     }
-    let decoded = with_operator_auth(auth, decode_track_bytes(&state, track_addr, track)).await?;
+    let decoded = auth
+        .scope(decode_track_bytes(&state, track_addr, track))
+        .await?;
     state
         .context
         .metrics

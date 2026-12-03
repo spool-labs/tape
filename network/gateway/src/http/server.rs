@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::serve::ListenerExt;
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,12 +17,14 @@ use tape_node::config::http::HttpConfig;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
 use tape_protocol::Api;
+use tape_protocol::api::OBJECT_NAME_HEADER;
 use tape_sdk::bootstrap::Reputation;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
@@ -41,7 +43,7 @@ use crate::http::handlers::s3::{
     sigv4::{verifier_from_config, shape_request},
     write::S3WriteContext,
 };
-use crate::http::handlers::{health, object, share, site, track};
+use crate::http::handlers::{auth, health, object, site, track};
 use crate::meter::GatewayMeter;
 use crate::staging::StagingStore;
 
@@ -84,9 +86,10 @@ where
         }
     }
 
-    fn build_router(&self) -> Router {
-        // No route on this listener writes. The delegate key lets the gateway sign its own
-        // OperatorAuth for private reads on tapes that delegate to it.
+    pub(crate) fn build_router(&self) -> Router {
+        // No route on this listener writes. Native private reads forward the client's
+        // `Authorization: Tapedrive <ReadAuth>` verbatim; the optional delegate key is
+        // loaded for consistency with S3 delegated reads.
         let write_ctx = load_delegate(&self.context.config.gateway.s3);
         let state = AppState {
             s3_delegate: write_ctx.as_ref().map(|ctx| ctx.delegate_address()),
@@ -137,7 +140,9 @@ where
             status_router
         };
 
-        let service_router = Router::new()
+        let api_cors = gateway_api_cors();
+
+        let api_router = Router::new()
             .route(
                 object::OBJECT_PATH,
                 get(object::get_object::<Db, Cluster, Blockchain>).layer(from_fn_with_state(
@@ -161,7 +166,6 @@ where
                     ),
                 ),
             )
-            .merge(site_router(state.clone()))
             .route(
                 tape_protocol::api::TRACK_PATH,
                 get(track::catalog::get_track::<Db, Cluster, Blockchain>),
@@ -188,11 +192,11 @@ where
             )
             .route(
                 tape_protocol::api::TAPE_SHARES_LIST_PATH,
-                get(share::list_shares_by_tape::<Db, Cluster, Blockchain>),
+                get(auth::list_shares_by_tape::<Db, Cluster, Blockchain>),
             )
             .route(
                 tape_protocol::api::READER_SHARES_LIST_PATH,
-                get(share::list_shares_by_reader::<Db, Cluster, Blockchain>),
+                get(auth::list_shares_by_reader::<Db, Cluster, Blockchain>),
             )
             .route(
                 tape_protocol::api::TAPE_TRACK_FIND_PATH,
@@ -214,6 +218,10 @@ where
                 post(track::catalog::list_objects::<Db, Cluster, Blockchain>)
                     .layer(peer_body_limit),
             )
+            .layer(api_cors);
+
+        let service_router = api_router
+            .merge(site_router(state.clone()))
             .layer(from_fn_with_state(
                 state.clone(),
                 require_ready::<Db, Cluster, Blockchain>,
@@ -480,6 +488,23 @@ where
     }
 }
 
+/// CORS policy for native gateway read/API routes (`/object/*`, `/bucket/*`, `/track/*`, `/v1/*`).
+///
+/// Allows `Authorization` (`Tapedrive <base64(ReadAuth)>`), `x-tape-object-name` (folder-shared
+/// chunk hint), `Range`, and `Content-Type`. Site routes keep their own per-tenant `cors_origins`
+/// allowlist in `site_response_headers`.
+pub(crate) fn gateway_api_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::any())
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            HeaderName::from_static(OBJECT_NAME_HEADER),
+        ])
+}
+
 /// The three site routes, metered at the site grade and stamped with the
 /// site security headers in one place.
 fn site_router<Db, Cluster, Blockchain>(
@@ -494,17 +519,21 @@ where
         .route(site::routes::SITE_ROOT_PATH, get(site::routes::get_site_root))
         .route(
             site::routes::SITE_INDEX_PATH,
-            get(site::routes::get_site_index::<Db, Cluster, Blockchain>).layer(from_fn_with_state(
-                state.clone(),
-                crate::meter::site_read_metering::<Db, Cluster, Blockchain>,
-            )),
+            get(site::routes::get_site_index::<Db, Cluster, Blockchain>)
+                .options(|| async { StatusCode::NO_CONTENT })
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::meter::site_read_metering::<Db, Cluster, Blockchain>,
+                )),
         )
         .route(
             site::routes::SITE_PATH,
-            get(site::routes::get_site_object::<Db, Cluster, Blockchain>).layer(from_fn_with_state(
-                state.clone(),
-                crate::meter::site_read_metering::<Db, Cluster, Blockchain>,
-            )),
+            get(site::routes::get_site_object::<Db, Cluster, Blockchain>)
+                .options(|| async { StatusCode::NO_CONTENT })
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::meter::site_read_metering::<Db, Cluster, Blockchain>,
+                )),
         )
         .route_layer(from_fn_with_state(
             state,
@@ -557,4 +586,64 @@ async fn count_requests<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     #[cfg(not(feature = "metrics"))]
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use axum::routing::get;
+    use tape_protocol::api::OBJECT_NAME_HEADER;
+    use tower::ServiceExt;
+
+    use super::gateway_api_cors;
+
+    // CORS preflight on native gateway routes allows Authorization and x-tape-object-name,
+    // and no longer advertises any of the deleted x-tape-* auth/file-name headers
+    #[tokio::test]
+    async fn cors_preflight_allows_authorization_and_object_name() {
+        let app = Router::new()
+            .route("/bucket/{tape_id}/{*key}", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/tracks/{track_id}/slices/{spool_id}",
+                get(|| async { StatusCode::OK }),
+            )
+            .layer(gateway_api_cors());
+
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/bucket/some-tape/photos/a.jpg")
+            .header(header::ORIGIN, "https://app.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                format!("authorization, {OBJECT_NAME_HEADER}"),
+            )
+            .body(Body::empty())
+            .expect("request");
+
+        let response = app.oneshot(preflight).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let allow_headers = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .expect("allow-headers")
+            .to_ascii_lowercase();
+        let mut allowed: Vec<&str> = allow_headers.split(',').map(str::trim).collect();
+        allowed.sort_unstable();
+        assert_eq!(
+            allowed,
+            vec!["authorization", "content-type", "range", OBJECT_NAME_HEADER]
+        );
+    }
 }

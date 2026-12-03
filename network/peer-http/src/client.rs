@@ -139,6 +139,24 @@ impl HttpApi {
             .expect("default peer HTTP client config should build")
     }
 
+    /// Return a copy of this client presenting `identity` over mTLS, with a fresh
+    /// pinned connection pool and shared peer manager, metrics, and counters.
+    pub fn with_local_identity(&self, identity: Arc<Keypair>) -> Self {
+        tape_peer_tls::install_default_provider();
+        Self {
+            peer_manager: self.peer_manager.clone(),
+            clients: Arc::new(DashMap::new()),
+            metrics: self.metrics.clone(),
+            connect_timeout: self.connect_timeout,
+            request_timeout: self.request_timeout,
+            transfer_idle: self.transfer_idle,
+            accepted_bytes: self.accepted_bytes.clone(),
+            get_slice_timeout: self.get_slice_timeout,
+            local_identity: Some(identity),
+            transfer_sink: self.transfer_sink.clone(),
+        }
+    }
+
     /// Get-or-build a pinned HTTPS client for the given peer. Rebuilds when the
     /// cached entry's TLS pubkey or network address differ from the current
     /// PeerNode snapshot (which is how we handle peer key rotations).
@@ -979,22 +997,23 @@ impl Api for HttpApi {
 
 }
 
-/// Stamp the in-scope correlation id, operator auth and file name on an outbound request, so
-/// the node's logs tie back to the originating request and a private track serves.
+/// Stamp the in-scope correlation id, `Authorization: Tapedrive <base64(ReadAuth)>`, and
+/// `x-tape-object-name` hint on an outbound request, so node/gateway logs tie back to the
+/// originating request and private reads authenticate cleanly.
 /// A no-op outside a request scope (background sync, repair, votes).
-fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+pub(crate) fn stamp_request_scope(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     let request = match current_request_id() {
         Some(id) => request.header(REQUEST_ID_HEADER, id),
         None => request,
     };
 
-    let request = match current_operator_auth() {
-        Some(auth) => request.header(OPERATOR_AUTH_HEADER, encode_operator_auth(&auth)),
+    let request = match current_read_auth() {
+        Some(auth) => request.header(AUTHORIZATION_HEADER, format_authorization_header(&auth)),
         None => request,
     };
 
-    match current_file_name() {
-        Some(name) => request.header(FILE_NAME_HEADER, encode_file_name(&name)),
+    match current_object_name() {
+        Some(name) => request.header(OBJECT_NAME_HEADER, encode_object_name(&name)),
         None => request,
     }
 }
@@ -1717,35 +1736,35 @@ mod tests {
         assert!(body.is_empty());
     }
 
-    // operator auth in task scope is stamped onto private read requests
+    // read auth and object name in task scope are stamped onto private read requests
     #[tokio::test]
-    async fn stamps_operator_auth_header() {
+    async fn stamps_read_auth_and_object_name_headers() {
         use axum::http::HeaderMap;
-        use tape_core::share::OperatorAuth;
+        use tape_protocol::api::ReadAuth;
 
         install_default_provider();
         let tls = EdKeypair::new(&mut thread_rng());
         let tls_pubkey = pubkey_of(&tls);
         let target = address(7);
         let signer = EdKeypair::new(&mut thread_rng());
-        let auth = OperatorAuth::issue(
-            &signer,
-            address(4),
-            NetworkTlsPubkey::new([0x44; 32]),
-            1_900_000_000,
-        );
+        let auth = ReadAuth::issue(&signer, address(4), 1_900_000_000);
+        let object_name = b"photos/vacation.jpg".to_vec();
 
-        let seen_header = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_headers = Arc::new(std::sync::Mutex::new((None::<String>, None::<String>)));
         let router = Router::new().fallback({
-            let seen_header = seen_header.clone();
+            let seen_headers = seen_headers.clone();
             move |headers: HeaderMap| {
-                let seen_header = seen_header.clone();
+                let seen_headers = seen_headers.clone();
                 async move {
-                    let value = headers
-                        .get(OPERATOR_AUTH_HEADER)
+                    let auth_val = headers
+                        .get(AUTHORIZATION_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    *seen_header.lock().expect("header lock") = value;
+                    let name_val = headers
+                        .get(OBJECT_NAME_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *seen_headers.lock().expect("header lock") = (auth_val, name_val);
                     Bytes::from_static(b"slice-bytes")
                 }
             }
@@ -1755,20 +1774,22 @@ mod tests {
         peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
         let api = HttpApi::with_default_timeouts(peer_manager);
 
-        let res = with_operator_auth(
+        let res = with_read_auth(
             Some(auth),
-            api.get_slice(target, &GetSliceReq { track: address(9), spool: SpoolIndex(0) }),
+            with_object_name(
+                Some(object_name.clone()),
+                api.get_slice(target, &GetSliceReq { track: address(9), spool: SpoolIndex(0) }),
+            ),
         )
         .await
         .expect("get_slice");
         assert_eq!(res.data, Bytes::from_static(b"slice-bytes"));
 
-        let header = seen_header
-            .lock()
-            .expect("header lock")
-            .clone()
-            .expect("x-tape-operator-auth header present");
-        assert_eq!(decode_operator_auth(&header), Ok(auth));
+        let (auth_header, name_header) = seen_headers.lock().expect("header lock").clone();
+        let auth_header = auth_header.expect("Authorization header present");
+        let name_header = name_header.expect("x-tape-object-name header present");
+        assert_eq!(parse_authorization_header(&auth_header), Ok(Some(auth)));
+        assert_eq!(decode_object_name(&name_header), Ok(object_name));
     }
 
     // Plain-TcpListener warning suppression — tokio's import can otherwise go

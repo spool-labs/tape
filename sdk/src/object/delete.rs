@@ -7,6 +7,7 @@ use tape_core::prelude::CompressedTrack;
 use tape_core::track::types::KeyKind;
 use tape_crypto::address::Address;
 use tape_privacy::errors::PrivacyError;
+use tape_protocol::api::{with_read_auth, ReadAuth};
 use tape_protocol::Api;
 use tape_rpc::Rpc;
 
@@ -90,7 +91,10 @@ pub(crate) async fn delete_file<Blockchain: Rpc, Cluster: Api>(
         return Err(TapedriveError::Immutable);
     }
 
-    let chunks = list_file_chunks(client, &file).await?;
+    let auth = file
+        .is_private()
+        .then(|| ReadAuth::issue_default(operator.keypair(), operator.address()));
+    let chunks = with_read_auth(auth, list_file_chunks(client, &file)).await?;
     let mutable = chunks.iter().filter(|chunk| !chunk.is_immutable());
     for track in mutable.chain([&file]) {
         match client.delete_as(operator, track.address()).await {
@@ -214,5 +218,57 @@ mod tests {
         let deleted = client.delete_object_as(&tape_key, track.address()).await;
 
         assert!(matches!(deleted, Err(TapedriveError::Immutable)));
+    }
+
+    // delete_private_object auto-signs operator ReadAuth when reading a manifest-sized private track
+    #[tokio::test]
+    async fn delete_private_manifest_auto_signs_operator_read_auth() {
+        use tape_core::encoding::TAPENET_PROFILE;
+        use tape_core::share::unix_now;
+        use tape_core::types::{StorageUnits, TrackNumber};
+        use crate::stream::manifest::{max_track_size, ChunkEntry, ChunkManifest, MANIFEST_VERSION};
+
+        let cluster = Cluster::new();
+        assert!(cluster.client.identity.is_none());
+        let cassette = TapeKey::generate();
+        let stored = stored_name(&cassette);
+        let key_hash = hash(&stored);
+        let full = max_track_size(TAPENET_PROFILE) as u64;
+        let manifest = ChunkManifest {
+            version: MANIFEST_VERSION,
+            total_size: StorageUnits::from_bytes(full),
+            chunk_count: TrackNumber(1),
+            chunk_size: StorageUnits::from_bytes(full),
+            file_key_hash: key_hash,
+            chunks: vec![ChunkEntry {
+                track: Address::new_unique(),
+                offset: StorageUnits::zero(),
+                size: StorageUnits::from_bytes(full),
+            }],
+        };
+        let manifest_bytes = manifest.to_bytes().expect("manifest bytes");
+        let file = inline_track(
+            cassette.address(),
+            KeyKind::Name,
+            key_hash,
+            0,
+            TrackFlags::PRIVATE,
+            &manifest_bytes,
+        );
+        let addr = cluster.hold(file, &manifest_bytes);
+        cluster.hold_name(addr, &stored);
+
+        // Fails later at delete_as (no payer/proof on MemoryApi), AFTER reading the private manifest
+        let _ = cluster.client.delete_private_object(&cassette, NAME).await;
+
+        let shelf = cluster.shelf.lock().unwrap();
+        let auth = shelf
+            .seen_read_auths
+            .iter()
+            .find(|(k, _)| *k == GET_TRACK_DATA)
+            .and_then(|(_, a)| *a)
+            .expect("operator ReadAuth stamped on private manifest read");
+        assert_eq!(auth.signer, cassette.pubkey().address());
+        assert!(auth.verify(cassette.address(), unix_now()).is_ok());
     }
 }

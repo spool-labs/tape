@@ -101,10 +101,6 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
             .route(
                 api_routes::CHALLENGE_BOARD_PATH,
                 get(handlers::challenge::challenge_board::<Db, Cluster, Blockchain>),
-            )
-            .route(
-                api_routes::OBSERVE_ATLAS_PATH,
-                get(handlers::atlas::recent::<Db, Cluster, Blockchain>),
             );
 
         #[cfg(feature = "metrics")]

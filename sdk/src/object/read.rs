@@ -6,7 +6,7 @@ use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_protocol::Api;
-use tape_protocol::api::with_file_name;
+use tape_protocol::api::{with_object_name, with_read_auth};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::privacy::DecryptingWriter;
@@ -81,7 +81,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Read a private object by its plain name and write its plaintext into an async sink
     ///
     /// The object is found by its encrypted name on the key's tape. Nodes
-    /// get the object's stored name for share prefix matching.
+    /// get the object's stored name for folder-share chunk verification.
     pub async fn get_private_object_into<Writer: AsyncWrite + Unpin>(
         &self,
         key: &ReadKey,
@@ -90,13 +90,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     ) -> Result<PlainObjectMeta, TapedriveError> {
         let stored = key.encrypt_name(name)?.into_bytes();
         let tape = key.tape();
-        let file_name = to_file_name(stored.clone());
+        let auth = self.effective_read_auth(tape);
+        let object_name = to_object_name(stored.clone());
         let read = async {
             let track = self.find_track_by_name(&tape, &stored).await?;
             decrypt_track(self, track, key, name, writer).await
         };
 
-        with_file_name(file_name, read).await
+        with_read_auth(auth, with_object_name(object_name, read)).await
     }
 
     /// Read a private track by its address and write its plaintext into an async sink
@@ -112,6 +113,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         writer: Writer,
     ) -> Result<PlainObjectMeta, TapedriveError> {
         let stored = key.encrypt_name(name)?.into_bytes();
+        let auth = self.effective_read_auth(key.tape());
         let read = async {
             let record = self.get_track(track).await?;
             if record.key_kind_enum() == Some(KeyKind::Chunk) {
@@ -120,7 +122,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             decrypt_track(self, record, key, name, writer).await
         };
 
-        with_file_name(to_file_name(stored), read).await
+        with_read_auth(auth, with_object_name(to_object_name(stored), read)).await
     }
 
     /// Read a private track by its address alone and write its plaintext into an async sink
@@ -139,17 +141,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         track: &Address,
         writer: Writer,
     ) -> Result<PlainObjectMeta, TapedriveError> {
-        let record = self.get_track(track).await?;
-        let stored = get_stored_name(self, &record).await?;
-        let name = key.decrypt_name(&stored)?;
-        let read = decrypt_track(self, record, key, &name, writer);
+        let auth = self.effective_read_auth(key.tape());
+        with_read_auth(auth, async {
+            let record = self.get_track(track).await?;
+            let stored = get_stored_name(self, &record).await?;
+            let name = key.decrypt_name(&stored)?;
+            let read = decrypt_track(self, record, key, &name, writer);
 
-        with_file_name(to_file_name(stored), read).await
+            with_object_name(to_object_name(stored), read).await
+        })
+        .await
     }
 }
 
 /// The stored name a read presents to nodes, nothing for a write with no name
-fn to_file_name(stored: Vec<u8>) -> Option<Vec<u8>> {
+fn to_object_name(stored: Vec<u8>) -> Option<Vec<u8>> {
     match stored.is_empty() {
         true => None,
         false => Some(stored),
@@ -694,5 +700,74 @@ mod tests {
             Err(TapedriveError::Privacy(PrivacyError::UnknownEncryptionIndex { index: 1 }))
         ));
         assert!(out.is_empty());
+    }
+
+    // private reads auto-sign ReadAuth from client.identity (or honor explicit ReadOptions::read_auth) and attach x-tape-object-name
+    #[tokio::test]
+    async fn private_reads_attach_read_auth_and_object_name() {
+        use std::sync::Arc;
+        use tape_core::share::unix_now;
+        use tape_crypto::ed25519::Keypair;
+        use tape_protocol::api::ReadAuth;
+
+        let mut cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let identity = Arc::new(Keypair::new(&mut rand::thread_rng()));
+        cluster.client.identity = Some(identity.clone());
+        let expected_stored = read_key(&cassette).encrypt_name(NAME).unwrap().into_bytes();
+        let addr = hold_named(&cluster, &cassette, NAME);
+
+        // 1. Auto-signed from client.identity on get_private_object_into
+        let mut plain = Vec::new();
+        cluster
+            .client
+            .get_private_object_into(&read_key(&cassette), NAME, &mut plain)
+            .await
+            .expect("auto-signed get_private_object_into");
+        assert_eq!(plain, NOTE);
+        {
+            let shelf = cluster.shelf.lock().unwrap();
+            let data_auth = shelf
+                .seen_read_auths
+                .iter()
+                .find(|(k, _)| *k == GET_TRACK_DATA)
+                .and_then(|(_, a)| *a)
+                .expect("ReadAuth stamped on get_track_data");
+            assert_eq!(data_auth.signer, identity.pubkey().address());
+            assert!(data_auth.verify(cassette.address(), unix_now()).is_ok());
+
+            let data_name = shelf
+                .seen_object_names
+                .iter()
+                .find(|(k, _)| *k == GET_TRACK_DATA)
+                .and_then(|(_, n)| n.clone())
+                .expect("object name stamped on get_track_data");
+            assert_eq!(data_name, expected_stored);
+        }
+
+        // 2. Explicit ReadOptions::read_auth overrides client.identity on read_private_track_into
+        let explicit_signer = Keypair::new(&mut rand::thread_rng());
+        let explicit_auth = ReadAuth::issue_default(&explicit_signer, cassette.address());
+        cluster.client.read_options.read_auth = Some(explicit_auth);
+        cluster.shelf.lock().unwrap().seen_read_auths.clear();
+        cluster.shelf.lock().unwrap().seen_object_names.clear();
+
+        let mut plain2 = Vec::new();
+        cluster
+            .client
+            .read_private_track_into(&read_key(&cassette), &addr, &mut plain2)
+            .await
+            .expect("explicit read_auth read_private_track_into");
+        assert_eq!(plain2, NOTE);
+        {
+            let shelf = cluster.shelf.lock().unwrap();
+            let data_auth = shelf
+                .seen_read_auths
+                .iter()
+                .find(|(k, _)| *k == GET_TRACK_DATA)
+                .and_then(|(_, a)| *a)
+                .expect("explicit ReadAuth stamped");
+            assert_eq!(data_auth, explicit_auth);
+        }
     }
 }

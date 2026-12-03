@@ -1,19 +1,19 @@
 //! Protocol API: routes, wire types, ops, and the `Api` trait.
 
+pub mod auth;
 pub mod error;
 pub mod ops;
 pub mod request_id;
 pub mod routes;
-pub mod share;
 pub mod types;
 pub mod window;
 
+pub use auth::*;
 pub use error::{get_call_outcome, ApiError};
 pub use ops::*;
 pub use request_id::*;
 pub use routes::*;
 pub use window::{decode_slice_window, encode_slice_window};
-pub use share::*;
 pub use types::*;
 
 use async_trait::async_trait;

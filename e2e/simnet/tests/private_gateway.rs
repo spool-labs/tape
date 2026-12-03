@@ -5,7 +5,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_MODIF
 
 use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{unix_now, ReadRequest};
+use tape_core::share::unix_now;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::TrackFlags;
 use tape_core::types::{BasisPoints, StorageUnits};
@@ -16,8 +16,7 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, TestGateway, run_simnet_test,
 };
 use tape_protocol::api::{
-    encode_read_expiry, encode_read_signature, encode_reader, read_request_headers,
-    READER_HEADER, READ_EXPIRY_HEADER, READ_SIGNATURE_HEADER,
+    format_authorization_header, ReadAuth, AUTHORIZATION_HEADER, AUTHORIZATION_SCHEME,
 };
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -125,7 +124,7 @@ async fn private_gateway_inner() {
             .await
             .expect("reserve bucket tape");
         stored_name = encrypt_name(&bucket, &bucket_tape, name);
-        // Delegate bucket to the gateway so it can sign OperatorAuth for upstream reads.
+        // Delegate bucket to the gateway so it can sign ReadAuth for delegated S3 reads.
         owner
             .set_tape_delegate(&bucket, Address::from(gateway.authority()))
             .await
@@ -215,22 +214,24 @@ async fn private_gateway_inner() {
         let url = format!("{}{path}", gateway.base_url());
         let client = reqwest::Client::new();
 
-        let reader_only = client
+        let missing_payload = client
             .get(&url)
-            .header(READER_HEADER, encode_reader(&reader_addr))
+            .header(AUTHORIZATION_HEADER, AUTHORIZATION_SCHEME)
             .send()
             .await
-            .expect("reader-only read");
+            .expect("header-only read");
         assert_eq!(
-            reader_only.status(),
+            missing_payload.status(),
             StatusCode::FORBIDDEN,
-            "a reader header with no signature should be refused on {path}"
+            "an Authorization: Tapedrive header with no ReadAuth payload should be refused on {path}"
         );
 
         let stranger = CryptoKeypair::new(&mut rand::thread_rng());
+        let mut forged = ReadAuth::issue(&stranger, bucket.address(), unix_now() + 30);
+        forged.signer = reader_addr;
         let borrowed = client
             .get(&url)
-            .headers(signed_headers(&reader_addr, &stranger, &path, unix_now() + 30))
+            .headers(auth_headers(&forged))
             .send()
             .await
             .expect("wrong-key read");
@@ -240,9 +241,21 @@ async fn private_gateway_inner() {
             "a signature by another key should be refused on {path}"
         );
 
+        let stranger_signed = client
+            .get(&url)
+            .headers(signed_headers(bucket.address(), &stranger, unix_now() + 30))
+            .send()
+            .await
+            .expect("stranger read");
+        assert_eq!(
+            stranger_signed.status(),
+            StatusCode::FORBIDDEN,
+            "a valid ReadAuth from an unshared stranger should be refused on {path}"
+        );
+
         let stale = client
             .get(&url)
-            .headers(signed_headers(&reader_addr, &reader, &path, unix_now() - 30))
+            .headers(signed_headers(bucket.address(), &reader, unix_now() - 30))
             .send()
             .await
             .expect("expired read");
@@ -252,16 +265,10 @@ async fn private_gateway_inner() {
             "an expired request should be refused on {path}"
         );
 
-        let mut headers = HeaderMap::new();
-        for (name, value) in read_request_headers(&reader, "GET", &path, REQUEST_TTL) {
-            headers.insert(
-                HeaderName::from_static(name),
-                HeaderValue::from_str(&value).expect("header value"),
-            );
-        }
+        let auth = ReadAuth::issue_with_ttl(&reader, bucket.address(), REQUEST_TTL.as_secs() as i64);
         let opened = client
             .get(&url)
-            .headers(headers)
+            .headers(auth_headers(&auth))
             .send()
             .await
             .expect("signed read");
@@ -389,10 +396,9 @@ async fn assert_queued_private(
         "an unsigned native read of a queued private object should be refused"
     );
 
-    let reader_addr = reader.pubkey().address();
     let opened = client
         .get(&native_url)
-        .headers(signed_headers(&reader_addr, reader, &native_path, unix_now() + 30))
+        .headers(signed_headers(cassette.address(), reader, unix_now() + 30))
         .send()
         .await
         .expect("signed native read");
@@ -524,29 +530,21 @@ fn format_amz_datetime(secs: i64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
-/// The three reader headers, signed with the given key and expiry
-fn signed_headers(
-    reader: &Address,
-    signer: &CryptoKeypair,
-    path: &str,
-    expiry: i64,
-) -> HeaderMap {
-    let signature = ReadRequest::sign(signer, "GET", path, expiry);
+/// Format a `ReadAuth` into an `Authorization: Tapedrive <base64(ReadAuth)>` header map
+fn auth_headers(auth: &ReadAuth) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
-        HeaderName::from_static(READER_HEADER),
-        HeaderValue::from_str(&encode_reader(reader)).expect("reader header"),
-    );
-    headers.insert(
-        HeaderName::from_static(READ_EXPIRY_HEADER),
-        HeaderValue::from_str(&encode_read_expiry(expiry)).expect("expiry header"),
-    );
-    headers.insert(
-        HeaderName::from_static(READ_SIGNATURE_HEADER),
-        HeaderValue::from_str(&encode_read_signature(&signature)).expect("signature header"),
+        HeaderName::from_static(AUTHORIZATION_HEADER),
+        HeaderValue::from_str(&format_authorization_header(auth)).expect("authorization header"),
     );
 
     headers
+}
+
+/// Sign a `ReadAuth` with the given key and expiry for `tape`
+fn signed_headers(tape: Address, signer: &CryptoKeypair, expiry: i64) -> HeaderMap {
+    let auth = ReadAuth::issue(signer, tape, expiry);
+    auth_headers(&auth)
 }
 
 /// Poll until the gateway has ingested the object, then report its answer

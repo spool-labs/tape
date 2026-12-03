@@ -10,8 +10,6 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::share::{unix_now, OperatorAuth};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
@@ -21,6 +19,7 @@ use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
 use tape_protocol::Api;
+use tape_protocol::api::ReadAuth;
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::helpers::load_ed25519_keypair;
 use tape_sdk::keys::operator::TapeDelegate;
@@ -33,7 +32,7 @@ use tape_store::ops::TapeOps;
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;
 
-use crate::http::handlers::share::{with_tape_privacy, SELF_OPERATOR_AUTH_TTL};
+use crate::http::handlers::auth::with_tape_privacy;
 
 /// Delegate signing context for the S3 write path.
 pub struct S3WriteContext {
@@ -75,21 +74,20 @@ impl S3WriteContext {
         })
     }
 
-    /// Sign a short-lived `OperatorAuth` as the configured signer, bound to `(tape, gateway)`.
+    /// Sign a short-lived `ReadAuth` as the configured delegate for `tape`.
     ///
     /// Nodes accept it only for tapes whose `authority` or `delegate` matches this key.
-    pub fn issue_operator_auth(
+    pub fn issue_read_auth(
         &self,
         tape: Address,
-        gateway: NetworkTlsPubkey,
         expiry: i64,
-    ) -> Result<OperatorAuth, TapedriveError> {
-        Ok(OperatorAuth::issue(
-            &self.delegate_keypair()?,
-            tape,
-            gateway,
-            expiry,
-        ))
+    ) -> Result<ReadAuth, TapedriveError> {
+        Ok(ReadAuth::issue(&self.delegate_keypair()?, tape, expiry))
+    }
+
+    /// Sign a default-TTL `ReadAuth` as the configured delegate for `tape`.
+    pub fn issue_default_read_auth(&self, tape: Address) -> Result<ReadAuth, TapedriveError> {
+        Ok(ReadAuth::issue_default(&self.delegate_keypair()?, tape))
     }
 
     /// Build an SDK `Tapedrive`` write client over the gateway's shared node
@@ -316,10 +314,10 @@ impl S3WriteContext {
         Ok((receipt.etag, receipt.manifest))
     }
 
-    /// Delete the file at `track` on `tape` as the delegate, with the chunk tracks of a large one
+    /// Delete the file at `track` on `tape` as the delegate, with the chunk tracks of a large one.
     ///
     /// A large private file's manifest sits behind the read gate, so the
-    /// delegate signs this gateway an `OperatorAuth` for the read.
+    /// delegate signs a short-lived `ReadAuth` for the read.
     pub async fn delete_object<Db, Cluster, Blockchain>(
         &self,
         context: &NodeContext<Db, Cluster, Blockchain>,
@@ -332,11 +330,9 @@ impl S3WriteContext {
         Blockchain: Rpc,
     {
         let client = self.client(context)?;
-        let expiry = unix_now().saturating_add(SELF_OPERATOR_AUTH_TTL.as_secs() as i64);
-        let gateway = context.tls_pubkey();
-        let auth = self.issue_operator_auth(tape, gateway, expiry)?;
+        let auth = self.issue_default_read_auth(tape)?;
         let options = ReadOptions {
-            operator_auth: Some(auth),
+            read_auth: Some(auth),
             ..client.read_options
         };
         let client = client.with_read_options(options);

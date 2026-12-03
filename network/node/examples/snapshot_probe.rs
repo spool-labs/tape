@@ -47,7 +47,6 @@ use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
 use tape_node::config::node::NodeConfig;
 use tape_node::context::{NodeContext, NodeContextBuilder};
-use tape_node::core::atlas::AtlasBuffer;
 use tape_node::features::bootstrap::{discovery, fetch};
 use tape_peer_http::{HttpApi, HttpApiBuilder, TRANSFER_CEILING};
 use tape_peer_manager::PeerManager;
@@ -253,7 +252,6 @@ async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
     let api = Arc::new(TimedApi::new(http));
 
     let store = TapeStore::new(MemoryStore::new());
-    let atlas = Arc::new(AtlasBuffer::new(Vec::new()));
     let context = NodeContextBuilder::new(
         config.clone(),
         keypair,
@@ -263,7 +261,6 @@ async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
         rpc,
         peer_manager,
         api,
-        atlas,
     )
     .build()
     .await?;

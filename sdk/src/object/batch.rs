@@ -297,7 +297,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         };
         let register_stage = self.register_stage(bucket, prepared_receiver, sent_sender);
         let resolve_stage = self.resolve_stage(bucket, &mirror, sent_receiver, resolved_sender);
-        let store_stage = self.store_stage(resolved_receiver, store_depth, should_collect);
+        let store_stage =
+            self.store_stage(bucket, resolved_receiver, store_depth, should_collect);
 
         let ((), (), (), stored) =
             tokio::try_join!(encode_stage, register_stage, resolve_stage, store_stage)?;
@@ -502,6 +503,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Upload each coded object as its register resolves, and collect its signatures when the caller certifies next
     async fn store_stage(
         &self,
+        operator: &impl TapeOperator,
         resolved: mpsc::Receiver<ResolvedItem>,
         store_depth: usize,
         should_collect: bool,
@@ -509,7 +511,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         stream::unfold(resolved, |mut resolved| async move {
             resolved.recv().await.map(|item| (item, resolved))
         })
-            .map(|item| self.store_item(item, should_collect))
+            .map(|item| self.store_item(operator, item, should_collect))
             .buffer_unordered(store_depth)
             .try_collect()
             .await
@@ -517,6 +519,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     async fn store_item(
         &self,
+        operator: &impl TapeOperator,
         item: ResolvedItem,
         should_collect: bool,
     ) -> Result<StoredItem, TapedriveError> {
@@ -528,7 +531,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             return Ok(StoredItem { index, track, address, etag, certification: None });
         };
 
-        let receipts = upload_with_retry(self, &written, &plan, Operation::WriteBatch).await?;
+        let receipts =
+            upload_with_retry(self, operator, &written, &plan, Operation::WriteBatch).await?;
         let collected = match should_collect {
             true => Some(
                 collect_certification(self, &written, Operation::WriteBatch, &receipts).await?,

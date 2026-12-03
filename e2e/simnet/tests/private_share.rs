@@ -15,10 +15,9 @@ use tape_api::instruction::{build_close_share_ix, build_create_share_ix};
 use tape_api::program::tapedrive::{share_pda, TrackAddress};
 use tape_api::state::Tape;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::share::{keyring_key_hash, unix_now, OperatorAuth};
+use tape_core::share::keyring_key_hash;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::{KeyKind, TrackFlags};
-use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair as CryptoKeypair, Pubkey};
@@ -33,7 +32,8 @@ use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_privacy::share::keyring::decrypt_keyring_as_reader;
 use tape_protocol::api::{
-    read_request_headers, with_file_name, ApiError, FindTrackVersion,
+    format_authorization_header, with_object_name, ApiError, FindTrackVersion, ReadAuth,
+    AUTHORIZATION_HEADER,
 };
 use tape_rpc::{InstructionError, Rpc, RpcError, TransactionError};
 use tape_sdk::config::{ReadOptions, WriteOptions};
@@ -326,7 +326,7 @@ async fn scenario_file_folder_and_coded_keyring(
         .expect("Carol decrypts file share");
     assert_file_share(&carol_client, &carol_key, folder_key, &tracks).await;
 
-    // Gateway read via `x-tape-reader` + `ReadRequest`
+    // Gateway read via `Authorization: Tapedrive <ReadAuth>`
     wait_tape_known(gateway, tape).await;
     assert_gateway_read(gateway, folder_key, &alice, &alice_client, &owner_key, &tracks).await;
 
@@ -850,7 +850,7 @@ async fn scenario_delegate_rotation_and_revocation(
         .await
         .expect("nodes ingested delegate A");
 
-    // Delegate A reads via direct mTLS AND via OperatorAuth
+    // Delegate A reads via direct mTLS AND via ReadAuth
     let del_a_client = scenario.reader_sdk(del_a_kp.clone()).expect("delegate A sdk");
     assert_eq!(
         read_private(&del_a_client, &owner_read_key, "docs/item.txt").await.unwrap().1,
@@ -858,19 +858,18 @@ async fn scenario_delegate_rotation_and_revocation(
         "delegate A direct mTLS should read private object"
     );
     let proxy_id = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let proxy_tls = NetworkTlsPubkey::new(proxy_id.pubkey().to_bytes());
-    let auth_a = OperatorAuth::issue(&del_a_kp, tape, proxy_tls, unix_now() + 300);
+    let auth_a = ReadAuth::issue_default(&del_a_kp, tape);
     let proxy_with_a = scenario
         .reader_sdk(proxy_id.clone())
         .expect("proxy sdk")
         .with_read_options(ReadOptions {
-            operator_auth: Some(auth_a),
+            read_auth: Some(auth_a),
             ..ReadOptions::default()
         });
     assert_eq!(
         read_private(&proxy_with_a, &owner_read_key, "docs/item.txt").await.unwrap().1,
         item,
-        "OperatorAuth signed by delegate A should open private object"
+        "ReadAuth signed by delegate A should open private object"
     );
 
     // Delegate A shares `docs/` with Alice (Share.signer == delegate A; K0 signed by delegate A)
@@ -910,32 +909,32 @@ async fn scenario_delegate_rotation_and_revocation(
         .await
         .expect("nodes ingested delegate rotation");
 
-    // Old delegate A is immediately cut off (direct mTLS, OperatorAuth, and keyrings it signed)
+    // Old delegate A is immediately cut off (direct mTLS, ReadAuth, and keyrings it signed)
     assert!(
         is_refused(&read_private(&del_a_client, &owner_read_key, "docs/item.txt").await),
         "old delegate A direct mTLS must be refused immediately after rotation"
     );
     assert!(
         is_refused(&read_private(&proxy_with_a, &owner_read_key, "docs/item.txt").await),
-        "OperatorAuth signed by old delegate A must be refused immediately after rotation"
+        "ReadAuth signed by old delegate A must be refused immediately after rotation"
     );
     assert!(
         alice_client.decrypt_share(&alice_share, &alice).await.is_err(),
         "keyring signed by old delegate A must fail signer verification after rotation"
     );
 
-    // New delegate B works immediately (direct mTLS + OperatorAuth)
+    // New delegate B works immediately (direct mTLS + ReadAuth)
     let del_b_client = scenario.reader_sdk(del_b_kp.clone()).expect("delegate B sdk");
     assert_eq!(
         read_private(&del_b_client, &owner_read_key, "docs/item.txt").await.unwrap().1,
         item
     );
-    let auth_b = OperatorAuth::issue(&del_b_kp, tape, proxy_tls, unix_now() + 300);
+    let auth_b = ReadAuth::issue_default(&del_b_kp, tape);
     let proxy_with_b = scenario
         .reader_sdk(proxy_id.clone())
         .expect("proxy sdk")
         .with_read_options(ReadOptions {
-            operator_auth: Some(auth_b),
+            read_auth: Some(auth_b),
             ..ReadOptions::default()
         });
     assert_eq!(
@@ -974,7 +973,7 @@ async fn scenario_delegate_rotation_and_revocation(
         item
     );
 
-    // `revoke_tape_delegate` immediately cuts off delegate B (mTLS, OperatorAuth, and K signed by B)
+    // `revoke_tape_delegate` immediately cuts off delegate B (mTLS, ReadAuth, and K signed by B)
     owner
         .revoke_tape_delegate(&tape_key)
         .await
@@ -991,7 +990,7 @@ async fn scenario_delegate_rotation_and_revocation(
     );
     assert!(
         is_refused(&read_private(&proxy_with_b, &owner_read_key, "docs/item.txt").await),
-        "OperatorAuth signed by revoked delegate B must be refused immediately"
+        "ReadAuth signed by revoked delegate B must be refused immediately"
     );
     assert!(
         alice_client.decrypt_share(&alice_share, &alice).await.is_err(),
@@ -1586,7 +1585,7 @@ async fn assert_file_share(reader: &Client, key: &ReadKey, folder_key: &ReadKey,
     assert!(is_refused(&read_private(reader, folder_key, NESTED_NAME).await));
 }
 
-/// A reader signs a gateway read via `x-tape-reader` + `ReadRequest`:
+/// A reader signs a gateway read via `Authorization: Tapedrive <ReadAuth>`:
 /// a file in the shared folder comes back and decrypts, while an outside file is refused
 async fn assert_gateway_read(
     gateway: &TestGateway,
@@ -1602,7 +1601,7 @@ async fn assert_gateway_read(
     let nested_path = format!("/bucket/{tape}/{stored_nested}");
     let outside_path = format!("/bucket/{tape}/{stored_outside}");
 
-    let opened = wait_signed_get(gateway, &nested_path, identity).await;
+    let opened = wait_signed_get(gateway, tape, &nested_path, identity).await;
     assert_eq!(
         opened.status(),
         StatusCode::OK,
@@ -1632,7 +1631,7 @@ async fn assert_gateway_read(
         StatusCode::FORBIDDEN,
         "an unsigned read of a file in the folder should be refused"
     );
-    let outside = wait_signed_get(gateway, &outside_path, identity).await;
+    let outside = wait_signed_get(gateway, tape, &outside_path, identity).await;
     assert_eq!(
         outside.status(),
         StatusCode::FORBIDDEN,
@@ -1640,10 +1639,11 @@ async fn assert_gateway_read(
     );
 }
 
-/// Sign a read of one gateway path as `reader` (`x-tape-reader` + `ReadRequest`), polling until
+/// Sign a read of one gateway path as `reader` (`Authorization: Tapedrive <ReadAuth>`), polling until
 /// the gateway has ingested both the object and the on-chain share
 async fn wait_signed_get(
     gateway: &TestGateway,
+    tape: Address,
     path: &str,
     reader: &CryptoKeypair,
 ) -> Response {
@@ -1651,11 +1651,12 @@ async fn wait_signed_get(
     let client = reqwest::Client::new();
     let deadline = Instant::now() + VISIBILITY_TIMEOUT;
     loop {
+        let auth = ReadAuth::issue_with_ttl(reader, tape, REQUEST_TTL.as_secs() as i64);
         let mut headers = HeaderMap::new();
-        for (name, value) in read_request_headers(reader, "GET", path, REQUEST_TTL) {
-            let value = HeaderValue::from_str(&value).expect("header value");
-            headers.insert(HeaderName::from_static(name), value);
-        }
+        headers.insert(
+            HeaderName::from_static(AUTHORIZATION_HEADER),
+            HeaderValue::from_str(&format_authorization_header(&auth)).expect("header value"),
+        );
         let response = client
             .get(&url)
             .headers(headers)
@@ -1761,7 +1762,7 @@ async fn read_stored(
 ) -> Result<Vec<u8>, TapedriveError> {
     let presented = Some(stored_file.as_bytes().to_vec());
 
-    with_file_name(presented, client.read(track)).await
+    with_object_name(presented, client.read(track)).await
 }
 
 fn is_refused<Value>(read: &Result<Value, TapedriveError>) -> bool {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use tape_peer_http::{HttpApi, HttpApiBuilder};
+use tape_peer_http::{HttpApi, HttpApiBuilder, HybridApi};
 use tape_peer_manager::PeerManager;
 use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::RpcClient;
@@ -14,6 +14,7 @@ use tape_core::types::coin::{SOL, TAPE};
 use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Keypair};
 use tape_digest::content_digest::ContentDigest;
+use tape_protocol::api::{current_read_auth, ReadAuth};
 use tape_protocol::{Api, ProtocolState};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -51,6 +52,7 @@ pub struct Tapedrive<Blockchain: Rpc, Cluster: Api> {
     pub api: Arc<Cluster>,
     pub rpc: Arc<RpcClient<Blockchain>>,
     pub payer: Option<Keypair>,
+    pub identity: Option<Arc<Keypair>>,
     pub metrics: Arc<dyn Metrics>,
     pub progress: Option<Arc<dyn Progress>>,
     pub write_options: WriteOptions,
@@ -69,7 +71,8 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HttpApi> {
         Self::new_read_only(rpc).with_payer(payer)
     }
 
-    /// Create a read-only client that presents a reader identity over mTLS.
+    /// Create a read-only client that presents a reader identity over mTLS
+    /// and uses it to auto-sign `ReadAuth` on private reads.
     pub fn new_with_identity(
         rpc: Blockchain,
         identity: Arc<Keypair>,
@@ -78,17 +81,19 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HttpApi> {
         let peer_manager = Arc::new(PeerManager::new());
         let api = Arc::new(
             HttpApiBuilder::new()
-                .local_identity(identity)
+                .local_identity(identity.clone())
                 .build(peer_manager.clone())?,
         );
 
-        Ok(Self::from_parts(
+        let mut client = Self::from_parts(
             ArcSwap::from_pointee(ProtocolState::default()),
             peer_manager,
             api,
             rpc_client,
             None,
-        ))
+        );
+        client.identity = Some(identity);
+        Ok(client)
     }
 
     /// Create a read-only Tapedrive client.
@@ -103,6 +108,49 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HttpApi> {
             rpc_client,
             None,
         )
+    }
+
+    /// Route reads, catalog queries, proofs, and share listings through a
+    /// gateway while continuing to send writes (`put_slice`, `certify`) directly
+    /// to storage nodes.
+    pub fn with_gateway(
+        self,
+        url: impl Into<String>,
+    ) -> Result<Tapedrive<Blockchain, HybridApi>, TapedriveError> {
+        let api = Arc::new(HybridApi::from_gateway_url(self.api, url)?);
+        Ok(Tapedrive {
+            state: self.state,
+            peer_manager: self.peer_manager,
+            api,
+            rpc: self.rpc,
+            payer: self.payer,
+            identity: self.identity,
+            metrics: self.metrics,
+            progress: self.progress,
+            write_options: self.write_options,
+            read_options: self.read_options,
+            reputation: self.reputation,
+            push_gate: self.push_gate,
+        })
+    }
+
+    /// Set the default signing identity used to auto-sign `ReadAuth` on private
+    /// reads and present over direct mTLS to storage nodes.
+    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Result<Self, TapedriveError> {
+        self.api = Arc::new(self.api.with_local_identity(identity.clone()));
+        self.identity = Some(identity);
+        Ok(self)
+    }
+}
+
+impl<Blockchain: Rpc> Tapedrive<Blockchain, HybridApi> {
+    /// Set the default signing identity used to auto-sign `ReadAuth` on private
+    /// reads and present over direct mTLS to storage nodes.
+    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Result<Self, TapedriveError> {
+        let direct = Arc::new(self.api.direct().with_local_identity(identity.clone()));
+        self.api = Arc::new(self.api.with_direct(direct));
+        self.identity = Some(identity);
+        Ok(self)
     }
 }
 
@@ -121,6 +169,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             api,
             rpc,
             payer,
+            identity: None,
             metrics: Arc::new(Noop),
             progress: None,
             write_options: WriteOptions::default(),
@@ -225,6 +274,38 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     pub(crate) fn timer(&self, operation: Operation, phase: Phase) -> Timer<'_> {
         Timer::start(self.metrics.as_ref(), operation, phase)
+    }
+
+    /// Resolve `ReadAuth` for a private request targeting `tape`, preserving
+    /// any outer task-local `ReadAuth` already in scope.
+    pub(crate) fn effective_read_auth(&self, tape: Address) -> Option<ReadAuth> {
+        if current_read_auth().is_some() {
+            return None;
+        }
+        if let Some(auth) = self.read_options.read_auth {
+            return Some(auth);
+        }
+        self.identity
+            .as_deref()
+            .map(|kp| ReadAuth::issue_default(kp, tape))
+    }
+
+    /// Resolve `ReadAuth` for a known track, preserving any outer task-local
+    /// `ReadAuth` already in scope. Explicit `read_options.read_auth` is always
+    /// honored; auto-signing from `self.identity` runs only for private tracks.
+    pub(crate) fn effective_track_read_auth(&self, track: &CompressedTrack) -> Option<ReadAuth> {
+        if current_read_auth().is_some() {
+            return None;
+        }
+        if let Some(auth) = self.read_options.read_auth {
+            return Some(auth);
+        }
+        if !track.is_private() {
+            return None;
+        }
+        self.identity
+            .as_deref()
+            .map(|kp| ReadAuth::issue_default(kp, track.tape))
     }
 
     /// Write unnamed content-addressed data to the network in one call.
@@ -504,6 +585,57 @@ mod tests {
         assert_eq!(
             client.sol_balance().await.expect("sol balance"),
             SOL(5_000_000_000)
+        );
+    }
+
+    // with_identity and with_gateway preserve identity, payer, and direct mTLS config in either order
+    #[test]
+    fn with_gateway_and_with_identity() {
+        let rpc = LiteSvmRpc::new();
+        let payer = Keypair::new(&mut rand::thread_rng());
+        let payer_pub = payer.pubkey();
+        let id1 = Arc::new(Keypair::new(&mut rand::thread_rng()));
+        let id2 = Arc::new(Keypair::new(&mut rand::thread_rng()));
+
+        // Order 1: new -> with_identity -> with_gateway
+        let direct = Tapedrive::new(rpc.clone(), payer)
+            .with_identity(id1.clone())
+            .expect("with_identity");
+        assert_eq!(direct.identity.as_ref().map(|k| k.pubkey()), Some(id1.pubkey()));
+        assert_eq!(
+            direct.api.local_identity.as_ref().map(|k| k.pubkey()),
+            Some(id1.pubkey())
+        );
+
+        let hybrid = direct
+            .with_gateway("http://127.0.0.1:8080///")
+            .expect("with_gateway");
+        assert!(hybrid.api.is_gateway());
+        assert_eq!(hybrid.api.gateway().base_url(), "http://127.0.0.1:8080");
+        assert_eq!(hybrid.payer().expect("payer").pubkey(), payer_pub);
+        assert_eq!(hybrid.identity.as_ref().map(|k| k.pubkey()), Some(id1.pubkey()));
+        assert_eq!(
+            hybrid.api.direct().local_identity.as_ref().map(|k| k.pubkey()),
+            Some(id1.pubkey())
+        );
+
+        // Order 2: hybrid -> with_identity replaces both identity and direct mTLS identity
+        let hybrid = hybrid.with_identity(id2.clone()).expect("hybrid with_identity");
+        assert_eq!(hybrid.identity.as_ref().map(|k| k.pubkey()), Some(id2.pubkey()));
+        assert_eq!(
+            hybrid.api.direct().local_identity.as_ref().map(|k| k.pubkey()),
+            Some(id2.pubkey())
+        );
+
+        // Order 3: new_with_identity -> with_gateway preserves identity
+        let via_ctor = Tapedrive::new_with_identity(rpc, id1.clone())
+            .expect("new_with_identity")
+            .with_gateway("http://127.0.0.1:8081")
+            .expect("with_gateway");
+        assert_eq!(via_ctor.identity.as_ref().map(|k| k.pubkey()), Some(id1.pubkey()));
+        assert_eq!(
+            via_ctor.api.direct().local_identity.as_ref().map(|k| k.pubkey()),
+            Some(id1.pubkey())
         );
     }
 }

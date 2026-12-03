@@ -26,7 +26,7 @@ use crate::http::handlers::s3::sigv4::{ChunkSigning, SignedPayloadHash};
 use crate::http::handlers::s3::stored_names::StoredNames;
 use crate::http::handlers::s3::write::S3WriteContext;
 use crate::http::handlers::s3::write_error::{s3_write_error, write_not_implemented};
-use crate::http::handlers::share::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::{tape_info, with_tape_privacy};
 use crate::http::state::AppState;
 use super::body::{
     body_framing, buffer_put_body, declared_object_size, signed_digest, stop_producer,

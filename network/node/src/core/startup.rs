@@ -27,7 +27,6 @@ use crate::chain::register_node::submit_register_node;
 use crate::chain::set_network_tls::submit_set_network_tls;
 use crate::config::node::NodeConfig;
 use crate::context::{fetch_network_params, AppContext, NodeContextBuilder, NodeStore};
-use crate::core::atlas::{self, AtlasBuffer};
 use crate::core::error::NodeError;
 use crate::core::restarts;
 
@@ -245,18 +244,12 @@ fn build_peer_api(
     config: &NodeConfig,
     peer_manager: Arc<PeerManager>,
     tls_identity: Arc<Keypair>,
-    atlas: Arc<AtlasBuffer>,
 ) -> Result<Arc<HttpApi>, NodeError> {
     // Recovery is the node's only slice fetch, and it gives up once a holder
     // goes quiet, so a slow holder that keeps sending finishes
-    let mut builder = tape_peer_http::HttpApiBuilder::new()
+    let builder = tape_peer_http::HttpApiBuilder::new()
         .local_identity(tls_identity)
         .get_slice_timeout(tape_peer_http::TRANSFER_CEILING);
-    if atlas.enabled() {
-        builder = builder.transfer_sink(Arc::new(move |transfer: tape_peer_http::PeerTransfer| {
-            atlas.push_transfer(transfer.node, transfer.op, transfer.sent, transfer.bytes);
-        }));
-    }
 
     #[cfg(feature = "metrics")]
     if config.metrics.enabled {
@@ -309,11 +302,7 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
     let peer_manager = Arc::new(PeerManager::new());
     let tls_identity = Arc::new(tls_keypair);
 
-    let observers = atlas::parse_observers(&config.https.observers)
-        .map_err(NodeError::Config)?;
-    let atlas = Arc::new(AtlasBuffer::new(observers));
-
-    let api = build_peer_api(config, peer_manager.clone(), tls_identity.clone(), atlas.clone())?;
+    let api = build_peer_api(config, peer_manager.clone(), tls_identity.clone())?;
 
     NodeContextBuilder::new(
         config.clone(),
@@ -324,7 +313,6 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
         rpc,
         peer_manager,
         api,
-        atlas,
     )
     .build()
     .await

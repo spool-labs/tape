@@ -244,11 +244,13 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         let result = upload(
             self,
+            None,
             written,
             plan,
             Operation::Upload,
             &mut UploadProgress::default(),
-        ).await;
+        )
+        .await;
 
         timer.finish_result(&result);
         result
@@ -428,7 +430,8 @@ pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
         // mirror's sequence; those writes certify through the peer path.
         let mirrored = mirror.append(&written).is_ok();
 
-        let receipts = upload_with_retry(client, &written, &plan, Operation::WriteTrack).await?;
+        let receipts =
+            upload_with_retry(client, tape_key, &written, &plan, Operation::WriteTrack).await?;
 
         if !mirrored {
             let track = certify_with_retry(

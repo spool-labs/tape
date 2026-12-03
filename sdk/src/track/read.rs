@@ -11,7 +11,7 @@ use tape_core::track::types::CompressedTrack;
 use tape_crypto::prelude::{Address, Hash};
 use tape_crypto::hash::hash;
 use tape_peer_manager::PeerNode;
-use tape_protocol::api::{with_operator_auth, ApiError, GetTrackDataReq};
+use tape_protocol::api::{with_read_auth, ApiError, GetTrackDataReq};
 use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tokio::task::spawn_blocking;
 
@@ -34,8 +34,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         track: &Address,
         operation: Operation,
     ) -> Result<Vec<u8>, TapedriveError> {
-        let read = read_track(self, track, None, operation, ReadRole::Lone);
-        with_operator_auth(self.read_options.operator_auth, read).await
+        read_track(self, track, None, operation, ReadRole::Lone).await
     }
 
     /// Read a track whose record the caller already holds
@@ -46,8 +45,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         operation: Operation,
         role: ReadRole,
     ) -> Result<Vec<u8>, TapedriveError> {
-        let read = read_track(self, track, Some(record), operation, role);
-        with_operator_auth(self.read_options.operator_auth, read).await
+        read_track(self, track, Some(record), operation, role).await
     }
 
     /// Verify that `data` matches the on-chain commitment for a track.
@@ -99,89 +97,93 @@ pub async fn read_track<Blockchain: Rpc, Cluster: Api>(
             }
         };
 
-        let data = client.timer(operation, Phase::BlobData);
-        let track_data = fetch_track_data(client, *track, track_info.group, operation).await;
-        data.finish_result(&track_data);
-        let track_data = track_data?;
+        let auth = client.effective_track_read_auth(&track_info);
+        with_read_auth(auth, async {
+            let data = client.timer(operation, Phase::BlobData);
+            let track_data = fetch_track_data(client, *track, track_info.group, operation).await;
+            data.finish_result(&track_data);
+            let track_data = track_data?;
 
-        if track_info.is_inline() {
-            let BlobData::Inline(bytes) = track_data else {
+            if track_info.is_inline() {
+                let BlobData::Inline(bytes) = track_data else {
+                    return Err(TapedriveError::InvalidArgument(
+                        "expected raw track data".into(),
+                    ));
+                };
+                if hash(&bytes) != track_info.value_hash {
+                    return Err(TapedriveError::CommitmentMismatch);
+                }
+                return Ok(bytes);
+            }
+
+            let BlobData::Coded(blob) = track_data else {
                 return Err(TapedriveError::InvalidArgument(
-                    "expected raw track data".into(),
+                    "expected blob track data".into(),
                 ));
             };
-            if hash(&bytes) != track_info.value_hash {
+            if blob.get_hash() != track_info.value_hash {
                 return Err(TapedriveError::CommitmentMismatch);
             }
-            return Ok(bytes);
-        }
 
-        let BlobData::Coded(blob) = track_data else {
-            return Err(TapedriveError::InvalidArgument(
-                "expected blob track data".into(),
-            ));
-        };
-        if blob.get_hash() != track_info.value_hash {
-            return Err(TapedriveError::CommitmentMismatch);
-        }
+            // A stream's manifest is registered at the size of its stream, so a coded
+            // track whose blob is another size is one, and its stream plans itself.
+            if role == ReadRole::Lone && blob.size == track_info.size {
+                client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![track_info.size] });
+                client.report(Step::Fetching { unit: LONE_UNIT, track: *track });
+            }
 
-        // A stream's manifest is registered at the size of its stream, so a coded
-        // track whose blob is another size is one, and its stream plans itself.
-        if role == ReadRole::Lone && blob.size == track_info.size {
-            client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![track_info.size] });
-            client.report(Step::Fetching { unit: LONE_UNIT, track: *track });
-        }
+            let group = track_info.group;
 
-        let group = track_info.group;
+            let locate = client.timer(operation, Phase::Locate);
+            let state = bootstrap_network_state(client, Some(operation)).await;
+            locate.finish_result(&state);
 
-        let locate = client.timer(operation, Phase::Locate);
-        let state = bootstrap_network_state(client, Some(operation)).await;
-        locate.finish_result(&state);
+            let state = state?;
+            let profile = params_of(&state)?.profile;
+            let k = usize::from(profile.k());
+            let download = client.timer(operation, Phase::Download);
 
-        let state = state?;
-        let profile = params_of(&state)?.profile;
-        let k = usize::from(profile.k());
-        let download = client.timer(operation, Phase::Download);
+            let slices = download_slices(client, *track, state.group_peers(group), k).await;
+            let slices = match slices {
+                Ok(slices) => Ok(slices),
+                // This epoch's holders fell short, so ask the nodes that held the
+                // group last epoch. They keep serving it while the new ones pull.
+                Err(error) => match previous_group_peers(client, &state, group).await {
+                    Some(previous) => download_slices(client, *track, previous, k).await,
+                    None => Err(error),
+                },
+            }
+            .map_err(ClientError::Download);
 
-        let slices = download_slices(client, *track, state.group_peers(group), k).await;
-        let slices = match slices {
-            Ok(slices) => Ok(slices),
-            // This epoch's holders fell short, so ask the nodes that held the
-            // group last epoch. They keep serving it while the new ones pull.
-            Err(error) => match previous_group_peers(client, &state, group).await {
-                Some(previous) => download_slices(client, *track, previous, k).await,
-                None => Err(error),
-            },
-        }
-        .map_err(ClientError::Download);
+            let download = match &slices {
+                Ok(slices) => download
+                    .bytes(slices.iter().map(|(_, data)| data.len() as u64).sum())
+                    .chunks(slices.len() as u64),
+                Err(_) => download,
+            };
+            download.finish_result(&slices);
+            let slices = slices?;
 
-        let download = match &slices {
-            Ok(slices) => download
-                .bytes(slices.iter().map(|(_, data)| data.len() as u64).sum())
-                .chunks(slices.len() as u64),
-            Err(_) => download,
-        };
-        download.finish_result(&slices);
-        let slices = slices?;
+            let decode = client.timer(operation, Phase::Decode);
+            let data = spawn_blocking(move || {
+                BlobDecoder::try_new(profile)?.decode(&localize_slices(group, &slices))
+            })
+            .await
+            .map_err(|error| TapedriveError::Download(ClientError::Decoding(error.to_string())))
+            .and_then(|data| data.map_err(|e| TapedriveError::Download(ClientError::Decoding(e.to_string()))));
+            let decode = match &data {
+                Ok(data) => decode.bytes(data.len() as u64),
+                Err(_) => decode,
+            };
+            decode.finish_result(&data);
 
-        let decode = client.timer(operation, Phase::Decode);
-        let data = spawn_blocking(move || {
-            BlobDecoder::try_new(profile)?.decode(&localize_slices(group, &slices))
+            if data.is_ok() {
+                client.report(Step::Done { track: *track });
+            }
+
+            data
         })
         .await
-        .map_err(|error| TapedriveError::Download(ClientError::Decoding(error.to_string())))
-        .and_then(|data| data.map_err(|e| TapedriveError::Download(ClientError::Decoding(e.to_string()))));
-        let decode = match &data {
-            Ok(data) => decode.bytes(data.len() as u64),
-            Err(_) => decode,
-        };
-        decode.finish_result(&data);
-
-        if data.is_ok() {
-            client.report(Step::Done { track: *track });
-        }
-
-        data
     }
     .await;
 
@@ -210,8 +212,12 @@ pub async fn verify_track_data<Blockchain: Rpc, Cluster: Api>(
     }
 
     let data_timer = client.timer(Operation::Verify, Phase::BlobData);
-    let track_data =
-        fetch_track_data(client, *track, track_info.group, Operation::Verify).await;
+    let auth = client.effective_track_read_auth(&track_info);
+    let track_data = with_read_auth(
+        auth,
+        fetch_track_data(client, *track, track_info.group, Operation::Verify),
+    )
+    .await;
     data_timer.finish_result(&track_data);
     let BlobData::Coded(blob) = track_data? else {
         return Err(TapedriveError::InvalidArgument(
@@ -307,6 +313,15 @@ pub(crate) async fn fetch_track_data<Blockchain: Rpc, Cluster: Api>(
     group: VirtualGroup,
     operation: Operation,
 ) -> Result<BlobData, TapedriveError> {
+    if client.api.is_gateway() {
+        let req = GetTrackDataReq { track };
+        return match client.api.get_track_data(Address::default(), &req).await {
+            Ok(res) => Ok(res.data),
+            Err(ApiError::NotFound) => Err(TapedriveError::NotFound),
+            Err(error) => Err(TapedriveError::from(error)),
+        };
+    }
+
     let state = bootstrap_network_state(client, Some(operation)).await?;
 
     let mut peers = Vec::new();
@@ -430,5 +445,65 @@ mod tests {
         assert_eq!(peers.expect("last epoch's holders").len(), 2);
         assert_eq!(client.peer_manager.resolve(left), Some(to_local(3)));
         assert_eq!(client.peer_manager.resolve(stayed), Some(to_local(4)));
+    }
+
+    // fetch_track_data sends a single request when using a gateway transport instead of retrying per group peer
+    #[tokio::test]
+    async fn gateway_fetch_track_data_single_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let router = Router::new().route(
+            "/v1/tracks/{id}/data",
+            get(move || {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let group = held_group(
+            EPOCH,
+            &[
+                (Address::new_unique(), 1),
+                (Address::new_unique(), 2),
+                (Address::new_unique(), 3),
+                (Address::new_unique(), 4),
+            ],
+        );
+        let system = System {
+            profile: TAPENET_PROFILE.into(),
+            trust_model: TrustModel::Permissionless.into(),
+            ..System::zeroed()
+        };
+        let epoch = Epoch {
+            id: EPOCH,
+            total_groups: 1,
+            ..Epoch::zeroed()
+        };
+        let state = ProtocolState::new(system, EpochBundle::new(epoch, vec![group]));
+
+        let client = Tapedrive::new_read_only(LiteSvmRpc::new())
+            .with_gateway(base)
+            .expect("hybrid");
+        client.store_state(state);
+
+        let err = fetch_track_data(&client, Address::new_unique(), VirtualGroup(0), Operation::ReadTrack)
+            .await
+            .expect_err("404 from gateway");
+
+        assert!(matches!(err, TapedriveError::NotFound));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

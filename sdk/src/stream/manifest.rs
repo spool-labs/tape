@@ -355,7 +355,8 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
             let receipts = if existing.is_certified() {
                 Vec::new()
             } else {
-                upload_with_retry(client, &existing, &plan, Operation::WriteStream).await?
+                upload_with_retry(client, tape_key, &existing, &plan, Operation::WriteStream)
+                    .await?
             };
             Ok(StoredManifest {
                 etag: object_etag(&existing, Some(&plan_blob(&plan))),
@@ -406,7 +407,8 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         client.write_options.flags,
     )
     .await?;
-    let receipts = upload_with_retry(client, &written, &plan, Operation::WriteStream).await?;
+    let receipts =
+        upload_with_retry(client, tape_key, &written, &plan, Operation::WriteStream).await?;
     Ok(StoredManifest {
         etag: object_etag(&written, Some(&plan_blob(&plan))),
         written,

@@ -36,7 +36,7 @@ use crate::http::handlers::s3::write_error::s3_write_error;
 use crate::http::handlers::s3::xml::{
     complete_multipart_upload_element, parse_complete_multipart_upload,
 };
-use crate::http::handlers::share::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::{tape_info, with_tape_privacy};
 use crate::http::request_id::next_request_id;
 use crate::http::state::AppState;
 use super::registry::{self, Answer, Registration};

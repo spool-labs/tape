@@ -17,7 +17,6 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{Stream, StreamExt};
-use tape_core::share::OperatorAuth;
 use tape_core::track::types::{CompressedTrack, TrackFlags};
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -28,7 +27,7 @@ use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::header::HEADER_BYTES;
 use tape_privacy::object::types::PlaintextOffset;
 use tape_protocol::Api;
-use tape_protocol::api::with_operator_auth;
+use tape_protocol::api::ReadAuth;
 use tape_rpc::Rpc;
 use tape_store::error::TapeStoreError;
 use tape_store::types::TapeInfo;
@@ -36,12 +35,12 @@ use tape_store_api::Store;
 
 use crate::encryption_keys::TapeKeys;
 use crate::http::error::RouteError;
+use crate::http::handlers::auth::{UpstreamAuth, delegate_read_auth, tape_info, unknown_tape};
 use crate::http::handlers::object::{
     CachePolicy, ObjectResponseMetadata, ranged_object_headers, read_object_response,
     resolve_range,
 };
 use crate::http::handlers::resolve::Readable;
-use crate::http::handlers::share::{node_operator_auth, tape_info, unknown_tape};
 use crate::http::state::AppState;
 use crate::meter::MeterCaller;
 use crate::http::handlers::s3::authz::{Auth, get_tape_keys};
@@ -200,11 +199,11 @@ enum StoredSource {
     Track(Box<StoredTrack>),
 }
 
-/// The track of a private object, and the `OperatorAuth` its fetches present to nodes
+/// The track of a private object, and the `ReadAuth` its fetches present to nodes
 struct StoredTrack {
     address: Address,
     track: CompressedTrack,
-    operator_auth: Option<OperatorAuth>,
+    read_auth: Option<ReadAuth>,
 }
 
 impl StoredSource {
@@ -220,15 +219,15 @@ impl StoredSource {
             Readable::Track(resolved) => resolved,
         };
         let track = object.track.ok_or(S3Error::NoSuchKey)?;
-        let operator_auth = match track.is_private() {
-            true => node_operator_auth(state, track.tape, info),
+        let read_auth = match track.is_private() {
+            true => delegate_read_auth(state, track.tape, info),
             false => None,
         };
 
         Ok(Self::Track(Box::new(StoredTrack {
             address: resolved.track_address,
             track,
-            operator_auth,
+            read_auth,
         })))
     }
 
@@ -322,7 +321,7 @@ where
         retry_after_secs.store(retry_after.as_secs().max(1), Ordering::Relaxed);
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     };
-    let read = read_object_response(
+    let response = read_object_response(
         state.clone(),
         stored.address,
         stored.track,
@@ -330,11 +329,11 @@ where
         StatusCode::OK,
         caller,
         Some(header),
+        UpstreamAuth::for_read_auth(stored.read_auth),
         rate_limited,
-    );
-    let response = with_operator_auth(stored.operator_auth, read)
-        .await
-        .map_err(to_fetch_error)?;
+    )
+    .await
+    .map_err(to_fetch_error)?;
 
     let retry_after_seconds = retry_after_secs.load(Ordering::Relaxed);
     if retry_after_seconds > 0 {

@@ -96,7 +96,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let (written, plan) = self
             .write_owned_coded(bucket, name, content_type, data)
             .await?;
-        let receipts = upload_with_retry(self, &written, &plan, Operation::Upload).await?;
+        let receipts = upload_with_retry(self, bucket, &written, &plan, Operation::Upload).await?;
         Ok((written, receipts))
     }
 

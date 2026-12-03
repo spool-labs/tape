@@ -224,7 +224,9 @@ where
                     if is_registering && in_flight.len() < width =>
                 {
                     match registered {
-                        Some(registered) => in_flight.push_back(store_chunk(client, registered)),
+                        Some(registered) => {
+                            in_flight.push_back(store_chunk(client, tape_key, registered))
+                        }
                         None => is_registering = false,
                     }
                 }
@@ -449,10 +451,12 @@ async fn finish_held_segment<Blockchain: Rpc, Cluster: Api>(
 /// Upload a registered chunk's slices, dropping them once stored.
 async fn store_chunk<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
     registered: RegisteredChunk,
 ) -> Result<PendingChunk, TapedriveError> {
     let RegisteredChunk { entry, written, plan } = registered;
-    let receipts = upload_with_retry(client, &written, &plan, Operation::WriteStream).await?;
+    let receipts =
+        upload_with_retry(client, operator, &written, &plan, Operation::WriteStream).await?;
 
     // A straggler push keeps its slice, and the chunk's slot, until it ends
     drop(plan);

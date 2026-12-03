@@ -15,7 +15,7 @@ use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test,
 };
 use tape_privacy::keys::read_key::ReadKey;
-use tape_protocol::api::{with_file_name, ApiError, FindTrackVersion};
+use tape_protocol::api::{with_object_name, ApiError, FindTrackVersion};
 use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::operator::TapeOperator;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -267,7 +267,7 @@ async fn read_stored(
 ) -> Result<Vec<u8>, TapedriveError> {
     let presented = Some(stored_file.as_bytes().to_vec());
 
-    with_file_name(presented, client.read_bytes(manifest)).await
+    with_object_name(presented, client.read_bytes(manifest)).await
 }
 
 /// Read one track's stored bytes by address while presenting the stored name of the file it belongs to
@@ -278,7 +278,7 @@ async fn read_track(
 ) -> Result<Vec<u8>, TapedriveError> {
     let presented = Some(stored_file.as_bytes().to_vec());
 
-    with_file_name(presented, client.read(track)).await
+    with_object_name(presented, client.read(track)).await
 }
 
 /// Whether a read failed because the nodes refused the reader's token

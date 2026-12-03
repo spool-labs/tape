@@ -24,7 +24,7 @@ use crate::features::http::auth::{
 };
 use crate::features::http::error::RouteError;
 use crate::features::http::handlers::track::{parse_track, resolve_track};
-use crate::features::http::share::check_private_access;
+use crate::features::http::privacy::check_private_access;
 use crate::features::http::peer_identity::PeerIdentity;
 use crate::features::http::state::{AppState, current_epoch};
 
@@ -151,7 +151,7 @@ fn check_slice_read<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BlacklistedObject);
     }
 
-    check_private_access(state, &track, caller.identity, caller.active_peer, headers)?;
+    check_private_access(state, track_key, &track, caller.identity, caller.active_peer, headers)?;
     Ok(track_key)
 }
 
@@ -325,15 +325,15 @@ mod tests {
         ChunkNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
         TrackNumber,
     };
-    use tape_core::share::{unix_now, OperatorAuth};
+    use tape_core::share::unix_now;
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_crypto::Hash;
     use tape_crypto::hash::hash;
     use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes};
     use tape_protocol::api::{
-        encode_file_name, encode_operator_auth, SlicePayload, FILE_NAME_HEADER,
-        OPERATOR_AUTH_HEADER,
+        AUTHORIZATION_HEADER, OBJECT_NAME_HEADER, ReadAuth, SlicePayload, encode_object_name,
+        format_authorization_header,
     };
     use tape_store::ops::{ObjectInfoOps, ShareOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
     use tape_store::types::{ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo};
@@ -566,18 +566,20 @@ mod tests {
     fn named_headers(name: &[u8]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
-            FILE_NAME_HEADER,
-            encode_file_name(name).parse().expect("header value"),
+            OBJECT_NAME_HEADER,
+            encode_object_name(name).parse().expect("header value"),
         );
 
         headers
     }
 
-    fn operator_auth_headers(auth: &OperatorAuth) -> HeaderMap {
+    fn read_auth_headers(auth: &ReadAuth) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
-            OPERATOR_AUTH_HEADER,
-            encode_operator_auth(auth).parse().expect("header value"),
+            AUTHORIZATION_HEADER,
+            format_authorization_header(auth)
+                .parse()
+                .expect("header value"),
         );
 
         headers
@@ -767,23 +769,54 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
-    // a gateway presenting a valid OperatorAuth header can read any private track on the tape
+    // a staked gateway presenting an owner's ReadAuth header can read any private track on the tape
     #[tokio::test]
-    async fn valid_operator_auth() {
+    async fn valid_read_auth_owner() {
         let ctx = test_context().await;
         let signer = signing_key();
         let (track_address, spool, tape, _key) = seed_private_track(&ctx, signer.pubkey().address());
-        let auth = OperatorAuth::issue(&signer, tape, reader_identity(), unix_now() + 300);
+        let auth = ReadAuth::issue_default(&signer, tape);
 
         let response = private_read(
             &ctx,
             track_address,
             spool,
-            PeerIdentity::authenticated(reader_identity()),
-            operator_auth_headers(&auth),
+            PeerIdentity::authenticated(NetworkTlsPubkey::new([0x88; 32])),
+            read_auth_headers(&auth),
         )
         .await
-        .expect("operator auth read");
+        .expect("read auth owner read");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // a staked gateway presenting a shared reader's ReadAuth header can read the shared private track
+    #[tokio::test]
+    async fn valid_read_auth_shared_reader() {
+        let ctx = test_context().await;
+        let signer = signing_key();
+        let bob = Keypair::from_secret(SecretKey::from_bytes([0x5a; 32]));
+        let (track_address, spool, tape, key) = seed_private_track(&ctx, signer.pubkey().address());
+        seed_share(
+            &ctx,
+            tape,
+            bob.pubkey().address(),
+            key,
+            signer.pubkey().address(),
+            unix_now() + 3_600,
+        );
+        let auth = ReadAuth::issue_default(&bob, tape);
+
+        // Distinct gateway mTLS key (neither owner nor Bob) carries Bob's ReadAuth.
+        let response = private_read(
+            &ctx,
+            track_address,
+            spool,
+            PeerIdentity::authenticated(NetworkTlsPubkey::new([0x99; 32])),
+            read_auth_headers(&auth),
+        )
+        .await
+        .expect("read auth shared reader");
 
         assert_eq!(response.status(), StatusCode::OK);
     }

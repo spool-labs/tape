@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
@@ -12,30 +12,30 @@ use tape_core::track::data::BlobData;
 use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::{with_operator_auth, BINARY_CONTENT, GetSliceReq};
+use tape_protocol::api::{BINARY_CONTENT, GetSliceReq};
 use tape_sdk::bootstrap::counts_against_peer;
 use tracing::debug;
 
 use super::{parse_address, track_data_with_pending, track_with_pending};
 use crate::cache::{CacheRead, CacheSource};
 use crate::http::error::RouteError;
-use crate::http::handlers::share::authorize_signed_read;
+use crate::http::handlers::auth::authorize_signed_read;
 use crate::http::state::AppState;
 
 pub async fn get_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Path((track_id, spool_id)): Path<(String, SpoolIndex)>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, RouteError> {
     let track_addr = parse_address(&track_id, "track id")?;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
     // Authorize ahead of the slice cache, whose entries are shared across callers.
-    let auth = authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
-    let read = with_operator_auth(auth, read_cached_slice(&state, track_addr, track.tape, spool_id)).await?;
+    let read = auth
+        .scope(read_cached_slice(&state, track_addr, track.tape, spool_id))
+        .await?;
     let data = read.data;
     state.context.metrics.add_downloaded(data.len() as u64);
     if read.source == CacheSource::Hit {

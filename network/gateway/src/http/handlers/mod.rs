@@ -6,11 +6,11 @@ use tape_protocol::api::BINARY_CONTENT;
 
 use super::error::RouteError;
 
+pub(crate) mod auth;
 pub(crate) mod health;
 pub(crate) mod object;
 pub(crate) mod resolve;
 pub(crate) mod s3;
-pub(crate) mod share;
 pub(crate) mod site;
 pub(crate) mod track;
 

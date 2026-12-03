@@ -34,7 +34,6 @@ use tape_crypto::address::Address;
 use tape_node::config::node::NodeConfig;
 use tape_node::config::recovery::RecoveryConfig;
 use tape_node::context::{NodeContext, NodeContextBuilder};
-use tape_node::core::atlas::AtlasBuffer;
 use tape_node::core::ingest::IngestState;
 use tape_node::features::spool::advance::get_owned_live_spools;
 use tape_node::features::spool::history::{load_owner_history, record_epoch_owners};
@@ -397,7 +396,6 @@ async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
         .get_slice_timeout(TRANSFER_CEILING)
         .build(peer_manager.clone())?;
     let store = TapeStore::new(MemoryStore::new());
-    let atlas = Arc::new(AtlasBuffer::new(Vec::new()));
     let context = NodeContextBuilder::new(
         config.clone(),
         keypair,
@@ -407,7 +405,6 @@ async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
         rpc,
         peer_manager,
         Arc::new(api),
-        atlas,
     )
     .build()
     .await?;

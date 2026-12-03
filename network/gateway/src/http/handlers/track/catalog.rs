@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, Uri};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
@@ -32,7 +32,7 @@ use super::{
     track_with_pending,
 };
 use crate::http::error::RouteError;
-use crate::http::handlers::share::authorize_signed_read;
+use crate::http::handlers::auth::authorize_signed_read;
 use crate::http::handlers::{binary_response, store_error};
 use crate::http::state::AppState;
 
@@ -54,15 +54,13 @@ pub async fn get_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
 pub async fn get_track_data<Db: Store, Cluster: Api, Blockchain: Rpc>(
     State(state): State<AppState<Db, Cluster, Blockchain>>,
     Path(track_id): Path<String>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, RouteError> {
     let track_addr = parse_address(&track_id, "track id")?;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
 
     // This gateway's own store serves the blob metadata, so an admitted caller needs no node token.
-    authorize_signed_read(&state, &headers, &method, uri.path(), &track, None)?;
+    authorize_signed_read(&state, &headers, track_addr, &track, None)?;
 
     let data = track_data_with_pending(&state, track_addr, track.tape)?.ok_or(RouteError::NotFound)?;
 

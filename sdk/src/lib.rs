@@ -21,6 +21,8 @@ pub mod transfer;
 
 pub use gateway::Gateway;
 pub use tape::ShareInfo;
+pub use tape_protocol::api::ReadAuth;
+pub use tape_peer_http::HybridApi;
 pub use tapedrive::Tapedrive;
 pub use config::ReadOptions;
 pub use config::WriteOptions;

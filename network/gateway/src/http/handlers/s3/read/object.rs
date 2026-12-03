@@ -8,11 +8,13 @@ use axum::response::{IntoResponse, Response};
 use tape_core::track::types::CompressedTrack;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::with_operator_auth;
 use tape_rpc::Rpc;
 use tape_store::ops::CredentialOps;
 use tape_store_api::Store;
 
+use crate::http::handlers::auth::{
+    UpstreamAuth, delegate_read_auth, is_private_queued, tape_for_track, tape_info,
+};
 use crate::http::handlers::object::{CachePolicy, ObjectResponseMetadata, read_object_response};
 use crate::http::handlers::object::response::object_response_ranged;
 use crate::http::handlers::resolve::{self, QueuedObject, Readable, ResolvedObject};
@@ -23,7 +25,6 @@ use crate::http::handlers::s3::resolve::parse_bucket;
 use crate::http::handlers::s3::response::{
     head_response, head_response_parts, not_modified_response, set_last_modified,
 };
-use crate::http::handlers::share::{is_private_queued, node_operator_auth, tape_for_track, tape_info};
 use crate::http::handlers::track::track_with_pending;
 use crate::http::state::AppState;
 use crate::meter::{GatewayMeterDecision, MeterCaller};
@@ -102,8 +103,8 @@ where
     };
     let block_time = resolved.block_time;
 
-    let auth = if track.is_private() {
-        node_operator_auth(&state, track.tape, &tape_for_track(&state, &track)?)
+    let read_auth = if track.is_private() {
+        delegate_read_auth(&state, track.tape, &tape_for_track(&state, &track)?)
     } else {
         None
     };
@@ -111,18 +112,16 @@ where
     // `Range` is honored for every object: single-track objects slice the
     // decoded bytes, multi-track streams decode only the chunks the range
     // touches; see docs/s3-gateway-status.md (Range).
-    let mut response = with_operator_auth(
-        auth,
-        read_object_response(
-            state,
-            resolved.track_address,
-            track,
-            metadata,
-            StatusCode::OK,
-            &caller,
-            range,
-            |retry_after| S3Error::slow_down(retry_after).into_response(),
-        ),
+    let mut response = read_object_response(
+        state,
+        resolved.track_address,
+        track,
+        metadata,
+        StatusCode::OK,
+        &caller,
+        range,
+        UpstreamAuth::for_read_auth(read_auth),
+        |retry_after| S3Error::slow_down(retry_after).into_response(),
     )
     .await
     .map_err(S3Error::from)?;
@@ -221,11 +220,7 @@ fn check_request_rate<Db: Store, Cluster: Api, Blockchain: Rpc>(
     caller: &MeterCaller,
 ) -> Result<(), S3Error> {
     match state.meter.check_object_request(caller) {
-        GatewayMeterDecision::Allowed => {
-            // feed the atlas display: s3 object reads are user fetches
-            state.context.atlas.push_ip(caller.ip, false);
-            Ok(())
-        }
+        GatewayMeterDecision::Allowed => Ok(()),
         GatewayMeterDecision::RateLimited { retry_after } => Err(S3Error::slow_down(retry_after)),
     }
 }

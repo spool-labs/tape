@@ -14,6 +14,8 @@ use tape_crypto::Address;
 use tape_protocol::Api;
 use tape_protocol::api::*;
 
+use crate::client::stamp_request_scope;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The gateway route that reads an object by bucket and key starts with this segment
@@ -73,13 +75,14 @@ impl GatewayApi {
         }
         let end_inclusive = start.saturating_add(len - 1);
 
-        let response = self
-            .client
-            .get(self.url(gateway_object_url(&track.to_string())))
-            .header("range", format!("bytes={start}-{end_inclusive}"))
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let response = stamp_request_scope(
+            self.client
+                .get(self.url(gateway_object_url(&track.to_string())))
+                .header("range", format!("bytes={start}-{end_inclusive}")),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
         let response = check_status(response).await?;
         if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(ApiError::Other(format!(
@@ -94,7 +97,10 @@ impl GatewayApi {
     /// Fetch an object's bytes by bucket and key in one request
     pub async fn get_bucket_object_bytes(&self, tape: Address, key: &str) -> Result<Vec<u8>, ApiError> {
         let url = self.bucket_object_url(tape, key)?;
-        let response = self.client.get(url).send().await.map_err(map_reqwest)?;
+        let response = stamp_request_scope(self.client.get(url))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         let response = check_status(response).await?;
         let bytes = response.bytes().await.map_err(map_reqwest)?;
         Ok(bytes.to_vec())
@@ -121,7 +127,10 @@ impl GatewayApi {
     }
 
     async fn copy_into<Writer: AsyncWrite + Unpin>(&self, url: String, writer: &mut Writer) -> Result<u64, ApiError> {
-        let response = self.client.get(url).send().await.map_err(map_reqwest)?;
+        let response = stamp_request_scope(self.client.get(url))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         let mut response = check_status(response).await?;
         let mut copied = 0u64;
         while let Some(frame) = response.chunk().await.map_err(map_reqwest)? {
@@ -159,9 +168,7 @@ impl GatewayApi {
     }
 
     async fn get_body(&self, path: String) -> Result<Bytes, ApiError> {
-        let response = self
-            .client
-            .get(self.url(path))
+        let response = stamp_request_scope(self.client.get(self.url(path)))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -176,14 +183,15 @@ impl GatewayApi {
     ) -> Result<Vec<u8>, ApiError> {
         let body =
             wincode::serialize(request).map_err(|e| ApiError::Serialization(e.to_string()))?;
-        let response = self
-            .client
-            .post(self.url(path))
-            .header("content-type", BINARY_CONTENT)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+        let response = stamp_request_scope(
+            self.client
+                .post(self.url(path))
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
         let response = check_status(response).await?;
         let bytes = response.bytes().await.map_err(map_reqwest)?;
         Ok(bytes.to_vec())
@@ -440,9 +448,7 @@ impl Api for GatewayApi {
         _node: Address,
         _req: &GetHealthReq,
     ) -> Result<GetHealthRes, ApiError> {
-        let response = self
-            .client
-            .get(self.url(NODE_HEALTH_PATH.to_string()))
+        let response = stamp_request_scope(self.client.get(self.url(NODE_HEALTH_PATH.to_string())))
             .send()
             .await
             .map_err(map_reqwest)?;
@@ -610,5 +616,128 @@ mod tests {
         server.abort();
         assert_eq!(by_tape.shares, vec![item]);
         assert_eq!(by_reader.shares, vec![item]);
+    }
+
+    // every GatewayApi method (Api trait and decoded-byte helpers) stamps Authorization and x-tape-object-name
+    #[tokio::test]
+    async fn gateway_stamps_read_auth_and_object_name() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::http::{HeaderMap, StatusCode};
+        use tape_core::types::SpoolIndex;
+        use tape_crypto::ed25519::{Keypair, SecretKey};
+        use tape_protocol::Api;
+        use tape_protocol::api::{
+            decode_object_name, parse_authorization_header, with_object_name, with_read_auth,
+            GetSliceReq, ReadAuth, AUTHORIZATION_HEADER, OBJECT_NAME_HEADER,
+        };
+
+        let signer = Keypair::from_secret(SecretKey::from_bytes([0x0c; 32]));
+        let tape = Address::new_unique();
+        let track = Address::new_unique();
+        let auth = ReadAuth::issue(&signer, tape, 1_900_000_000);
+        let object_name = b"docs/secret.pdf".to_vec();
+
+        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let record = {
+            let captured = captured.clone();
+            move |headers: HeaderMap| {
+                let auth_val = headers
+                    .get(AUTHORIZATION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let name_val = headers
+                    .get(OBJECT_NAME_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                captured.lock().expect("lock").push((auth_val, name_val));
+            }
+        };
+
+        let r1 = record.clone();
+        let r2 = record.clone();
+        let r3 = record.clone();
+        let r4 = record.clone();
+        let router = Router::new()
+            .route(
+                "/v1/tracks/{track}/slices/{spool}",
+                get(move |headers: HeaderMap| async move {
+                    r1(headers);
+                    b"slice".to_vec()
+                }),
+            )
+            .route(
+                "/object/{track}",
+                get(move |headers: HeaderMap| async move {
+                    let is_range = headers.contains_key("range");
+                    r2(headers);
+                    if is_range {
+                        (StatusCode::PARTIAL_CONTENT, b"part".to_vec())
+                    } else {
+                        (StatusCode::OK, b"object".to_vec())
+                    }
+                }),
+            )
+            .route(
+                "/track/{track}",
+                get(move |headers: HeaderMap| async move {
+                    r3(headers);
+                    b"track".to_vec()
+                }),
+            )
+            .route(
+                "/bucket/{tape}/{*key}",
+                get(move |headers: HeaderMap| async move {
+                    r4(headers);
+                    b"bucket-object".to_vec()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let api = GatewayApi::new(base).expect("client");
+
+        with_read_auth(
+            Some(auth),
+            with_object_name(Some(object_name.clone()), async {
+                let slice = api
+                    .get_slice(Address::default(), &GetSliceReq { track, spool: SpoolIndex(0) })
+                    .await
+                    .expect("get_slice");
+                assert_eq!(slice.data.as_ref(), b"slice");
+
+                let obj = api.get_object_bytes(track).await.expect("get_object_bytes");
+                assert_eq!(obj, b"object");
+
+                let range = api.get_object_bytes_range(track, 0, 4).await.expect("range");
+                assert_eq!(range, b"part");
+
+                let trk = api.get_track_bytes(track).await.expect("get_track_bytes");
+                assert_eq!(trk, b"track");
+
+                let bkt = api
+                    .get_bucket_object_bytes(tape, "docs/secret.pdf")
+                    .await
+                    .expect("get_bucket_object_bytes");
+                assert_eq!(bkt, b"bucket-object");
+
+                let mut sink = Vec::new();
+                api.copy_object_into(track, &mut sink).await.expect("copy_object_into");
+                assert_eq!(sink, b"object");
+            }),
+        )
+        .await;
+
+        server.abort();
+
+        let seen = captured.lock().expect("lock");
+        assert_eq!(seen.len(), 6);
+        for (auth_hdr, name_hdr) in seen.iter() {
+            let auth_hdr = auth_hdr.as_deref().expect("Authorization present");
+            let name_hdr = name_hdr.as_deref().expect("x-tape-object-name present");
+            assert_eq!(parse_authorization_header(auth_hdr), Ok(Some(auth)));
+            assert_eq!(decode_object_name(name_hdr), Ok(object_name.clone()));
+        }
     }
 }

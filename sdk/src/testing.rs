@@ -26,11 +26,11 @@ use tape_peer_manager::PeerManager;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::share::keyring::{build_keyring, decrypt_keyring_as_reader, KeyringHeader};
 use tape_protocol::api::{
-    ApiError, FindTrackByNameReq, FindTrackByNameRes, FindTrackReq, FindTrackRes,
-    FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes, ListObjectsReq,
-    ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq,
-    ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes, ObjectListItem, PeerReq,
-    PeerRes, ShareListItem,
+    current_object_name, current_read_auth, ApiError, FindTrackByNameReq, FindTrackByNameRes,
+    FindTrackReq, FindTrackRes, FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes,
+    ListObjectsReq, ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes,
+    ListSharesByTapeReq, ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes,
+    ObjectListItem, PeerReq, PeerRes, ReadAuth, ShareListItem,
 };
 use tape_protocol::{EpochBundle, ProtocolState};
 use tape_rpc_client::RpcClient;
@@ -74,6 +74,8 @@ pub struct Shelf {
     pub names: HashMap<Address, Vec<u8>>,
     pub shares: Vec<ShareListItem>,
     pub requests: Vec<&'static str>,
+    pub seen_read_auths: Vec<(&'static str, Option<ReadAuth>)>,
+    pub seen_object_names: Vec<(&'static str, Option<Vec<u8>>)>,
     /// A peer that is down times out on every listing
     pub is_down: bool,
 }
@@ -343,7 +345,10 @@ fn count_requests(shelf: &Mutex<Shelf>, kind: &str) -> usize {
 /// Answer one request from the shelf, and note its kind
 fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
     let mut shelf = shelf.lock().expect("shelf");
-    shelf.requests.push(get_kind(&request));
+    let kind = get_kind(&request);
+    shelf.requests.push(kind);
+    shelf.seen_read_auths.push((kind, current_read_auth()));
+    shelf.seen_object_names.push((kind, current_object_name()));
     match request {
         PeerReq::ListObjects(_) if shelf.is_down => {
             PeerRes::ListObjects(Err(ApiError::Timeout))

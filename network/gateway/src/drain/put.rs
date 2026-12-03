@@ -13,7 +13,7 @@ use tape_store::types::{PendingOp, PendingWrite, TapeInfo};
 use tape_store_api::Store;
 
 use crate::http::handlers::resolve::resolve_object;
-use crate::http::handlers::share::is_private_queued;
+use crate::http::handlers::auth::is_private_queued;
 use super::run::WriteDrain;
 
 impl<Db, Cluster, Blockchain> WriteDrain<Db, Cluster, Blockchain>

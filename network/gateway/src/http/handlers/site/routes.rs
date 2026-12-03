@@ -23,17 +23,16 @@ use tape_core::types::ContentType;
 use tape_crypto::address::Address;
 use tape_node::config::gateway::GatewaySiteConfig;
 use tape_protocol::Api;
-use tape_protocol::api::with_operator_auth;
 
 use super::policy::{TapeSitePolicy, tape_site_policy};
 use crate::http::error::RouteError;
+use crate::http::handlers::auth::{authorize_signed_queued_read, authorize_signed_read};
 use crate::http::handlers::object::{
     CachePolicy, DEFAULT_SITE_MAX_AGE_SECS, ObjectResponseMetadata, cache_control_header,
     range_header, read_object_response,
 };
 use crate::http::handlers::object::response::object_response_ranged;
 use crate::http::handlers::resolve::{Readable, resolve_readable_with_pending};
-use crate::http::handlers::share::{authorize_signed_queued_read, authorize_signed_read};
 use crate::http::handlers::store_error;
 use crate::http::handlers::track::{ensure_readable, parse_address, track_with_pending};
 use crate::http::state::AppState;
@@ -70,16 +69,10 @@ pub async fn get_site_index<
     Extension(policy): Extension<TapeSitePolicy>,
     Path(tape): Path<String>,
     Query(query): Query<SiteQuery>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, RouteError> {
     let tape = parse_address(&tape, "tape address")?;
-    let call = SiteCall {
-        method,
-        path: uri.path().to_string(),
-    };
-    serve_site(state, caller, &policy, tape, "", query.download.as_deref(), &call, &headers).await
+    serve_site(state, caller, &policy, tape, "", query.download.as_deref(), &headers).await
 }
 
 pub async fn get_site_object<
@@ -92,17 +85,10 @@ pub async fn get_site_object<
     Extension(policy): Extension<TapeSitePolicy>,
     Path((tape, path)): Path<(String, String)>,
     Query(query): Query<SiteQuery>,
-    method: Method,
-    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, RouteError> {
     let tape = parse_address(&tape, "tape address")?;
-    let call = SiteCall {
-        method,
-        path: uri.path().to_string(),
-    };
-    serve_site(state, caller, &policy, tape, &path, query.download.as_deref(), &call, &headers)
-        .await
+    serve_site(state, caller, &policy, tape, &path, query.download.as_deref(), &headers).await
 }
 
 /// Rewrite site-host requests into the site route before routing: when the
@@ -226,7 +212,6 @@ async fn serve_site<
     tape: Address,
     path: &str,
     download: Option<&str>,
-    call: &SiteCall,
     headers: &HeaderMap,
 ) -> Result<Response, RouteError> {
     // An unlisted tape serves no site at all.
@@ -264,7 +249,7 @@ async fn serve_site<
         Readable::Queued(object) => {
             let name = served_name.as_bytes();
             let flags = object.flags;
-            authorize_signed_queued_read(&state, headers, &call.method, &call.path, tape, name, flags)?;
+            authorize_signed_queued_read(&state, headers, tape, name, flags)?;
             None
         }
     };
@@ -299,29 +284,20 @@ async fn serve_site<
         return Err(RouteError::NotFound);
     }
     let served = Some(served_name.as_bytes());
-    let auth = authorize_signed_read(&state, headers, &call.method, &call.path, &track, served)?;
+    let auth = authorize_signed_read(&state, headers, resolved.track_address, &track, served)?;
 
-    with_operator_auth(
+    read_object_response(
+        state,
+        resolved.track_address,
+        track,
+        metadata,
+        status,
+        &caller,
+        range_header(headers).map(str::to_string),
         auth,
-        read_object_response(
-            state,
-            resolved.track_address,
-            track,
-            metadata,
-            status,
-            &caller,
-            range_header(headers).map(str::to_string),
-            rate_limited_response,
-        ),
+        rate_limited_response,
     )
     .await
-}
-
-/// A site reader signs this method and path; a host-served request signs its rewritten
-/// `/site/{tape}/...` form, since routing sees that path
-struct SiteCall {
-    method: Method,
-    path: String,
 }
 
 /// A redirect to the slash form when `path` names a directory with an index page.
@@ -543,8 +519,21 @@ where
         site.content_security_policy.as_deref(),
     );
 
+    let is_preflight = req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+
     req.extensions_mut().insert(policy);
-    let mut response = next.run(req).await;
+    let mut response = if is_preflight {
+        if cors.is_some() {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            StatusCode::METHOD_NOT_ALLOWED.into_response()
+        }
+    } else {
+        next.run(req).await
+    };
 
     let headers = response.headers_mut();
     headers.insert(
@@ -556,6 +545,16 @@ where
     }
     if let Some(origin) = cors {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        if is_preflight {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, HEAD, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("authorization, x-tape-object-name, range, content-type"),
+            );
+        }
     }
     // A selective allow list answers some origins and not others, so a shared
     // cache must key on Origin whether or not this request matched one.

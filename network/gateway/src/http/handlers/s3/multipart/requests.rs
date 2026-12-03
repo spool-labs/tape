@@ -33,7 +33,7 @@ use crate::http::handlers::s3::xml::{
     PartEntry, UploadEntry, initiate_multipart_upload_body, list_multipart_uploads_body,
     list_parts_body,
 };
-use crate::http::handlers::share::{tape_info, with_tape_privacy};
+use crate::http::handlers::auth::{tape_info, with_tape_privacy};
 use crate::http::state::AppState;
 use super::upload_state::{self, MIN_PART_SIZE, PartLimits};
 

@@ -78,7 +78,7 @@ EXPLORER_RPC ?= http://$(CACHE_BIND)?api=$(CACHE_API_KEY)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux collector-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries atlas-web s3-bench deploy-tools install uninstall
+.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
 
 programs:
 	$(MAKE) -C $(PROGRAMS_DIR) build
@@ -265,9 +265,6 @@ cache-linux:
 gateway-linux:
 	$(call linux-cargo,.,--features "metrics rocks" -p tape-gateway,tape-gateway)
 
-collector-linux:
-	$(call linux-cargo,.,-p tape-collector,tape-collector)
-
 explorer-linux:
 	$(call linux-cargo,.,-p tapedrive-explorer,tapedrive-explorer)
 
@@ -326,12 +323,6 @@ moderation-linux:
 	$(call linux-cargo,.,-p tape-moderation,tape-moderation)
 
 linux-binaries: node-linux cache-linux gateway-linux explorer-linux moderation-linux
-
-# Static wasm bundle for the atlas globe kiosk (needs dioxus-cli: `dx`).
-# Serve it with `tape-collector --www <bundle>`.
-atlas-web:
-	cd monitoring/atlas-web && dx build --platform web --release
-	@echo "bundle: target/dx/tape-atlas-web/release/web/public"
 
 # Timed S3 upload plus read-after-write against a live gateway: PUT, wait for
 # the gateway to serve the uploaded version (etag match), GET it back and

@@ -25,7 +25,7 @@ use tape_store::ops::{SliceOps, SpoolOps, TrackDataOps, TrackOps};
 use crate::context::NodeContext;
 use crate::features::http::auth::ActivePeer;
 use crate::features::http::error::RouteError;
-use crate::features::http::share::holds_group_spool;
+use crate::features::http::privacy::holds_group_spool;
 use crate::features::http::state::AppState;
 use crate::features::store::util::is_responsible_for_group;
 

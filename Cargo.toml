@@ -34,9 +34,6 @@ members = [
   "solana/rpc-litesvm",
   "solana/rpc-cache",
   "lib/metrics",
-  "monitoring/atlas",
-  "monitoring/atlas-web",
-  "monitoring/atlas-collector",
   "network/observe-api",
   "network/gateway",
   "network/node",
@@ -161,7 +158,6 @@ tape-chain-harness = { version = "0.6.0", path = "./test/harness" }
 tape-metrics = { version = "0.6.0", path = "./lib/metrics" }
 tape-observe-api = { version = "0.6.0", path = "./network/observe-api" }
 tape-dashboard-api = { version = "0.6.0", path = "./dashboard/api" }
-tape-atlas = { version = "0.6.0", path = "./monitoring/atlas" }
 tape-gateway = { version = "0.6.0", path = "./network/gateway" }
 tape-node = { version = "0.6.0", path = "./network/node" }
 tape-peer-manager = { version = "0.6.0", path = "./network/peer-manager" }

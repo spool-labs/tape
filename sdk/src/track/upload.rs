@@ -8,13 +8,14 @@ use tracing::{debug, info, warn};
 
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
-use tape_crypto::prelude::Address;
-use tape_protocol::api::{CertifyRes, GetTrackDataReq};
+use tape_crypto::prelude::{Address, Keypair};
+use tape_protocol::api::{with_read_auth, CertifyRes, GetTrackDataReq, ReadAuth};
 use tape_protocol::Api;
 use tape_retry::{Backoff, RetryConfig, Retryable};
 use tape_rpc::{Rpc, RpcError};
 
 use crate::error::{TapedriveError, UploadError};
+use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::progress::Step;
 use crate::tapedrive::Tapedrive;
@@ -30,6 +31,7 @@ const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
     written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
@@ -38,7 +40,16 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     let mut progress = UploadProgress::default();
     let mut backoff = Backoff::new(write_retry_config());
     loop {
-        match upload(client, written, plan, operation, &mut progress).await {
+        match upload(
+            client,
+            Some(operator.keypair()),
+            written,
+            plan,
+            operation,
+            &mut progress,
+        )
+        .await
+        {
             Ok(receipts) => {
                 client.report(Step::Certifying { track: written.address() });
                 return Ok(receipts);
@@ -63,6 +74,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
 /// failure falls back to waiting for quorum before trying again.
 pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
+    signer: Option<&Keypair>,
     written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
@@ -79,7 +91,7 @@ pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
 
     let visibility = client.timer(operation, Phase::Visibility);
 
-    let result = wait_for_visibility(client, written, operation).await;
+    let result = wait_for_visibility(client, signer, written, operation).await;
 
     visibility.finish_result(&result);
     result?;
@@ -163,109 +175,123 @@ async fn upload_once<Blockchain: Rpc, Cluster: Api>(
 
 async fn wait_for_visibility<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
+    signer: Option<&Keypair>,
     written: &CompressedTrack,
     operation: Operation,
 ) -> Result<(), TapedriveError> {
-    let state = bootstrap_network_state(client, Some(operation)).await?;
     let track_address = written.address();
 
-    let group_peers = state.group_peers(written.group);
-    let required = params_of(&state)?.thresholds.certify as usize;
+    let (peers, required) = if client.api.is_gateway() {
+        (vec![Address::default()], 1)
+    } else {
+        let state = bootstrap_network_state(client, Some(operation)).await?;
+        let group_peers = state.group_peers(written.group);
+        let required = params_of(&state)?.thresholds.certify as usize;
 
-    let mut seen = HashSet::new();
-    let peers: Vec<_> = group_peers
-        .iter()
-        .filter(|(_, node_id)| seen.insert(*node_id))
-        .map(|(_, node_id)| *node_id)
-        .collect();
+        let mut seen = HashSet::new();
+        let peers: Vec<_> = group_peers
+            .iter()
+            .filter(|(_, node_id)| seen.insert(*node_id))
+            .map(|(_, node_id)| *node_id)
+            .collect();
+        (peers, required)
+    };
     let target = peers.len();
+
+    let auth = match (written.is_private(), signer) {
+        (true, Some(kp)) => Some(ReadAuth::issue_default(kp, written.tape)),
+        _ => client.effective_track_read_auth(written),
+    };
 
     let mut attempt = 0usize;
     let started = std::time::Instant::now();
     let mut first_seen: HashMap<Address, u64> = HashMap::new();
 
-    loop {
-        // Probe every peer concurrently: a round costs one round-trip
-        // instead of one per peer.
-        let probes = peers.iter().map(|node_id| async move {
-            let req = GetTrackDataReq {
-                track: track_address,
-            };
-            match client.api.get_track_data(*node_id, &req).await {
-                Ok(_) => (*node_id, true),
-                Err(error) => {
+    with_read_auth(auth, async {
+        loop {
+            // Probe every peer concurrently: a round costs one round-trip
+            // instead of one per peer.
+            let probes = peers.iter().map(|node_id| async move {
+                let req = GetTrackDataReq {
+                    track: track_address,
+                };
+                match client.api.get_track_data(*node_id, &req).await {
+                    Ok(_) => (*node_id, true),
+                    Err(error) => {
+                        debug!(
+                            node = %node_id,
+                            error = %error,
+                            "track metadata not yet visible on node"
+                        );
+                        (*node_id, false)
+                    }
+                }
+            });
+            let answers = futures::future::join_all(probes).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            // Whether owners flip together or on their own schedules is the
+            // difference between one gate opening and each node catching up, and
+            // only the per-node arrival time distinguishes them.
+            for (node, is_visible) in &answers {
+                if *is_visible && !first_seen.contains_key(node) {
+                    first_seen.insert(*node, elapsed_ms);
                     debug!(
-                        node = %node_id,
-                        error = %error,
-                        "track metadata not yet visible on node"
+                        node = %node,
+                        at_ms = elapsed_ms,
+                        attempt,
+                        "track became visible on node"
                     );
-                    (*node_id, false)
                 }
             }
-        });
-        let answers = futures::future::join_all(probes).await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
 
-        // Whether owners flip together or on their own schedules is the
-        // difference between one gate opening and each node catching up, and
-        // only the per-node arrival time distinguishes them.
-        for (node, is_visible) in &answers {
-            if *is_visible && !first_seen.contains_key(node) {
-                first_seen.insert(*node, elapsed_ms);
-                debug!(
-                    node = %node,
-                    at_ms = elapsed_ms,
-                    attempt,
-                    "track became visible on node"
-                );
-            }
-        }
-
-        let visible = answers.iter().filter(|(_, seen)| *seen).count();
-        debug!(
-            attempt,
-            visible,
-            required,
-            target,
-            elapsed_ms,
-            "visibility round"
-        );
-
-        if visible >= required {
-            info!(
-                visible,
-                target,
-                required,
-                attempts = attempt + 1,
-                elapsed_ms,
-                spread_ms = first_seen.values().max().copied().unwrap_or(0)
-                    - first_seen.values().min().copied().unwrap_or(0),
-                "track metadata visible"
-            );
-            return Ok(());
-        }
-
-        attempt += 1;
-        if started.elapsed() >= VISIBILITY_TIMEOUT {
-            return Err(TapedriveError::Upload(UploadError::Network(format!(
-                "track metadata visible on {visible}/{target} nodes, need {required} \
-                 after {:.1}s",
-                started.elapsed().as_secs_f64()
-            ))));
-        }
-
-        if attempt.is_multiple_of(5) {
-            warn!(
+            let visible = answers.iter().filter(|(_, seen)| *seen).count();
+            debug!(
                 attempt,
                 visible,
-                target,
                 required,
-                "track metadata not yet visible on required nodes"
+                target,
+                elapsed_ms,
+                "visibility round"
             );
-        }
 
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+            if visible >= required {
+                info!(
+                    visible,
+                    target,
+                    required,
+                    attempts = attempt + 1,
+                    elapsed_ms,
+                    spread_ms = first_seen.values().max().copied().unwrap_or(0)
+                        - first_seen.values().min().copied().unwrap_or(0),
+                    "track metadata visible"
+                );
+                return Ok(());
+            }
+
+            attempt += 1;
+            if started.elapsed() >= VISIBILITY_TIMEOUT {
+                return Err(TapedriveError::Upload(UploadError::Network(format!(
+                    "track metadata visible on {visible}/{target} nodes, need {required} \
+                     after {:.1}s",
+                    started.elapsed().as_secs_f64()
+                ))));
+            }
+
+            if attempt.is_multiple_of(5) {
+                warn!(
+                    attempt,
+                    visible,
+                    target,
+                    required,
+                    "track metadata not yet visible on required nodes"
+                );
+            }
+
+            sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+        }
+    })
+    .await
 }
 
 fn should_retry_upload(err: &TapedriveError) -> bool {
@@ -279,5 +305,81 @@ fn should_retry_upload(err: &TapedriveError) -> bool {
         | TapedriveError::Network(_) => true,
         TapedriveError::Upload(UploadError::Peer(err)) => err.is_retryable(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use axum::Router;
+    use rpc_litesvm::LiteSvmRpc;
+    use tape_core::share::unix_now;
+    use tape_core::track::data::BlobData;
+    use tape_core::track::types::{KeyKind, TrackFlags};
+    use tape_crypto::hash::hash;
+    use tape_protocol::api::{
+        parse_authorization_header, TrackDataResponse, AUTHORIZATION_HEADER,
+    };
+
+    use crate::keys::tape_key::TapeKey;
+    use crate::testing::inline_track;
+
+    use super::*;
+
+    // wait_for_visibility probes a gateway once per round (required = 1) and attaches operator ReadAuth for private tracks
+    #[tokio::test]
+    async fn gateway_visibility_probes_once_with_operator_read_auth() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_auth = Arc::new(Mutex::new(None));
+        let count = calls.clone();
+        let auth_slot = seen_auth.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let router = Router::new().route(
+            "/v1/tracks/{id}/data",
+            get(move |headers: HeaderMap| {
+                let count = count.clone();
+                let auth_slot = auth_slot.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let parsed = headers
+                        .get(AUTHORIZATION_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| parse_authorization_header(s).ok().flatten());
+                    *auth_slot.lock().unwrap() = parsed;
+                    let resp = TrackDataResponse {
+                        data: BlobData::Inline(b"ok".to_vec()),
+                    };
+                    wincode::serialize(&resp).expect("encode data")
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let cassette = TapeKey::generate();
+        let written = inline_track(
+            cassette.address(),
+            KeyKind::Name,
+            hash(b"secret"),
+            0,
+            TrackFlags::PRIVATE,
+            b"ok",
+        );
+        let client = Tapedrive::new_read_only(LiteSvmRpc::new())
+            .with_gateway(base)
+            .expect("hybrid");
+
+        wait_for_visibility(&client, Some(cassette.keypair()), &written, Operation::Upload)
+            .await
+            .expect("visible via single gateway probe");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let auth = seen_auth.lock().unwrap().expect("ReadAuth stamped");
+        assert_eq!(auth.signer, cassette.pubkey().address());
+        assert!(auth.verify(cassette.address(), unix_now()).is_ok());
     }
 }

@@ -185,7 +185,7 @@ pub(crate) async fn finish_coded_track<Blockchain: Rpc, Cluster: Api>(
     }
     let address = existing.address();
     client.report(Step::Storing { unit, track: address });
-    let receipts = upload_with_retry(client, &existing, plan, operation).await?;
+    let receipts = upload_with_retry(client, operator, &existing, plan, operation).await?;
     let certified = certify_with_retry(client, operator, &existing, operation, &receipts).await?;
     client.report(Step::Done { track: address });
     Ok(certified)

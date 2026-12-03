@@ -6,20 +6,18 @@ use std::future::Future;
 use futures::stream::{self, Stream, StreamExt};
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::share::OperatorAuth;
 use tape_core::track::types::CompressedTrack;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::{
-    current_operator_auth, current_request_id, with_operator_auth, with_request_id,
-};
+use tape_protocol::api::{current_request_id, with_request_id};
 use tape_sdk::stream::manifest::ChunkManifest;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::decode::decode_track_bytes;
 use super::response::{ByteRange, ObjectResponseMetadata, ranged_object_headers};
 use crate::http::error::RouteError;
+use crate::http::handlers::auth::UpstreamAuth;
 use crate::http::handlers::track::track_with_pending;
 use crate::http::state::AppState;
 
@@ -113,6 +111,7 @@ fn resolve_planned_chunks<Db: Store, Cluster: Api, Blockchain: Rpc>(
     Ok(chunks)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn object_stream_response<Db, Cluster, Blockchain>(
     state: AppState<Db, Cluster, Blockchain>,
     tape: Address,
@@ -123,6 +122,7 @@ pub fn object_stream_response<Db, Cluster, Blockchain>(
     total_size: u64,
     range: Option<ByteRange>,
     status: StatusCode,
+    auth: UpstreamAuth,
 ) -> Result<Response, RouteError>
 where
     Db: Store + 'static,
@@ -135,7 +135,7 @@ where
         state,
         chunks,
         current_request_id(),
-        current_operator_auth(),
+        auth,
     ));
     Ok((status, headers, body).into_response())
 }
@@ -147,7 +147,7 @@ fn manifest_chunk_stream<Db, Cluster, Blockchain>(
     state: AppState<Db, Cluster, Blockchain>,
     chunks: Vec<StreamChunk>,
     request_id: Option<String>,
-    operator_auth: Option<OperatorAuth>,
+    auth: UpstreamAuth,
 ) -> impl Stream<Item = Result<Bytes, RouteError>> + Send + 'static
 where
     Db: Store + 'static,
@@ -155,7 +155,7 @@ where
     Blockchain: Rpc + 'static,
 {
     let decodes = chunks.into_iter().map(move |chunk| {
-        decode_chunk(state.clone(), chunk, request_id.clone(), operator_auth)
+        decode_chunk(state.clone(), chunk, request_id.clone(), auth.clone())
     });
     read_ahead(decodes)
 }
@@ -176,26 +176,36 @@ where
         })
 }
 
+async fn run_in_chunk_scope<F, T>(request_id: Option<String>, auth: UpstreamAuth, work: F) -> T
+where
+    F: Future<Output = T>,
+{
+    let scoped = auth.scope(work);
+    match request_id {
+        Some(id) => with_request_id(id, scoped).await,
+        None => scoped.await,
+    }
+}
+
 async fn decode_chunk<Db, Cluster, Blockchain>(
     state: AppState<Db, Cluster, Blockchain>,
     chunk: StreamChunk,
     request_id: Option<String>,
-    operator_auth: Option<OperatorAuth>,
+    auth: UpstreamAuth,
 ) -> Result<Bytes, RouteError>
 where
     Db: Store + 'static,
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    // The body runs after the request middleware, so the segment decode re-enters the request id and operator auth
-    let decode = with_operator_auth(
-        operator_auth,
+    // The body runs after the request handler returns Response, so each spawned chunk
+    // decode task explicitly enters request_id, read_auth, and object_name.
+    let decoded = run_in_chunk_scope(
+        request_id,
+        auth,
         decode_track_bytes(&state, chunk.track_addr, chunk.track),
-    );
-    let decoded = match request_id {
-        Some(id) => with_request_id(id, decode).await?,
-        None => decode.await?,
-    };
+    )
+    .await?;
     if decoded.bytes.len() as u64 != chunk.expected_size {
         return Err(RouteError::BadGateway(format!(
             "manifest chunk {} size mismatch",
@@ -281,6 +291,84 @@ mod tests {
 
         assert_eq!(order, vec![0, 1, 2, 3]);
         assert!(peak.load(Ordering::SeqCst) >= 2);
+    }
+
+    // a lazily streamed multi-chunk response retains ReadAuth and x-tape-object-name
+    // inside every spawned chunk task even after the HTTP handler returns Response
+    #[tokio::test]
+    async fn lazy_chunk_stream_preserves_read_auth_and_object_name_after_handler_returns() {
+        use std::sync::Mutex;
+
+        use axum::body::{Body, Bytes, to_bytes};
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use tape_crypto::ed25519::{Keypair, SecretKey};
+        use tape_protocol::api::{
+            ReadAuth, current_object_name, current_read_auth, current_request_id,
+        };
+
+        use super::run_in_chunk_scope;
+        use crate::http::handlers::auth::UpstreamAuth;
+
+        let bob = Keypair::from_secret(SecretKey::from_bytes([0x42; 32]));
+        let tape = Address::new_unique();
+        let bob_auth = ReadAuth::issue_default(&bob, tape);
+        let stored_name = b"photos/2026/large.bin".to_vec();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+
+        // Simulate a non-delegate gateway handler building a lazy streaming Response
+        // and returning BEFORE any chunk task is polled.
+        let build_response = |auth: UpstreamAuth, observed: Arc<Mutex<Vec<_>>>| -> Response {
+            let tasks = (0u8..4).map(move |index| {
+                let auth = auth.clone();
+                let observed = observed.clone();
+                run_in_chunk_scope(Some("req-42".to_string()), auth, async move {
+                    tokio::task::yield_now().await;
+                    observed.lock().expect("lock").push((
+                        index,
+                        current_read_auth(),
+                        current_object_name(),
+                        current_request_id(),
+                    ));
+                    Ok::<Bytes, RouteError>(Bytes::from(vec![index; 8]))
+                })
+            });
+            (StatusCode::OK, Body::from_stream(read_ahead(tasks))).into_response()
+        };
+
+        let response = build_response(
+            UpstreamAuth {
+                read_auth: Some(bob_auth),
+                object_name: Some(stored_name.clone()),
+            },
+            observed.clone(),
+        );
+
+        // Outside the handler, no task-locals exist on the caller task.
+        assert_eq!(current_read_auth(), None);
+        assert_eq!(current_object_name(), None);
+
+        // Poll the lazy body stream to completion after the handler has returned.
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(&bytes[0..8], &[0u8; 8]);
+        assert_eq!(&bytes[8..16], &[1u8; 8]);
+        assert_eq!(&bytes[16..24], &[2u8; 8]);
+        assert_eq!(&bytes[24..32], &[3u8; 8]);
+
+        let seen = observed.lock().expect("lock");
+        assert_eq!(seen.len(), 4);
+        for (idx, seen_auth, seen_name, seen_req_id) in seen.iter() {
+            assert_eq!(*seen_auth, Some(bob_auth), "chunk {idx} missing ReadAuth");
+            assert_eq!(
+                seen_name.as_deref(),
+                Some(stored_name.as_slice()),
+                "chunk {idx} missing x-tape-object-name"
+            );
+            assert_eq!(seen_req_id.as_deref(), Some("req-42"));
+        }
     }
 
     #[test]
