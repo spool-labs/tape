@@ -137,7 +137,7 @@ mod tests {
             owner.encryption_index(),
             folder,
             true,
-            &[reader.pubkey()],
+            &[crate::share::keyring::ReaderEncryptionKey::from_keypair(&reader)],
         )
         .expect("build keyring");
         let header =

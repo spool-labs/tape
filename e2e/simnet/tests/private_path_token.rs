@@ -163,6 +163,10 @@ async fn private_path_token_inner() {
 
     let folder_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     owner
+        .register_reader_key(&folder_identity)
+        .await
+        .expect("register folder reader PQ key");
+    let folder_share = owner
         .share(&bucket, FOLDER.as_bytes(), folder_identity.pubkey().address(), SHARE_TTL)
         .await
         .expect("share the folder");
@@ -170,16 +174,20 @@ async fn private_path_token_inner() {
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
         .expect("nodes ingested the folder share");
-    let folder_reader = scenario.reader_sdk(folder_identity).expect("folder reader sdk");
+    let folder_reader = scenario.reader_sdk(folder_identity.clone()).expect("folder reader sdk");
+    let folder_read_key = folder_reader
+        .decrypt_share(&folder_share, &folder_identity)
+        .await
+        .expect("decrypt folder share");
 
     // a folder share opens every file under the folder, since a private read presents the file's stored name
     assert_eq!(
-        read_private(&folder_reader, &read_key, FILE).await.expect("folder read"),
+        read_private(&folder_reader, &folder_read_key, FILE).await.expect("folder read"),
         file,
         "the folder share should open a stream in the folder, manifest and chunk"
     );
     assert_eq!(
-        read_private(&folder_reader, &read_key, NESTED_FILE).await.expect("nested read"),
+        read_private(&folder_reader, &folder_read_key, NESTED_FILE).await.expect("nested read"),
         nested,
         "the folder share should open a file in a subfolder"
     );
@@ -208,6 +216,10 @@ async fn private_path_token_inner() {
 
     let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     owner
+        .register_reader_key(&file_identity)
+        .await
+        .expect("register file reader PQ key");
+    let file_share = owner
         .share(&bucket, FILE.as_bytes(), file_identity.pubkey().address(), SHARE_TTL)
         .await
         .expect("share the file");
@@ -215,11 +227,15 @@ async fn private_path_token_inner() {
         .wait_ingest_current(VISIBILITY_TIMEOUT)
         .await
         .expect("nodes ingested the file share");
-    let file_reader = scenario.reader_sdk(file_identity).expect("file reader sdk");
+    let file_reader = scenario.reader_sdk(file_identity.clone()).expect("file reader sdk");
+    let file_read_key = file_reader
+        .decrypt_share(&file_share, &file_identity)
+        .await
+        .expect("decrypt file share");
 
     // a file share opens its file and the file's chunk track, and no other file in the folder
     assert_eq!(
-        read_private(&file_reader, &read_key, FILE).await.expect("file read"),
+        read_private(&file_reader, &file_read_key, FILE).await.expect("file read"),
         file,
         "the file share should open its file"
     );

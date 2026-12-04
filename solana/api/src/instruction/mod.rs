@@ -6,6 +6,7 @@ mod epoch;
 mod exchange;
 mod node;
 mod pool;
+mod reader_key;
 mod share;
 mod stake;
 mod tape;
@@ -19,6 +20,7 @@ pub use epoch::*;
 pub use exchange::*;
 pub use node::*;
 pub use pool::*;
+pub use reader_key::*;
 pub use share::*;
 pub use stake::*;
 pub use tape::*;
@@ -146,6 +148,8 @@ pub enum TapeInstruction {
     // Share
     CreateShare = 0xE0,
     CloseShare,
+    RegisterReaderKey = 0xE2,
+    CloseReaderKey = 0xE3,
 }
 
 

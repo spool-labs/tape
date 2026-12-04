@@ -238,6 +238,14 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
 
     let reader1 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader2 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    client
+        .register_reader_key(&reader1)
+        .await
+        .expect("register reader 1 PQ key");
+    client
+        .register_reader_key(&reader2)
+        .await
+        .expect("register reader 2 PQ key");
 
     // First share creates K0.
     client
@@ -437,6 +445,15 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     let bob_addr = bob_kp.pubkey().address();
     let carol_kp = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let carol_addr = carol_kp.pubkey().address();
+
+    owner_hybrid
+        .register_reader_key(&bob_kp)
+        .await
+        .expect("register Bob PQ key");
+    owner_hybrid
+        .register_reader_key(&carol_kp)
+        .await
+        .expect("register Carol PQ key");
 
     owner_hybrid
         .share(&tape_key, b"photos/", bob_addr, SHARE_TTL)

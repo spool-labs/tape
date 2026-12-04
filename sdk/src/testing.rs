@@ -24,7 +24,9 @@ use tape_crypto::ed25519::Keypair;
 use tape_crypto::hash::{hash, Hash};
 use tape_peer_manager::PeerManager;
 use tape_privacy::keys::read_key::ReadKey;
-use tape_privacy::share::keyring::{build_keyring, decrypt_keyring_as_reader, KeyringHeader};
+use tape_privacy::share::keyring::{
+    build_keyring, decrypt_keyring_as_reader, KeyringHeader, ReaderEncryptionKey,
+};
 use tape_protocol::api::{
     current_object_name, current_read_auth, ApiError, FindTrackByNameReq, FindTrackByNameRes,
     FindTrackReq, FindTrackRes, FindTrackVersion, GetTrackDataRes, GetTrackNameRes, GetTrackRes,
@@ -205,7 +207,7 @@ fn share_scope(cassette: &TapeKey, tape: &Tape, path: &[u8], is_folder: bool) ->
         encryption_index,
         path,
         is_folder,
-        &[reader.pubkey()],
+        &[ReaderEncryptionKey::from_keypair(&reader)],
     )
     .expect("build keyring");
     let header = KeyringHeader::unpack(&keyring).expect("header");

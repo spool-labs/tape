@@ -12,8 +12,8 @@ use rpc_litesvm::LiteSvmRpc;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use tape_api::instruction::{build_close_share_ix, build_create_share_ix};
-use tape_api::program::tapedrive::{share_pda, TrackAddress};
-use tape_api::state::Tape;
+use tape_api::program::tapedrive::{reader_key_pda, share_pda, TrackAddress};
+use tape_api::state::{Tape, READER_KEY_ALG_MLKEM768};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::share::keyring_key_hash;
 use tape_core::tape::TapeFlags;
@@ -21,6 +21,7 @@ use tape_core::track::types::{KeyKind, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair as CryptoKeypair, Pubkey};
+use tape_crypto::hash::hash;
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, SimnetScenario, TAPENET_GROUP_SIZE,
     TestGateway, run_simnet_test,
@@ -31,6 +32,7 @@ use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_privacy::share::keyring::decrypt_keyring_as_reader;
+use tape_privacy::share::reader_mlkem_encapsulation_key;
 use tape_protocol::api::{
     format_authorization_header, with_object_name, ApiError, FindTrackVersion, ReadAuth,
     AUTHORIZATION_HEADER,
@@ -102,11 +104,13 @@ impl TapeOperator for ShareHolder {
 }
 
 /// Full end-to-end simnet coverage of all on-chain share scenarios:
-/// 1. File & folder sharing (inline and coded keyrings), zero `.share` files, direct mTLS + gateway
+/// 1. File & folder sharing (hybrid PQ coded keyrings), zero `.share` files, direct mTLS + gateway
 /// 2. Selective revocation across multiple scopes (`photos/` and `taxes/`) + aborted `Prepare` (`NoSpace`)
 /// 3. Immutable tape share + unshare without deleting `K_prev`
 /// 4. `RewindTape`, `RenewTape`, `CloseTape` + re-reserve invalidation + permissionless stale/expired `CloseShare`
 /// 5. Pure on-chain `set_tape_delegate` / `revoke_tape_delegate` cut-off and `Share` PDA survival
+/// 6. Post-quantum `ReaderKey` PDA lifecycle: fail-closed unregistered share, idempotent re-register
+///    preserving `rent_payer`, PQ share/read/unshare, and `close_reader_key` rent refund + DoS resistance
 #[test]
 fn private_share() {
     run_simnet_test(private_share_inner);
@@ -186,6 +190,9 @@ async fn private_share_inner() {
     // Scenario 5: delegate rotation & revocation (run before epoch advances in Scenario 4)
     scenario_delegate_rotation_and_revocation(&scenario, &owner, &writer).await;
 
+    // Scenario 6: PQ ReaderKey PDA lifecycle (fail-closed, idempotent upsert, rent refund, DoS resistance)
+    scenario_pq_reader_key_lifecycle(&scenario, &owner, &writer).await;
+
     // Scenario 4: RewindTape, RenewTape, CloseTape + re-reserve & permissionless CloseShare
     scenario_lifecycle_invalidation_and_permissionless_close(
         &scenario,
@@ -235,8 +242,12 @@ async fn scenario_file_folder_and_coded_keyring(
     let alice_addr = alice.pubkey().address();
     let stranger = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
 
-    // Share `photos/` with Alice (inline keyring track)
+    // Share `photos/` with Alice (hybrid PQ coded keyring track)
     let bucket_op = paying_operator(scenario, &bucket);
+    bucket_op
+        .register_reader_key(&alice)
+        .await
+        .expect("register Alice PQ key");
     let alice_folder_share = bucket_op
         .share(&bucket, FOLDER.as_bytes(), alice_addr, SHARE_TTL)
         .await
@@ -247,14 +258,20 @@ async fn scenario_file_folder_and_coded_keyring(
         .await
         .expect("nodes ingested Alice's folder share");
 
-    // Verify inline keyring track properties on the cluster
+    // Verify hybrid PQ keyring track properties on the cluster:
+    // a 1-reader ML-KEM-768 + X25519 keyring is ~1,580 B > MAX_INLINE_WRITE (1,024 B),
+    // so it is stored as a coded certified track.
     let k0_hash = keyring_key_hash(alice_folder_share.key_hash, 0);
     let k0_track = owner
         .find_track(&tape, k0_hash, KeyKind::Share, FindTrackVersion::Latest)
         .await
-        .expect("find inline keyring track");
-    assert!(k0_track.is_inline(), "single-reader keyring should be stored inline");
-    assert!(k0_track.is_certified(), "inline keyring should be certified");
+        .expect("find keyring track");
+    assert!(
+        !k0_track.is_inline(),
+        "single-reader hybrid PQ keyring (~1,580 B > MAX_INLINE_WRITE) should be a coded track (size={})",
+        k0_track.size.to_bytes()
+    );
+    assert!(k0_track.is_certified(), "keyring track should be certified");
     assert!(k0_track.is_private(), "keyring track must carry TrackFlags::PRIVATE");
 
     // Verify share listing endpoints (by tape and by reader)
@@ -310,6 +327,10 @@ async fn scenario_file_folder_and_coded_keyring(
 
     // Single-file share with Carol
     let carol = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    bucket_op
+        .register_reader_key(&carol)
+        .await
+        .expect("register Carol PQ key");
     let carol_share = bucket_op
         .share(&bucket, FILM_NAME.as_bytes(), carol.pubkey().address(), SHARE_TTL)
         .await
@@ -353,6 +374,10 @@ async fn scenario_file_folder_and_coded_keyring(
     let mut last_share = None;
     for _ in 0..10 {
         let member = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+        many_op
+            .register_reader_key(&member)
+            .await
+            .expect("register team member PQ key");
         let info = many_op
             .share(&many_tape_key, b"team/", member.pubkey().address(), SHARE_TTL)
             .await
@@ -435,6 +460,18 @@ async fn scenario_selective_revoke_and_aborted_prepare(
     let dave = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
 
     let tape_op = paying_operator(scenario, &tape_key);
+    tape_op
+        .register_reader_key(&alice)
+        .await
+        .expect("register Alice PQ key");
+    tape_op
+        .register_reader_key(&bob)
+        .await
+        .expect("register Bob PQ key");
+    tape_op
+        .register_reader_key(&dave)
+        .await
+        .expect("register Dave PQ key");
     let alice_share = tape_op
         .share(&tape_key, b"photos/", alice.pubkey().address(), SHARE_TTL)
         .await
@@ -633,6 +670,14 @@ async fn scenario_selective_revoke_and_aborted_prepare(
     let tight_op = paying_operator(scenario, &tight_key);
     let tight_alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let tight_bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    tight_op
+        .register_reader_key(&tight_alice)
+        .await
+        .expect("register tight Alice PQ key");
+    tight_op
+        .register_reader_key(&tight_bob)
+        .await
+        .expect("register tight Bob PQ key");
     let tight_alice_share = tight_op
         .share(&tight_key, b"docs/", tight_alice.pubkey().address(), SHARE_TTL)
         .await
@@ -733,6 +778,14 @@ async fn scenario_immutable_tape_share_unshare(
     let imm_op = paying_operator(scenario, &imm_key);
     let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    imm_op
+        .register_reader_key(&alice)
+        .await
+        .expect("register immutable Alice PQ key");
+    imm_op
+        .register_reader_key(&bob)
+        .await
+        .expect("register immutable Bob PQ key");
     let alice_share = imm_op
         .share(&imm_key, b"vault/", alice.pubkey().address(), SHARE_TTL)
         .await
@@ -875,6 +928,10 @@ async fn scenario_delegate_rotation_and_revocation(
     // Delegate A shares `docs/` with Alice (Share.signer == delegate A; K0 signed by delegate A)
     let del_a_op = paying_operator(scenario, &del_a);
     let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    del_a_op
+        .register_reader_key(&alice)
+        .await
+        .expect("register delegate-A Alice PQ key");
     let alice_share = del_a_op
         .share(&del_a, b"docs/", alice.pubkey().address(), SHARE_TTL)
         .await
@@ -947,6 +1004,10 @@ async fn scenario_delegate_rotation_and_revocation(
     let del_b_op = paying_operator(scenario, &del_b);
     let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     del_b_op
+        .register_reader_key(&bob)
+        .await
+        .expect("register delegate-B Bob PQ key");
+    del_b_op
         .share(&del_b, b"docs/", bob.pubkey().address(), SHARE_TTL)
         .await
         .expect("delegate B updates docs/ keyring");
@@ -1006,6 +1067,340 @@ async fn scenario_delegate_rotation_and_revocation(
 }
 
 // ============================================================================
+// Scenario 6: Post-quantum ReaderKey PDA lifecycle & DoS resistance
+// ============================================================================
+
+async fn scenario_pq_reader_key_lifecycle(
+    scenario: &SimnetScenario<'_>,
+    owner: &Client,
+    writer: &Client,
+) {
+    let rpc = scenario.harness.chain().rpc();
+    let admin_addr = CryptoKeypair::from_solana_keypair(scenario.harness.admin())
+        .expect("admin payer")
+        .pubkey()
+        .address();
+
+    let pq_key = TapeKey::generate();
+    let pq_tape = pq_key.address();
+    let pq_tape_account = owner
+        .reserve(&pq_key, StorageUnits::mb(4), RESERVE_EPOCHS)
+        .await
+        .expect("reserve PQ reader-key lifecycle tape");
+    let owner_read_key = pq_key
+        .derive_read_key(&pq_tape_account)
+        .expect("derive owner read key")
+        .expect("cassette gives read key");
+
+    let secret_v0 = b"post-quantum protected secret v0".to_vec();
+    let secret_v1 = b"post-quantum protected secret v1".to_vec();
+    let secret_v2 = b"post-quantum protected secret v2".to_vec();
+    writer
+        .put_object(&pq_key, "vault/secret.txt", &secret_v0, Some("text/plain"))
+        .await
+        .expect("write vault/secret.txt");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested vault/secret.txt");
+
+    let pq_op = paying_operator(scenario, &pq_key);
+    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let bob_addr = bob.pubkey().address();
+    let carol = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let carol_addr = carol.pubkey().address();
+    let dave = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let dave_addr = dave.pubkey().address();
+
+    // 1. Calling share() for an unregistered reader fails closed with ReaderKeyNotRegistered
+    //    and creates NO on-chain Share PDA.
+    assert!(
+        owner
+            .get_reader_key(&bob_addr)
+            .await
+            .expect("query unregistered reader key")
+            .is_none(),
+        "Bob must start without a ReaderKey PDA"
+    );
+    let stored_scope = owner_read_key
+        .encrypt_name(b"vault/")
+        .expect("encrypt vault/ scope");
+    let scope_key_hash = hash(stored_scope.as_bytes());
+    let (expected_bob_share_pda, _) = share_pda(pq_tape, bob_addr, scope_key_hash);
+
+    let err = pq_op
+        .share(&pq_key, b"vault/", bob_addr, SHARE_TTL)
+        .await
+        .expect_err("share() for unregistered reader must fail closed");
+    assert!(
+        matches!(err, TapedriveError::ReaderKeyNotRegistered(addr) if addr == bob_addr),
+        "expected ReaderKeyNotRegistered({bob_addr}), got {err:?}"
+    );
+    assert!(
+        matches!(
+            rpc.get_account(&expected_bob_share_pda).await,
+            Err(RpcError::AccountNotFound(_))
+        ),
+        "failed share() must NOT create an on-chain Share PDA"
+    );
+    assert!(
+        owner
+            .list_shares(&pq_tape)
+            .await
+            .expect("list shares after rejected share")
+            .is_empty(),
+        "tape must have zero shares after rejected share()"
+    );
+
+    // 2. register_reader_key succeeds in 1 Solana v1 tx, is idempotent on re-register
+    //    (preserving original rent_payer), and enables PQ share -> decrypt_shares -> read -> unshare.
+    let expected_bob_rk_pda = reader_key_pda(bob_addr).0;
+    let registered_pda = owner
+        .register_reader_key(&bob)
+        .await
+        .expect("register Bob's PQ ReaderKey in 1 v1 tx");
+    assert_eq!(registered_pda, expected_bob_rk_pda);
+
+    let rk_first = owner
+        .get_reader_key(&bob_addr)
+        .await
+        .expect("fetch Bob's ReaderKey")
+        .expect("Bob's ReaderKey must exist");
+    assert_eq!(rk_first.reader, bob_addr);
+    assert_eq!(rk_first.rent_payer, admin_addr);
+    assert_eq!(rk_first.alg, READER_KEY_ALG_MLKEM768);
+    assert_eq!(rk_first.ml_kem_ek, reader_mlkem_encapsulation_key(&bob));
+
+    // Re-register with a distinct fee payer and verify idempotency preserves original rent_payer.
+    let other_payer_solana = Keypair::new();
+    scenario
+        .harness
+        .chain()
+        .airdrop(&other_payer_solana.pubkey(), WALLET_LAMPORTS)
+        .expect("fund secondary fee payer");
+    let other_payer_client = scenario.sdk(&other_payer_solana);
+    let reregistered_pda = other_payer_client
+        .register_reader_key(&bob)
+        .await
+        .expect("idempotent re-register from another payer");
+    assert_eq!(reregistered_pda, expected_bob_rk_pda);
+
+    let rk_second = owner
+        .get_reader_key(&bob_addr)
+        .await
+        .expect("fetch Bob's ReaderKey after re-register")
+        .expect("Bob's ReaderKey must still exist");
+    assert_eq!(
+        rk_second.rent_payer, admin_addr,
+        "idempotent re-register must preserve original rent_payer"
+    );
+    assert_eq!(rk_second.ml_kem_ek, rk_first.ml_kem_ek);
+
+    // Full PQ share -> decrypt_shares -> private read -> unshare lifecycle for Bob.
+    pq_op
+        .share(&pq_key, b"vault/", bob_addr, SHARE_TTL)
+        .await
+        .expect("share vault/ with registered Bob");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Bob's PQ share");
+
+    let bob_client = scenario.reader_sdk(bob.clone()).expect("bob sdk");
+    let bob_keys = bob_client
+        .decrypt_shares(&pq_tape, &bob)
+        .await
+        .expect("Bob decrypts PQ share");
+    assert_eq!(bob_keys.len(), 1);
+    assert_eq!(
+        read_private(&bob_client, &bob_keys[0], "vault/secret.txt")
+            .await
+            .expect("Bob reads vault/secret.txt")
+            .1,
+        secret_v0
+    );
+
+    pq_op
+        .unshare(&pq_key, b"vault/", bob_addr)
+        .await
+        .expect("unshare Bob");
+    writer
+        .put_object(&pq_key, "vault/v1.txt", &secret_v1, Some("text/plain"))
+        .await
+        .expect("write vault/v1.txt after Bob unshare");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Bob unshare and v1.txt");
+
+    assert!(
+        bob_client
+            .decrypt_shares(&pq_tape, &bob)
+            .await
+            .expect("Bob decrypt_shares after unshare")
+            .is_empty(),
+        "Bob must have no shares after unshare"
+    );
+    assert!(
+        is_refused(&read_private(&bob_client, &bob_keys[0], "vault/v1.txt").await),
+        "Bob must be denied after unshare"
+    );
+
+    // 3. close_reader_key closes the PDA, refunds original rent_payer, and subsequent
+    //    share() / unshare() on the same scope for surviving readers still succeed (no DoS).
+    owner
+        .register_reader_key(&carol)
+        .await
+        .expect("register Carol's PQ ReaderKey");
+    owner
+        .register_reader_key(&dave)
+        .await
+        .expect("register Dave's PQ ReaderKey");
+
+    // Re-share vault/ with Bob and Carol so both are active readers on the scope.
+    pq_op
+        .share(&pq_key, b"vault/", bob_addr, SHARE_TTL)
+        .await
+        .expect("re-share vault/ with Bob");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Bob re-share");
+    pq_op
+        .share(&pq_key, b"vault/", carol_addr, SHARE_TTL)
+        .await
+        .expect("share vault/ with Carol");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Carol share");
+
+    // Close Bob's ReaderKey PDA (paid by other_payer_client so admin_addr's lamport delta is exact).
+    let rk_lamports = rpc
+        .get_account(&expected_bob_rk_pda)
+        .await
+        .expect("Bob ReaderKey account before close")
+        .lamports;
+    assert!(rk_lamports > 0, "ReaderKey PDA should hold rent lamports");
+    let rent_payer_before = rpc
+        .get_account(&admin_addr)
+        .await
+        .expect("rent_payer before close_reader_key")
+        .lamports;
+
+    other_payer_client
+        .close_reader_key(&bob)
+        .await
+        .expect("close Bob's ReaderKey PDA");
+
+    assert!(
+        matches!(
+            rpc.get_account(&expected_bob_rk_pda).await,
+            Err(RpcError::AccountNotFound(_))
+        ),
+        "Bob's ReaderKey PDA must be closed on-chain"
+    );
+    assert!(
+        owner
+            .get_reader_key(&bob_addr)
+            .await
+            .expect("query closed reader key")
+            .is_none(),
+        "get_reader_key must return None after close_reader_key"
+    );
+    let rent_payer_after = rpc
+        .get_account(&admin_addr)
+        .await
+        .expect("rent_payer after close_reader_key")
+        .lamports;
+    assert_eq!(
+        rent_payer_after,
+        rent_payer_before + rk_lamports,
+        "close_reader_key must refund exact rent lamports to original rent_payer"
+    );
+
+    // Bob still has an active Share PDA on vault/, yet sharing with Dave and unsharing Dave
+    // on the same scope must still succeed cleanly without Bob's closed ReaderKey DoSing anyone.
+    pq_op
+        .share(&pq_key, b"vault/", dave_addr, SHARE_TTL)
+        .await
+        .expect("share() with Dave must succeed even after Bob closed his ReaderKey");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Dave share");
+
+    let carol_client = scenario.reader_sdk(carol.clone()).expect("carol sdk");
+    let dave_client = scenario.reader_sdk(dave.clone()).expect("dave sdk");
+    let carol_keys = carol_client
+        .decrypt_shares(&pq_tape, &carol)
+        .await
+        .expect("Carol decrypts share after Bob closed ReaderKey");
+    let dave_keys = dave_client
+        .decrypt_shares(&pq_tape, &dave)
+        .await
+        .expect("Dave decrypts share after Bob closed ReaderKey");
+    assert_eq!(carol_keys.len(), 1);
+    assert_eq!(dave_keys.len(), 1);
+    assert_eq!(
+        read_private(&carol_client, &carol_keys[0], "vault/v1.txt")
+            .await
+            .expect("Carol reads vault/v1.txt")
+            .1,
+        secret_v1
+    );
+    assert_eq!(
+        read_private(&dave_client, &dave_keys[0], "vault/v1.txt")
+            .await
+            .expect("Dave reads vault/v1.txt")
+            .1,
+        secret_v1
+    );
+
+    // Unsharing Dave while Bob's ReaderKey is still closed also succeeds, and Carol keeps access.
+    pq_op
+        .unshare(&pq_key, b"vault/", dave_addr)
+        .await
+        .expect("unshare() Dave must succeed even while Bob's ReaderKey is closed");
+    writer
+        .put_object(&pq_key, "vault/v2.txt", &secret_v2, Some("text/plain"))
+        .await
+        .expect("write vault/v2.txt after Dave unshare");
+    scenario
+        .harness
+        .wait_ingest_current(VISIBILITY_TIMEOUT)
+        .await
+        .expect("nodes ingested Dave unshare and v2.txt");
+
+    assert!(
+        dave_client
+            .decrypt_shares(&pq_tape, &dave)
+            .await
+            .expect("Dave decrypt_shares after unshare")
+            .is_empty(),
+        "Dave must have no shares after unshare"
+    );
+    let carol_keys_after = carol_client
+        .decrypt_shares(&pq_tape, &carol)
+        .await
+        .expect("Carol decrypts rotated K_next after Dave unshare");
+    assert_eq!(carol_keys_after.len(), 1);
+    assert_eq!(
+        read_private(&carol_client, &carol_keys_after[0], "vault/v2.txt")
+            .await
+            .expect("Carol reads vault/v2.txt")
+            .1,
+        secret_v2
+    );
+}
+
+// ============================================================================
 // Scenario 4: RewindTape, RenewTape, CloseTape + re-reserve & permissionless CloseShare
 // ============================================================================
 
@@ -1039,6 +1434,10 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .await
         .expect("write docs/v1.txt");
     let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    owner
+        .register_reader_key(&alice)
+        .await
+        .expect("register lifecycle Alice PQ key");
     let rewind_share = owner
         .share(&rewind_key, b"docs/", alice.pubkey().address(), SHARE_TTL)
         .await
@@ -1166,6 +1565,10 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .await
         .expect("share docs/ with Alice on closeable tape");
     let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    owner
+        .register_reader_key(&bob)
+        .await
+        .expect("register closeable Bob PQ key");
     let close_bob_share = owner
         .share(&close_key, b"other/", bob.pubkey().address(), SHARE_TTL)
         .await

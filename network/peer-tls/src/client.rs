@@ -8,7 +8,7 @@ use tape_crypto::ed25519::Keypair as EdKeypair;
 
 use crate::cert::self_signed_cert;
 use crate::error::TlsError;
-use crate::provider::ring_provider;
+use crate::provider::crypto_provider;
 use crate::verifier::TlsVerifier;
 
 /// Build a reqwest client that pins the peer's server cert to exactly one
@@ -16,7 +16,7 @@ use crate::verifier::TlsVerifier;
 /// from the peer's on-chain `network_tls` field.
 pub fn pinned_client(expected: NetworkTlsPubkey) -> Result<reqwest::Client, TlsError> {
     let verifier = Arc::new(TlsVerifier::pinned(expected));
-    let mut tls = ClientConfig::builder_with_provider(ring_provider())
+    let mut tls = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .dangerous()
@@ -38,7 +38,7 @@ pub fn apply_pinned_tls(
     expected: NetworkTlsPubkey,
 ) -> Result<reqwest::ClientBuilder, TlsError> {
     let verifier = Arc::new(TlsVerifier::pinned(expected));
-    let mut tls = ClientConfig::builder_with_provider(ring_provider())
+    let mut tls = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .dangerous()
@@ -60,7 +60,7 @@ pub fn apply_webpki_tls(
         TlsVerifier::webpki_with_mozilla_roots()
             .map_err(|e| TlsError::BuildServer(e.to_string()))?,
     );
-    let mut tls = ClientConfig::builder_with_provider(ring_provider())
+    let mut tls = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .dangerous()
@@ -88,7 +88,7 @@ pub fn apply_pinned_tls_with_identity(
     )?;
 
     let verifier = Arc::new(TlsVerifier::pinned(expected));
-    let mut tls = ClientConfig::builder_with_provider(ring_provider())
+    let mut tls = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .dangerous()

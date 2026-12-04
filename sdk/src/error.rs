@@ -4,6 +4,7 @@ use std::io;
 use std::time::Duration;
 
 use tape_core::types::{SpoolIndex, StorageUnits};
+use tape_crypto::address::Address;
 use tape_digest::errors::DigestError;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::object::errors::ObjectError;
@@ -139,6 +140,9 @@ pub enum TapedriveError {
 
     #[error("privacy error: {0}")]
     Privacy(#[from] PrivacyError),
+
+    #[error("reader {0} has not registered a post-quantum encryption key on-chain")]
+    ReaderKeyNotRegistered(Address),
 }
 
 /// Rate limiting gets its own variant so callers can back off without string matching.

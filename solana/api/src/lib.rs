@@ -13,6 +13,11 @@ pub mod loaders;
 pub mod state;
 pub mod utils;
 
+pub use crate::compute::{CLOSE_READER_KEY_CU, REGISTER_READER_KEY_CU};
+pub use crate::instruction::{build_close_reader_key_ix, build_register_reader_key_ix};
+pub use crate::program::tapedrive::reader_key_pda;
+pub use crate::state::{ReaderKey, MLKEM768_EK_BYTES, READER_KEY_ALG_MLKEM768};
+
 pub mod prelude {
     pub use tape_core::prelude::*;
     pub use tape_crypto::prelude::*;
@@ -30,6 +35,7 @@ pub mod prelude {
         metadata_pda,
         mint_pda,
         node_pda,
+        reader_key_pda,
         share_pda,
         snapshot_tape_pda,
         stake_pda,
@@ -49,10 +55,15 @@ pub mod prelude {
         Exchange,
         Group,
         Node,
+        ReaderKey,
         Share,
         Stake,
         System,
         Tape,
         Treasury,
+        MLKEM768_EK_BYTES,
+        READER_KEY_ALG_MLKEM768,
     };
+    pub use crate::compute::{CLOSE_READER_KEY_CU, REGISTER_READER_KEY_CU};
+    pub use crate::instruction::{build_close_reader_key_ix, build_register_reader_key_ix};
 }

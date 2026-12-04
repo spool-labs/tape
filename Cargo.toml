@@ -176,7 +176,7 @@ ratatui = "0.29"
 crossterm = "0.28"
 
 # program dependencies
-bytemuck = "1.14.3"
+bytemuck = { version = "1.14.3", features = ["min_const_generics"] }
 bytemuck_derive = "1.9.3"
 num_enum = "0.7.2"
 array-const-fn-init = "0.1.1"
@@ -248,6 +248,7 @@ curve25519-dalek = { version = "4.1.3", default-features = false, features = ["z
 getrandom = "0.2"
 getrandom-03 = { package = "getrandom", version = "0.3" }
 hkdf = "0.12.4"
+ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 
 # async

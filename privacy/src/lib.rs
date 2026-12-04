@@ -18,3 +18,8 @@ pub mod segment;
 pub mod share;
 #[cfg(test)]
 pub mod vectors;
+
+pub use crate::share::{
+    reader_mlkem_encapsulation_key, validate_mlkem_encapsulation_key, ReaderEncryptionKey,
+    KEY_ALG_MLKEM768_X25519_AES256GCM, LOCK_BYTES, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES,
+};

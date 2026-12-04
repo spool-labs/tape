@@ -24,8 +24,8 @@ use crate::names::name::encrypt_name;
 use crate::object::content_key::ContentKey;
 use crate::share::errors::ShareError;
 use crate::share::lock::{
-    decrypt_key, encrypt_key, LOCK_BYTES, LOCK_KEY_BYTES, LOCK_NONCE_BYTES,
-    LOCK_TAG_BYTES,
+    decrypt_key, encrypt_key, reader_mlkem_encapsulation_key, LOCK_BYTES, LOCK_KEY_BYTES,
+    LOCK_NONCE_BYTES, LOCK_TAG_BYTES, MLKEM768_EK_BYTES,
 };
 use crate::share::lock_secret::LockSecret;
 
@@ -38,8 +38,10 @@ pub const KEYRING_VERSION: u8 = 1;
 /// Ed25519 signature algorithm tag
 pub const SIG_ALG_ED25519: u8 = 1;
 
-/// X25519 + HKDF-SHA256 + AES-256-GCM key encryption algorithm tag
-pub const KEY_ALG_X25519_AES256GCM: u8 = 1;
+/// Hybrid ML-KEM-768 + X25519 + HKDF-SHA256 + AES-256-GCM key encryption algorithm tag.
+///
+/// Tag `1` (legacy classical X25519-only) is retired and never accepted.
+pub const KEY_ALG_MLKEM768_X25519_AES256GCM: u8 = 2;
 
 /// Domain separation prefix covered by the keyring Ed25519 signature
 pub const KEYRING_SIG_DOMAIN: &[u8; 10] = b"KEYRING_V1";
@@ -161,6 +163,23 @@ pub struct OwnerKeyringInfo {
     pub readers: Vec<Address>,
 }
 
+/// A reader's Ed25519 identity paired with their ML-KEM-768 encapsulation key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReaderEncryptionKey {
+    pub reader: Pubkey,
+    pub ml_kem_ek: [u8; MLKEM768_EK_BYTES],
+}
+
+impl ReaderEncryptionKey {
+    /// Derive a reader's public encryption keys from their Ed25519 keypair.
+    pub fn from_keypair(keypair: &Keypair) -> Self {
+        Self {
+            reader: keypair.pubkey(),
+            ml_kem_ek: reader_mlkem_encapsulation_key(keypair),
+        }
+    }
+}
+
 /// Normalize a plain scope path and derive its encrypted scope string and
 /// `scope_hash`.
 ///
@@ -219,7 +238,7 @@ pub fn build_keyring(
     encryption_index: u16,
     plain_path: &[u8],
     is_folder: bool,
-    readers: &[Pubkey],
+    readers: &[ReaderEncryptionKey],
 ) -> Result<Vec<u8>, ShareError> {
     let mut keyring_key = Zeroizing::new([0u8; KEYRING_KEY_BYTES]);
     OsRng
@@ -237,8 +256,8 @@ pub fn build_keyring(
         .or(Err(ShareError::Random))?;
 
     let mut sorted_readers = readers.to_vec();
-    sorted_readers.sort_unstable_by_key(|p| p.to_bytes());
-    sorted_readers.dedup_by_key(|p| p.to_bytes());
+    sorted_readers.sort_unstable_by_key(|r| r.reader.to_bytes());
+    sorted_readers.dedup_by_key(|r| r.reader.to_bytes());
 
     let mut secrets = Vec::with_capacity(sorted_readers.len());
     for _ in 0..sorted_readers.len() {
@@ -275,7 +294,7 @@ pub(crate) fn build_keyring_with_randomness(
     encryption_index: u16,
     plain_path: &[u8],
     is_folder: bool,
-    sorted_readers: &[Pubkey],
+    sorted_readers: &[ReaderEncryptionKey],
     keyring_key: Zeroizing<[u8; KEYRING_KEY_BYTES]>,
     owner_nonce: [u8; LOCK_NONCE_BYTES],
     scope_nonce: [u8; LOCK_NONCE_BYTES],
@@ -370,16 +389,25 @@ pub(crate) fn build_keyring_with_randomness(
     out.extend_from_slice(&owner_encrypted);
     out.extend_from_slice(&entries_count.to_le_bytes());
 
-    for (reader, secret) in sorted_readers.iter().zip(reader_secrets) {
-        let reader_addr = reader.address();
-        let aad =
-            entry_aad(&header_bytes, &reader_addr, KEY_ALG_X25519_AES256GCM);
-        let encrypted = encrypt_key(&keyring_key, reader, &aad, secret)?;
+    for (reader_key, secret) in sorted_readers.iter().zip(reader_secrets) {
+        let reader_addr = reader_key.reader.address();
+        let aad = entry_aad(
+            &header_bytes,
+            &reader_addr,
+            KEY_ALG_MLKEM768_X25519_AES256GCM,
+        );
+        let encrypted = encrypt_key(
+            &keyring_key,
+            &reader_key.reader,
+            &reader_key.ml_kem_ek,
+            &aad,
+            secret,
+        )?;
         let encrypted_len =
             u16::try_from(encrypted.len()).or(Err(ShareError::Malformed))?;
 
         out.extend_from_slice(reader_addr.as_bytes());
-        out.push(KEY_ALG_X25519_AES256GCM);
+        out.push(KEY_ALG_MLKEM768_X25519_AES256GCM);
         out.extend_from_slice(&encrypted_len.to_le_bytes());
         out.extend_from_slice(&encrypted);
     }
@@ -451,7 +479,7 @@ pub fn decrypt_keyring_as_reader(
         .or(Err(ShareError::ReaderNotFound))?;
     let entry = &parsed.entries[idx];
 
-    if entry.key_alg != KEY_ALG_X25519_AES256GCM {
+    if entry.key_alg != KEY_ALG_MLKEM768_X25519_AES256GCM {
         return Err(ShareError::BadKeyAlg { alg: entry.key_alg });
     }
     let lock: &[u8; LOCK_BYTES] =
@@ -960,6 +988,10 @@ mod tests {
         Keypair::from_secret(SecretKey::from_bytes(seed))
     }
 
+    fn rk_of(keypair: &Keypair) -> ReaderEncryptionKey {
+        ReaderEncryptionKey::from_keypair(keypair)
+    }
+
     fn enc_key() -> EncryptionKey {
         EncryptionKey::new([0x42; ENCRYPTION_KEY_BYTES])
     }
@@ -1002,7 +1034,7 @@ mod tests {
             0,
             b"photos/",
             true,
-            &[bob.pubkey(), alice.pubkey()],
+            &[rk_of(&bob), rk_of(&alice)],
         )
         .expect("build keyring");
 
@@ -1068,7 +1100,7 @@ mod tests {
             0,
             b"notes/a.txt",
             false,
-            &[alice.pubkey()],
+            &[rk_of(&alice)],
         )
         .expect("build");
         let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
@@ -1135,7 +1167,7 @@ mod tests {
             0,
             b"photos",
             true,
-            &[alice.pubkey(), bob.pubkey()],
+            &[rk_of(&alice), rk_of(&bob)],
         )
         .expect("k0");
         let h0 = KeyringHeader::unpack(&k0).expect("h0");
@@ -1163,7 +1195,7 @@ mod tests {
             1,
             b"photos",
             true,
-            &[bob.pubkey()],
+            &[rk_of(&bob)],
         )
         .expect("k1");
         let h1 = KeyringHeader::unpack(&k1).expect("h1");
@@ -1250,7 +1282,7 @@ mod tests {
             0,
             b"photos",
             true,
-            &[alice.pubkey()],
+            &[rk_of(&alice)],
         )
         .expect("k0");
         let h0 = KeyringHeader::unpack(&k_gen0).expect("h0");
@@ -1348,7 +1380,7 @@ mod tests {
             2,
             b"taxes/2025/",
             true,
-            &[bob.pubkey(), alice.pubkey()],
+            &[rk_of(&bob), rk_of(&alice)],
         )
         .expect("build");
 
@@ -1391,7 +1423,7 @@ mod tests {
             1,
             b"docs/secret.pdf",
             false,
-            &[alice.pubkey()],
+            &[rk_of(&alice)],
         )
         .expect("build");
         let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
@@ -1457,7 +1489,7 @@ mod tests {
             1,
             b"docs/secret.pdf",
             false,
-            &[alice.pubkey()],
+            &[rk_of(&alice)],
         )
         .expect("forged");
         assert_eq!(
@@ -1555,7 +1587,7 @@ mod tests {
                 0,
                 path,
                 is_folder,
-                &[alice.pubkey()],
+                &[rk_of(&alice)],
             )
             .err();
             assert_eq!(err, Some(ShareError::InvalidScope));
@@ -1570,9 +1602,10 @@ mod tests {
         let ek = enc_key();
 
         let readers: Vec<Keypair> = (0u16..150).map(kp_u16).collect();
-        let mut pubkeys: Vec<Pubkey> = readers.iter().map(|r| r.pubkey()).collect();
+        let mut reader_keys: Vec<ReaderEncryptionKey> =
+            readers.iter().map(ReaderEncryptionKey::from_keypair).collect();
         // include a duplicate to confirm deduplication
-        pubkeys.push(readers[42].pubkey());
+        reader_keys.push(ReaderEncryptionKey::from_keypair(&readers[42]));
 
         let keyring = build_keyring(
             &authority,
@@ -1583,7 +1616,7 @@ mod tests {
             3,
             b"shared",
             true,
-            &pubkeys,
+            &reader_keys,
         )
         .expect("build 150-reader keyring");
         let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
@@ -1625,6 +1658,163 @@ mod tests {
             )
             .err(),
             Some(ShareError::ReaderNotFound)
+        );
+    }
+
+    // legacy key_alg = 1 is rejected, and corrupted ML-KEM / X25519 lock components
+    // or invalid ML-KEM encapsulation keys fail cleanly
+    #[test]
+    fn hybrid_pq_security_checks() {
+        let tape = Address::new_unique();
+        let authority = kp(1);
+        let alice = kp(10);
+        let bob = kp(11);
+        let ek = enc_key();
+
+        let keyring = build_keyring(
+            &authority,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"photos/",
+            true,
+            &[rk_of(&alice)],
+        )
+        .expect("build");
+        let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
+
+        // Offset of first entry's key_alg byte:
+        // header (124) + owner_encrypted (60) + entries_count (4) + reader_addr (32)
+        let entry_alg_at = KEYRING_HEADER_BYTES + OWNER_ENCRYPTED_KEYRING_KEY_BYTES + 4 + ADDRESS_BYTES;
+        let entry_lock_at = entry_alg_at + 1 + 2;
+        let sig_at = keyring.len() - KEYRING_SIGNATURE_BYTES;
+
+        assert_eq!(keyring[entry_alg_at], KEY_ALG_MLKEM768_X25519_AES256GCM);
+
+        // Helper to re-sign a mutated keyring with authority so we exercise lock/alg validation
+        let resign = |mut buf: Vec<u8>| -> Vec<u8> {
+            let sig = sign_keyring_payload(&authority, &buf[..sig_at]);
+            buf[sig_at..].copy_from_slice(&sig.to_bytes());
+            buf
+        };
+
+        // 1. Legacy key_alg == 1 is rejected with BadKeyAlg { alg: 1 }
+        let mut legacy = keyring.clone();
+        legacy[entry_alg_at] = 1;
+        let legacy = resign(legacy);
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &legacy,
+                &alice,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.pubkey().address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::BadKeyAlg { alg: 1 })
+        );
+
+        // 2. Corrupted ML-KEM ciphertext inside validly-signed keyring fails decryption
+        let mut bad_mlkem = keyring.clone();
+        bad_mlkem[entry_lock_at] ^= 0x01;
+        let bad_mlkem = resign(bad_mlkem);
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &bad_mlkem,
+                &alice,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.pubkey().address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::DecryptionFailed)
+        );
+
+        // 3. Corrupted X25519 ephemeral pk inside validly-signed keyring fails decryption
+        let mut bad_x25519 = keyring.clone();
+        bad_x25519[entry_lock_at + crate::share::lock::MLKEM768_CT_BYTES] ^= 0x01;
+        let bad_x25519 = resign(bad_x25519);
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &bad_x25519,
+                &alice,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.pubkey().address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::DecryptionFailed)
+        );
+
+        // 4. Mismatched reader ML-KEM EK (Alice's Ed25519 + Bob's ML-KEM EK) fails decryption
+        let mismatched = ReaderEncryptionKey {
+            reader: alice.pubkey(),
+            ml_kem_ek: reader_mlkem_encapsulation_key(&bob),
+        };
+        let mismatched_kr = build_keyring(
+            &authority,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"photos/",
+            true,
+            &[mismatched],
+        )
+        .expect("build mismatched");
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &mismatched_kr,
+                &alice,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.pubkey().address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::DecryptionFailed)
+        );
+
+        // 5. Invalid ML-KEM EK (coefficient >= 3329) rejected at build_keyring
+        let mut bad_ek = reader_mlkem_encapsulation_key(&alice);
+        bad_ek[0] = 0x01;
+        bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d; // 0x0d01 = 3329
+        let invalid_rk = ReaderEncryptionKey {
+            reader: alice.pubkey(),
+            ml_kem_ek: bad_ek,
+        };
+        assert_eq!(
+            build_keyring(
+                &authority,
+                &ek,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                b"photos/",
+                true,
+                &[invalid_rk],
+            )
+            .err(),
+            Some(ShareError::InvalidReaderKey)
         );
     }
 }

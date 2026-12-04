@@ -66,3 +66,5 @@ pub const SET_COMMISSION_RATE_CU:  u32 = 10_000;
 pub const CREATE_SHARE_CU:         u32 = 50_000;
 pub const CLOSE_SHARE_CU:          u32 = 25_000;
 pub const ROTATE_TAPE_KEY_CU:      u32 = 20_000;
+pub const REGISTER_READER_KEY_CU:  u32 = 50_000;
+pub const CLOSE_READER_KEY_CU:     u32 = 25_000;

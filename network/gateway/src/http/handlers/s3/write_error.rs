@@ -52,7 +52,8 @@ pub fn s3_write_error(error: TapedriveError) -> S3Error {
         | TapedriveError::InsufficientCapacity { .. }
         | TapedriveError::TrackLeftTape
         | TapedriveError::Io(_)
-        | TapedriveError::Stream(_)) => S3Error::Internal(other.to_string()),
+        | TapedriveError::Stream(_)
+        | TapedriveError::ReaderKeyNotRegistered(_)) => S3Error::Internal(other.to_string()),
     }
 }
 
@@ -92,7 +93,8 @@ fn is_operator_auth_failure(error: &TapedriveError) -> bool {
         | TapedriveError::InvalidArgument(_)
         | TapedriveError::Io(_)
         | TapedriveError::Stream(_)
-        | TapedriveError::Privacy(_) => false,
+        | TapedriveError::Privacy(_)
+        | TapedriveError::ReaderKeyNotRegistered(_) => false,
     }
 }
 

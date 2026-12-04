@@ -68,6 +68,9 @@ pub enum ShareError {
     #[error("key agreement gave a low-order point")]
     LowOrder,
 
+    #[error("reader encryption key is invalid")]
+    InvalidReaderKey,
+
     #[error("no random bytes are available")]
     Random,
 

@@ -32,8 +32,9 @@ mod tests {
     use crate::segment::types::SegmentSize;
     use crate::share::keyring::{
         build_keyring_with_randomness, decrypt_keyring_as_owner,
-        decrypt_keyring_as_reader, KeyringHeader,
+        decrypt_keyring_as_reader, KeyringHeader, ReaderEncryptionKey,
     };
+    use crate::share::lock::reader_mlkem_encapsulation_key;
     use crate::share::lock_secret::LockSecret;
 
     const VECTORS: &str = include_str!("../tests/vectors.json");
@@ -337,7 +338,13 @@ mod tests {
         let is_folder = vector["is_folder"].as_bool().expect("is_folder");
         let lock_secret = LockSecret::from_fixed(
             array(vector, "ephemeral_secret"),
+            array(vector, "mlkem_seed"),
             array(vector, "reader_nonce"),
+        );
+        let reader_key = ReaderEncryptionKey::from_keypair(&reader);
+        assert_eq!(
+            reader_key.ml_kem_ek[..],
+            bytes(vector, "reader_mlkem_ek")
         );
 
         let built = build_keyring_with_randomness(
@@ -349,8 +356,8 @@ mod tests {
             encryption_index,
             plain_path.as_bytes(),
             is_folder,
-            &[reader.pubkey()],
-            Zeroizing::new(array(vector, "keyring_kek")),
+            &[reader_key],
+            Zeroizing::new(array(vector, "keyring_key")),
             array(vector, "owner_nonce"),
             array(vector, "scope_nonce"),
             vec![lock_secret],
@@ -551,7 +558,10 @@ mod tests {
         let owner_nonce: [u8; 12] = core::array::from_fn(|i| 0xb0 + i as u8);
         let scope_nonce: [u8; 12] = core::array::from_fn(|i| 0xd0 + i as u8);
         let ephemeral_secret: [u8; 32] = core::array::from_fn(|i| 0xc0 + i as u8);
+        let mlkem_seed: [u8; 32] = core::array::from_fn(|i| 0x70 + i as u8);
         let reader_nonce: [u8; 12] = core::array::from_fn(|i| 0xe0 + i as u8);
+        let reader_mlkem_ek = reader_mlkem_encapsulation_key(&reader);
+        let reader_key = ReaderEncryptionKey::from_keypair(&reader);
 
         let kr_bytes = build_keyring_with_randomness(
             &signer,
@@ -562,11 +572,11 @@ mod tests {
             1,
             b"photos/2024",
             true,
-            &[reader.pubkey()],
+            &[reader_key],
             Zeroizing::new(keyring_key),
             owner_nonce,
             scope_nonce,
-            vec![LockSecret::from_fixed(ephemeral_secret, reader_nonce)],
+            vec![LockSecret::from_fixed(ephemeral_secret, mlkem_seed, reader_nonce)],
         )
         .expect("keyring");
         let kr_hdr = KeyringHeader::unpack(&kr_bytes).expect("hdr");
@@ -630,10 +640,12 @@ mod tests {
                 "signer_public": hex::encode(signer.pubkey().to_bytes()),
                 "reader_seed": hex::encode(reader_seed),
                 "reader_public": hex::encode(reader.pubkey().to_bytes()),
-                "keyring_kek": hex::encode(keyring_key),
+                "reader_mlkem_ek": hex::encode(reader_mlkem_ek),
+                "keyring_key": hex::encode(keyring_key),
                 "owner_nonce": hex::encode(owner_nonce),
                 "scope_nonce": hex::encode(scope_nonce),
                 "ephemeral_secret": hex::encode(ephemeral_secret),
+                "mlkem_seed": hex::encode(mlkem_seed),
                 "reader_nonce": hex::encode(reader_nonce),
                 "plain_path": "photos/2024",
                 "is_folder": true,

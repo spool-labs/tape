@@ -832,6 +832,8 @@ pub fn parse_raw_instruction(
         | TapeInstruction::SetChallengeCadence
         | TapeInstruction::SplitPoolStake
         | TapeInstruction::MergePoolStake
+        | TapeInstruction::RegisterReaderKey
+        | TapeInstruction::CloseReaderKey
         // The block walk hands an event to the instruction that emitted it.
         | TapeInstruction::Event => Ok(None),
     }

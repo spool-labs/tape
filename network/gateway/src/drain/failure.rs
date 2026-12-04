@@ -58,6 +58,7 @@ pub fn classify(error: &TapedriveError) -> Failure {
         TapedriveError::InvalidArgument(_) => Failure::Permanent,
         TapedriveError::Stream(_) => Failure::Permanent,
         TapedriveError::Privacy(_) => Failure::Permanent,
+        TapedriveError::ReaderKeyNotRegistered(_) => Failure::Permanent,
     }
 }
 

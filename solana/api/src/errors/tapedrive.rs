@@ -15,6 +15,8 @@ pub enum TapeError {
     BadBlsProof = 0x11,
     #[error("bad signature")]
     BadSignature = 0x12,
+    #[error("invalid reader key")]
+    InvalidReaderKey = 0x13,
 
     // Archive
     #[error("no capacity")]
@@ -178,6 +180,7 @@ impl TapeError {
             Self::UnexpectedState => "The account is in an unexpected state",
             Self::BadBlsProof => "Invalid BLS signature provided",
             Self::BadSignature => "Invalid signature",
+            Self::InvalidReaderKey => "Invalid reader encryption key",
             Self::NoCapacity => "No storage capacity available",
             Self::NoSpace => "Insufficient space on tape",
             Self::TapeExpired => "Tape has expired",

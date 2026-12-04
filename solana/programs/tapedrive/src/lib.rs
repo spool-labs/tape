@@ -6,6 +6,7 @@ pub mod epoch;
 pub mod error;
 pub mod node;
 pub mod pool;
+pub mod reader_key;
 pub mod share;
 pub mod system;
 pub mod tape;
@@ -59,6 +60,10 @@ use crate::pool::{
     process_split_pool_stake,
     process_stake_with_pool,
     process_unstake_from_pool,
+};
+use crate::reader_key::{
+    process_close_reader_key,
+    process_register_reader_key,
 };
 use crate::share::{
     process_close_share,
@@ -194,6 +199,8 @@ pub fn process_instruction(
         // Share
         TapeInstruction::CreateShare => process_create_share(accounts, data)?,
         TapeInstruction::CloseShare => process_close_share(accounts, data)?,
+        TapeInstruction::RegisterReaderKey => process_register_reader_key(accounts, data)?,
+        TapeInstruction::CloseReaderKey => process_close_reader_key(accounts, data)?,
     }
 
     Ok(())

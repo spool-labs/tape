@@ -127,6 +127,9 @@ fn limits() {
     rows.push(measure(&mut env, &create_share_new(now)));
     rows.push(measure(&mut env, &close_share_active(now)));
     rows.push(measure(&mut env, &close_share_closed_tape(now)));
+    rows.push(measure(&mut env, &register_reader_key_create()));
+    rows.push(measure(&mut env, &register_reader_key_update(now)));
+    rows.push(measure(&mut env, &close_reader_key(now)));
     rows.push(measure(&mut env, &rotate_tape_key()));
 
     print_table(&rows);
@@ -1158,6 +1161,101 @@ fn rotate_tape_key() -> Case {
         ),
         accounts,
         signers: vec![fee_payer, authority],
+    }
+}
+
+fn register_reader_key_create() -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let reader = Keypair::new(&mut rng);
+    let (pda_addr, _) = reader_key_pda(reader.address());
+    let ek = [0x42u8; MLKEM768_EK_BYTES];
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        sol(reader.address(), 0),
+        empty(pda_addr),
+        system_program(),
+    ];
+
+    Case {
+        instruction: "RegisterReaderKey",
+        name: "create".to_string(),
+        budget: REGISTER_READER_KEY_CU,
+        ix: build_register_reader_key_ix(
+            fee_payer.address(),
+            reader.address(),
+            READER_KEY_ALG_MLKEM768,
+            &ek,
+        ),
+        accounts,
+        signers: vec![fee_payer, reader],
+    }
+}
+
+fn register_reader_key_update(now: i64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
+    let reader = Keypair::new(&mut rng);
+    let rent_payer = Keypair::new(&mut rng).address();
+    let (pda_addr, _) = reader_key_pda(reader.address());
+    let existing = ReaderKey {
+        reader: reader.address(),
+        rent_payer,
+        alg: READER_KEY_ALG_MLKEM768,
+        updated_at: now - 10,
+        ml_kem_ek: [0x11u8; MLKEM768_EK_BYTES],
+    };
+    let new_ek = [0x22u8; MLKEM768_EK_BYTES];
+
+    let accounts = vec![
+        sol(fee_payer.address(), LAMPORTS),
+        sol(reader.address(), 0),
+        make_account(pda_addr, existing.pack()),
+        system_program(),
+    ];
+
+    Case {
+        instruction: "RegisterReaderKey",
+        name: "update".to_string(),
+        budget: REGISTER_READER_KEY_CU,
+        ix: build_register_reader_key_ix(
+            fee_payer.address(),
+            reader.address(),
+            READER_KEY_ALG_MLKEM768,
+            &new_ek,
+        ),
+        accounts,
+        signers: vec![fee_payer, reader],
+    }
+}
+
+fn close_reader_key(now: i64) -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let reader = Keypair::new(&mut rng);
+    let rent_payer = Keypair::new(&mut rng).address();
+    let (pda_addr, _) = reader_key_pda(reader.address());
+    let existing = ReaderKey {
+        reader: reader.address(),
+        rent_payer,
+        alg: READER_KEY_ALG_MLKEM768,
+        updated_at: now,
+        ml_kem_ek: [0x33u8; MLKEM768_EK_BYTES],
+    };
+
+    let accounts = vec![
+        sol(reader.address(), LAMPORTS),
+        make_account(pda_addr, existing.pack()),
+        sol(rent_payer, 0),
+    ];
+
+    Case {
+        instruction: "CloseReaderKey",
+        name: "close".to_string(),
+        budget: CLOSE_READER_KEY_CU,
+        ix: build_close_reader_key_ix(reader.address(), rent_payer),
+        accounts,
+        signers: vec![reader],
     }
 }
 

@@ -3,6 +3,7 @@ mod epoch;
 mod exchange;
 mod group;
 mod node;
+mod reader_key;
 mod share;
 mod stake;
 mod system;
@@ -15,6 +16,7 @@ pub use epoch::*;
 pub use exchange::*;
 pub use group::*;
 pub use node::*;
+pub use reader_key::*;
 pub use share::*;
 pub use stake::*;
 pub use system::*;
@@ -39,4 +41,5 @@ pub enum AccountType {
     Treasury,
     Vote,
     Share,
+    ReaderKey,
 }

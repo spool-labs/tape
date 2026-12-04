@@ -715,6 +715,10 @@ async fn assert_shared_folder(
     tape: &Tape,
 ) {
     let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    owner
+        .register_reader_key(&identity)
+        .await
+        .expect("register folder reader PQ key");
     let share_info = owner
         .share(
             cassette,

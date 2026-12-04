@@ -9,7 +9,7 @@ use tape_crypto::ed25519::Keypair as EdKeypair;
 
 use crate::cert::self_signed_cert;
 use crate::error::TlsError;
-use crate::provider::ring_provider;
+use crate::provider::crypto_provider;
 use crate::verifier::PeerClientVerifier;
 
 /// Expand a listener IP into the certificate SAN list. A wildcard bind also
@@ -36,7 +36,7 @@ pub fn build_server_config(
 ) -> Result<Arc<ServerConfig>, TlsError> {
     let signed = self_signed_cert(keypair, san_ips)?;
 
-    let mut config = ServerConfig::builder_with_provider(ring_provider())
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .with_no_client_auth()
@@ -57,7 +57,7 @@ pub fn build_server_config_with_peer_auth(
     let signed = self_signed_cert(keypair, san_ips)?;
     let verifier = Arc::new(PeerClientVerifier::new());
 
-    let mut config = ServerConfig::builder_with_provider(ring_provider())
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildServer(e.to_string()))?
         .with_client_cert_verifier(verifier)

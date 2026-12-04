@@ -38,7 +38,7 @@ async fn connect_pinned(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let verifier = Arc::new(TlsVerifier::pinned(pin));
     let config = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .dangerous()
@@ -163,4 +163,63 @@ async fn mtls_handshake_captures_client_cert() {
 
     let locked = captured.lock().await;
     assert_eq!(*locked, Some(expected_client_spki));
+}
+
+#[tokio::test]
+async fn handshake_negotiates_x25519_mlkem768() {
+    init();
+    let mut rng = thread_rng();
+    let server_kp = EdKeypair::new(&mut rng);
+    let pin = pubkey_of(&server_kp);
+
+    let server_config =
+        build_server_config(&server_kp, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).expect("server cfg");
+    let acceptor = TlsAcceptor::from(server_config);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut stream = acceptor.accept(tcp).await.expect("tls accept");
+        let server_kx = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("server kx group")
+            .name();
+        stream.write_all(b"pq-ok").await.expect("write");
+        stream.shutdown().await.expect("shutdown");
+        server_kx
+    });
+
+    let verifier = Arc::new(TlsVerifier::pinned(pin));
+    let client_config = ClientConfig::builder_with_provider(
+        tape_peer_tls::provider::crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
+
+    let connector = TlsConnector::from(Arc::new(client_config));
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let sni = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let mut stream = connector.connect(sni, tcp).await.expect("tls connect");
+
+    let client_kx = stream
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("client kx group")
+        .name();
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    assert_eq!(buf, b"pq-ok");
+
+    let server_kx = server_task.await.expect("server join");
+    assert_eq!(client_kx, rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(server_kx, rustls::NamedGroup::X25519MLKEM768);
 }

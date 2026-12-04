@@ -140,6 +140,10 @@ async fn private_gateway_inner() {
             .expect("private write");
 
         owner
+            .register_reader_key(&reader)
+            .await
+            .expect("register reader PQ key");
+        owner
             .share(&bucket, name.as_bytes(), reader_addr, SHARE_TTL)
             .await
             .expect("share with the reader");

@@ -19,7 +19,7 @@ use tape_core::types::tls::NetworkTlsPubkey;
 use x509_parser::prelude::FromDer;
 use x509_parser::prelude::X509Certificate;
 
-use crate::provider::ring_provider;
+use crate::provider::crypto_provider;
 use crate::spki::{ED25519_SPKI_LEN, encode_ed25519_spki};
 
 /// Server certificate verifier with two mutually-exclusive modes.
@@ -43,7 +43,7 @@ impl TlsVerifier {
 
     /// Build a WebPKI-mode verifier using a caller-supplied root store.
     pub fn webpki(roots: RootCertStore) -> Result<Self, RustlsError> {
-        let provider = ring_provider();
+        let provider = crypto_provider();
         let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|e| RustlsError::Other(rustls::OtherError(Arc::new(WebPkiBuildError(e)))))?;
@@ -137,7 +137,7 @@ impl PinnedVerifier {
         Self {
             expected_spki: encode_ed25519_spki(&expected),
             expected_key: expected,
-            provider: ring_provider(),
+            provider: crypto_provider(),
         }
     }
 
@@ -232,7 +232,7 @@ impl fmt::Debug for PeerClientVerifier {
 impl PeerClientVerifier {
     pub fn new() -> Self {
         Self {
-            provider: ring_provider(),
+            provider: crypto_provider(),
             root_hints: Vec::new(),
         }
     }

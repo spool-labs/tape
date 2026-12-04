@@ -162,6 +162,10 @@ async fn private_tracks_inner() {
     let bucket_op = operator_client(&scenario, &bucket).with_payer(payer);
     let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader_addr = reader_identity.pubkey().address();
+    bucket_op
+        .register_reader_key(&reader_identity)
+        .await
+        .expect("register reader PQ key");
     let share_info = bucket_op
         .share(&bucket, NAME.as_bytes(), reader_addr, SHARE_TTL)
         .await
@@ -242,6 +246,10 @@ async fn private_tracks_inner() {
         .await;
     assert!(matches!(zero_ttl, Err(TapedriveError::InvalidArgument(_))));
     let expiring_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    bucket_op
+        .register_reader_key(&expiring_identity)
+        .await
+        .expect("register expiring reader PQ key");
     bucket_op
         .share(
             &bucket,

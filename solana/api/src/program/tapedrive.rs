@@ -50,6 +50,7 @@ pub const VOTE_STANDBY:       &[u8] = b"standby";
 pub const SNAPSHOT_TAPE:      &[u8] = b"snapshot_tape";
 pub const EVENT:              &[u8] = b"event";
 pub const SHARE:              &[u8] = b"share";
+pub const READER_KEY:         &[u8] = b"reader_key";
 
 pub const SYSTEM_ADDRESS: Address =
     Address::new(ed25519::derive_program_address(&[SYSTEM], &PROGRAM_ID).0);
@@ -319,6 +320,11 @@ pub fn share_pda(tape: Address, reader: Address, key_hash: Hash) -> (Address, u8
     )
 }
 
+#[inline(always)]
+pub fn reader_key_pda(reader: Address) -> (Address, u8) {
+    Address::find_program_address(&[READER_KEY, reader.as_ref()], id())
+}
+
 #[cfg(test)]
 mod tests {
     use solana_program::pubkey::Pubkey;
@@ -463,5 +469,17 @@ mod tests {
         assert_ne!(pda, share_pda(Address::new([9u8; 32]), reader, key_hash).0);
         assert_ne!(pda, share_pda(tape, Address::new([9u8; 32]), key_hash).0);
         assert_ne!(pda, share_pda(tape, reader, Hash([9u8; 32])).0);
+    }
+
+    #[test]
+    fn reader_key_pda_distinct_per_reader() {
+        let reader = Address::new([2u8; 32]);
+        let (pda, bump) = reader_key_pda(reader);
+        let (recomputed, recomputed_bump) =
+            Pubkey::find_program_address(&[READER_KEY, reader.as_ref()], &id());
+        assert_eq!(pda, Address::from(recomputed));
+        assert_eq!(bump, recomputed_bump);
+
+        assert_ne!(pda, reader_key_pda(Address::new([9u8; 32])).0);
     }
 }

@@ -28,6 +28,7 @@ curve25519-dalek = { workspace = true }
 getrandom = { workspace = true, optional = true }
 getrandom-03 = { workspace = true, optional = true }
 hkdf = { workspace = true }
+ml-kem = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
