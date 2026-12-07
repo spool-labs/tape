@@ -17,7 +17,7 @@ use tape_core::tape::{
 use tape_core::thresholds::{NetworkParams, Thresholds, TrustModel};
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
-use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
+use tape_core::types::{BlockNumber, EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_store::ops::{
     track_has_left, BlockOps, ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps,
@@ -679,7 +679,7 @@ fn append_coded_track_height<Db: Store>(
             .map_err(store_error)?;
         cursor.next_block_number = cursor
             .next_block_number
-            .checked_add(1)
+            .checked_next()
             .ok_or_else(|| NodeError::Store("block number overflow".into()))?;
         cursor.open_block_start_height = cursor.next_track_height;
     }
@@ -722,7 +722,7 @@ pub fn seal_epoch_blocks<Db: Store>(
             .map_err(store_error)?;
         cursor.next_block_number = cursor
             .next_block_number
-            .checked_add(1)
+            .checked_next()
             .ok_or_else(|| NodeError::Store("block number overflow".into()))?;
         cursor.open_block_start_height = cursor.next_track_height;
         store.put_block_cursor(cursor).map_err(store_error)?;
@@ -789,7 +789,7 @@ fn apply_block_proposed<Db: Store>(
     slot: SlotNumber,
     epoch: EpochNumber,
     group: GroupIndex,
-    block_number: u64,
+    block_number: BlockNumber,
     spool_index: u64,
     node: Address,
     bit_count: u32,
@@ -1262,8 +1262,8 @@ mod tests {
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits, StripeCount,
-        TapeNumber, TrackNumber, WallTime,
+        BlockNumber, ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits,
+        StripeCount, TapeNumber, TrackNumber, WallTime,
     };
     use tape_crypto::address::Address;
     use tape_crypto::hash::hash;
@@ -2688,7 +2688,7 @@ mod tests {
         apply(&store, SlotNumber(12), None, &[t2]).unwrap();
 
         assert_eq!(
-            store.get_block_cut(0).unwrap(),
+            store.get_block_cut(BlockNumber(0)).unwrap(),
             Some(BlockCut {
                 epoch: EpochNumber(1),
                 start_height: 0,
@@ -2696,7 +2696,7 @@ mod tests {
                 freeze_slot: SlotNumber(20),
             })
         );
-        assert_eq!(store.get_block_cut(1).unwrap(), None);
+        assert_eq!(store.get_block_cut(BlockNumber(1)).unwrap(), None);
         // Under total_groups = 1, every virtual group folds to GroupIndex(0).
         assert_eq!(store.get_track_height(0).unwrap().unwrap().group, GroupIndex(0));
         assert_eq!(store.get_track_height(1).unwrap().unwrap().group, GroupIndex(0));
@@ -2710,9 +2710,12 @@ mod tests {
             &[advance_epoch_event(EpochNumber(1), EpochNumber(2), 2, 2, 10)],
         )
         .unwrap();
-        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(15));
         assert_eq!(
-            store.get_block_cut(1).unwrap(),
+            store.get_block_cut(BlockNumber(0)).unwrap().unwrap().freeze_slot,
+            SlotNumber(15)
+        );
+        assert_eq!(
+            store.get_block_cut(BlockNumber(1)).unwrap(),
             Some(BlockCut {
                 epoch: EpochNumber(1),
                 start_height: 2,
@@ -2737,7 +2740,7 @@ mod tests {
         apply(&store, SlotNumber(30), None, &e2_tracks).unwrap();
 
         assert_eq!(
-            store.get_block_cut(2).unwrap(),
+            store.get_block_cut(BlockNumber(2)).unwrap(),
             Some(BlockCut {
                 epoch: EpochNumber(2),
                 start_height: 3,
@@ -2759,7 +2762,7 @@ mod tests {
         )
         .unwrap();
         // No open tracks from epoch 2, so next_block_number remains 3.
-        assert_eq!(store.get_block_cursor().unwrap().next_block_number, 3);
+        assert_eq!(store.get_block_cursor().unwrap().next_block_number, BlockNumber(3));
         assert_eq!(store.get_block_cursor().unwrap().next_track_height, 7);
 
         let e3_track = make_coded_in_group(tape, TrackNumber(7), EpochNumber(3), VirtualGroup(1));
@@ -2767,7 +2770,7 @@ mod tests {
 
         assert_eq!(store.get_track_height(7).unwrap().unwrap().group, GroupIndex(0));
         assert_eq!(
-            store.get_block_cut(3).unwrap(),
+            store.get_block_cut(BlockNumber(3)).unwrap(),
             Some(BlockCut {
                 epoch: EpochNumber(3),
                 start_height: 7,
@@ -2809,7 +2812,7 @@ mod tests {
                 &[ReplayableEvent::BlockProposed {
                     epoch,
                     group: GroupIndex(0),
-                    block_number: 0,
+                    block_number: BlockNumber::zero(),
                     spool_index: spool,
                     node: Address::new([spool as u8 + 1; 32]),
                     bit_count: 3,
@@ -2861,7 +2864,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::new([1; 32]),
                 bit_count: 2,
@@ -2871,7 +2874,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 0).unwrap());
 
         // Missing block_number (block 99) -> ignored
         apply_slot(
@@ -2881,7 +2884,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 99,
+                block_number: BlockNumber(99),
                 spool_index: 0,
                 node: Address::new([1; 32]),
                 bit_count: 2,
@@ -2891,7 +2894,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(99, GroupIndex(0), 0).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber(99), GroupIndex(0), 0).unwrap());
 
         // Wrong epoch -> ignored
         apply_slot(
@@ -2901,7 +2904,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(2),
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::new([1; 32]),
                 bit_count: 2,
@@ -2911,7 +2914,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 0).unwrap());
 
         // Wrong bit_count (3 != 2) -> ignored
         apply_slot(
@@ -2921,7 +2924,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::new([1; 32]),
                 bit_count: 3,
@@ -2931,7 +2934,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 0).unwrap());
 
         // Non-zero trailing unused bits (bit 2 set when bit_count = 2) -> ignored
         apply_slot(
@@ -2941,7 +2944,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::new([1; 32]),
                 bit_count: 2,
@@ -2951,7 +2954,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 0).unwrap());
 
         // Spool out of range (>= 20) -> ignored
         apply_slot(
@@ -2961,7 +2964,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 20,
                 node: Address::new([1; 32]),
                 bit_count: 2,
@@ -2971,7 +2974,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(store.iter_block_bitmaps(0, GroupIndex(0)).unwrap().is_empty());
+        assert!(store.iter_block_bitmaps(BlockNumber::zero(), GroupIndex(0)).unwrap().is_empty());
 
         // Valid submission for spool 0 lands.
         let first_node = Address::new([1; 32]);
@@ -2982,7 +2985,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: first_node,
                 bit_count: 2,
@@ -2992,7 +2995,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+        assert!(store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 0).unwrap());
 
         // Duplicate submission for spool 0 with different bitmap/node is ignored without overwriting.
         apply_slot(
@@ -3002,7 +3005,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::new([99; 32]),
                 bit_count: 2,
@@ -3012,7 +3015,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        let bitmaps = store.iter_block_bitmaps(0, GroupIndex(0)).unwrap();
+        let bitmaps = store.iter_block_bitmaps(BlockNumber::zero(), GroupIndex(0)).unwrap();
         assert_eq!(bitmaps.len(), 1);
         assert_eq!(bitmaps[0].1.node, first_node);
         assert_eq!(bitmaps[0].1.bitmap, vec![0b01]);
@@ -3036,7 +3039,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 1,
                 node: Address::new([2; 32]),
                 bit_count: 2,
@@ -3046,7 +3049,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(store.has_block_bitmap(0, GroupIndex(0), 1).unwrap());
+        assert!(store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 1).unwrap());
 
         // Submission at slot 51 (past close_grace_slots) -> ignored with zero DB writes.
         apply_slot(
@@ -3056,7 +3059,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 2,
                 node: Address::new([3; 32]),
                 bit_count: 2,
@@ -3066,7 +3069,7 @@ mod tests {
             DeletePolicy::NextEpoch,
         )
         .unwrap();
-        assert!(!store.has_block_bitmap(0, GroupIndex(0), 2).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber::zero(), GroupIndex(0), 2).unwrap());
     }
 
     // 4. 6 Byzantine + 6 Honest = 12 < 14 does NOT certify; reaching 14 ones DOES certify
@@ -3091,7 +3094,7 @@ mod tests {
                 &[ReplayableEvent::BlockProposed {
                     epoch,
                     group: GroupIndex(0),
-                    block_number: 0,
+                    block_number: BlockNumber::zero(),
                     spool_index: spool,
                     node: Address::new([spool as u8 + 1; 32]),
                     bit_count: 1,
@@ -3109,7 +3112,7 @@ mod tests {
                 &[ReplayableEvent::BlockProposed {
                     epoch,
                     group: GroupIndex(0),
-                    block_number: 0,
+                    block_number: BlockNumber::zero(),
                     spool_index: spool,
                     node: Address::new([spool as u8 + 1; 32]),
                     bit_count: 1,
@@ -3128,7 +3131,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 18,
                 node: Address::new([19; 32]),
                 bit_count: 1,
@@ -3146,7 +3149,7 @@ mod tests {
             &[ReplayableEvent::BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 19,
                 node: Address::new([20; 32]),
                 bit_count: 1,
@@ -3170,12 +3173,15 @@ mod tests {
         let t0 = make_coded_in_group(tape, TrackNumber(0), epoch, VirtualGroup(0));
         let t1 = make_coded_in_group(tape, TrackNumber(1), epoch, VirtualGroup(0));
         apply(&store, SlotNumber(100), None, &[t0, t1]).unwrap();
-        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(700));
+        assert_eq!(
+            store.get_block_cut(BlockNumber(0)).unwrap().unwrap().freeze_slot,
+            SlotNumber(700)
+        );
 
         // Track 2 written at slot 110 stays open (1 < block_size 2).
         let t2 = make_coded_in_group(tape, TrackNumber(2), epoch, VirtualGroup(0));
         apply(&store, SlotNumber(110), None, &[t2]).unwrap();
-        assert!(store.get_block_cut(1).unwrap().is_none());
+        assert!(store.get_block_cut(BlockNumber(1)).unwrap().is_none());
 
         // AdvanceEpoch fires at slot 120:
         // - Block 0 freeze_slot clamped from 700 -> 120
@@ -3188,9 +3194,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(120));
         assert_eq!(
-            store.get_block_cut(1).unwrap(),
+            store.get_block_cut(BlockNumber(0)).unwrap().unwrap().freeze_slot,
+            SlotNumber(120)
+        );
+        assert_eq!(
+            store.get_block_cut(BlockNumber(1)).unwrap(),
             Some(BlockCut {
                 epoch: EpochNumber(1),
                 start_height: 2,
@@ -3200,7 +3209,7 @@ mod tests {
         );
         let old_meta = store.get_epoch_block_meta(EpochNumber(1)).unwrap().unwrap();
         assert_eq!(old_meta.closed_at_slot, Some(SlotNumber(120)));
-        assert_eq!(old_meta.sealed_next_block_number, Some(2));
+        assert_eq!(old_meta.sealed_next_block_number, Some(BlockNumber(2)));
         assert_eq!(old_meta.sealed_next_track_height, Some(3));
     }
 }

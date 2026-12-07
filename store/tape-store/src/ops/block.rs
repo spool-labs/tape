@@ -2,7 +2,7 @@
 //! append-only track heights, block cuts, and per-spool bitmaps.
 
 use tape_core::spooler::GroupIndex;
-use tape_core::types::EpochNumber;
+use tape_core::types::{BlockNumber, EpochNumber};
 use tape_store_api::{Column, Direction, Store};
 
 use crate::columns::{BlockBitmapCol, BlockCol, MetaCol, TrackHeightCol};
@@ -47,21 +47,21 @@ pub trait BlockOps {
     ) -> Result<Vec<(u64, TrackHeightEntry)>>;
 
     /// Record or update a `BlockCut` at `block_number`.
-    fn put_block_cut(&self, block_number: u64, cut: BlockCut) -> Result<()>;
+    fn put_block_cut(&self, block_number: BlockNumber, cut: BlockCut) -> Result<()>;
 
     /// Fetch a `BlockCut` by `block_number`.
-    fn get_block_cut(&self, block_number: u64) -> Result<Option<BlockCut>>;
+    fn get_block_cut(&self, block_number: BlockNumber) -> Result<Option<BlockCut>>;
 
     /// Iterate all recorded `BlockCut`s in ascending `block_number` order.
-    fn iter_all_blocks(&self) -> Result<Vec<(u64, BlockCut)>>;
+    fn iter_all_blocks(&self) -> Result<Vec<(BlockNumber, BlockCut)>>;
 
     /// Iterate all recorded `BlockCut`s belonging to `epoch` in ascending `block_number` order.
-    fn iter_blocks_for_epoch(&self, epoch: EpochNumber) -> Result<Vec<(u64, BlockCut)>>;
+    fn iter_blocks_for_epoch(&self, epoch: EpochNumber) -> Result<Vec<(BlockNumber, BlockCut)>>;
 
     /// Record a valid bitmap submission for `(block_number, group, spool_index)`.
     fn put_block_bitmap(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
         spool_index: u8,
         record: BlockBitmapRecord,
@@ -70,7 +70,7 @@ pub trait BlockOps {
     /// Whether a valid bitmap has already been recorded for `(block_number, group, spool_index)`.
     fn has_block_bitmap(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
         spool_index: u8,
     ) -> Result<bool>;
@@ -78,7 +78,7 @@ pub trait BlockOps {
     /// Iterate all recorded bitmaps for `(block_number, group)` in ascending `spool_index` order.
     fn iter_block_bitmaps(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
     ) -> Result<Vec<(u8, BlockBitmapRecord)>>;
 }
@@ -163,23 +163,23 @@ impl<S: Store> BlockOps for TapeStore<S> {
         Ok(out)
     }
 
-    fn put_block_cut(&self, block_number: u64, cut: BlockCut) -> Result<()> {
+    fn put_block_cut(&self, block_number: BlockNumber, cut: BlockCut) -> Result<()> {
         let key = BlockNumberKey::new(block_number);
         self.put::<BlockCol>(&key, &cut)?;
         Ok(())
     }
 
-    fn get_block_cut(&self, block_number: u64) -> Result<Option<BlockCut>> {
+    fn get_block_cut(&self, block_number: BlockNumber) -> Result<Option<BlockCut>> {
         let key = BlockNumberKey::new(block_number);
         Ok(self.get::<BlockCol>(&key)?)
     }
 
-    fn iter_all_blocks(&self) -> Result<Vec<(u64, BlockCut)>> {
+    fn iter_all_blocks(&self) -> Result<Vec<(BlockNumber, BlockCut)>> {
         let rows = self.iter::<BlockCol>()?;
         Ok(rows.into_iter().map(|(k, v)| (k.0, v)).collect())
     }
 
-    fn iter_blocks_for_epoch(&self, epoch: EpochNumber) -> Result<Vec<(u64, BlockCut)>> {
+    fn iter_blocks_for_epoch(&self, epoch: EpochNumber) -> Result<Vec<(BlockNumber, BlockCut)>> {
         let rows = self.iter::<BlockCol>()?;
         Ok(rows
             .into_iter()
@@ -190,7 +190,7 @@ impl<S: Store> BlockOps for TapeStore<S> {
 
     fn put_block_bitmap(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
         spool_index: u8,
         record: BlockBitmapRecord,
@@ -202,7 +202,7 @@ impl<S: Store> BlockOps for TapeStore<S> {
 
     fn has_block_bitmap(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
         spool_index: u8,
     ) -> Result<bool> {
@@ -212,7 +212,7 @@ impl<S: Store> BlockOps for TapeStore<S> {
 
     fn iter_block_bitmaps(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
     ) -> Result<Vec<(u8, BlockBitmapRecord)>> {
         let prefix = BlockBitmapKey::group_prefix(block_number, group);
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(store.get_block_cursor().unwrap(), BlockCursor::default());
 
         let cursor = BlockCursor {
-            next_block_number: 7,
+            next_block_number: BlockNumber(7),
             next_track_height: 412,
             open_block_start_height: 400,
         };
@@ -271,7 +271,7 @@ mod tests {
             block_size: 100,
             upload_window: 600,
             closed_at_slot: Some(SlotNumber(2000)),
-            sealed_next_block_number: Some(5),
+            sealed_next_block_number: Some(BlockNumber(5)),
             sealed_next_track_height: Some(420),
         };
         store.put_epoch_block_meta(epoch, meta).unwrap();
@@ -328,22 +328,22 @@ mod tests {
             end_height: 7,
             freeze_slot: SlotNumber(160),
         };
-        store.put_block_cut(2, c2).unwrap();
-        store.put_block_cut(0, c0).unwrap();
-        store.put_block_cut(1, c1).unwrap();
+        store.put_block_cut(BlockNumber(2), c2).unwrap();
+        store.put_block_cut(BlockNumber(0), c0).unwrap();
+        store.put_block_cut(BlockNumber(1), c1).unwrap();
 
-        assert_eq!(store.get_block_cut(1).unwrap(), Some(c1));
+        assert_eq!(store.get_block_cut(BlockNumber(1)).unwrap(), Some(c1));
         assert_eq!(
             store.iter_all_blocks().unwrap(),
-            vec![(0, c0), (1, c1), (2, c2)]
+            vec![(BlockNumber(0), c0), (BlockNumber(1), c1), (BlockNumber(2), c2)]
         );
         assert_eq!(
             store.iter_blocks_for_epoch(EpochNumber(1)).unwrap(),
-            vec![(0, c0), (1, c1)]
+            vec![(BlockNumber(0), c0), (BlockNumber(1), c1)]
         );
         assert_eq!(
             store.iter_blocks_for_epoch(EpochNumber(2)).unwrap(),
-            vec![(2, c2)]
+            vec![(BlockNumber(2), c2)]
         );
         assert!(store
             .iter_blocks_for_epoch(EpochNumber(3))
@@ -372,31 +372,31 @@ mod tests {
         };
 
         store
-            .put_block_bitmap(10, GroupIndex(0), 5, r_b.clone())
+            .put_block_bitmap(BlockNumber(10), GroupIndex(0), 5, r_b.clone())
             .unwrap();
         store
-            .put_block_bitmap(10, GroupIndex(0), 2, r_a.clone())
+            .put_block_bitmap(BlockNumber(10), GroupIndex(0), 2, r_a.clone())
             .unwrap();
         store
-            .put_block_bitmap(10, GroupIndex(1), 0, r_other_group.clone())
+            .put_block_bitmap(BlockNumber(10), GroupIndex(1), 0, r_other_group.clone())
             .unwrap();
         store
-            .put_block_bitmap(11, GroupIndex(0), 0, r_other_block.clone())
+            .put_block_bitmap(BlockNumber(11), GroupIndex(0), 0, r_other_block.clone())
             .unwrap();
 
-        assert!(store.has_block_bitmap(10, GroupIndex(0), 2).unwrap());
-        assert!(!store.has_block_bitmap(10, GroupIndex(0), 3).unwrap());
+        assert!(store.has_block_bitmap(BlockNumber(10), GroupIndex(0), 2).unwrap());
+        assert!(!store.has_block_bitmap(BlockNumber(10), GroupIndex(0), 3).unwrap());
 
         assert_eq!(
-            store.iter_block_bitmaps(10, GroupIndex(0)).unwrap(),
+            store.iter_block_bitmaps(BlockNumber(10), GroupIndex(0)).unwrap(),
             vec![(2, r_a), (5, r_b)]
         );
         assert_eq!(
-            store.iter_block_bitmaps(10, GroupIndex(1)).unwrap(),
+            store.iter_block_bitmaps(BlockNumber(10), GroupIndex(1)).unwrap(),
             vec![(0, r_other_group)]
         );
         assert_eq!(
-            store.iter_block_bitmaps(11, GroupIndex(0)).unwrap(),
+            store.iter_block_bitmaps(BlockNumber(11), GroupIndex(0)).unwrap(),
             vec![(0, r_other_block)]
         );
     }

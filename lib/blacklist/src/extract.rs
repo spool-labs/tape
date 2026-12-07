@@ -51,7 +51,7 @@ mod tests {
     use tape_core::snapshot::replay::ReplayTrack;
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
-    use tape_core::types::{StorageUnits, TapeNumber};
+    use tape_core::types::{BlockNumber, StorageUnits, TapeNumber};
     use tape_crypto::Hash;
     use tape_crypto::tx::Txid;
 
@@ -98,7 +98,7 @@ mod tests {
         let block = change(&record(ReplayableEvent::BlockProposed {
             epoch: EpochNumber(2),
             group: tape_core::spooler::GroupIndex(0),
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             node: Address::new_unique(),
             bit_count: 1,

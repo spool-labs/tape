@@ -5,8 +5,8 @@ use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
 use tape_core::spooler::GroupIndex;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::types::{
-    ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
-    WallTime,
+    BlockNumber, ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber,
+    TrackNumber, WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -195,7 +195,7 @@ pub struct BlockBitmapRecord {
 /// Persisted global counters for deterministic block cutting and snapshot handoff.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
 pub struct BlockCursor {
-    pub next_block_number: u64,
+    pub next_block_number: BlockNumber,
     pub next_track_height: u64,
     pub open_block_start_height: u64,
 }
@@ -208,7 +208,7 @@ pub struct EpochBlockMeta {
     pub block_size: u64,
     pub upload_window: u64,
     pub closed_at_slot: Option<SlotNumber>,
-    pub sealed_next_block_number: Option<u64>,
+    pub sealed_next_block_number: Option<BlockNumber>,
     pub sealed_next_track_height: Option<u64>,
 }
 

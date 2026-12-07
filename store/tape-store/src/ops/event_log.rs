@@ -154,7 +154,7 @@ mod tests {
     use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack, ReplayableEvent};
     use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
-    use tape_core::types::{SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
+    use tape_core::types::{BlockNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::address::Address;
     use tape_crypto::hash::Hash;
     use tape_crypto::tx::Txid;
@@ -216,7 +216,7 @@ mod tests {
         let block_proposed = record(ReplayableEvent::BlockProposed {
             epoch: EpochNumber(1),
             group: GroupIndex(0),
-            block_number: 0,
+            block_number: BlockNumber::zero(),
             spool_index: 1,
             node: Address::new([1u8; 32]),
             bit_count: 1,

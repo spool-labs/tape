@@ -25,7 +25,7 @@ use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::block::SIMNET_CLOSE_GRACE_SLOTS;
 use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex, StorageUnits};
+use tape_core::types::{BasisPoints, BlockNumber, EpochNumber, SpoolIndex, StorageUnits};
 use tape_crypto::{Address, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestNode, run_simnet_test,
@@ -128,10 +128,10 @@ async fn block_fill_and_certify_inner() {
             node.id()
         );
         let cursor = store.get_block_cursor().expect("cursor");
-        assert_eq!(cursor.next_block_number, 0, "no block cut yet");
+        assert_eq!(cursor.next_block_number, BlockNumber::zero(), "no block cut yet");
         assert_eq!(cursor.next_track_height, 1, "global track height incremented");
         assert_eq!(cursor.open_block_start_height, 0);
-        assert!(store.get_block_cut(0).expect("cut 0").is_none());
+        assert!(store.get_block_cut(BlockNumber(0)).expect("cut 0").is_none());
     }
 
     // Track A is immediately readable while still Registered.
@@ -147,7 +147,7 @@ async fn block_fill_and_certify_inner() {
     assert!(track_b.is_coded() && track_b.is_registered());
 
     let cut0 = scenario
-        .wait_for_block_cut(0, Duration::from_secs(20))
+        .wait_for_block_cut(BlockNumber(0), Duration::from_secs(20))
         .await
         .expect("Block 0 should cut once 2nd track lands");
     assert_eq!(cut0.epoch, EpochNumber(1));
@@ -181,7 +181,7 @@ async fn block_fill_and_certify_inner() {
     // Wait for at least quorum bitmaps across all running nodes on (Block 0, Group 0).
     let quorum = harness.nodes()[0].context().params().thresholds.certify as usize;
     let bitmap_count = scenario
-        .wait_for_block_bitmaps(0, GroupIndex(0), quorum, Duration::from_secs(20))
+        .wait_for_block_bitmaps(BlockNumber(0), GroupIndex(0), quorum, Duration::from_secs(20))
         .await
         .expect("quorum bitmaps on Block 0");
     assert!(bitmap_count >= quorum, "expected >= {quorum} bitmaps, got {bitmap_count}");
@@ -367,13 +367,13 @@ async fn epoch_closeout_and_resize_inner() {
             .store
             .get_block_cursor()
             .expect("cursor");
-        assert_eq!(cursor.next_block_number, 1);
+        assert_eq!(cursor.next_block_number, BlockNumber(1));
         assert_eq!(cursor.next_track_height, 3);
         assert_eq!(cursor.open_block_start_height, 2);
         assert!(harness.nodes()[0]
             .context()
             .store
-            .get_block_cut(1)
+            .get_block_cut(BlockNumber(1))
             .expect("cut 1")
             .is_none());
     }
@@ -433,7 +433,7 @@ async fn epoch_closeout_and_resize_inner() {
     // Leftover track `t2` must have cut Block 1 `[2, 3)` at `Epoch(3).start_slot`
     // and certified via Epoch 2's nodes during `close_grace`!
     let cut1 = scenario
-        .wait_for_block_cut(1, Duration::from_secs(15))
+        .wait_for_block_cut(BlockNumber(1), Duration::from_secs(15))
         .await
         .expect("Block 1 cut for Epoch 2 leftover track");
     assert_eq!(cut1.epoch, EpochNumber(2));
@@ -454,7 +454,12 @@ async fn epoch_closeout_and_resize_inner() {
     // Monotonic global counters entering Epoch 3 (no reset across epoch/resize).
     for node in harness.nodes() {
         let cursor = node.context().store.get_block_cursor().expect("cursor");
-        assert_eq!(cursor.next_block_number, 2, "node {} next_block_number", node.id());
+        assert_eq!(
+            cursor.next_block_number,
+            BlockNumber(2),
+            "node {} next_block_number",
+            node.id()
+        );
         assert_eq!(cursor.next_track_height, 3, "node {} next_track_height", node.id());
         assert_eq!(cursor.open_block_start_height, 3);
     }
@@ -463,7 +468,7 @@ async fn epoch_closeout_and_resize_inner() {
     // Use a fresh SDK client so it loads Epoch 3's expanded 2-group layout immediately.
     let sdk_e3 = scenario.sdk(harness.admin());
     // Upload 4-track blocks until one cut block spans BOTH Group 0 and Group 1.
-    let mut next_block_num = 2u64;
+    let mut next_block_num = BlockNumber(2);
     let mut next_start_height = 3u64;
     let mut verified_both_groups = false;
 
@@ -549,7 +554,7 @@ async fn epoch_closeout_and_resize_inner() {
             break;
         }
 
-        next_block_num += 1;
+        next_block_num.increment();
         next_start_height += 4;
     }
 
@@ -634,14 +639,14 @@ async fn below_quorum_withholding_inner() {
     // Block 0 `[0, 1)` cuts immediately (`block_size = 1`), freezes after
     // `upload_window = 6` slots, and all 20 nodes submit their `ProposeBlock` bitmaps.
     let cut0 = scenario
-        .wait_for_block_cut(0, Duration::from_secs(15))
+        .wait_for_block_cut(BlockNumber(0), Duration::from_secs(15))
         .await
         .expect("Block 0 cuts");
     assert_eq!(cut0.start_height, 0);
     assert_eq!(cut0.end_height, 1);
 
     let received = scenario
-        .wait_for_block_bitmaps(0, GroupIndex(0), NODE_COUNT, Duration::from_secs(30))
+        .wait_for_block_bitmaps(BlockNumber(0), GroupIndex(0), NODE_COUNT, Duration::from_secs(30))
         .await
         .expect("all 20 bitmaps land for Block 0");
     assert_eq!(received, NODE_COUNT);
@@ -650,7 +655,7 @@ async fn below_quorum_withholding_inner() {
     let bitmaps = harness.nodes()[0]
         .context()
         .store
-        .iter_block_bitmaps(0, GroupIndex(0))
+        .iter_block_bitmaps(BlockNumber(0), GroupIndex(0))
         .expect("iter_block_bitmaps");
     let ones = bitmaps
         .iter()

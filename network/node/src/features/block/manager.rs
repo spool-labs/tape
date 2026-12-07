@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tape_api::errors::TapeError;
 use tape_core::spooler::GroupIndex;
-use tape_core::types::{EpochNumber, SlotNumber};
+use tape_core::types::{BlockNumber, EpochNumber, SlotNumber};
 use tape_crypto::Address;
 use tape_protocol::{Api, EpochBundle};
 use tape_rpc::Rpc;
@@ -37,7 +37,7 @@ pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
     blocks: broadcast::Receiver<Arc<ParsedBlock>>,
     cancel: CancellationToken,
-    submitted: HashSet<(EpochNumber, u64, GroupIndex, u64)>,
+    submitted: HashSet<(EpochNumber, BlockNumber, GroupIndex, u64)>,
 }
 
 impl<Db, Cluster, Blockchain> BlockManager<Db, Cluster, Blockchain>
@@ -184,7 +184,7 @@ where
                         Err(error) => {
                             warn!(
                                 %error,
-                                block_number,
+                                block_number = block_number.0,
                                 group = group.0,
                                 spool_index,
                                 "block manager: has_block_bitmap failed"
@@ -244,7 +244,7 @@ where
                             .insert((epoch, block_number, group, spool_index));
                         info!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             bit_count,
@@ -260,7 +260,7 @@ where
                             .insert((epoch, block_number, group, spool_index));
                         debug!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             %err,
@@ -275,7 +275,7 @@ where
                             .insert((epoch, block_number, group, spool_index));
                         debug!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             "block: spool already proposed"
@@ -287,7 +287,7 @@ where
                     } => {
                         debug!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             ?err,
@@ -303,7 +303,7 @@ where
                     } => {
                         debug!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             %err,
@@ -313,7 +313,7 @@ where
                     TxOutcome::SkippedStale => {
                         debug!(
                             epoch = epoch.0,
-                            block_number,
+                            block_number = block_number.0,
                             group = group.0,
                             spool_index,
                             "block: proposal deferred, ingest stale"

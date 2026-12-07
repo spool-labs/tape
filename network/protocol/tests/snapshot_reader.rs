@@ -21,7 +21,7 @@ use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::coin::TAPE;
-use tape_core::types::{EpochNumber, SlotNumber, StorageUnits, TapeNumber, WallTime};
+use tape_core::types::{BlockNumber, EpochNumber, SlotNumber, StorageUnits, TapeNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
@@ -99,7 +99,7 @@ fn sample_log() -> SnapshotLog {
         epoch: EPOCH,
         start_slot: SlotNumber(100),
         end_slot: SlotNumber(100),
-        next_block_number: 0,
+        next_block_number: BlockNumber::zero(),
         next_track_height: 0,
         entries: vec![SnapshotEntry {
             slot: SlotNumber(100),

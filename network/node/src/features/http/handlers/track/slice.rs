@@ -1243,7 +1243,7 @@ mod tests {
             .unwrap();
         ctx.store
             .put_block_cut(
-                0,
+                tape_core::types::BlockNumber::zero(),
                 BlockCut {
                     epoch,
                     start_height: 0,

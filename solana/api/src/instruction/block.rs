@@ -2,7 +2,7 @@ use core::mem::size_of;
 
 use tape_core::block::MAX_BLOCK_BITMAP_BYTES;
 use tape_core::spooler::GroupIndex;
-use tape_core::types::EpochNumber;
+use tape_core::types::{BlockNumber, EpochNumber};
 use tape_crypto::address::Address;
 use tape_solana::*;
 
@@ -17,7 +17,7 @@ use crate::program::tapedrive::{self, epoch_pda, event_pda, group_pda, system_pd
 pub struct ProposeBlockHeader {
     pub epoch: EpochNumber,
     pub group: GroupIndex,
-    pub block_number: u64,
+    pub block_number: BlockNumber,
     pub spool_index: u64,
     pub bit_count: u32,
     pub bitmap_len: u32,
@@ -107,7 +107,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: EpochNumber(3),
             group: GroupIndex(2),
-            block_number: 17,
+            block_number: BlockNumber(17),
             spool_index: 7,
             bit_count: 10,
             bitmap_len: bitmap.len() as u32,

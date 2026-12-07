@@ -19,7 +19,7 @@ use tape_core::spooler::VirtualGroup;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{ChunkNumber, EpochNumber, SlotNumber};
+use tape_core::types::{BlockNumber, ChunkNumber, EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash as hash_bytes;
 use tape_crypto::hash::Hash;
@@ -158,7 +158,7 @@ where
 fn sealed_block_counters<Db: Store>(
     store: &tape_store::TapeStore<Db>,
     epoch: EpochNumber,
-) -> Result<(u64, u64), NodeError> {
+) -> Result<(BlockNumber, u64), NodeError> {
     if let Some(meta) = store
         .get_epoch_block_meta(epoch)
         .map_err(store_err("get_epoch_block_meta"))?
@@ -174,10 +174,10 @@ fn sealed_block_counters<Db: Store>(
         .iter_blocks_for_epoch(epoch)
         .map_err(store_err("iter_blocks_for_epoch"))?;
     if let Some(&(last_block, last_cut)) = blocks.last() {
-        return Ok((last_block.saturating_add(1), last_cut.end_height));
+        return Ok((last_block.next(), last_cut.end_height));
     }
 
-    Ok((0, 0))
+    Ok((BlockNumber::zero(), 0))
 }
 
 /// Fold one chunk's track into the candidate tape and keep only the slice of a spool this node owns
@@ -330,7 +330,7 @@ mod tests {
             event: ReplayableEvent::BlockProposed {
                 epoch: EPOCH,
                 group: tape_core::spooler::GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::from([3u8; 32]),
                 bit_count: 1,
@@ -370,7 +370,7 @@ mod tests {
             epoch: EPOCH,
             start_slot: EVENT_SLOT,
             end_slot: EVENT_SLOT,
-            next_block_number: 0,
+            next_block_number: BlockNumber::zero(),
             next_track_height: 0,
             entries: ctx.store.get_epoch_events(EPOCH).expect("epoch events"),
         };

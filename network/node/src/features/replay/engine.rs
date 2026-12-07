@@ -171,7 +171,7 @@ mod tests {
     use tape_api::event::{EpochAdvanced, TapeReserved};
     use tape_blocks::ParsedInstruction;
     use tape_core::encoding::TAPENET_PROFILE;
-    use tape_core::types::{SlotNumber, TapeNumber};
+    use tape_core::types::{BlockNumber, SlotNumber, TapeNumber};
     use tape_crypto::address::Address;
     use tape_crypto::tx::Txid;
     use tape_crypto::Hash;
@@ -257,7 +257,7 @@ mod tests {
             epoch: EPOCH,
             start_slot: block.slot,
             end_slot: block.slot,
-            next_block_number: 0,
+            next_block_number: BlockNumber::zero(),
             next_track_height: 0,
             entries,
         };

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tape_api::compute::PROPOSE_BLOCK_CU;
 use tape_api::instruction::{ProposeBlockHeader, build_propose_block_ix};
 use tape_core::spooler::GroupIndex;
-use tape_core::types::EpochNumber;
+use tape_core::types::{BlockNumber, EpochNumber};
 use tape_crypto::tx::Txid;
 use tape_protocol::Api;
 use tape_rpc::{Rpc, RpcError};
@@ -17,7 +17,7 @@ pub async fn submit_propose_block<Db: Store, Cluster: Api, Blockchain: Rpc>(
     current_epoch: EpochNumber,
     target_epoch: EpochNumber,
     group: GroupIndex,
-    block_number: u64,
+    block_number: BlockNumber,
     spool_index: u64,
     bit_count: u32,
     bitmap: &[u8],

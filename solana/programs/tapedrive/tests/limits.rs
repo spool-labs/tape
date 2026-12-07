@@ -915,7 +915,7 @@ fn propose_block() -> Case {
     let header = ProposeBlockHeader {
         epoch: CURR,
         group: LAST_GROUP,
-        block_number: 42,
+        block_number: BlockNumber(42),
         spool_index: 0,
         bit_count: MAX_GROUP_BLOCK_TRACKS as u32,
         bitmap_len: MAX_BLOCK_BITMAP_BYTES as u32,

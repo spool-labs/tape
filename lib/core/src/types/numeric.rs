@@ -4,6 +4,7 @@ use crate::define_numeric_type;
 define_numeric_type!(EpochNumber, "epoch");
 define_numeric_type!(SlotNumber, "slot");
 define_numeric_type!(BlockHeight, "height");
+define_numeric_type!(BlockNumber, "block");
 define_numeric_type!(TapeNumber, "tape");
 define_numeric_type!(TrackNumber, "track");
 define_numeric_type!(ChunkNumber, "chunk");

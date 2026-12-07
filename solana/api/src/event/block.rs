@@ -1,8 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use tape_core::spooler::GroupIndex;
-use tape_core::types::EpochNumber;
+use tape_core::types::{BlockNumber, EpochNumber};
 use tape_crypto::address::Address;
-use tape_crypto::Hash;
 
 use super::EventType;
 
@@ -17,7 +16,7 @@ pub struct BlockProposed {
     pub group: GroupIndex,
 
     /// Global monotonically increasing block number.
-    pub block_number: u64,
+    pub block_number: BlockNumber,
 
     /// Group-local spool index of the submitting member.
     pub spool_index: u64,
@@ -25,14 +24,8 @@ pub struct BlockProposed {
     /// Node account address of the submitting member.
     pub node: Address,
 
-    /// `sha256(bitmap)` committing to the raw bitmap bytes in the instruction.
-    pub bitmap_hash: Hash,
-
     /// Number of group tracks covered by the bitmap.
-    pub bit_count: u32,
-
-    /// Explicit alignment padding (always zero).
-    pub _padding: [u8; 4],
+    pub bit_count: u64,
 }
 
 tape_solana::event!(EventType, BlockProposed);

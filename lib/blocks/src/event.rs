@@ -299,12 +299,10 @@ mod tests {
         let event = BlockProposed {
             epoch: EpochNumber(10),
             group: GroupIndex(2),
-            block_number: 7,
+            block_number: BlockNumber(7),
             spool_index: 3,
             node,
-            bitmap_hash: Hash::from([0x33; 32]),
             bit_count: 16,
-            _padding: [0; 4],
         };
 
         let data = encode_event(EventType::BlockProposed, &event);

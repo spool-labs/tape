@@ -7,8 +7,8 @@ use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::{
-    ChunkNumber, ContentType, EpochNumber, SlotNumber, VirtualGroup, SpoolIndex, StorageUnits,
-    StripeCount, TapeNumber, TrackNumber, WallTime,
+    BlockNumber, ChunkNumber, ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits,
+    StripeCount, TapeNumber, TrackNumber, VirtualGroup, WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::hash::{hash, Hash};
@@ -445,7 +445,7 @@ fn block_certification_columns_flushed() {
     let store = TapeStore::open_primary(temp_dir.path()).expect("open");
 
     let cursor = BlockCursor {
-        next_block_number: 2,
+        next_block_number: BlockNumber(2),
         next_track_height: 4,
         open_block_start_height: 4,
     };
@@ -487,15 +487,15 @@ fn block_certification_columns_flushed() {
         end_height: 4,
         freeze_slot: SlotNumber(113),
     };
-    store.put_block_cut(0, cut0).expect("cut0");
-    store.put_block_cut(1, cut1).expect("cut1");
+    store.put_block_cut(BlockNumber(0), cut0).expect("cut0");
+    store.put_block_cut(BlockNumber(1), cut1).expect("cut1");
 
     let rec = BlockBitmapRecord {
         node: Address::new([9u8; 32]),
         bitmap: vec![0b0000_0001],
     };
     store
-        .put_block_bitmap(0, GroupIndex(0), 2, rec.clone())
+        .put_block_bitmap(BlockNumber(0), GroupIndex(0), 2, rec.clone())
         .expect("bitmap");
 
     store.inner().inner().flush().expect("flush");
@@ -508,11 +508,11 @@ fn block_certification_columns_flushed() {
     assert_eq!(heights[1].0, 2);
     assert_eq!(
         store.iter_blocks_for_epoch(EpochNumber(1)).expect("blocks"),
-        vec![(0, cut0), (1, cut1)]
+        vec![(BlockNumber(0), cut0), (BlockNumber(1), cut1)]
     );
-    assert!(store.has_block_bitmap(0, GroupIndex(0), 2).expect("has bitmap"));
+    assert!(store.has_block_bitmap(BlockNumber(0), GroupIndex(0), 2).expect("has bitmap"));
     assert_eq!(
-        store.iter_block_bitmaps(0, GroupIndex(0)).expect("iter bitmaps"),
+        store.iter_block_bitmaps(BlockNumber(0), GroupIndex(0)).expect("iter bitmaps"),
         vec![(2, rec)]
     );
 }

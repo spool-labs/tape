@@ -504,7 +504,7 @@ mod tests {
     use tape_api::event::{SpoolSynced, VoteProposed};
     use tape_api::program::tapedrive::snapshot_proposal_pda;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
-    use tape_core::types::SlotNumber;
+    use tape_core::types::{BlockNumber, SlotNumber};
     use tape_crypto::tx::Txid;
     use tape_crypto::Address;
 
@@ -537,7 +537,7 @@ mod tests {
             event: ReplayableEvent::BlockProposed {
                 epoch: target,
                 group: tape_core::spooler::GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: 0,
                 node: Address::from([3u8; 32]),
                 bit_count: 1,

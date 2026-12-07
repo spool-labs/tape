@@ -15,8 +15,8 @@ use crate::track::blob::BlobEncoding;
 use crate::track::types::CompressedTrack;
 use crate::types::coin::{Coin, TAPE};
 use crate::types::{
-    ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits, TapeNumber,
-    TrackNumber,
+    BlockNumber, ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits,
+    TapeNumber, TrackNumber,
 };
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
@@ -45,7 +45,7 @@ pub enum ReplayableEvent {
     BlockProposed {
         epoch: EpochNumber,
         group: GroupIndex,
-        block_number: u64,
+        block_number: BlockNumber,
         spool_index: u64,
         node: Address,
         bit_count: u32,
@@ -343,7 +343,7 @@ pub struct SnapshotLog {
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
     /// Next global block number after this epoch seals.
-    pub next_block_number: u64,
+    pub next_block_number: BlockNumber,
     /// Next global coded track height after this epoch seals.
     pub next_track_height: u64,
     /// Ordered entries (one per slot that had events).
@@ -363,7 +363,7 @@ pub struct SnapshotHeader {
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
     /// Next global block number after this epoch seals.
-    pub next_block_number: u64,
+    pub next_block_number: BlockNumber,
     /// Next global coded track height after this epoch seals.
     pub next_track_height: u64,
     /// Number of [`SnapshotEntryFrame`]s following the header.
@@ -523,7 +523,7 @@ mod tests {
             ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(10),
                 group: GroupIndex(0),
-                block_number: 1,
+                block_number: BlockNumber(1),
                 spool_index: 2,
                 node: Address::from([2u8; 32]),
                 bit_count: 3,
@@ -592,7 +592,7 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: 5,
+            next_block_number: BlockNumber(5),
             next_track_height: 500,
             entries: vec![
                 SnapshotEntry {
@@ -620,7 +620,7 @@ mod tests {
                         record(ReplayableEvent::BlockProposed {
                             epoch: EpochNumber(42),
                             group: GroupIndex(0),
-                            block_number: 4,
+                            block_number: BlockNumber(4),
                             spool_index: 0,
                             node: Address::from([1u8; 32]),
                             bit_count: 1,
@@ -643,7 +643,7 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: 3,
+            next_block_number: BlockNumber(3),
             next_track_height: 250,
             entries: vec![SnapshotEntry {
                 slot: SlotNumber(150),
@@ -691,7 +691,7 @@ mod tests {
             ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(10),
                 group: GroupIndex(1),
-                block_number: 2,
+                block_number: BlockNumber(2),
                 spool_index: 3,
                 node: Address::from([2u8; 32]),
                 bit_count: 8,
@@ -730,7 +730,7 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: 7,
+            next_block_number: BlockNumber(7),
             next_track_height: 700,
             entries: vec![
                 SnapshotEntry {
@@ -755,7 +755,7 @@ mod tests {
                         record(ReplayableEvent::BlockProposed {
                             epoch: EpochNumber(42),
                             group: GroupIndex(0),
-                            block_number: 6,
+                            block_number: BlockNumber(6),
                             spool_index: 0,
                             node: Address::from([1u8; 32]),
                             bit_count: 1,
@@ -786,7 +786,7 @@ mod tests {
             epoch: EpochNumber(5),
             start_slot: SlotNumber(0),
             end_slot: SlotNumber(0),
-            next_block_number: 0,
+            next_block_number: BlockNumber::zero(),
             next_track_height: 0,
             entries: vec![],
         };

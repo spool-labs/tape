@@ -23,7 +23,7 @@ use std::mem::MaybeUninit;
 use serde::{Deserialize, Serialize};
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::types::{EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
+use tape_core::types::{BlockNumber, EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use tape_recover::track::TrackOrigin;
@@ -558,12 +558,12 @@ impl<'de> SchemaRead<'de> for TrackHeightKey {
 ///
 /// Format: `[block_number BE 8 bytes]`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BlockNumberKey(pub u64);
+pub struct BlockNumberKey(pub BlockNumber);
 
 impl BlockNumberKey {
     pub const SIZE: usize = 8;
 
-    pub fn new(block_number: u64) -> Self {
+    pub fn new(block_number: BlockNumber) -> Self {
         Self(block_number)
     }
 }
@@ -576,7 +576,7 @@ impl SchemaWrite for BlockNumberKey {
     }
 
     fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        writer.write_exact(&src.0.to_be_bytes())?;
+        writer.write_exact(&src.0.as_u64().to_be_bytes())?;
         Ok(())
     }
 }
@@ -586,7 +586,7 @@ impl<'de> SchemaRead<'de> for BlockNumberKey {
 
     fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockNumberKey>) -> ReadResult<()> {
         let bytes: [u8; 8] = unsafe { reader.get_t()? };
-        dst.write(BlockNumberKey(u64::from_be_bytes(bytes)));
+        dst.write(BlockNumberKey(BlockNumber(u64::from_be_bytes(bytes))));
         Ok(())
     }
 }
@@ -596,7 +596,7 @@ impl<'de> SchemaRead<'de> for BlockNumberKey {
 /// Format: `[block_number BE 8 bytes][group BE 8 bytes][spool_index 1 byte]`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockBitmapKey {
-    pub block_number: u64,
+    pub block_number: BlockNumber,
     pub group: GroupIndex,
     pub spool_index: u8,
 }
@@ -605,7 +605,7 @@ impl BlockBitmapKey {
     pub const SIZE: usize = 17;
     pub const GROUP_PREFIX_SIZE: usize = 16;
 
-    pub fn new(block_number: u64, group: GroupIndex, spool_index: u8) -> Self {
+    pub fn new(block_number: BlockNumber, group: GroupIndex, spool_index: u8) -> Self {
         Self {
             block_number,
             group,
@@ -613,9 +613,12 @@ impl BlockBitmapKey {
         }
     }
 
-    pub fn group_prefix(block_number: u64, group: GroupIndex) -> [u8; Self::GROUP_PREFIX_SIZE] {
+    pub fn group_prefix(
+        block_number: BlockNumber,
+        group: GroupIndex,
+    ) -> [u8; Self::GROUP_PREFIX_SIZE] {
         let mut buf = [0u8; Self::GROUP_PREFIX_SIZE];
-        buf[0..8].copy_from_slice(&block_number.to_be_bytes());
+        buf[0..8].copy_from_slice(&block_number.as_u64().to_be_bytes());
         buf[8..16].copy_from_slice(&group.0.to_be_bytes());
         buf
     }
@@ -629,7 +632,7 @@ impl SchemaWrite for BlockBitmapKey {
     }
 
     fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        writer.write_exact(&src.block_number.to_be_bytes())?;
+        writer.write_exact(&src.block_number.as_u64().to_be_bytes())?;
         writer.write_exact(&src.group.0.to_be_bytes())?;
         writer.write_exact(&[src.spool_index])?;
         Ok(())
@@ -644,7 +647,7 @@ impl<'de> SchemaRead<'de> for BlockBitmapKey {
         let group_bytes: [u8; 8] = unsafe { reader.get_t()? };
         let spool_bytes: [u8; 1] = unsafe { reader.get_t()? };
         dst.write(BlockBitmapKey {
-            block_number: u64::from_be_bytes(block_bytes),
+            block_number: BlockNumber(u64::from_be_bytes(block_bytes)),
             group: GroupIndex(u64::from_be_bytes(group_bytes)),
             spool_index: spool_bytes[0],
         });

@@ -988,7 +988,7 @@ mod tests {
             ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(5),
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: tape_core::types::BlockNumber::zero(),
                 spool_index: 0,
                 node: address(1),
                 bit_count: 1,

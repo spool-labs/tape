@@ -297,7 +297,7 @@ fn capture_instruction(
                     block_number: event.block_number,
                     spool_index: event.spool_index,
                     node: event.node,
-                    bit_count: event.bit_count,
+                    bit_count: event.bit_count as u32,
                     bitmap: bitmap.clone(),
                 },
             ),
@@ -742,7 +742,8 @@ mod tests {
     };
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        EpochNumber, SlotNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber, TrackNumber,
+        BlockNumber, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber,
+        TrackNumber,
     };
     use tape_crypto::address::Address;
     use tape_crypto::merkle::root_from_leaf_hashes;
@@ -899,12 +900,10 @@ mod tests {
             event: BlockProposed {
                 epoch,
                 group: GroupIndex(0),
-                block_number: 1,
+                block_number: BlockNumber(1),
                 spool_index: 0,
                 node: Address::new_unique(),
-                bitmap_hash: tape_crypto::hash::hash(&bitmap),
                 bit_count: 1,
-                _padding: [0; 4],
             },
             bitmap,
         }

@@ -29,7 +29,7 @@ pub mod prelude {
     };
     pub use crate::track::types::{CompressedTrack, KeyKind, TrackState, ValueKind};
     pub use crate::types::{
-        ChunkNumber, ContentType, EpochNumber, NodeId, SlotNumber, StorageUnits, StripeCount,
-        TapeNumber, TrackNumber,
+        BlockNumber, ChunkNumber, ContentType, EpochNumber, NodeId, SlotNumber, StorageUnits,
+        StripeCount, TapeNumber, TrackNumber,
     };
 }

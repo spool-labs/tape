@@ -6,7 +6,6 @@ use crate::instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
 use std::collections::VecDeque;
 use tape_api::program::tapedrive::permission_pda;
 use tape_core::system::{eviction_vote_hash, invalidation_vote_hash, standby_vote_hash, VoteKind};
-use tape_crypto::hash::hash;
 
 /// Merge each raw instruction with the events it emitted.
 ///
@@ -292,8 +291,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                     || event.group != header.group
                     || event.block_number != header.block_number
                     || event.spool_index != header.spool_index
-                    || event.bit_count != header.bit_count
-                    || hash(&bitmap) != event.bitmap_hash
+                    || event.bit_count != u64::from(header.bit_count)
                 {
                     return Err(ParseError::EventMismatch("unexpected BlockProposed event"));
                 }
@@ -1202,7 +1200,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: EpochNumber(10),
             group: GroupIndex(1),
-            block_number: 4,
+            block_number: BlockNumber(4),
             spool_index: 2,
             bit_count: 3,
             bitmap_len: 1,
@@ -1213,9 +1211,7 @@ mod tests {
             block_number: header.block_number,
             spool_index: header.spool_index,
             node: Address::new_unique(),
-            bitmap_hash: hash(&bitmap),
-            bit_count: header.bit_count,
-            _padding: [0; 4],
+            bit_count: u64::from(header.bit_count),
         };
 
         let merged = merge(vec![emitted(
@@ -1236,11 +1232,14 @@ mod tests {
             _ => panic!("Expected BlockProposed"),
         }
 
-        // Bad bitmap hash is rejected.
+        // Mismatched block number is rejected.
         let bad = merge(vec![emitted(
             RawInstruction::ProposeBlock {
-                header,
-                bitmap: vec![0b0000_0111],
+                header: ProposeBlockHeader {
+                    block_number: BlockNumber(5),
+                    ..header
+                },
+                bitmap,
             },
             vec![TapedriveEvent::BlockProposed(event)],
         )]);
@@ -1258,7 +1257,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: EpochNumber(10),
             group: GroupIndex(0),
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             bit_count: 1,
             bitmap_len: 1,
@@ -1295,7 +1294,7 @@ mod tests {
         let block_header = ProposeBlockHeader {
             epoch: EpochNumber(2),
             group: GroupIndex(0),
-            block_number: 0,
+            block_number: BlockNumber::zero(),
             spool_index: 0,
             bit_count: 1,
             bitmap_len: 1,
@@ -1303,12 +1302,10 @@ mod tests {
         let block_event = BlockProposed {
             epoch: EpochNumber(2),
             group: GroupIndex(0),
-            block_number: 0,
+            block_number: BlockNumber::zero(),
             spool_index: 0,
             node: Address::new_unique(),
-            bitmap_hash: hash(&bitmap),
             bit_count: 1,
-            _padding: [0; 4],
         };
 
         let instructions = vec![

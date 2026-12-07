@@ -8,7 +8,7 @@ use solana_keypair::Keypair;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::EpochNumber;
+use tape_core::types::{BlockNumber, EpochNumber};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_sdk::keys::tape_key::TapeKey;
@@ -241,7 +241,7 @@ impl SimnetScenario<'_> {
     /// Wait until every running storage node has cut `block_number`.
     pub async fn wait_for_block_cut(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         timeout: Duration,
     ) -> Result<BlockCut> {
         let start = Instant::now();
@@ -289,7 +289,7 @@ impl SimnetScenario<'_> {
     /// recorded for `(block_number, group)` on all running storage nodes.
     pub async fn wait_for_block_bitmaps(
         &self,
-        block_number: u64,
+        block_number: BlockNumber,
         group: GroupIndex,
         min_bitmaps: usize,
         timeout: Duration,

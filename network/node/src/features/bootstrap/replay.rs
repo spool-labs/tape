@@ -43,7 +43,7 @@ mod tests {
     use tape_core::track::types::{CompressedTrack, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        ChunkNumber, ContentType, EpochNumber, SlotNumber, StorageUnits, StripeCount,
+        BlockNumber, ChunkNumber, ContentType, EpochNumber, SlotNumber, StorageUnits, StripeCount,
         TapeNumber, TrackNumber,
     };
     use tape_crypto::address::Address;
@@ -217,7 +217,7 @@ mod tests {
             epoch,
             start_slot: start,
             end_slot: end,
-            next_block_number: 0,
+            next_block_number: BlockNumber::zero(),
             next_track_height: 0,
             entries,
         }
@@ -341,7 +341,7 @@ mod tests {
             slot_101_records.push(record(ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(7),
                 group: GroupIndex(0),
-                block_number: 0,
+                block_number: BlockNumber::zero(),
                 spool_index: spool,
                 node: Address::new([spool as u8 + 1; 32]),
                 bit_count: 1,
@@ -423,7 +423,7 @@ mod tests {
                 record(ReplayableEvent::BlockProposed {
                     epoch: EpochNumber(4),
                     group: GroupIndex(0),
-                    block_number: 0,
+                    block_number: BlockNumber::zero(),
                     spool_index: spool,
                     node: Address::new([spool as u8 + 1; 32]),
                     bit_count: 1,

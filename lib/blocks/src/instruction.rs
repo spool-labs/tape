@@ -901,7 +901,7 @@ mod tests {
     use tape_api::program::tapedrive::{permission_pda, stake_pda, tape_pda};
     use tape_core::staking::PoolRate;
     use tape_core::tape::TapeFlags;
-    use tape_core::types::SpoolIndex;
+    use tape_core::types::{BlockNumber, SpoolIndex};
     use tape_core::system::{
         AssignmentGroupPayload, NodeKind, NodePreferences, VoteKind, ASSIGNMENT_TREE_HEIGHT,
     };
@@ -1108,7 +1108,7 @@ mod tests {
         let header = ix::ProposeBlockHeader {
             epoch: EpochNumber(7),
             group: GroupIndex(2),
-            block_number: 11,
+            block_number: BlockNumber(11),
             spool_index: 4,
             bit_count: 3,
             bitmap_len: 1,

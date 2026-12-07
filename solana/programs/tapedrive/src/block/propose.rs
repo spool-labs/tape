@@ -1,6 +1,5 @@
 use tape_api::event::BlockProposed;
 use tape_api::program::prelude::*;
-use tape_crypto::hash::hash;
 
 use crate::vote::helpers::verify_spool_signer;
 
@@ -95,9 +94,7 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         block_number: args.block_number,
         spool_index: args.spool_index,
         node: group.spools[spool_idx].node,
-        bitmap_hash: hash(bitmap),
-        bit_count: args.bit_count,
-        _padding: [0; 4],
+        bit_count: u64::from(args.bit_count),
     }
     .emit(event_info, program_info)?;
 
@@ -147,7 +144,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 42,
+            block_number: BlockNumber(42),
             spool_index: spool_idx as u64,
             bit_count: 10,
             bitmap_len: bitmap.len() as u32,
@@ -174,12 +171,10 @@ mod tests {
         let ev = BlockProposed::try_from_bytes(&events[0]).expect("event");
         assert_eq!(ev.epoch, CURR);
         assert_eq!(ev.group, GROUP_ID);
-        assert_eq!(ev.block_number, 42);
+        assert_eq!(ev.block_number, BlockNumber(42));
         assert_eq!(ev.spool_index, spool_idx as u64);
         assert_eq!(ev.node, group.spools[spool_idx].node);
         assert_eq!(ev.bit_count, 10);
-        assert_eq!(ev.bitmap_hash, hash(&bitmap));
-        assert_eq!(ev._padding, [0; 4]);
     }
 
     #[test]
@@ -190,7 +185,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: PREV,
             group: GROUP_ID,
-            block_number: 11,
+            block_number: BlockNumber(11),
             spool_index: 0,
             bit_count: 3,
             bitmap_len: 1,
@@ -229,7 +224,7 @@ mod tests {
             let header = ProposeBlockHeader {
                 epoch: bad_epoch,
                 group: GROUP_ID,
-                block_number: 1,
+                block_number: BlockNumber(1),
                 spool_index: 0,
                 bit_count: 1,
                 bitmap_len: 1,
@@ -263,7 +258,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: prev,
             group: GROUP_ID,
-            block_number: 0,
+            block_number: BlockNumber::zero(),
             spool_index: 0,
             bit_count: 1,
             bitmap_len: 1,
@@ -297,7 +292,7 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 5,
+            block_number: BlockNumber(5),
             spool_index: 0,
             bit_count: 1,
             bitmap_len: 1,
@@ -333,7 +328,7 @@ mod tests {
         let zero_bits = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             bit_count: 0,
             bitmap_len: 0,
@@ -349,7 +344,7 @@ mod tests {
         let wrong_len = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             bit_count: 9,
             bitmap_len: 1,
@@ -365,7 +360,7 @@ mod tests {
         let dirty_tail = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             bit_count: 3,
             bitmap_len: 1,
@@ -382,7 +377,7 @@ mod tests {
         let too_many_bits = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: 1,
+            block_number: BlockNumber(1),
             spool_index: 0,
             bit_count: (MAX_GROUP_BLOCK_TRACKS + 1) as u32,
             bitmap_len: MAX_BLOCK_BITMAP_BYTES as u32,
