@@ -1,6 +1,5 @@
 pub mod advance_epoch;
 pub mod advance_pool;
-pub mod claim_block_fees;
 pub mod commit_epoch;
 pub mod create_epoch;
 pub mod finalize_group;
@@ -18,7 +17,6 @@ pub mod vote_snapshot;
 
 pub use advance_epoch::submit_advance_epoch;
 pub use advance_pool::submit_advance_pool;
-pub use claim_block_fees::submit_claim_block_fees;
 pub use commit_epoch::submit_commit_epoch;
 pub use create_epoch::submit_create_epoch;
 pub use finalize_group::submit_finalize_group;

@@ -144,7 +144,6 @@ mod tests {
             challenge_cadence: TEST_CHALLENGE_CADENCE,
             block_size: DEFAULT_BLOCK_SIZE,
             upload_window: DEFAULT_UPLOAD_WINDOW,
-            block_fee: DEFAULT_BLOCK_FEE,
         }
     }
 

@@ -38,7 +38,6 @@ impl LocalnetConfig {
             committee_size: u64::from(profile.n()),
             block_size: localnet.block_size,
             upload_window: localnet.upload_window,
-            block_fee: localnet.block_fee,
             close_grace_slots: LOCALNET_CLOSE_GRACE_SLOTS,
             ..localnet
         })

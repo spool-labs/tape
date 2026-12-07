@@ -399,7 +399,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 write_stored_track(
                     self,
                     tape_key,
-                    Some(tape.id),
                     &stored.name,
                     stored.content_type,
                     stored.payload.as_slice(),

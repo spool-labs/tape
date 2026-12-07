@@ -109,14 +109,8 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                 ParsedInstruction::StandbyVoted { event } => {
                     self.handle_standby(*event).await?;
                 }
-                ParsedInstruction::VoteSnapshot {
-                    snapshot_hash,
-                    payout_root,
-                    event,
-                    ..
-                } => {
-                    self.handle_snapshot_vote(*event, *snapshot_hash, *payout_root)
-                        .await?;
+                ParsedInstruction::VoteSnapshot { event, .. } => {
+                    self.handle_snapshot_vote(*event).await?;
                 }
                 ParsedInstruction::FinalizeSnapshot { event, .. } => {
                     self.handle_snapshot_finalized(*event).await?;
@@ -493,12 +487,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         Ok(())
     }
 
-    pub async fn handle_snapshot_vote(
-        &self,
-        event: VoteRecorded,
-        snapshot_hash: Hash,
-        payout_root: Hash,
-    ) -> Result<(), NodeError> {
+    pub async fn handle_snapshot_vote(&self, event: VoteRecorded) -> Result<(), NodeError> {
         if event.kind != VoteKind::Snapshot as u64 || event.signed_groups != event.total_groups {
             return Ok(());
         }
@@ -509,14 +498,13 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             return Ok(());
         }
 
-        // Record the canonical snapshot hash and payout commitment; FinalizeSnapshot moves the epoch to Active.
+        // Record the canonical snapshot hash; FinalizeSnapshot moves the epoch to Active.
         if let Some(previous) = state
             .previous
             .as_mut()
             .filter(|previous| previous.epoch.id == target_epoch)
         {
-            previous.epoch.snapshot_hash = snapshot_hash;
-            previous.epoch.payout_root = payout_root;
+            previous.epoch.snapshot_hash = event.hash;
         }
 
         self.context.set_state(state)?;

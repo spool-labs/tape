@@ -12,9 +12,6 @@ pub const STANDBY_HASH_TAG: &[u8; 8] = b"STANDBYH";
 /// Domain separation tag for track invalidation vote hashes.
 pub const INVALIDATE_HASH_TAG: &[u8; 8] = b"INVALTRK";
 
-/// Domain separation tag for snapshot vote hashes.
-pub const SNAPSHOT_VOTE_HASH_TAG: &[u8; 8] = b"SNAPVOTE";
-
 #[repr(u64)]
 #[derive(
     Clone,
@@ -56,15 +53,6 @@ pub fn hash_assignment_vote(root: &Hash, settings: &NodePreferences) -> Hash {
     hashv(&[ASSIGNMENT_VOTE_HASH_TAG, root.as_ref(), bytes_of(settings)])
 }
 
-/// Hash the snapshot hash and payout root into the snapshot vote hash.
-pub fn hash_snapshot_vote(snapshot_hash: Hash, payout_root: Hash) -> Hash {
-    hashv(&[
-        SNAPSHOT_VOTE_HASH_TAG,
-        snapshot_hash.as_ref(),
-        payout_root.as_ref(),
-    ])
-}
-
 /// Encode the target node's address as the eviction vote hash.
 pub fn eviction_vote_hash(node: Address) -> Hash {
     Hash(node.to_bytes())
@@ -91,8 +79,6 @@ pub fn invalidation_vote_hash(track_hash: Hash) -> Hash {
 mod tests {
     use bytemuck::Zeroable;
 
-    use crate::types::SOL;
-
     use super::*;
 
     #[test]
@@ -112,21 +98,10 @@ mod tests {
         );
 
         let other = NodePreferences {
-            block_fee: SOL(1_000),
+            block_size: 200,
             ..settings
         };
         assert_ne!(vote_hash, hash_assignment_vote(&root, &other));
-    }
-
-    #[test]
-    fn snapshot_vote_hash_inputs() {
-        let snap = Hash::from([1; 32]);
-        let payout = Hash::from([2; 32]);
-        let h = hash_snapshot_vote(snap, payout);
-
-        assert_eq!(h, hash_snapshot_vote(snap, payout));
-        assert_ne!(h, hash_snapshot_vote(Hash::from([9; 32]), payout));
-        assert_ne!(h, hash_snapshot_vote(snap, Hash::from([9; 32])));
     }
 
     #[test]

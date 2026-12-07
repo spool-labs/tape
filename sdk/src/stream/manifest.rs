@@ -15,7 +15,7 @@ use tape_core::object::object_etag;
 use tape_core::prelude::CompressedTrack;
 use tape_core::track::data::{KeyInput, KeyInputSlice, TrackObjectInfo};
 use tape_core::track::TRACK_TREE_HEIGHT;
-use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
+use tape_core::types::{ContentType, StorageUnits, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::HASH_BYTES;
 use tape_crypto::Hash;
@@ -230,7 +230,6 @@ pub fn max_single_tape_stream_size(profile: ErasureCode) -> u64 {
 pub(crate) async fn finish_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
     contents: Option<&TapeContents>,
     name: &[u8],
     content_type: ContentType,
@@ -245,10 +244,9 @@ pub(crate) async fn finish_manifest<Blockchain: Rpc, Cluster: Api>(
 
     match contents {
         Some(contents) => {
-            ensure_stream_manifest(client, tape_key, tape_id, contents, key_input, &manifest_bytes)
-                .await
+            ensure_stream_manifest(client, tape_key, contents, key_input, &manifest_bytes).await
         }
-        None => store_manifest(client, tape_key, tape_id, key_input, &manifest_bytes, None).await,
+        None => store_manifest(client, tape_key, key_input, &manifest_bytes, None).await,
     }
 }
 
@@ -309,7 +307,6 @@ fn to_file_key_input(
 async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
     contents: &TapeContents,
     key_input: KeyInput,
     manifest_bytes: &[u8],
@@ -321,8 +318,7 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
         ManifestWriteMode::Inline => {
             let held = contents.find_inline(tape, key_input.as_slice(), manifest_bytes, flags)?;
             let Some(existing) = held else {
-                return store_manifest(client, tape_key, tape_id, key_input, manifest_bytes, None)
-                    .await;
+                return store_manifest(client, tape_key, key_input, manifest_bytes, None).await;
             };
             // Inline tracks certify at register, so one found is complete.
             Ok(StoredManifest {
@@ -334,15 +330,8 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
             let plan = encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?;
             let held = contents.find_coded(tape, key_input.as_slice(), &plan, flags)?;
             let Some(existing) = held else {
-                return store_manifest(
-                    client,
-                    tape_key,
-                    tape_id,
-                    key_input,
-                    manifest_bytes,
-                    Some(plan),
-                )
-                .await;
+                return store_manifest(client, tape_key, key_input, manifest_bytes, Some(plan))
+                    .await;
             };
             if !existing.is_certified() {
                 upload_with_retry(client, tape_key, &existing, &plan, Operation::WriteStream)
@@ -362,7 +351,6 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
 async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
     key_input: KeyInput,
     manifest_bytes: &[u8],
     plan: Option<UploadPlan>,
@@ -371,7 +359,6 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         let written = register_inline(
             client,
             tape_key,
-            Some(tape_id),
             key_input,
             manifest_bytes,
             Operation::WriteStream,
@@ -391,7 +378,6 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     let (written, plan) = register_coded(
         client,
         tape_key,
-        Some(tape_id),
         key_input,
         plan,
         Operation::WriteStream,
@@ -807,7 +793,6 @@ mod tests {
         let manifest = ensure_stream_manifest(
             &client,
             &tape_key,
-            track.tape_number,
             &contents,
             key_input,
             &bytes,

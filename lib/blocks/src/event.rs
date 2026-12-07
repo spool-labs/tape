@@ -224,7 +224,7 @@ mod tests {
     use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::system::{NodePreferences, VoteKind};
     use tape_core::types::{BasisPoints, EpochDuration, SpoolBitmap, TapeNumber, TrackNumber};
-    use tape_core::types::coin::{SOL, TAPE};
+    use tape_core::types::coin::TAPE;
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
 
@@ -276,7 +276,6 @@ mod tests {
                 challenge_cadence: 0,
                 block_size: 0,
                 upload_window: 0,
-                block_fee: SOL(0),
             },
             nonce: Hash::default(),
             subsidy: TAPE(0),

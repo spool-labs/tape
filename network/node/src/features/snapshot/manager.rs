@@ -100,7 +100,7 @@ where
                 }
 
                 ParsedInstruction::VoteSnapshot {
-                    snapshot_hash,
+                    hash,
                     event,
                     ..
                 } => {
@@ -127,7 +127,7 @@ where
                             continue;
                         }
 
-                        self.on_snapshot_canonical(state, event.target_epoch, *snapshot_hash)
+                        self.on_snapshot_canonical(state, event.target_epoch, *hash)
                             .await?;
                     }
                 }
@@ -601,7 +601,7 @@ mod tests {
         let round = manager.vote_round.take().expect("a vote round started");
         round.await.expect("vote round joins");
 
-        let (vote, _) = snapshot_proposal_pda(EPOCH, target, candidate.vote_hash);
+        let (vote, _) = snapshot_proposal_pda(EPOCH, target, candidate.snapshot_hash);
         assert!(
             ctx.rpc.rpc().get_account(&vote).await.is_ok(),
             "the node's own hash has no vote account"

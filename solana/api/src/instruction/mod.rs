@@ -104,7 +104,6 @@ pub enum TapeInstruction {
     ClaimCommission,
     SetBlockSize,
     SetUploadWindow,
-    SetBlockFee,
 
     // Blacklist
     AddToBlacklist,
@@ -156,9 +155,8 @@ pub enum TapeInstruction {
     RegisterReader = 0xE2,
     CloseReader = 0xE3,
 
-    // Block & Fees
+    // Block
     ProposeBlock = 0xF0,
-    ClaimBlockFees,
 }
 
 
@@ -217,7 +215,6 @@ tape_solana::instruction!(TapeInstruction, SetMaxReservationEpochs);
 tape_solana::instruction!(TapeInstruction, SetChallengeCadence);
 tape_solana::instruction!(TapeInstruction, SetBlockSize);
 tape_solana::instruction!(TapeInstruction, SetUploadWindow);
-tape_solana::instruction!(TapeInstruction, SetBlockFee);
 
 tape_solana::instruction!(TapeInstruction, AddToBlacklist);
 tape_solana::instruction!(TapeInstruction, RemoveFromBlacklist);

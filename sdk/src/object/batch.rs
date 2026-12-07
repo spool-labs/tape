@@ -7,7 +7,7 @@ use tape_rpc::Rpc;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{ContentType, EpochNumber, StorageUnits, TapeNumber};
+use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::prelude::Address;
 use tape_crypto::Hash;
 use tape_protocol::Api;
@@ -111,14 +111,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         if objects.is_empty() {
             return Ok(Vec::new());
         }
-        let (tape_id, batch) = self.prepare_batch(bucket, objects).await?;
+        let batch = self.prepare_batch(bucket, objects).await?;
 
         let total_bytes = batch.objects.iter().map(|object| object.data.len() as u64).sum();
         let timer = self
             .timer(Operation::WriteBatch, Phase::Total)
             .bytes(total_bytes)
             .chunks(batch.objects.len() as u64);
-        let result = self.put_objects_batch_inner(bucket, tape_id, batch).await;
+        let result = self.put_objects_batch_inner(bucket, batch).await;
         timer.finish_result(&result);
         result
     }
@@ -131,7 +131,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         &self,
         bucket: &impl TapeOperator,
         objects: Vec<ObjectBatchItem>,
-    ) -> Result<(TapeNumber, OutgoingBatch), TapedriveError> {
+    ) -> Result<OutgoingBatch, TapedriveError> {
         let profile = self.params().await?.profile;
         validate_batch(&objects, profile)?;
 
@@ -172,19 +172,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         }
         validate_batch(&stored, profile)?;
 
-        Ok((
-            tape.id,
-            OutgoingBatch {
-                objects: stored,
-                labels,
-            },
-        ))
+        Ok(OutgoingBatch {
+            objects: stored,
+            labels,
+        })
     }
 
     async fn put_objects_batch_inner(
         &self,
         bucket: &impl TapeOperator,
-        tape_id: TapeNumber,
         batch: OutgoingBatch,
     ) -> Result<Vec<ObjectReceipt>, TapedriveError> {
         let OutgoingBatch { objects, labels } = batch;
@@ -219,7 +215,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             }
             Ok::<_, TapedriveError>(())
         };
-        let register_stage = self.register_stage(bucket, tape_id, prepared_receiver, sent_sender);
+        let register_stage = self.register_stage(bucket, prepared_receiver, sent_sender);
         let resolve_stage = self.resolve_stage(sent_receiver, resolved_sender);
         let store_stage = self.store_stage(bucket, resolved_receiver, store_depth);
 
@@ -292,8 +288,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     fn prepare_register(
         &self,
         bucket: &impl TapeOperator,
-        tape_id: TapeNumber,
-        epoch: EpochNumber,
         item: PreparedItem,
     ) -> Result<PreparedRegister, TapedriveError> {
         let register = match item {
@@ -303,8 +297,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 prepare_inline_register(
                     self,
                     bucket,
-                    tape_id,
-                    epoch,
                     key_input,
                     &data,
                     self.write_options.flags,
@@ -317,8 +309,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 prepare_coded_register(
                     self,
                     bucket,
-                    tape_id,
-                    epoch,
                     key_input,
                     *plan,
                     self.write_options.flags,
@@ -333,7 +323,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     async fn register_stage(
         &self,
         bucket: &impl TapeOperator,
-        tape_id: TapeNumber,
         mut prepared: mpsc::Receiver<PreparedItem>,
         sent: mpsc::Sender<Vec<(usize, SentRegister)>>,
     ) -> Result<(), TapedriveError> {
@@ -341,26 +330,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         loop {
             if waiting.is_empty() {
                 match prepared.recv().await {
-                    Some(item) => {
-                        let epoch = self
-                            .rpc()
-                            .get_system()
-                            .await
-                            .map_err(TapedriveError::Rpc)?
-                            .current_epoch;
-                        waiting.push(self.prepare_register(bucket, tape_id, epoch, item)?);
-                    }
+                    Some(item) => waiting.push(self.prepare_register(bucket, item)?),
                     None => return Ok(()),
                 }
             }
-            let epoch = self
-                .rpc()
-                .get_system()
-                .await
-                .map_err(TapedriveError::Rpc)?
-                .current_epoch;
             while let Ok(item) = prepared.try_recv() {
-                waiting.push(self.prepare_register(bucket, tape_id, epoch, item)?);
+                waiting.push(self.prepare_register(bucket, item)?);
             }
 
             let mut packed = pack_registers(self, bucket, std::mem::take(&mut waiting))?.into_iter();

@@ -50,8 +50,6 @@ pub enum RawInstruction {
     },
     VoteSnapshot {
         hash: Hash,
-        snapshot_hash: Hash,
-        payout_root: Hash,
         group: GroupIndex,
         submitter: Address,
     },
@@ -243,8 +241,6 @@ pub enum ParsedInstruction {
     },
     VoteSnapshot {
         hash: Hash,
-        snapshot_hash: Hash,
-        payout_root: Hash,
         group: GroupIndex,
         submitter: Address,
         event: VoteRecorded,
@@ -545,8 +541,6 @@ pub fn parse_raw_instruction(
             let submitter = get_account(0)?;
             Ok(Some(RawInstruction::VoteSnapshot {
                 hash: args.hash,
-                snapshot_hash: args.snapshot_hash,
-                payout_root: args.payout_root,
                 group: args.group,
                 submitter,
             }))
@@ -861,8 +855,6 @@ pub fn parse_raw_instruction(
         | TapeInstruction::SetChallengeCadence
         | TapeInstruction::SetBlockSize
         | TapeInstruction::SetUploadWindow
-        | TapeInstruction::SetBlockFee
-        | TapeInstruction::ClaimBlockFees
         | TapeInstruction::SplitPoolStake
         | TapeInstruction::MergePoolStake
         | TapeInstruction::RegisterReader
@@ -909,7 +901,7 @@ mod tests {
     use tape_api::program::tapedrive::{permission_pda, stake_pda, tape_pda};
     use tape_core::staking::PoolRate;
     use tape_core::tape::TapeFlags;
-    use tape_core::types::{SpoolIndex, TapeNumber};
+    use tape_core::types::SpoolIndex;
     use tape_core::system::{
         AssignmentGroupPayload, NodeKind, NodePreferences, VoteKind, ASSIGNMENT_TREE_HEIGHT,
     };
@@ -961,8 +953,6 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
-            TapeNumber(1),
-            EpochNumber(1),
             blob,
             TrackFlags::NONE,
         )
@@ -1164,22 +1154,12 @@ mod tests {
             Address::new_unique(),
             EpochNumber(7),
             Hash::from([0x55; 32]),
-            Hash::from([0x11; 32]),
-            Hash::from([0x22; 32]),
             GroupIndex(3),
             2,
         ));
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
-            Some(RawInstruction::VoteSnapshot {
-                hash,
-                snapshot_hash,
-                payout_root,
-                group,
-                ..
-            }) => {
+            Some(RawInstruction::VoteSnapshot { hash, group, .. }) => {
                 assert_eq!(hash, Hash::from([0x55; 32]));
-                assert_eq!(snapshot_hash, Hash::from([0x11; 32]));
-                assert_eq!(payout_root, Hash::from([0x22; 32]));
                 assert_eq!(group, GroupIndex(3));
             }
             other => panic!("expected RawInstruction::VoteSnapshot, got {other:?}"),
@@ -1361,8 +1341,6 @@ mod tests {
             fee_payer,
             authority,
             Address::new_unique(),
-            TapeNumber(1),
-            EpochNumber(1),
             blob,
             TrackFlags::NONE,
         )
@@ -1545,8 +1523,6 @@ mod tests {
         let instructions = vec![EmittedInstruction {
             instruction: RawInstruction::VoteSnapshot {
                 hash: Hash::from([0x55; 32]),
-                snapshot_hash: Hash::from([0x11; 32]),
-                payout_root: Hash::from([0x22; 32]),
                 group: GroupIndex(4),
                 submitter: Address::new_unique(),
             },

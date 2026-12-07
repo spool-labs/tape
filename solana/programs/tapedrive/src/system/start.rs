@@ -91,7 +91,6 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         challenge_cadence,
         block_size: args.block_size,
         upload_window: args.upload_window,
-        block_fee: args.block_fee,
     };
 
     if !genesis_preferences.is_within(&system.get_preference_bounds()?) {

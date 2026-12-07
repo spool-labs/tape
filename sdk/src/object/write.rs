@@ -153,7 +153,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let written = write_stored_track(
             self,
             bucket,
-            None,
             &stored.name,
             stored.content_type,
             stored.payload.as_slice(),
@@ -292,25 +291,15 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
     let Some(track_address) = existing else {
-        return write_encoded_track(client, operator, None, name, content_type, data, plan, flags)
-            .await;
+        return write_encoded_track(client, operator, name, content_type, data, plan, flags).await;
     };
 
     let existing_track = match client.get_track(&track_address).await {
         Ok(track) => track,
         // The located track is gone or never landed: write fresh.
         Err(TapedriveError::NotFound) => {
-            return write_encoded_track(
-                client,
-                operator,
-                None,
-                name,
-                content_type,
-                data,
-                plan,
-                flags,
-            )
-            .await;
+            return write_encoded_track(client, operator, name, content_type, data, plan, flags)
+                .await;
         }
         Err(other) => return Err(other),
     };
@@ -349,7 +338,6 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     let written = write_encoded_track(
         client,
         operator,
-        Some(existing_track.tape_number),
         name,
         content_type,
         data,

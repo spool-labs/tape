@@ -59,7 +59,6 @@ mod tests {
     use super::ApplyParams;
     use crate::core::error::NodeError;
     use tape_core::spooler::GroupIndex;
-    use tape_core::types::coin::SOL;
     use tape_store::ops::BlockOps;
     use tape_store::types::EpochBlockMeta;
 
@@ -330,7 +329,6 @@ mod tests {
                     total_groups: 1,
                     block_size: 1,
                     upload_window: 1,
-                    block_fee: SOL(1_000),
                     closed_at_slot: None,
                     sealed_next_block_number: None,
                     sealed_next_track_height: None,
@@ -413,7 +411,6 @@ mod tests {
                     total_groups: 1,
                     block_size: 1,
                     upload_window: 1,
-                    block_fee: SOL(1_000),
                     closed_at_slot: None,
                     sealed_next_block_number: None,
                     sealed_next_track_height: None,

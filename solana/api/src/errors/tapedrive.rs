@@ -120,14 +120,6 @@ pub enum TapeError {
     AlreadySigned = 0x75,
     #[error("track immutable")]
     TrackImmutable = 0x76,
-
-    // Block & Fees
-    #[error("already claimed")]
-    AlreadyClaimed = 0x77,
-    #[error("insufficient vault funds")]
-    InsufficientVaultFunds = 0x79,
-    #[error("duplicate vault")]
-    DuplicateVault = 0x7A,
 }
 
 impl From<TapeError> for solana_program::program_error::ProgramError {
@@ -160,7 +152,6 @@ impl TapeError {
                 | Self::AlreadyJoined
                 | Self::AlreadyInvalidated
                 | Self::AlreadyCertified
-                | Self::AlreadyClaimed
                 | Self::UnexpectedState
         )
     }
@@ -236,9 +227,6 @@ impl TapeError {
             Self::AlreadyCertified => "Track already certified",
             Self::AlreadySigned => "Snapshot group has already signed",
             Self::TrackImmutable => "Track is immutable and can't be deleted",
-            Self::AlreadyClaimed => "Block fees for this epoch were already claimed",
-            Self::InsufficientVaultFunds => "Fee vaults lack enough SOL to cover payout",
-            Self::DuplicateVault => "Duplicate fee vault passed to claim instruction",
         }
     }
 }

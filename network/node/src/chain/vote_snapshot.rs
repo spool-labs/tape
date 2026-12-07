@@ -12,13 +12,10 @@ use tape_store_api::Store;
 
 use crate::context::NodeContext;
 
-#[allow(clippy::too_many_arguments)]
 pub async fn submit_vote_snapshot<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
     epoch: EpochNumber,
     hash: Hash,
-    snapshot_hash: Hash,
-    payout_root: Hash,
     group: GroupIndex,
     spool_index: u64,
 ) -> Result<Txid, RpcError> {
@@ -29,8 +26,6 @@ pub async fn submit_vote_snapshot<Db: Store, Cluster: Api, Blockchain: Rpc>(
         vote_authority,
         epoch,
         hash,
-        snapshot_hash,
-        payout_root,
         group,
         spool_index,
     );

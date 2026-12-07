@@ -31,8 +31,6 @@ pub struct ProposeSnapshot {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct VoteSnapshot {
     pub hash: Hash,
-    pub snapshot_hash: Hash,
-    pub payout_root: Hash,
     pub group: GroupIndex,
     pub spool_index: u64,
 }
@@ -173,14 +171,11 @@ pub fn build_propose_snapshot_ix(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_vote_snapshot_ix(
     fee_payer: Address,
     vote_authority: Address,
     current_epoch: EpochNumber,
     hash: Hash,
-    snapshot_hash: Hash,
-    payout_root: Hash,
     group: GroupIndex,
     spool_index: u64,
 ) -> Instruction {
@@ -210,8 +205,6 @@ pub fn build_vote_snapshot_ix(
         ],
         data: VoteSnapshot {
             hash,
-            snapshot_hash,
-            payout_root,
             group,
             spool_index,
         }
@@ -589,8 +582,8 @@ mod tests {
 
     use super::*;
 
-    const VOTE_SNAPSHOT_SIZE: usize = 112;
-    const VOTE_ASSIGNMENT_SIZE: usize = 192;
+    const VOTE_SNAPSHOT_SIZE: usize = 48;
+    const VOTE_ASSIGNMENT_SIZE: usize = 184;
     const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 7;
 
     fn payload() -> AssignmentGroupPayload {

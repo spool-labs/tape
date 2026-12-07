@@ -2,7 +2,7 @@ use tape_api::state::Epoch;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::{blacklist_pda, history_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_core::block::{
-    DEFAULT_BLOCK_FEE, DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
+    DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
     MAX_GROUP_BLOCK_TRACKS,
 };
 use tape_core::encoding::ErasureCode;
@@ -98,7 +98,6 @@ pub fn seed_epoch_block_meta<Db: Store>(
         total_groups: epoch.total_groups.max(1),
         block_size: effective_block_size(epoch.preferences.block_size),
         upload_window: effective_upload_window(epoch.preferences.upload_window),
-        block_fee: epoch.preferences.block_fee,
         closed_at_slot: existing
             .and_then(|m| m.closed_at_slot)
             .or(closed_at_slot),
@@ -598,7 +597,6 @@ fn effective_epoch_meta<Db: Store>(
         total_groups: 1,
         block_size: DEFAULT_BLOCK_SIZE,
         upload_window: DEFAULT_UPLOAD_WINDOW,
-        block_fee: DEFAULT_BLOCK_FEE,
         closed_at_slot: None,
         sealed_next_block_number: None,
         sealed_next_track_height: None,
@@ -773,7 +771,6 @@ fn apply_advance_epoch<Db: Store>(
             total_groups,
             block_size: effective_block_size(preferences.block_size),
             upload_window: effective_upload_window(preferences.upload_window),
-            block_fee: preferences.block_fee,
             closed_at_slot: existing.and_then(|m| m.closed_at_slot),
             sealed_next_block_number: existing.and_then(|m| m.sealed_next_block_number),
             sealed_next_track_height: existing.and_then(|m| m.sealed_next_track_height),
@@ -1288,7 +1285,6 @@ mod tests {
 
     use super::{apply_slot, set_certified, ApplyParams, DeletePolicy};
     use tape_core::system::NodePreferences;
-    use tape_core::types::coin::SOL;
     use tape_store::ops::BlockOps;
     use tape_store::types::{BlockCut, EpochBlockMeta};
 
@@ -2642,7 +2638,6 @@ mod tests {
                     total_groups,
                     block_size,
                     upload_window,
-                    block_fee: SOL(1_000),
                     closed_at_slot: None,
                     sealed_next_block_number: None,
                     sealed_next_track_height: None,
@@ -2668,7 +2663,6 @@ mod tests {
                 spool_groups,
                 block_size,
                 upload_window,
-                block_fee: SOL(1_000),
                 ..NodePreferences::zeroed()
             },
             subsidy: TAPE(0),

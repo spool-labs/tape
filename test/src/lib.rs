@@ -170,25 +170,6 @@ pub fn make_group_of(
     (vote_authorities, group)
 }
 
-/// Construct a pre-initialized `FeeVault` account holding `extra_lamports`
-/// above its rent-exempt minimum.
-pub fn fee_vault(vault_index: u8, extra_lamports: u64) -> (Pubkey, Account) {
-    let (address, _) = fee_vault_pda(vault_index);
-    let data = FeeVault { vault_index: u64::from(vault_index) }.pack();
-    let lamports = rent(data.len()) + extra_lamports;
-
-    (
-        Pubkey::from(address),
-        Account {
-            lamports,
-            data,
-            owner: program::tapedrive::ID,
-            executable: false,
-            rent_epoch: 0,
-        },
-    )
-}
-
 pub fn ata_address(owner: &Pubkey) -> Pubkey {
     get_associated_token_address(owner, &MINT_ADDRESS.into())
 }

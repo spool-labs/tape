@@ -72,13 +72,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 ParsedInstruction::ProposeSnapshot { hash, proposer, event }
             }
 
-            RawInstruction::VoteSnapshot {
-                hash,
-                snapshot_hash,
-                payout_root,
-                group,
-                submitter,
-            } => {
+            RawInstruction::VoteSnapshot { hash, group, submitter } => {
                 // Direct member votes emit nothing until the group crosses its threshold.
                 if events.is_empty() {
                     continue;
@@ -95,8 +89,6 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 }
                 ParsedInstruction::VoteSnapshot {
                     hash,
-                    snapshot_hash,
-                    payout_root,
                     group,
                     submitter,
                     event,
@@ -877,8 +869,6 @@ mod tests {
         let merged = merge(vec![emitted(
             RawInstruction::VoteSnapshot {
                 hash: Hash::from([0x55; 32]),
-                snapshot_hash: Hash::from([0x11; 32]),
-                payout_root: Hash::from([0x22; 32]),
                 group: GroupIndex(3),
                 submitter: Address::new_unique(),
             },
@@ -1893,8 +1883,6 @@ mod tests {
             emitted(
                 RawInstruction::VoteSnapshot {
                     hash: Hash::from([0x11; 32]),
-                    snapshot_hash: Hash::from([0x22; 32]),
-                    payout_root: Hash::from([0x33; 32]),
                     group: GroupIndex(0),
                     submitter: Address::new_unique(),
                 },

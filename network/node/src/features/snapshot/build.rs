@@ -13,14 +13,12 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_api::state::Tape;
 use tape_core::snapshot::replay::SnapshotLog;
-use tape_core::system::hash_snapshot_vote;
 use tape_core::tape::{snapshot_tape_number, TapeFlags};
 use tape_core::prelude::SpoolIndex;
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::coin::SOL;
 use tape_core::types::{ChunkNumber, EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash as hash_bytes;
@@ -35,7 +33,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::block::payouts::compute_epoch_payouts;
 
 /// Canonical snapshot candidate derived from the local event log.
 #[derive(Debug, Clone)]
@@ -44,8 +41,6 @@ pub struct SnapshotCandidate {
     pub target_epoch: EpochNumber,
     pub end_slot: SlotNumber,
     pub snapshot_hash: Hash,
-    pub payout_root: Hash,
-    pub vote_hash: Hash,
     pub tape: Tape,
     pub tracks: Vec<SnapshotTrack>,
 }
@@ -149,30 +144,11 @@ where
 
     let snapshot_hash = hash_bytes(bytes_of(&tape));
 
-    let block_fee = state
-        .previous
-        .as_ref()
-        .filter(|prev| prev.epoch.id == epoch)
-        .map(|prev| prev.epoch.preferences.block_fee)
-        .unwrap_or_else(|| {
-            ctx.store
-                .get_epoch_block_meta(epoch)
-                .ok()
-                .flatten()
-                .map(|m| m.block_fee)
-                .unwrap_or(SOL(0))
-        });
-
-    let payouts = compute_epoch_payouts(ctx.store.as_ref(), epoch, block_fee)?;
-    let vote_hash = hash_snapshot_vote(snapshot_hash, payouts.payout_root);
-
     Ok(Some(SnapshotCandidate {
         voting_epoch,
         target_epoch: epoch,
         end_slot,
         snapshot_hash,
-        payout_root: payouts.payout_root,
-        vote_hash,
         tape,
         tracks,
     }))

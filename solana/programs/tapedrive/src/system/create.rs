@@ -10,14 +10,9 @@ pub fn process_create_system(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         system_info,
         system_program_info,
         rent_sysvar_info,
-        fee_vault_infos @ ..,
     ] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-
-    if fee_vault_infos.len() != usize::from(FEE_VAULT_COUNT) {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
 
     fee_payer_info
         .is_signer()?
@@ -78,28 +73,6 @@ pub fn process_create_system(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     system.trust_model = args.trust_model;
     system.close_grace_slots = args.close_grace_slots;
 
-    // Create all 16 persistent FeeVault PDAs once at genesis.
-    for (i, vault_info) in fee_vault_infos.iter().enumerate() {
-        let vault_index = i as u8;
-        let (vault_address, bump) = fee_vault_pda(vault_index);
-        vault_info
-            .is_empty()?
-            .is_writable()?
-            .has_address(&vault_address.into())?;
-
-        create_program_account_with_bump::<FeeVault>(
-            vault_info,
-            system_program_info,
-            fee_payer_info,
-            &tapedrive::ID,
-            &[FEE_VAULT, &[vault_index]],
-            bump,
-        )?;
-
-        let vault = vault_info.as_account_mut::<FeeVault>(&tapedrive::ID)?;
-        vault.vault_index = u64::from(vault_index);
-    }
-
     Ok(())
 }
 
@@ -121,12 +94,6 @@ mod tests {
         }
     }
 
-    fn empty_fee_vaults() -> Vec<(Pubkey, solana_account::Account)> {
-        (0..FEE_VAULT_COUNT)
-            .map(|vault_index| empty(fee_vault_pda(vault_index).0))
-            .collect()
-    }
-
     fn create_case(args: CreateSystem, check: Check) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
@@ -139,7 +106,7 @@ mod tests {
         );
         instruction.data = args.to_bytes();
 
-        let mut accounts = vec![
+        let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             empty(system_address),
@@ -147,7 +114,6 @@ mod tests {
             system_program(),
             rent_sysvar(),
         ];
-        accounts.extend(empty_fee_vaults());
 
         test_env().process_instruction(&instruction, &accounts, &[check]);
     }
@@ -165,7 +131,7 @@ mod tests {
         );
         let (system_address, _) = system_pda();
 
-        let mut accounts = vec![
+        let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(authority, 0),
             empty(system_address),
@@ -173,7 +139,6 @@ mod tests {
             system_program(),
             rent_sysvar(),
         ];
-        accounts.extend(empty_fee_vaults());
 
         let env = test_env();
         env.process_instruction(
@@ -192,14 +157,6 @@ mod tests {
                         close_grace_slots: config.close_grace_slots,
                         ..permissionless_system()
                     }.pack().as_ref())
-                    .build(),
-                Check::account(&Pubkey::from(fee_vault_pda(0).0))
-                    .owner(&tapedrive::ID)
-                    .data(FeeVault { vault_index: 0 }.pack().as_ref())
-                    .build(),
-                Check::account(&Pubkey::from(fee_vault_pda(15).0))
-                    .owner(&tapedrive::ID)
-                    .data(FeeVault { vault_index: 15 }.pack().as_ref())
                     .build(),
             ],
         );

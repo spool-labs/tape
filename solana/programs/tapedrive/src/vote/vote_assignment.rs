@@ -302,7 +302,6 @@ mod tests {
             challenge_cadence: TEST_CHALLENGE_CADENCE,
             block_size: DEFAULT_BLOCK_SIZE,
             upload_window: DEFAULT_UPLOAD_WINDOW,
-            block_fee: DEFAULT_BLOCK_FEE,
         }
     }
 
@@ -362,7 +361,6 @@ mod tests {
             NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..settings() },
             NodePreferences { upload_window: 0, ..settings() },
             NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..settings() },
-            NodePreferences { block_fee: SOL(MAX_BLOCK_FEE.0 + 1), ..settings() },
         ];
         for s in outside {
             let fixture = Fixture::with_settings(base, GroupIndex(0), 2, s);

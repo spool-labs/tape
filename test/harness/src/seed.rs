@@ -10,13 +10,12 @@ use solana_signer::Signer;
 use spl_token::state::{Account as TokenAccount, AccountState, Mint};
 use tape_api::program::{MAX_SUPPLY, TOKEN_DECIMALS};
 use tape_api::program::tapedrive::{
-    archive_pda, blacklist_pda, epoch_pda, fee_vault_pda, group_pda, history_pda, node_pda,
+    archive_pda, blacklist_pda, epoch_pda, group_pda, history_pda, node_pda,
     snapshot_tape_pda, system_pda, ARCHIVE_ADDRESS, ARCHIVE_ATA,
     SUBSIDY_ADDRESS, SUBSIDY_ATA,
 };
 use tape_api::program::token::{MINT_ADDRESS, TREASURY_ADDRESS};
-use tape_api::state::{Archive, Epoch, FeeVault, Group, Node, System, Tape};
-use tape_core::block::FEE_VAULT_COUNT;
+use tape_api::state::{Archive, Epoch, Group, Node, System, Tape};
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::staking::StakingPool;
@@ -42,7 +41,6 @@ pub struct SeedAccount {
 pub struct SeededWorld {
     pub protocol_state: ProtocolState,
     pub system: SeedAccount,
-    pub fee_vaults: Vec<SeedAccount>,
     pub epochs: Vec<SeedAccount>,
     pub groups: Vec<SeedAccount>,
     pub archive: SeedAccount,
@@ -267,19 +265,9 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         epochs.push(seed(epoch_pda(candidate_epoch).0, epoch.pack()));
     }
 
-    let fee_vaults = (0..FEE_VAULT_COUNT)
-        .map(|vault_index| {
-            seed(
-                fee_vault_pda(vault_index).0,
-                FeeVault { vault_index: u64::from(vault_index) }.pack(),
-            )
-        })
-        .collect();
-
     Ok(SeededWorld {
         protocol_state,
         system: seed(system_pda().0, system.pack()),
-        fee_vaults,
         epochs,
         groups: seed_groups(prev.groups())
             .into_iter()
@@ -481,7 +469,6 @@ fn node_preferences(
         challenge_cadence: spec.challenge_cadence,
         block_size: spec.block_size,
         upload_window: spec.upload_window,
-        block_fee: spec.block_fee,
     }
 }
 

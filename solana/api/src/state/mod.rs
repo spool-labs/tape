@@ -1,7 +1,6 @@
 mod archive;
 mod epoch;
 mod exchange;
-mod fee;
 mod group;
 mod node;
 mod permission;
@@ -16,7 +15,6 @@ mod vote;
 pub use archive::*;
 pub use epoch::*;
 pub use exchange::*;
-pub use fee::*;
 pub use group::*;
 pub use node::*;
 pub use permission::*;
@@ -47,5 +45,4 @@ pub enum AccountType {
     Permission,
     Reader,
     Vote = 13,
-    FeeVault = 14,
 }

@@ -30,10 +30,7 @@ pub fn process_vote_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     program_info
         .is_program(&tapedrive::ID)?;
 
-    if args.snapshot_hash == Hash::zeroed() {
-        return Err(TapeError::BadVoteHash.into());
-    }
-    if hash_snapshot_vote(args.snapshot_hash, args.payout_root) != args.hash {
+    if args.hash == Hash::zeroed() {
         return Err(TapeError::BadVoteHash.into());
     }
 
@@ -90,13 +87,12 @@ pub fn process_vote_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     )?;
 
     if outcome.group_crossed && outcome.signed_groups == voting_epoch.total_groups {
-        if target_epoch.has_snapshot_hash() && target_epoch.snapshot_hash != args.snapshot_hash {
+        if target_epoch.has_snapshot_hash() && target_epoch.snapshot_hash != args.hash {
             return Err(TapeError::UnexpectedState.into());
         }
 
         if !target_epoch.has_snapshot_hash() {
-            target_epoch.snapshot_hash = args.snapshot_hash;
-            target_epoch.payout_root = args.payout_root;
+            target_epoch.snapshot_hash = args.hash;
         }
     }
 
@@ -142,8 +138,6 @@ mod tests {
         let voting_epoch_id = EpochNumber(12);
         let target_epoch_id = EpochNumber(11);
         let snapshot_hash = Hash::new_unique();
-        let payout_root = Hash::new_unique();
-        let vote_hash = hash_snapshot_vote(snapshot_hash, payout_root);
         let group_id = GroupIndex(0);
         let total_groups = 1;
         let bitmap_len = bytes_for_members(total_groups as usize);
@@ -153,7 +147,7 @@ mod tests {
         let (target_epoch_address, _) = epoch_pda(target_epoch_id);
         let (group_address, _) = group_pda(voting_epoch_id, group_id);
         let (proposal_address, _) =
-            snapshot_proposal_pda(voting_epoch_id, target_epoch_id, vote_hash);
+            snapshot_proposal_pda(voting_epoch_id, target_epoch_id, snapshot_hash);
         let (vote_address, _) = vote_pda(proposal_address, group_id);
 
         let (vote_auths, group) = make_group_of(voting_epoch_id, group_id, profile);
@@ -177,7 +171,7 @@ mod tests {
         };
         let proposal = Proposal {
             kind: VoteKind::Snapshot as u64,
-            hash: vote_hash,
+            hash: snapshot_hash,
             voting_epoch: voting_epoch_id,
             target_epoch: target_epoch_id,
             registered_by: fee_payer,
@@ -198,20 +192,24 @@ mod tests {
             accounts.push(sol(*auth, 0));
         }
 
-        // Bad vote hash is rejected immediately.
+        // Zero snapshot hash is rejected immediately.
+        let (zero_proposal, _) =
+            snapshot_proposal_pda(voting_epoch_id, target_epoch_id, Hash::zeroed());
+        let (zero_vote, _) = vote_pda(zero_proposal, group_id);
+        let mut bad_accounts = accounts.clone();
+        bad_accounts.push(empty(zero_proposal));
+        bad_accounts.push(empty(zero_vote));
         let bad_ix = build_vote_snapshot_ix(
             fee_payer.into(),
             vote_auths[0].into(),
             voting_epoch_id,
-            vote_hash,
-            Hash::new_unique(),
-            payout_root,
+            Hash::zeroed(),
             group_id,
             0,
         );
         test_env().process_instruction(
             &bad_ix,
-            &accounts,
+            &bad_accounts,
             &[Check::err(TapeError::BadVoteHash.into())],
         );
 
@@ -220,9 +218,7 @@ mod tests {
             fee_payer.into(),
             vote_auths[1].into(),
             voting_epoch_id,
-            vote_hash,
             snapshot_hash,
-            payout_root,
             group_id,
             0,
         );
@@ -239,9 +235,7 @@ mod tests {
                     fee_payer.into(),
                     vote_auths[i].into(),
                     voting_epoch_id,
-                    vote_hash,
                     snapshot_hash,
-                    payout_root,
                     group_id,
                     i as u64,
                 )
@@ -250,7 +244,6 @@ mod tests {
 
         let expected_target_epoch = Epoch {
             snapshot_hash,
-            payout_root,
             ..target_epoch
         };
         let expected_proposal = proposal.pack_with(&[1u8]);

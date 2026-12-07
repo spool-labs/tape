@@ -38,9 +38,6 @@ pub struct Node {
     /// The last epoch this node's pool was advanced via AdvancePool.
     pub latest_advance_epoch: EpochNumber,
 
-    /// The last epoch this node claimed block fees via ClaimBlockFees.
-    pub latest_claim_epoch: EpochNumber,
-
     /// First epoch covered by the current open pool rate span.
     pub rate_span_start: EpochNumber,
 
@@ -112,9 +109,9 @@ mod tests {
 
     use super::*;
 
-    const NODE_SIZE: usize = 816;
+    const NODE_SIZE: usize = 800;
 
-    // Node layout is 816 bytes with no trailing padding.
+    // Node layout is 800 bytes with no trailing padding.
     #[test]
     fn node_size() {
         assert_eq!(size_of::<Node>(), NODE_SIZE);

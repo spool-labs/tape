@@ -80,9 +80,6 @@ pub struct NodePreferences {
 
     /// The preferred upload window in slots before a block freezes.
     pub upload_window: u64,
-
-    /// The preferred SOL fee per coded non-system track paid into `FeeVault`.
-    pub block_fee: Coin<SOL>,
 }
 
 impl NodePreferences {
@@ -116,7 +113,6 @@ impl NodePreferences {
             )
             && is_between(self.block_size, floor.block_size, ceiling.block_size)
             && is_between(self.upload_window, floor.upload_window, ceiling.upload_window)
-            && is_between(self.block_fee, floor.block_fee, ceiling.block_fee)
     }
 }
 
@@ -141,7 +137,7 @@ fn is_between<Value: PartialOrd>(value: Value, floor: Value, ceiling: Value) -> 
 mod tests {
     use super::*;
 
-    use crate::block::{MAX_BLOCK_FEE, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
+    use crate::block::{MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
 
     const HIGHEST: NodePreferences = NodePreferences {
         committee_size: u64::MAX,
@@ -157,7 +153,6 @@ mod tests {
         challenge_cadence: u64::MAX,
         block_size: MAX_BLOCK_SIZE,
         upload_window: MAX_UPLOAD_WINDOW,
-        block_fee: MAX_BLOCK_FEE,
     };
 
     const LOWEST: NodePreferences = NodePreferences {
@@ -174,7 +169,6 @@ mod tests {
         challenge_cadence: 1,
         block_size: 1,
         upload_window: 1,
-        block_fee: SOL(0),
     };
 
     const BOUNDS: PreferenceBounds = PreferenceBounds { floor: LOWEST, ceiling: HIGHEST };
@@ -216,7 +210,6 @@ mod tests {
             NodePreferences { epoch_duration: EpochDuration(1_209_601), ..HIGHEST },
             NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..HIGHEST },
             NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..HIGHEST },
-            NodePreferences { block_fee: SOL(MAX_BLOCK_FEE.0 + 1), ..HIGHEST },
         ];
 
         for result in results {

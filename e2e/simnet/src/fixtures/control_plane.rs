@@ -9,7 +9,7 @@ use tape_api::helpers::{build_authority_with_tokens_ix, build_close_ata_ix};
 use tape_api::instruction::{
     build_add_to_blacklist_ix, build_advance_pool_ix, build_join_committee_ix,
     build_propose_eviction_ix, build_propose_invalidation_ix, build_propose_standby_ix,
-    build_set_access_threshold_ix, build_set_block_fee_ix, build_set_block_size_ix,
+    build_set_access_threshold_ix, build_set_block_size_ix,
     build_set_committee_size_ix, build_set_spool_groups_ix, build_set_upload_window_ix,
     build_stake_with_pool_ix, build_vote_eviction_ix, build_vote_invalidation_ix,
     build_vote_standby_ix,
@@ -19,7 +19,7 @@ use tape_core::bft::is_supermajority;
 use tape_core::spooler::GroupIndex;
 use tape_core::system::{BlacklistEntry, NodeStatus};
 use tape_core::track::types::CompressedTrackProof;
-use tape_core::types::coin::{Coin, SOL, TAPE};
+use tape_core::types::coin::TAPE;
 use tape_core::types::{EpochNumber, SpoolIndex};
 use tape_crypto::Address;
 use tracing::trace;
@@ -854,29 +854,6 @@ impl SimnetScenario<'_> {
             )
             .await
             .with_context(|| format!("set upload_window for node {node_index}"))?;
-        Ok(())
-    }
-
-    pub async fn set_block_fee(&self, node_index: usize, block_fee: Coin<SOL>) -> Result<()> {
-        let payer = self.harness.admin();
-        let node = &self.harness.nodes()[node_index];
-        let ix = build_set_block_fee_ix(
-            payer.pubkey().into(),
-            node.authority().into(),
-            self.node_address(node_index).into(),
-            block_fee,
-        );
-        self.harness
-            .chain()
-            .send_capped_with_signers_and_advance(
-                payer,
-                Self::CU_MED,
-                vec![ix],
-                &[node.keypair()],
-                self.harness.config().slot_advance_per_tx,
-            )
-            .await
-            .with_context(|| format!("set block_fee for node {node_index}"))?;
         Ok(())
     }
 }

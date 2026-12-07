@@ -9,16 +9,15 @@ use crate::program::{
 };
 use crate::errors::TapeError;
 use crate::program::tapedrive::{
-    epoch_pda, fee_vault_pda, group_pda, snapshot_tape_pda, vote_pda,
+    epoch_pda, group_pda, snapshot_tape_pda, vote_pda,
 };
-use crate::state::{Archive, Epoch, FeeVault, Group, System, Tape, Treasury, Vote};
+use crate::state::{Archive, Epoch, Group, System, Tape, Treasury, Vote};
 
 pub trait AccountInfoLoader {
     fn is_system(&self) -> Result<&Self, ProgramError>;
     fn is_epoch(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
     fn is_group(&self, epoch: EpochNumber, group: GroupIndex) -> Result<&Self, ProgramError>;
     fn is_vote(&self, proposal: Address, group: GroupIndex) -> Result<&Self, ProgramError>;
-    fn is_fee_vault(&self, vault_index: u8) -> Result<&Self, ProgramError>;
     fn is_snapshot_tape(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
     fn is_archive(&self) -> Result<&Self, ProgramError>;
     fn is_archive_ata(&self) -> Result<&Self, ProgramError>;
@@ -60,14 +59,6 @@ impl AccountInfoLoader for AccountInfo<'_> {
 
         self.has_address(&vote_address)?
             .is_type::<Vote>(&tapedrive::ID)
-    }
-
-    fn is_fee_vault(&self, vault_index: u8) -> Result<&Self, ProgramError> {
-        let (vault_address, _) = fee_vault_pda(vault_index);
-        let vault_address: Pubkey = vault_address.into();
-
-        self.has_address(&vault_address)?
-            .is_type::<FeeVault>(&tapedrive::ID)
     }
 
     fn is_snapshot_tape(&self, epoch: EpochNumber) -> Result<&Self, ProgramError> {

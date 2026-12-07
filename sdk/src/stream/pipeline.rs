@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, ErasureCode};
 use tape_core::track::data::{KeyInput, KeyInputSlice};
-use tape_core::types::{StorageUnits, TapeNumber, TrackNumber};
+use tape_core::types::{StorageUnits, TrackNumber};
 use tape_crypto::hash::Hash;
 use tape_protocol::Api;
 use tape_rpc::Rpc;
@@ -52,7 +52,6 @@ const RESOLVE_CONCURRENCY: usize = 3;
 pub(crate) async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
     size: StorageUnits,
     chunk_count: TrackNumber,
     profile: ErasureCode,
@@ -123,7 +122,6 @@ where
             let sent = register_coded_processed(
                 client,
                 tape_key,
-                Some(tape_id),
                 KeyInput::Chunk(file_key_hash),
                 plan,
                 Operation::WriteStream,

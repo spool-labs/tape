@@ -391,9 +391,6 @@ fn seed_fixture(fixture: &ChainFixture, seeded: &SeededWorld) -> Result<()> {
     }
 
     fixture.seed_account(&seeded.system.address, &tapedrive::ID, &seeded.system.data)?;
-    for account in &seeded.fee_vaults {
-        fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
-    }
     for account in &seeded.epochs {
         fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
     }

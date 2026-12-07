@@ -49,9 +49,6 @@ pub struct Epoch {
 
     /// Counts the nodes that hold a spool in this epoch.
     pub active_count: u64,
-
-    /// Merkle root of block-fee payouts for this epoch.
-    pub payout_root: Hash,
 }
 
 tape_solana::state!(AccountType, Epoch);
@@ -72,9 +69,9 @@ mod tests {
 
     use super::*;
 
-    const EPOCH_SIZE: usize = 320;
+    const EPOCH_SIZE: usize = 280;
 
-    // Epoch layout is 320 bytes with no trailing padding.
+    // Epoch layout is 280 bytes with no trailing padding.
     #[test]
     fn epoch_size() {
         assert_eq!(size_of::<Epoch>(), EPOCH_SIZE);

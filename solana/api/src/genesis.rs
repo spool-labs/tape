@@ -1,12 +1,12 @@
 use tape_core::block::{
-    DEFAULT_BLOCK_FEE, DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
+    DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
     LOCALNET_CLOSE_GRACE_SLOTS, SIMNET_CLOSE_GRACE_SLOTS,
 };
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::system::NodePreferences;
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
 use tape_core::types::{BasisPoints, EpochDuration, StorageUnits};
-use tape_core::types::coin::{Coin, SOL, TAPE};
+use tape_core::types::coin::{Coin, TAPE};
 
 use crate::program::token::ONE_TAPE;
 use crate::program::tapedrive::{
@@ -33,7 +33,6 @@ pub struct GenesisConfig {
     pub challenge_cadence: u64,
     pub block_size: u64,
     pub upload_window: u64,
-    pub block_fee: Coin<SOL>,
     pub close_grace_slots: u64,
 }
 
@@ -93,7 +92,6 @@ const MAINNET: GenesisConfig = GenesisConfig {
     challenge_cadence: 5,                          // 5 slots
     block_size: DEFAULT_BLOCK_SIZE,
     upload_window: DEFAULT_UPLOAD_WINDOW,
-    block_fee: DEFAULT_BLOCK_FEE,
     close_grace_slots: DEFAULT_CLOSE_GRACE_SLOTS,
 };
 
@@ -143,7 +141,6 @@ impl From<&GenesisConfig> for NodePreferences {
             challenge_cadence: config.challenge_cadence,
             block_size: config.block_size,
             upload_window: config.upload_window,
-            block_fee: config.block_fee,
         }
     }
 }

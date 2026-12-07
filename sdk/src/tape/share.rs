@@ -1,4 +1,4 @@
-//! On-chain permissions (`Permission` PDAs) and signed encrypted keyring tracks (`KeyKind::Share`).
+//! On-chain permissions and signed encrypted keyring tracks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -241,7 +241,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             write_key_input_track(
                 self,
                 operator,
-                Some(created.tape_number),
                 KeyInput::Share(target_keyring_hash),
                 &keyring_bytes,
                 None,
@@ -365,7 +364,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 write_key_input_track(
                     self,
                     operator,
-                    Some(discovered.tape.id),
                     KeyInput::Share(keyring_key_hash(scope_hash, next_index)),
                     &keyring_bytes,
                     None,

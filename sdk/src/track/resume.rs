@@ -121,11 +121,6 @@ impl TapeContents {
         Ok(self.tracks.get(&content).copied())
     }
 
-    /// The tape's numeric identifier from chain.
-    pub(crate) fn tape_number(&self) -> TapeNumber {
-        self.tape_number
-    }
-
     /// A write lands with the tape's flags added, and a content-address
     /// lookup has to match that
     pub(crate) fn track_flags(&self, flags: u64) -> u64 {
@@ -156,7 +151,6 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
             None => write_stored_track(
                 client,
                 tape_key,
-                Some(contents.tape_number),
                 name,
                 content_type,
                 data,
@@ -176,7 +170,6 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
         None => write_encoded_track(
             client,
             tape_key,
-            Some(contents.tape_number),
             name,
             content_type,
             data,

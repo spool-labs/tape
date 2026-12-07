@@ -7,7 +7,7 @@ use tape_rpc::Rpc;
 use tape_api::state::Tape;
 use tape_core::prelude::{CompressedTrack, ErasureCode};
 use tape_core::track::types::TrackFlags;
-use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
+use tape_core::types::{ContentType, StorageUnits, TrackNumber};
 use tape_crypto::hash::{hash, Hash};
 use tape_digest::content_digest::ContentDigest;
 use tape_privacy::errors::PrivacyError;
@@ -254,7 +254,7 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
     validate_stream_size(size).map_err(stream_error)?;
     let profile = stream_profile(client).await?;
 
-    let (tape_id, chunk_count, contents) =
+    let (chunk_count, contents) =
         start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources = stream::iter(
         data.chunks(full_chunk_size(profile).as_usize())
@@ -263,7 +263,6 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
     let entries = pipeline_chunks(
         client,
         tape_key,
-        tape_id,
         size,
         chunk_count,
         profile,
@@ -276,7 +275,6 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
     finish_manifest(
         client,
         tape_key,
-        tape_id,
         contents.as_ref(),
         name,
         content_type,
@@ -300,7 +298,7 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     validate_stream_size(size).map_err(stream_error)?;
     let profile = stream_profile(client).await?;
 
-    let (tape_id, chunk_count, contents) =
+    let (chunk_count, contents) =
         start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources =
         stream::unfold((&mut reader, 0usize), move |(reader, chunk_index)| async move {
@@ -313,7 +311,6 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     let entries = pipeline_chunks(
         client,
         tape_key,
-        tape_id,
         size,
         chunk_count,
         profile,
@@ -327,7 +324,6 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     finish_manifest(
         client,
         tape_key,
-        tape_id,
         contents.as_ref(),
         name,
         content_type,
@@ -346,32 +342,31 @@ async fn stream_profile<Blockchain: Rpc, Cluster: Api>(
     Ok(network_params(client, Some(Operation::WriteStream)).await?.profile)
 }
 
-/// The tape id and segment count for a write, plus one listing of the tape on a resume, which skips the capacity preflight
+/// The segment count for a write, plus one listing of the tape on a resume, which skips the capacity preflight
 async fn start_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     file_key_hash: Hash,
     size: StorageUnits,
     profile: ErasureCode,
-) -> Result<(TapeNumber, TrackNumber, Option<TapeContents>), TapedriveError> {
+) -> Result<(TrackNumber, Option<TapeContents>), TapedriveError> {
     if !client.write_options.resume {
-        let (tape, chunk_count) =
-            prepare_write(client, tape_key, file_key_hash, size, profile).await?;
-        return Ok((tape.id, chunk_count, None));
+        let chunk_count = prepare_write(client, tape_key, file_key_hash, size, profile).await?;
+        return Ok((chunk_count, None));
     }
     let chunk_count = chunk_count_for_size(size, profile).map_err(stream_error)?;
     let contents = TapeContents::load(client, tape_key.address()).await?;
-    Ok((contents.tape_number(), chunk_count, Some(contents)))
+    Ok((chunk_count, Some(contents)))
 }
 
-/// Validate the write upfront, returning the fetched tape and the chunk count.
+/// Validate the write upfront, returning the chunk count.
 async fn prepare_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     file_key_hash: Hash,
     size: StorageUnits,
     profile: ErasureCode,
-) -> Result<(Tape, TrackNumber), TapedriveError> {
+) -> Result<TrackNumber, TapedriveError> {
     let timer = client
         .timer(Operation::WriteStream, Phase::Preflight)
         .bytes(size.to_bytes());
@@ -394,7 +389,7 @@ async fn prepare_write<Blockchain: Rpc, Cluster: Api>(
 
         let tape = client.get_tape(&tape_key.address()).await?;
         preflight(&tape, total_size, tracks_needed)?;
-        Ok((tape, chunk_count))
+        Ok(chunk_count)
     }
     .await;
     timer.finish_result(&result);

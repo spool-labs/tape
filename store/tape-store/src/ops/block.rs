@@ -237,7 +237,7 @@ impl<S: Store> BlockOps for TapeStore<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_core::types::{SlotNumber, SOL};
+    use tape_core::types::SlotNumber;
     use tape_crypto::address::Address;
     use tape_store_memory::MemoryStore;
 
@@ -270,7 +270,6 @@ mod tests {
             total_groups: 4,
             block_size: 100,
             upload_window: 600,
-            block_fee: SOL(1_000),
             closed_at_slot: Some(SlotNumber(2000)),
             sealed_next_block_number: Some(5),
             sealed_next_track_height: Some(420),

@@ -3,9 +3,7 @@
 //! 1. Multi-track block fill (`block_size = 2`): tracks stay `Registered` and
 //!    readable while `< block_size`, cut & freeze after `upload_window` once the
 //!    2nd track lands, nodes submit `ProposeBlock` bitmaps, both tracks
-//!    certify (`>= 14` ones), `FeeVault` collects `2 * block_fee`, `Snapshot`
-//!    commits `payout_root`, and a participating node claims its payout via
-//!    `ClaimBlockFees`.
+//!    certify (`>= 14` ones), and `Snapshot` commits the epoch snapshot hash.
 //! 2. Partial epoch close-out, `410 Gone` upload rejection at `AdvanceEpoch`,
 //!    monotonic global counters, and `1 -> 2` group resize: a leftover
 //!    `< block_size` track closes out via Epoch 1's nodes during `close_grace`,
@@ -22,35 +20,28 @@ use std::time::Duration;
 
 use bytemuck::Zeroable;
 use reqwest::StatusCode;
-use solana_signer::Signer;
-use tape_api::compute::CLAIM_BLOCK_FEES_CU;
-use tape_api::instruction::build_claim_block_fees_ix;
-use tape_api::program::tapedrive::{TrackAddress, fee_vault_pda};
+use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::block::{FEE_VAULT_COUNT, SIMNET_CLOSE_GRACE_SLOTS, verify_payout_proof};
+use tape_core::block::SIMNET_CLOSE_GRACE_SLOTS;
 use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::coin::SOL;
 use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex, StorageUnits};
 use tape_crypto::{Address, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestNode, run_simnet_test,
 };
-use tape_node::features::block::payouts::{build_payout_proof, compute_epoch_payouts};
-use tape_rpc::Rpc;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::transfer::uploader::SliceWithProof;
 use tape_store::ops::{BlockOps, TrackOps};
 
 const NODE_COUNT: usize = TAPENET_GROUP_SIZE;
-const BLOCK_FEE: tape_core::types::coin::Coin<SOL> = SOL(1_000);
 const UPLOAD_WINDOW: u64 = 6;
 const PAYLOAD_BYTES: usize = 32 * 1024;
 const RESERVE_EPOCHS: u64 = 6;
 
 #[test]
-fn block_fill_and_claim() {
-    run_simnet_test(block_fill_and_claim_inner);
+fn block_fill_and_certify() {
+    run_simnet_test(block_fill_and_certify_inner);
 }
 
 #[test]
@@ -64,22 +55,18 @@ fn below_quorum_withholding() {
 }
 
 /// Scenario 1:
-/// - `block_size = 2`, `upload_window = 6`, `block_fee = SOL(1_000)`.
+/// - `block_size = 2`, `upload_window = 6`.
 /// - 1st coded track stays `Registered` and readable while `< 2` tracks, with 0
 ///   blocks cut.
 /// - 2nd coded track cuts Block 0 `[0, 2)`, freezes after `upload_window`,
-///   triggers async `ProposeBlock`, certifies both tracks (`>= 14` ones), and
-///   collects `2 * block_fee` in `FeeVault`.
-/// - Epoch 1 -> Epoch 2 `Snapshot` commits `payout_root`.
-/// - Participating node claims its payout via `ClaimBlockFees` and double-claim
-///   is rejected.
-async fn block_fill_and_claim_inner() {
+///   triggers async `ProposeBlock`, and certifies both tracks (`>= 14` ones).
+/// - Epoch 1 -> Epoch 2 `Snapshot` commits a non-zero `snapshot_hash`.
+async fn block_fill_and_certify_inner() {
     let mut harness = SimnetBuilder::new()
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .block_size(2)
         .upload_window(UPLOAD_WINDOW)
-        .block_fee(BLOCK_FEE)
         .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
@@ -105,9 +92,6 @@ async fn block_fill_and_claim_inner() {
     assert_eq!(epoch1_initial.id, EpochNumber(1));
     assert_eq!(epoch1_initial.preferences.block_size, 2);
     assert_eq!(epoch1_initial.preferences.upload_window, UPLOAD_WINDOW);
-    assert_eq!(epoch1_initial.preferences.block_fee, BLOCK_FEE);
-
-    let vaults_before = total_fee_vault_lamports(&harness).await;
 
     let sdk = scenario.sdk(harness.admin());
     let tape_key = TapeKey::generate();
@@ -206,16 +190,7 @@ async fn block_fill_and_claim_inner() {
     assert_eq!(sdk.read(&track_a.address()).await.expect("read A"), data_a);
     assert_eq!(sdk.read(&track_b.address()).await.expect("read B"), data_b);
 
-    // FeeVaults collected exactly `2 * block_fee`.
-    let vaults_after = total_fee_vault_lamports(&harness).await;
-    let expected_fees = 2 * BLOCK_FEE.0;
-    assert_eq!(
-        vaults_after.saturating_sub(vaults_before),
-        expected_fees,
-        "FeeVaults should collect exactly 2 * block_fee ({expected_fees} lamports)"
-    );
-
-    // Advance Epoch 1 -> Epoch 2 so Snapshot(1) commits payout_root.
+    // Advance Epoch 1 -> Epoch 2 and verify Snapshot(1) commits snapshot_hash.
     let epoch2 = scenario
         .self_advance_epoch(epoch_timeout)
         .await
@@ -231,123 +206,10 @@ async fn block_fill_and_claim_inner() {
         .await
         .expect("read sealed epoch 1");
     assert_ne!(
-        epoch1_sealed.payout_root,
+        epoch1_sealed.snapshot_hash,
         Hash::zeroed(),
-        "Snapshot(1) must commit a non-zero payout_root"
+        "Snapshot(1) must commit a non-zero snapshot_hash"
     );
-
-    // Compute canonical payouts from node 0's store and verify root matches on-chain.
-    let payouts = compute_epoch_payouts(
-        &harness.nodes()[0].context().store,
-        EpochNumber(1),
-        BLOCK_FEE,
-    )
-    .expect("compute_epoch_payouts");
-    assert_eq!(payouts.payout_root, epoch1_sealed.payout_root);
-    let total_payout: u64 = payouts.entries.iter().map(|(_, amt)| amt.0).sum();
-    assert_eq!(
-        total_payout, expected_fees,
-        "payout entries must sum to 2 * block_fee"
-    );
-    assert!(
-        payouts.entries.len() >= quorum,
-        "at least quorum nodes earned block fees"
-    );
-
-    // Participating node claims its payout via ClaimBlockFees.
-    let (target_node_addr, expected_amount) = payouts.entries[0];
-    assert!(expected_amount.0 > 0);
-    let (leaf_index, proof_amount, proof) = build_payout_proof(&payouts.entries, target_node_addr)
-        .expect("build_payout_proof")
-        .expect("target node present in payout tree");
-    assert_eq!(proof_amount, expected_amount);
-    assert!(verify_payout_proof(
-        epoch1_sealed.payout_root,
-        target_node_addr,
-        expected_amount,
-        leaf_index,
-        &proof,
-    ));
-
-    let target_idx = (0..NODE_COUNT)
-        .find(|&idx| Address::from(scenario.node_address(idx)) == target_node_addr)
-        .expect("find target node in harness");
-    let target_node = harness.node(target_idx).expect("target node");
-    let authority_addr: Address = target_node.authority().into();
-    let balance_before = harness
-        .chain()
-        .rpc()
-        .get_account(&authority_addr)
-        .await
-        .expect("target authority account before claim")
-        .lamports;
-
-    let all_vaults: Vec<u8> = (0..FEE_VAULT_COUNT).collect();
-    let claim_ix = build_claim_block_fees_ix(
-        harness.admin().pubkey().into(),
-        authority_addr,
-        target_node_addr,
-        EpochNumber(1),
-        expected_amount,
-        leaf_index,
-        &proof,
-        &all_vaults,
-    )
-    .expect("build_claim_block_fees_ix");
-
-    harness
-        .chain()
-        .send_capped_with_signers_and_advance(
-            harness.admin(),
-            CLAIM_BLOCK_FEES_CU,
-            vec![claim_ix.clone()],
-            &[target_node.keypair()],
-            harness.config().slot_advance_per_tx,
-        )
-        .await
-        .expect("ClaimBlockFees should succeed");
-
-    let balance_after = harness
-        .chain()
-        .rpc()
-        .get_account(&authority_addr)
-        .await
-        .expect("target authority account after claim")
-        .lamports;
-    assert_eq!(
-        balance_after - balance_before,
-        expected_amount.0,
-        "node authority balance should increase by exact payout share"
-    );
-
-    let vaults_after_claim = total_fee_vault_lamports(&harness).await;
-    assert_eq!(
-        vaults_after.saturating_sub(vaults_after_claim),
-        expected_amount.0,
-        "FeeVaults should decrease by exact claimed payout"
-    );
-
-    let epoch1_after_claim = scenario
-        .read_epoch_at(EpochNumber(1))
-        .await
-        .expect("read epoch 1 after claim");
-    assert_eq!(
-        epoch1_after_claim.payout_root, epoch1_sealed.payout_root,
-        "Epoch is read-only during ClaimBlockFees"
-    );
-
-    // Duplicate claim for the same epoch must be rejected.
-    let dup = harness
-        .chain()
-        .send_capped_with_signers_and_advance(
-            harness.admin(),
-            CLAIM_BLOCK_FEES_CU,
-            vec![claim_ix],
-            &[target_node.keypair()],
-            harness.config().slot_advance_per_tx,
-        )
-        .await;
-    assert!(dup.is_err(), "duplicate ClaimBlockFees must be rejected");
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -378,7 +240,6 @@ async fn epoch_closeout_and_resize_inner() {
         .runtime_mode(NodeRuntimeMode::Full)
         .block_size(2)
         .upload_window(UPLOAD_WINDOW)
-        .block_fee(BLOCK_FEE)
         .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
@@ -718,7 +579,6 @@ async fn below_quorum_withholding_inner() {
         .runtime_mode(NodeRuntimeMode::Full)
         .block_size(1)
         .upload_window(UPLOAD_WINDOW)
-        .block_fee(BLOCK_FEE)
         .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
@@ -878,21 +738,6 @@ fn patterned_bytes(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| seed.wrapping_add((i.wrapping_mul(31) >> 3) as u8))
         .collect()
-}
-
-async fn total_fee_vault_lamports(harness: &SimnetHarness) -> u64 {
-    let mut sum = 0u64;
-    for vault_index in 0..FEE_VAULT_COUNT {
-        let (vault_addr, _) = fee_vault_pda(vault_index);
-        let account = harness
-            .chain()
-            .rpc()
-            .get_account(&vault_addr)
-            .await
-            .expect("read FeeVault account");
-        sum = sum.saturating_add(account.lamports);
-    }
-    sum
 }
 
 fn find_node_by_address(harness: &SimnetHarness, node_addr: Address) -> &TestNode {

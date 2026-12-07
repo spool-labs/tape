@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
 use tape_core::spooler::GroupIndex;
 use tape_core::track::blob::BlobEncoding;
-use tape_core::types::coin::{Coin, SOL};
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
     WallTime,
@@ -208,7 +207,6 @@ pub struct EpochBlockMeta {
     pub total_groups: u64,
     pub block_size: u64,
     pub upload_window: u64,
-    pub block_fee: Coin<SOL>,
     pub closed_at_slot: Option<SlotNumber>,
     pub sealed_next_block_number: Option<u64>,
     pub sealed_next_track_height: Option<u64>,

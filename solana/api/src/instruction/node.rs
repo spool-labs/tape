@@ -10,7 +10,7 @@ use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::{BasisPoints, EpochDuration, EpochNumber, StorageUnits};
-use tape_core::types::coin::{Coin, SOL, TAPE};
+use tape_core::types::coin::{Coin, TAPE};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -126,12 +126,6 @@ pub struct SetBlockSize {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SetUploadWindow {
     pub upload_window: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct SetBlockFee {
-    pub block_fee: Coin<SOL>,
 }
 
 #[repr(C)]
@@ -542,26 +536,6 @@ pub fn build_set_upload_window_ix(
             AccountMeta::new_readonly(system_address.into(), false),
         ],
         data: SetUploadWindow { upload_window }.to_bytes(),
-    }
-}
-
-pub fn build_set_block_fee_ix(
-    fee_payer: Address,
-    authority: Address,
-    node_address: Address,
-    block_fee: Coin<SOL>,
-) -> Instruction {
-    let (system_address, _) = system_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(authority.into(), true),
-            AccountMeta::new(node_address.into(), false),
-            AccountMeta::new_readonly(system_address.into(), false),
-        ],
-        data: SetBlockFee { block_fee }.to_bytes(),
     }
 }
 

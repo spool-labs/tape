@@ -6,9 +6,6 @@ use tape_core::{
     types::{coin::TAPE, BasisPoints, EpochNumber, StorageUnits},
 };
 use tape_crypto::{Address, Hash};
-pub use tape_core::block::{
-    DEFAULT_BLOCK_FEE, MAX_BLOCK_FEE
-};
 
 use super::token::MINT_ADDRESS;
 
@@ -52,7 +49,6 @@ pub const PROPOSAL_EVICTION:    &[u8] = b"eviction";
 pub const PROPOSAL_STANDBY:     &[u8] = b"standby";
 pub const PROPOSAL_INVALIDATE:  &[u8] = b"invalidate";
 pub const VOTE:                 &[u8] = b"vote";
-pub const FEE_VAULT:            &[u8] = b"fee_vault";
 pub const SNAPSHOT_TAPE:        &[u8] = b"snapshot_tape";
 pub const EVENT:                &[u8] = b"event";
 pub const PERMISSION:           &[u8] = b"permission";
@@ -326,11 +322,6 @@ pub fn invalidation_proposal_pda(voting: EpochNumber, hash: Hash) -> (Address, u
 #[inline(always)]
 pub fn vote_pda(proposal: Address, group: GroupIndex) -> (Address, u8) {
     Address::find_program_address(&[VOTE, proposal.as_ref(), &group.pack()], id())
-}
-
-#[inline(always)]
-pub fn fee_vault_pda(vault_index: u8) -> (Address, u8) {
-    Address::find_program_address(&[FEE_VAULT, &[vault_index]], id())
 }
 
 #[inline(always)]

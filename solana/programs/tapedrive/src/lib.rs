@@ -26,10 +26,7 @@ use crate::system::{
     process_start_network,
 };
 use crate::blacklist::{process_add_to_blacklist, process_remove_from_blacklist};
-use crate::block::{
-    process_claim_block_fees,
-    process_propose_block,
-};
+use crate::block::process_propose_block;
 use crate::epoch::{
     process_advance_epoch,
     process_commit_epoch,
@@ -41,7 +38,6 @@ use crate::node::{
     process_join_committee,
     process_register_node,
     process_set_authority,
-    process_set_block_fee,
     process_set_block_size,
     process_set_burn_fee_bps,
     process_set_challenge_cadence,
@@ -163,7 +159,6 @@ pub fn process_instruction(
         TapeInstruction::ClaimCommission => process_claim_commission(accounts, data)?,
         TapeInstruction::SetBlockSize => process_set_block_size(accounts, data)?,
         TapeInstruction::SetUploadWindow => process_set_upload_window(accounts, data)?,
-        TapeInstruction::SetBlockFee => process_set_block_fee(accounts, data)?,
         TapeInstruction::AddToBlacklist => process_add_to_blacklist(accounts, data)?,
         TapeInstruction::RemoveFromBlacklist => process_remove_from_blacklist(accounts, data)?,
 
@@ -213,9 +208,8 @@ pub fn process_instruction(
         TapeInstruction::RegisterReader => process_register_reader(accounts, data)?,
         TapeInstruction::CloseReader => process_close_reader(accounts, data)?,
 
-        // Block & Fees
+        // Block
         TapeInstruction::ProposeBlock => process_propose_block(accounts, data)?,
-        TapeInstruction::ClaimBlockFees => process_claim_block_fees(accounts, data)?,
     }
 
     Ok(())

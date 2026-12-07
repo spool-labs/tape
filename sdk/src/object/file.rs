@@ -135,7 +135,7 @@ async fn store_file_track<Blockchain: Rpc, Cluster: Api>(
     if client.write_options.resume {
         return resume_track(client, operator, name, content_type, data, flags).await;
     }
-    write_stored_track(client, operator, None, name, content_type, data, None, flags).await
+    write_stored_track(client, operator, name, content_type, data, None, flags).await
 }
 
 /// Run the hash pass over a file on disk, on a blocking thread

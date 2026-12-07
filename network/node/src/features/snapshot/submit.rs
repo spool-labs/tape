@@ -44,7 +44,7 @@ where
     // Skip proposing if a proposal for this same vote hash already landed, or the
     // round already reached a canonical snapshot hash. A proposal for any
     // other hash says nothing about this one.
-    let own = (candidate.voting_epoch, candidate.vote_hash);
+    let own = (candidate.voting_epoch, candidate.snapshot_hash);
     if proposed.lock().is_ok_and(|seen| seen.contains(&own)) {
         return Ok(());
     }
@@ -59,7 +59,7 @@ where
     let outcome = submit_if_at_tip(
         &ctx.ingest,
         "propose_snapshot",
-        submit_propose_snapshot(ctx, candidate.voting_epoch, candidate.vote_hash),
+        submit_propose_snapshot(ctx, candidate.voting_epoch, candidate.snapshot_hash),
     )
     .await;
 
@@ -81,7 +81,7 @@ where
         TxOutcome::Confirmed(txid) => {
             info!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 %txid,
                 "snapshot: proposal submitted"
             );
@@ -92,7 +92,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 ?err,
                 "snapshot: proposal program error"
             );
@@ -103,7 +103,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: proposal already submitted"
             );
@@ -114,7 +114,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: stale proposal ignored"
             );
@@ -125,7 +125,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: proposal transaction rejected"
             );
@@ -136,7 +136,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: proposal transport error"
             );
@@ -144,7 +144,7 @@ where
         TxOutcome::SkippedStale => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.vote_hash,
+                hash = %candidate.snapshot_hash,
                 "snapshot: proposal deferred, ingest stale"
             );
         }
@@ -196,9 +196,7 @@ where
             submit_vote_snapshot(
                 ctx,
                 candidate.voting_epoch,
-                candidate.vote_hash,
                 candidate.snapshot_hash,
-                candidate.payout_root,
                 group,
                 spool_index,
             ),
@@ -434,10 +432,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bytemuck::Zeroable;
     use tape_api::program::tapedrive::snapshot_proposal_pda;
     use tape_api::state::Tape;
-    use tape_core::system::hash_snapshot_vote;
     use tape_core::types::SlotNumber;
 
     use super::*;
@@ -446,15 +442,11 @@ mod tests {
 
     fn candidate(epoch: EpochNumber) -> SnapshotCandidate {
         let snapshot_hash = Hash::new_unique();
-        let payout_root = Hash::zeroed();
-        let vote_hash = hash_snapshot_vote(snapshot_hash, payout_root);
         SnapshotCandidate {
             voting_epoch: epoch,
             target_epoch: epoch.prev(),
             end_slot: SlotNumber(1),
             snapshot_hash,
-            payout_root,
-            vote_hash,
             tape: Tape::snapshot(epoch.prev()),
             tracks: Vec::new(),
         }
@@ -474,7 +466,7 @@ mod tests {
         let (vote, _) = snapshot_proposal_pda(
             candidate.voting_epoch,
             candidate.target_epoch,
-            candidate.vote_hash,
+            candidate.snapshot_hash,
         );
         ctx.rpc.rpc().get_account(&vote).await.is_ok()
     }
@@ -504,7 +496,7 @@ mod tests {
         ctx.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.vote_hash);
+        let own = (candidate.voting_epoch, candidate.snapshot_hash);
         let other = (candidate.voting_epoch, Hash::new_unique());
         let proposed = Mutex::new(HashSet::from([other]));
 
@@ -524,7 +516,7 @@ mod tests {
         ctx.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.vote_hash);
+        let own = (candidate.voting_epoch, candidate.snapshot_hash);
         let proposed = Mutex::new(HashSet::from([own]));
 
         submit_snapshot_proposal(&ctx, &candidate, &CancellationToken::new(), &proposed)
@@ -543,7 +535,7 @@ mod tests {
         second.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.vote_hash);
+        let own = (candidate.voting_epoch, candidate.snapshot_hash);
         let cancel = CancellationToken::new();
         submit_snapshot_proposal(&first, &candidate, &cancel, &Mutex::new(HashSet::new()))
             .await

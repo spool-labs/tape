@@ -369,7 +369,7 @@ mod tests {
     use tape_api::event::{EpochAdvanced, EventType, SpoolSynced, TrackWritten};
     use tape_api::instruction::{build_event_ix, build_track_write_ix};
     use tape_api::program::tapedrive::{
-        self, epoch_pda, fee_vault_pda, system_pda, tape_pda, EVENT_ADDRESS,
+        self, system_pda, tape_pda, EVENT_ADDRESS,
     };
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
@@ -649,11 +649,8 @@ mod tests {
                 fee_payer.into(),
                 authority.into(),
                 system_pda().0.into(),
-                epoch_pda(EpochNumber(1)).0.into(),
                 tape.into(),
-                fee_vault_pda(1).0.into(),
                 slot_hashes,
-                Pubkey::default(),
                 EVENT_ADDRESS.into(),
                 tapedrive::ID,
             ];
@@ -669,8 +666,6 @@ mod tests {
                 self.fee_payer,
                 self.authority,
                 self.tape,
-                TapeNumber(1),
-                EpochNumber(1),
                 blob,
                 TrackFlags::NONE,
             )
@@ -1094,11 +1089,8 @@ mod tests {
             fee_payer.into(),
             authority.into(),
             system.into(),
-            epoch_pda(EpochNumber(1)).0.into(),
             tape.into(),
-            fee_vault_pda(1).0.into(),
             slot_hashes,
-            Pubkey::default(),
             EVENT_ADDRESS.into(),
         ];
         let writable: Vec<Pubkey> = vec![tapedrive_program];
@@ -1114,8 +1106,6 @@ mod tests {
             fee_payer,
             authority,
             tape,
-            TapeNumber(1),
-            EpochNumber(1),
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(inner_data.to_vec()),

@@ -1,7 +1,7 @@
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, StorageUnits};
 use tape_core::track::data::KeyInput;
-use tape_core::types::{ContentType, TapeNumber};
+use tape_core::types::ContentType;
 use tape_protocol::Api;
 use tape_rpc::Rpc;
 
@@ -144,7 +144,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = register_inline(
             self,
             tape_key,
-            None,
             key_input,
             raw,
             Operation::WriteInline,
@@ -215,7 +214,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = async {
             let plan = encode_blob(self, data, Operation::WriteCoded).await?;
             let key_input = to_key_input(name, content_type, size);
-            register_coded(self, tape_key, None, key_input, plan, Operation::WriteCoded, flags)
+            register_coded(self, tape_key, key_input, plan, Operation::WriteCoded, flags)
                 .await
         }
         .await;
@@ -279,7 +278,6 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
     let written = write_stored_track(
         client,
         tape_key,
-        None,
         &stored.name,
         stored.content_type,
         stored.payload.as_slice(),
@@ -293,11 +291,9 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Write a single track as it is, after the encryption step
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     name: &[u8],
     content_type: ContentType,
     data: &[u8],
@@ -307,15 +303,13 @@ pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     if let Some(plan) = &plan {
         check_plan_matches(plan, data)?;
     }
-    write_encoded_track(client, tape_key, tape_id, name, content_type, data, plan, flags).await
+    write_encoded_track(client, tape_key, name, content_type, data, plan, flags).await
 }
 
 /// Write a single track with a plan already known to be the encode of `data`
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     name: &[u8],
     content_type: ContentType,
     data: &[u8],
@@ -325,16 +319,14 @@ pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
     let size = StorageUnits::from_bytes(data.len() as u64);
     let key_input = to_key_input(name, content_type, size);
 
-    write_key_input_track(client, tape_key, tape_id, key_input, data, plan, flags).await
+    write_key_input_track(client, tape_key, key_input, data, plan, flags).await
 }
 
 /// Write a single track for any [`KeyInput`] (including `KeyInput::Share`),
 /// choosing inline when it fits the transaction limit and coded otherwise.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     key_input: KeyInput,
     data: &[u8],
     plan: Option<UploadPlan>,
@@ -349,7 +341,6 @@ pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
             return register_inline(
                 client,
                 tape_key,
-                tape_id,
                 key_input,
                 data,
                 Operation::WriteTrack,
@@ -371,7 +362,6 @@ pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
         let (written, plan) = register_coded(
             client,
             tape_key,
-            tape_id,
             key_input,
             plan,
             Operation::WriteTrack,

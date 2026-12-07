@@ -18,7 +18,7 @@ use tape_core::track::data::{
     TrackObjectInfo,
 };
 use tape_core::track::types::KeyKind;
-use tape_core::types::{ContentType, EpochNumber, TapeNumber};
+use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Hash};
 use tape_protocol::Api;
 use tape_retry::{retry, RetryConfig};
@@ -127,19 +127,15 @@ pub(crate) fn to_key_input(
 }
 
 /// Register an inline track and wait for its event
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_inline<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     key_input: KeyInput,
     raw: &[u8],
     operation: Operation,
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
-    let (tape_id, epoch) =
-        resolve_register_context(client, &tape_key.address(), tape_id, operation).await?;
-    let register = prepare_inline_register(client, tape_key, tape_id, epoch, key_input, raw, flags)?;
+    let register = prepare_inline_register(client, tape_key, key_input, raw, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
     let resolved = resolve_registers(client, sent).await?;
 
@@ -152,38 +148,30 @@ pub(crate) async fn register_inline<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Register an encoded blob and wait for its event
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_coded<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     key_input: KeyInput,
     plan: UploadPlan,
     operation: Operation,
     flags: u64,
 ) -> Result<(CompressedTrack, UploadPlan), TapedriveError> {
     let sent =
-        register_coded_processed(client, tape_key, tape_id, key_input, plan, operation, flags)
-            .await?;
+        register_coded_processed(client, tape_key, key_input, plan, operation, flags).await?;
 
     resolve_sent_coded(client, sent).await
 }
 
 /// Send an encoded blob's register and return once it is processed
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_coded_processed<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: Option<TapeNumber>,
     key_input: KeyInput,
     plan: UploadPlan,
     operation: Operation,
     flags: u64,
 ) -> Result<SentCoded, TapedriveError> {
-    let (tape_id, epoch) =
-        resolve_register_context(client, &tape_key.address(), tape_id, operation).await?;
-    let register =
-        prepare_coded_register(client, tape_key, tape_id, epoch, key_input, plan, flags)?;
+    let register = prepare_coded_register(client, tape_key, key_input, plan, flags)?;
     let sent = send_registers(client, tape_key, vec![register], operation).await?;
 
     match sent.into_iter().next() {
@@ -194,33 +182,10 @@ pub(crate) async fn register_coded_processed<Blockchain: Rpc, Cluster: Api>(
     }
 }
 
-/// Resolve the tape id and active epoch needed to build `TrackWrite`, reusing
-/// already-loaded values when present.
-async fn resolve_register_context<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape: &Address,
-    tape_id: Option<TapeNumber>,
-    _operation: Operation,
-) -> Result<(TapeNumber, EpochNumber), TapedriveError> {
-    let tape_id = match tape_id {
-        Some(id) => id,
-        None => client.get_tape(tape).await?.id,
-    };
-    let epoch = client
-        .rpc()
-        .get_system()
-        .await
-        .map_err(TapedriveError::Rpc)?
-        .current_epoch;
-    Ok((tape_id, epoch))
-}
-
 /// Build the register transaction for an inline track.
 pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
-    epoch: EpochNumber,
     key_input: KeyInput,
     raw: &[u8],
     flags: u64,
@@ -232,8 +197,6 @@ pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
         payer.pubkey().into(),
         tape_key.pubkey().into(),
         tape_key.address(),
-        tape_id,
-        epoch,
         BlobInfo {
             key_input,
             data: BlobData::Inline(raw.to_vec()),
@@ -258,8 +221,6 @@ pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
 pub(crate) fn prepare_coded_register<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
-    epoch: EpochNumber,
     key_input: KeyInput,
     plan: UploadPlan,
     flags: u64,
@@ -268,8 +229,7 @@ pub(crate) fn prepare_coded_register<Blockchain: Rpc, Cluster: Api>(
     let bytes = plan.storage_units.to_bytes();
     let blob = plan_blob(&plan);
     let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), blob.get_hash());
-    let instruction =
-        build_coded_write(payer.pubkey().into(), tape_key, tape_id, epoch, key_input, blob, flags)?;
+    let instruction = build_coded_write(payer.pubkey().into(), tape_key, key_input, blob, flags)?;
 
     Ok(PreparedRegister {
         instruction,
@@ -445,8 +405,6 @@ fn inline_write_data_limit() -> usize {
 fn build_coded_write(
     payer: Address,
     tape_key: &impl TapeOperator,
-    tape_id: TapeNumber,
-    epoch: EpochNumber,
     key_input: KeyInput,
     blob: BlobEncoding,
     flags: u64,
@@ -455,8 +413,6 @@ fn build_coded_write(
         payer,
         tape_key.pubkey().into(),
         tape_key.address(),
-        tape_id,
-        epoch,
         BlobInfo {
             key_input,
             data: BlobData::Coded(blob),
@@ -665,7 +621,7 @@ mod tests {
     use tape_api::instruction::parse_track_write;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::{TrackFlags, TrackState, ValueKind};
-    use tape_core::types::{BlockHeight, EpochNumber, TapeNumber, TrackNumber};
+    use tape_core::types::{BlockHeight, TapeNumber, TrackNumber};
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::hash::hash;
     use tape_crypto::tx::Txid;
@@ -750,8 +706,6 @@ mod tests {
                 Address::from([1; 32]),
                 Address::from([2; 32]),
                 Address::from([3; 32]),
-                TapeNumber(1),
-                EpochNumber(1),
                 BlobInfo {
                     key_input: KeyInput::Value(None),
                     data: BlobData::Inline(blob(len)),
@@ -845,8 +799,6 @@ mod tests {
                 prepare_coded_register(
                     &client,
                     &tape_key,
-                    TapeNumber(1),
-                    EpochNumber(1),
                     key_input,
                     plan,
                     TrackFlags::NONE,
@@ -883,8 +835,6 @@ mod tests {
                 prepare_inline_register(
                     &client,
                     &tape_key,
-                    TapeNumber(1),
-                    EpochNumber(1),
                     key_input,
                     &blob(size),
                     TrackFlags::NONE,
@@ -922,8 +872,6 @@ mod tests {
         let register = prepare_inline_register(
             client,
             tape_key,
-            TapeNumber(1),
-            EpochNumber(1),
             key_input.clone(),
             raw,
             flags,
@@ -949,8 +897,6 @@ mod tests {
         let register = prepare_coded_register(
             client,
             tape_key,
-            TapeNumber(1),
-            EpochNumber(1),
             key_input.clone(),
             plan,
             flags,

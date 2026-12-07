@@ -8,7 +8,7 @@ use tape_core::track::blob::BlobEncoding;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
 use tape_core::types::{
     ChunkNumber, ContentType, EpochNumber, SlotNumber, VirtualGroup, SpoolIndex, StorageUnits,
-    StripeCount, TapeNumber, TrackNumber, WallTime, SOL,
+    StripeCount, TapeNumber, TrackNumber, WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::hash::{hash, Hash};
@@ -455,7 +455,6 @@ fn block_certification_columns_flushed() {
         total_groups: 2,
         block_size: 2,
         upload_window: 10,
-        block_fee: SOL(1_000),
         closed_at_slot: None,
         sealed_next_block_number: None,
         sealed_next_track_height: None,

@@ -19,9 +19,8 @@ pub const MEASURED_CU_HEADROOM_PERCENT: u64 = 25;
 // address. Each event an instruction emits is one call to the program itself,
 // about 2,800 CU, and the measured figures include it.
 
-// On-chain votes, block proposals/fee claims, and node setting updates.
+// On-chain votes, block proposals, and node setting updates.
 pub const PROPOSE_BLOCK_CU:        u32 =  50_000;
-pub const CLAIM_BLOCK_FEES_CU:     u32 =  50_000;
 pub const FINALIZE_SNAPSHOT_CU:    u32 = 100_000;
 pub const VOTE_SNAPSHOT_CU:        u32 = 100_000;
 pub const VOTE_ASSIGNMENT_CU:      u32 = 100_000;
@@ -32,7 +31,6 @@ pub const VOTE_INVALIDATION_CU:    u32 = 100_000;
 pub const SET_VOTE_AUTHORITY_CU:   u32 =  15_000;
 pub const SET_BLOCK_SIZE_CU:       u32 =  15_000;
 pub const SET_UPLOAD_WINDOW_CU:    u32 =  15_000;
-pub const SET_BLOCK_FEE_CU:        u32 =  15_000;
 
 // CPI-bearing: AdvanceEpoch moves the subsidy release through SPL Token, and
 // FinalizeGroup creates the Group account. ~23k and ~30k CU measured.

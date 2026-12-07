@@ -1,12 +1,12 @@
 use tape_solana::*;
 use tape_core::block::{
-    DEFAULT_CLOSE_GRACE_SLOTS, MAX_BLOCK_FEE, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW,
+    DEFAULT_CLOSE_GRACE_SLOTS, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW,
 };
 use tape_core::encoding::{EncodingProfile, ErasureCode};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, MAX_LIVE_GROUPS};
 use tape_core::system::{NodePreferences, PreferenceBounds};
 use tape_core::thresholds::{NetworkParams, Thresholds, TrustModel};
-use tape_core::types::coin::{SOL, TAPE};
+use tape_core::types::coin::TAPE;
 use tape_core::types::{
     BasisPoints, BitmapRead, EpochDuration, EpochNumber, SpoolBitmap, StorageUnits,
 };
@@ -157,7 +157,6 @@ impl System {
             challenge_cadence: 1,
             block_size: 1,
             upload_window: 1,
-            block_fee: SOL(0),
         };
 
         let ceiling = NodePreferences {
@@ -174,7 +173,6 @@ impl System {
             challenge_cadence: u64::MAX,
             block_size: MAX_BLOCK_SIZE,
             upload_window: MAX_UPLOAD_WINDOW,
-            block_fee: MAX_BLOCK_FEE,
         };
 
         Ok(PreferenceBounds { floor, ceiling })
@@ -328,7 +326,6 @@ mod tests {
             challenge_cadence: 1,
             block_size: 1,
             upload_window: 1,
-            block_fee: SOL(0),
             ..NodePreferences::zeroed()
         };
 
@@ -348,7 +345,6 @@ mod tests {
         assert_eq!(ceiling.epoch_duration, EpochDuration(1_209_600));
         assert_eq!(ceiling.block_size, MAX_BLOCK_SIZE);
         assert_eq!(ceiling.upload_window, MAX_UPLOAD_WINDOW);
-        assert_eq!(ceiling.block_fee, MAX_BLOCK_FEE);
         assert!(ceiling.is_within(&bounds));
 
         let over = [
@@ -358,7 +354,6 @@ mod tests {
             NodePreferences { epoch_duration: EpochDuration(1_209_601), ..ceiling },
             NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..ceiling },
             NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..ceiling },
-            NodePreferences { block_fee: SOL(MAX_BLOCK_FEE.0 + 1), ..ceiling },
         ];
         for settings in over {
             assert!(!settings.is_within(&bounds));
