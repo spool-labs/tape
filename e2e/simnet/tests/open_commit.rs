@@ -119,7 +119,7 @@ async fn open_commit_inner() {
     }
     let outcome = format!(
         "open commit: joined={} holders={} spools:{spools}",
-        epoch.joined_count, epoch.holder_count
+        epoch.joined_count, epoch.active_count
     );
     println!("{outcome}");
     append_log(&outcome);
@@ -132,9 +132,9 @@ async fn open_commit_inner() {
         epoch.joined_count
     );
     assert!(
-        epoch.holder_count <= stalled.preferences.committee_size,
+        epoch.active_count <= stalled.preferences.committee_size,
         "{} nodes hold spools past the cap",
-        epoch.holder_count
+        epoch.active_count
     );
 
     harness.stop_all().await.expect("stop runtimes");

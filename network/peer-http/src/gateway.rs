@@ -438,22 +438,6 @@ impl Api for GatewayApi {
         Err(unsupported("repair"))
     }
 
-    async fn certify(&self, _node: Address, _req: &CertifyReq) -> Result<CertifyRes, ApiError> {
-        Err(unsupported("certify"))
-    }
-
-    async fn invalidate(
-        &self,
-        _node: Address,
-        _req: &InvalidateReq,
-    ) -> Result<InvalidateRes, ApiError> {
-        Err(unsupported("invalidate"))
-    }
-
-    async fn vote(&self, _node: Address, _req: &VoteReq) -> Result<VoteRes, ApiError> {
-        Err(unsupported("vote"))
-    }
-
     async fn challenge(&self, _node: Address, _req: &ChallengeReq) -> Result<ChallengeRes, ApiError> {
         Err(unsupported("challenge"))
     }

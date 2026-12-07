@@ -21,8 +21,10 @@ pub struct Epoch {
     /// The state of the current epoch.
     pub state: EpochState,
 
-    /// Seed from the slot hash, written when the epoch before is committed,
-    /// and for epoch 1 when the network starts.
+    /// Settings for this epoch, written when the assignment vote lands.
+    pub preferences: NodePreferences,
+
+    /// Seed from the slot hash.
     pub nonce: Hash,
 
     /// Voted on snapshot hash for the previous epoch.
@@ -31,26 +33,25 @@ pub struct Epoch {
     /// Voted on assignment hash for the next epoch.
     pub assignment_hash: Hash,
 
-    /// Number of spool groups created in this epoch so far.
-    pub total_groups: u64,
-
     /// Sum of spool storage assigned to nodes at the end of the last epoch.
     pub total_assigned: StorageUnits,
 
-    /// Counts the nodes that joined this epoch. A join adds one and an
-    /// eviction takes one off.
-    pub joined_count: u64,
-
-    /// Sums the stake of the nodes that joined this epoch, counted at each
-    /// join.
+    /// Sums the stake of the nodes that joined this epoch.
     pub joined_stake: Coin<TAPE>,
 
-    /// Counts the nodes that hold a spool in this epoch. It never passes the
-    /// committee size in force while the assignment is finalized.
-    pub holder_count: u64,
+    /// The number of groups created so far. 
+    /// We can't start the epoch until we have all groups that should exist created.
+    pub total_groups: u64,
 
-    /// Settings for this epoch, written when the assignment vote lands.
-    pub preferences: NodePreferences,
+    /// Count of nodes that want to be part of the active set.
+    /// This number can exceed the number of nodes that will actually be assigned to groups.
+    pub joined_count: u64,
+
+    /// Counts the nodes that hold a spool in this epoch.
+    pub active_count: u64,
+
+    /// Merkle root of block-fee payouts for this epoch.
+    pub payout_root: Hash,
 }
 
 tape_solana::state!(AccountType, Epoch);
@@ -71,9 +72,9 @@ mod tests {
 
     use super::*;
 
-    const EPOCH_SIZE: usize = 264;
+    const EPOCH_SIZE: usize = 320;
 
-    // an Epoch grows by three 8-byte counters, with no padding
+    // Epoch layout is 320 bytes with no trailing padding.
     #[test]
     fn epoch_size() {
         assert_eq!(size_of::<Epoch>(), EPOCH_SIZE);

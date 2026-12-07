@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use tape_api::genesis::GenesisConfig;
+use tape_core::block::LOCALNET_CLOSE_GRACE_SLOTS;
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
 
@@ -30,11 +31,16 @@ impl LocalnetConfig {
     pub fn genesis(&self) -> Result<GenesisConfig, ThresholdError> {
         let profile = validate_profile(self.trust_model, self.profile.into())?;
 
+        let localnet = GenesisConfig::localnet();
         Ok(GenesisConfig {
             profile,
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
-            ..GenesisConfig::localnet()
+            block_size: localnet.block_size,
+            upload_window: localnet.upload_window,
+            block_fee: localnet.block_fee,
+            close_grace_slots: LOCALNET_CLOSE_GRACE_SLOTS,
+            ..localnet
         })
     }
 }

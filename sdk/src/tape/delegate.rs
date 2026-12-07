@@ -8,7 +8,7 @@ use crate::keys::tape_key::TapeKey;
 use crate::tapedrive::Tapedrive;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
-    /// Set the delegate allowed to write, certify, and delete tracks on a tape.
+    /// Set the delegate allowed to write and delete tracks on a tape.
     pub async fn set_tape_delegate(
         &self,
         tape_key: &TapeKey,

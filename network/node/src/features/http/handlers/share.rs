@@ -14,7 +14,7 @@ use tape_store::error::Result as StoreResult;
 use tape_store::types::{ShareKey, ShareRecord};
 use tape_store_api::Store;
 
-use crate::features::block::pending_tracks::PendingTracks;
+use crate::features::ingest::pending_tracks::PendingTracks;
 use crate::features::http::auth::{local_access_threshold, MaybeStakedPeer};
 use crate::features::http::error::RouteError;
 use crate::features::http::handlers::track::parse_tape;
@@ -143,7 +143,7 @@ mod tests {
         preferences.access_threshold = TAPE(1);
         ctx.peer_manager.add_peer(PeerNode {
             node: ctx.node_address(),
-            bls_pubkey: Zeroable::zeroed(),
+            vote_authority: Address::default(),
             tls_pubkey: Zeroable::zeroed(),
             network_address: Zeroable::zeroed(),
             name: Zeroable::zeroed(),

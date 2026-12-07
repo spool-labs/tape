@@ -95,12 +95,20 @@ mod tests {
         let write = change(&record(written(tape, 3)));
         let delete = change(&record(ReplayableEvent::DeleteTrack { track, epoch: EpochNumber(2) }));
         let invalidate = change(&record(ReplayableEvent::InvalidateTrack { track, epoch: EpochNumber(2) }));
-        let certify = change(&record(ReplayableEvent::CertifyTrack { track, epoch: EpochNumber(2) }));
+        let block = change(&record(ReplayableEvent::BlockProposed {
+            epoch: EpochNumber(2),
+            group: tape_core::spooler::GroupIndex(0),
+            block_number: 1,
+            spool_index: 0,
+            node: Address::new_unique(),
+            bit_count: 1,
+            bitmap: vec![0b0000_0001],
+        }));
 
         assert_eq!(write, Some(Change::Written { tape, track_number: TrackNumber(3) }));
         assert_eq!(delete, Some(Change::Removed { track }));
         assert_eq!(invalidate, Some(Change::Removed { track }));
-        assert_eq!(certify, None);
+        assert_eq!(block, None);
     }
 
     // a close and a rewind change the tape as a whole

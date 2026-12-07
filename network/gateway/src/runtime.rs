@@ -12,8 +12,8 @@ use tape_node::core::channels::{
 };
 use tape_node::core::error::NodeError;
 use tape_node::core::types::{ChannelName, ServiceName};
-use tape_node::features::block::ingest_monitor;
-use tape_node::features::block::ingestor::BlockIngestor;
+use tape_node::features::ingest::ingest_monitor;
+use tape_node::features::ingest::ingestor::BlockIngestor;
 use tape_node::features::bootstrap::{self, LiveStart};
 use tape_node::features::replay::manager::ReplayManager;
 use tape_node::features::state::manager::StateManager;

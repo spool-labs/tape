@@ -1,20 +1,20 @@
 use tape_store_api::Store;
 use tape_blocks::capture_block;
-use tape_core::encoding::ErasureCode;
 use tape_core::snapshot::replay::SnapshotLog;
 use tape_core::types::EpochNumber;
-use tape_store::ops::EventLogOps;
+use tape_store::ops::{BlockOps, EventLogOps};
+use tape_store::types::BlockCursor;
 use tape_store::TapeStore;
 use tracing::debug;
 
 use crate::core::error::NodeError;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::replay::types::ReplayBatch;
-use crate::features::store::apply::{apply_event, DeletePolicy};
+use crate::features::store::apply::{apply_event, seal_epoch_blocks, ApplyParams, DeletePolicy};
 use crate::features::store::manager::persist_batch;
 
 pub type ReplayPersistFn<Db> =
-    fn(&TapeStore<Db>, &ReplayBatch, ErasureCode) -> Result<(), NodeError>;
+    fn(&TapeStore<Db>, &ReplayBatch, ApplyParams) -> Result<(), NodeError>;
 
 pub struct ReplayEngine<'a, Db: Store> {
     store: &'a TapeStore<Db>,
@@ -22,17 +22,17 @@ pub struct ReplayEngine<'a, Db: Store> {
     // The newest epoch the store took from a snapshot. A replayed block's
     // events of that epoch and earlier are already in the store.
     snapshot_epoch: Option<EpochNumber>,
-    // The network's profile: how wide a commitment is and how big a slice gets.
-    profile: ErasureCode,
+    // The network's profile, certification quorum, and close-out grace window.
+    params: ApplyParams,
 }
 
 impl<'a, Db: Store> ReplayEngine<'a, Db> {
-    pub fn new(store: &'a TapeStore<Db>, current_epoch: EpochNumber, profile: ErasureCode) -> Self {
+    pub fn new(store: &'a TapeStore<Db>, current_epoch: EpochNumber, params: ApplyParams) -> Self {
         Self {
             store,
             current_epoch,
             snapshot_epoch: None,
-            profile,
+            params,
         }
     }
 
@@ -59,7 +59,7 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
             block.slot,
             &block.instructions,
             &block.instruction_tx_ids,
-            self.profile,
+            self.params.profile,
         )?;
 
         let rows: Vec<_> = captured.events.iter().map(|entry| (entry.epoch, &entry.record)).collect();
@@ -95,7 +95,7 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
         persist: ReplayPersistFn<Db>,
     ) -> Result<usize, NodeError> {
         let (batch, event_count) = self.capture_and_journal(block)?;
-        persist(self.store, &batch, self.profile)?;
+        persist(self.store, &batch, self.params)?;
         Ok(event_count)
     }
 
@@ -110,19 +110,49 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
             "bootstrap: applying snapshot log"
         );
 
+        let closed_at_slot = self
+            .store
+            .get_epoch_block_meta(log.epoch)
+            .map_err(store_error)?
+            .and_then(|meta| meta.closed_at_slot);
+        let mut sealed = false;
+
         // A snapshot log is a closed epoch, so no round still counts its deletes.
         for entry in &log.entries {
+            if !sealed {
+                if let Some(close_slot) = closed_at_slot {
+                    if entry.slot >= close_slot {
+                        seal_epoch_blocks(self.store, log.epoch, close_slot)?;
+                        sealed = true;
+                    }
+                }
+            }
             for record in &entry.records {
                 apply_event(
                     self.store,
                     entry.slot,
                     entry.block_time,
                     &record.event,
-                    self.profile,
+                    self.params,
                     DeletePolicy::AtOnce,
                 )?;
             }
         }
+
+        if !sealed {
+            if let Some(close_slot) = closed_at_slot {
+                seal_epoch_blocks(self.store, log.epoch, close_slot)?;
+            }
+        }
+
+        // Restore the canonical global block/track-height cursor sealed with this snapshot.
+        self.store
+            .put_block_cursor(BlockCursor {
+                next_block_number: log.next_block_number,
+                next_track_height: log.next_track_height,
+                open_block_start_height: log.next_track_height,
+            })
+            .map_err(store_error)?;
 
         self.current_epoch = log.epoch;
         self.snapshot_epoch = Some(log.epoch);
@@ -152,6 +182,10 @@ mod tests {
 
     const EPOCH: EpochNumber = EpochNumber(4);
 
+    fn test_params() -> ApplyParams {
+        ApplyParams::for_profile(TAPENET_PROFILE)
+    }
+
     fn block(slot: u64, instructions: Vec<ParsedInstruction>) -> ParsedBlock {
         ParsedBlock {
             slot: SlotNumber(slot),
@@ -167,7 +201,7 @@ mod tests {
     #[test]
     fn stamps_the_advance_block() {
         let store = TapeStore::new(MemoryStore::new());
-        let mut engine = ReplayEngine::new(&store, EpochNumber(4), TAPENET_PROFILE);
+        let mut engine = ReplayEngine::new(&store, EpochNumber(4), test_params());
 
         let (quiet, _) = engine.capture_and_journal(&block(10, Vec::new())).expect("capture");
         assert_eq!(quiet.advanced_epoch, None);
@@ -214,7 +248,7 @@ mod tests {
     // a node that applied the block during the epoch, and the snapshot log of that epoch
     fn lived(block: &ParsedBlock) -> (TapeStore<MemoryStore>, SnapshotLog) {
         let store = TapeStore::new(MemoryStore::new());
-        ReplayEngine::new(&store, EPOCH, TAPENET_PROFILE)
+        ReplayEngine::new(&store, EPOCH, test_params())
             .apply_block(block)
             .expect("apply block");
 
@@ -223,6 +257,8 @@ mod tests {
             epoch: EPOCH,
             start_slot: block.slot,
             end_slot: block.slot,
+            next_block_number: 0,
+            next_track_height: 0,
             entries,
         };
 
@@ -238,7 +274,7 @@ mod tests {
         let (lived, log) = lived(&turn);
 
         let store = TapeStore::new(MemoryStore::new());
-        let mut late = ReplayEngine::new(&store, EpochNumber(0), TAPENET_PROFILE);
+        let mut late = ReplayEngine::new(&store, EpochNumber(0), test_params());
         late.apply_snapshot_log(&log).expect("apply snapshot log");
         late.apply_block(&turn).expect("apply block");
 
@@ -259,7 +295,7 @@ mod tests {
         let (_, log) = lived(&last);
 
         let store = TapeStore::new(MemoryStore::new());
-        let mut late = ReplayEngine::new(&store, EpochNumber(0), TAPENET_PROFILE);
+        let mut late = ReplayEngine::new(&store, EpochNumber(0), test_params());
         late.apply_snapshot_log(&log).expect("apply snapshot log");
         let events = late.apply_block(&last).expect("apply block");
 
@@ -277,11 +313,11 @@ mod tests {
         let (lived, log) = lived(&turn);
 
         let store = TapeStore::new(MemoryStore::new());
-        ReplayEngine::new(&store, EpochNumber(0), TAPENET_PROFILE)
+        ReplayEngine::new(&store, EpochNumber(0), test_params())
             .apply_snapshot_log(&log)
             .expect("apply snapshot log");
 
-        let mut restarted = ReplayEngine::new(&store, EPOCH, TAPENET_PROFILE);
+        let mut restarted = ReplayEngine::new(&store, EPOCH, test_params());
         restarted.set_snapshot_epoch(Some(EPOCH));
         restarted.apply_block(&turn).expect("apply block");
 

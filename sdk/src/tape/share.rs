@@ -1,4 +1,4 @@
-//! On-chain shares (`Share` PDAs) and signed encrypted keyring tracks (`KeyKind::Share`).
+//! On-chain permissions (`Permission` PDAs) and signed encrypted keyring tracks (`KeyKind::Share`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -8,12 +8,12 @@ use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
 use tracing::debug;
 
-use tape_api::compute::{CLOSE_SHARE_CU, ROTATE_TAPE_KEY_CU};
+use tape_api::compute::{CLOSE_PERMISSION_CU, ROTATE_TAPE_KEY_CU};
 use tape_api::instruction::{
-    build_close_share_ix, build_create_share_ix, build_rotate_tape_key_ix,
+    build_close_permission_ix, build_create_permission_ix, build_rotate_tape_key_ix,
 };
-use tape_api::program::tapedrive::{self, share_pda, TrackAddress};
-use tape_api::state::{Share, Tape};
+use tape_api::program::tapedrive::{self, permission_pda, TrackAddress};
+use tape_api::state::{Permission, Tape};
 use tape_core::share::{keyring_key_hash, FOLDER_END};
 use tape_core::track::data::KeyInput;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
@@ -41,8 +41,8 @@ use crate::bootstrap::counts_against_peer;
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::Operation;
-use crate::tape::reader_key::{
-    fetch_verified_reader_keys, validate_reader_key, MAX_ACCOUNTS_PER_CALL,
+use crate::tape::reader::{
+    fetch_verified_readers, validate_reader, MAX_ACCOUNTS_PER_CALL,
 };
 use crate::tapedrive::Tapedrive;
 use crate::track::resume::load_verified_tracks;
@@ -52,7 +52,7 @@ use crate::track::{queryable_peers, ReadRole};
 /// Minimum peer fan-out when listing shares so no single rogue node can omit grants.
 const MIN_SHARE_FAN_OUT: usize = 3;
 
-/// Maximum `CloseShare` instructions packed into a single transaction.
+/// Maximum `ClosePermission` instructions packed into a single transaction.
 const MAX_CLOSES_PER_TX: usize = 16;
 
 /// Verified on-chain share grant for one reader on one file or folder scope of a tape.
@@ -70,7 +70,7 @@ pub struct ShareInfo {
 }
 
 impl ShareInfo {
-    fn from_onchain(address: Address, share: &Share) -> Self {
+    fn from_onchain(address: Address, share: &Permission) -> Self {
         Self {
             address,
             tape: share.tape,
@@ -89,9 +89,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Share a named file (`b"notes.txt"`) or folder (`b"photos/"`) with `reader` for `ttl`.
     ///
     /// Executes Solana first, then Tapedrive, then best-effort cleanup:
-    /// 1. Creates the on-chain `Share` PDA (atomically closing any existing PDA at the same
+    /// 1. Creates the on-chain `Permission` PDA (atomically closing any existing PDA at the same
     ///    address first and refunding its original `rent_payer`).
-    /// 2. Builds, signs, writes, and certifies the updated `KeyKind::Share` keyring track at
+    /// 2. Builds, signs, and writes the updated `KeyKind::Share` keyring track at
     ///    the tape's current `encryption_index` containing all active readers for this scope.
     /// 3. On mutable tapes, best-effort deletes the previous keyring track for this scope and
     ///    `encryption_index`.
@@ -113,13 +113,13 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let (normalized_path, is_folder, scope_hash) =
             parse_and_encrypt_scope(&encryption_key, &tape_addr, path)?;
 
-        // Fail closed before creating any Share PDA if the target reader has not registered
-        // a valid post-quantum ReaderKey PDA on-chain.
+        // Fail closed before creating any Permission PDA if the target reader has not registered
+        // a valid post-quantum Reader PDA on-chain.
         let target_rk = self
-            .get_reader_key(&reader)
+            .get_reader(&reader)
             .await?
-            .ok_or(TapedriveError::ReaderKeyNotRegistered(reader))?;
-        let target_reader_key = validate_reader_key(reader_pubkey, &target_rk)?;
+            .ok_or(TapedriveError::ReaderNotRegistered(reader))?;
+        let target_reader_key = validate_reader(reader_pubkey, &target_rk)?;
 
         let auth = ReadAuth::issue_default(operator.keypair(), tape_addr);
         with_read_auth(Some(auth), async {
@@ -178,14 +178,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             let verified_existing = fetch_verified_shares(self, &candidates).await?;
 
             // Step 1 (Solana first): close any existing PDA at `(tape, reader, scope_hash)` and
-            // create the new immutable Share PDA atomically.
-            let (share_address, _) = share_pda(tape_addr, reader, scope_hash);
+            // create the new immutable Permission PDA atomically.
+            let (share_address, _) = permission_pda(tape_addr, reader, scope_hash);
             let payer_addr: Address = payer.pubkey().into();
             let signer_addr: Address = operator.pubkey().into();
 
             let mut ixs = Vec::with_capacity(2);
-            if let Some(existing) = fetch_optional_share(self, share_address).await? {
-                ixs.push(build_close_share_ix(
+            if let Some(existing) = fetch_optional_permission(self, share_address).await? {
+                ixs.push(build_close_permission_ix(
                     payer_addr,
                     signer_addr,
                     tape_addr,
@@ -195,7 +195,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             }
 
             let expiry = unix_now().saturating_add(ttl_secs);
-            ixs.push(build_create_share_ix(
+            ixs.push(build_create_permission_ix(
                 payer_addr,
                 signer_addr,
                 tape_addr,
@@ -208,11 +208,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 .send_instructions_with_signers(payer, ixs, &[operator.keypair()])
                 .await?;
 
-            let created = fetch_optional_share(self, share_address)
+            let created = fetch_optional_permission(self, share_address)
                 .await?
                 .ok_or(TapedriveError::NotFound)?;
 
-            // Step 2 (Tapedrive second): build, write, and certify the updated keyring track.
+            // Step 2 (Tapedrive second): build and write the updated keyring track.
             let active_readers = resolve_share_keyring_readers(
                 self,
                 &verified_existing,
@@ -241,6 +241,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             write_key_input_track(
                 self,
                 operator,
+                Some(created.tape_number),
                 KeyInput::Share(target_keyring_hash),
                 &keyring_bytes,
                 None,
@@ -270,10 +271,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     /// Revoke `reader`'s access to `path` using Prepare -> Commit -> Cleanup.
     ///
-    /// - If the `Share` PDA is already stale (from an earlier rewind/renew/tape incarnation),
+    /// - If the `Permission` PDA is already stale (from an earlier rewind/renew/tape incarnation),
     ///   closes the PDA without rotating `encryption_index`.
     /// - Otherwise, prepares new `K_next` keyrings at `encryption_index + 1` for every surviving
-    ///   active scope on the tape before atomically closing the target `Share` PDA and rotating
+    ///   active scope on the tape before atomically closing the target `Permission` PDA and rotating
     ///   `Tape.encryption_index` on Solana. On mutable tapes, best-effort deletes old `K_curr` tracks.
     pub async fn unshare(
         &self,
@@ -290,8 +291,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let (normalized_path, is_folder, target_scope_hash) =
             parse_and_encrypt_scope(&encryption_key, &tape_addr, path)?;
 
-        let (target_addr, _) = share_pda(tape_addr, reader, target_scope_hash);
-        let target_share = fetch_optional_share(self, target_addr)
+        let (target_addr, _) = permission_pda(tape_addr, reader, target_scope_hash);
+        let target_share = fetch_optional_permission(self, target_addr)
             .await?
             .ok_or(TapedriveError::NotFound)?;
 
@@ -304,7 +305,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         if target_share.tape_number != tape.id
             || target_share.tape_rewind_count != tape.rewind_count
         {
-            let ix = build_close_share_ix(
+            let ix = build_close_permission_ix(
                 payer_addr,
                 signer_addr,
                 tape_addr,
@@ -335,14 +336,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             })?;
 
             // Prepare: group remaining active readers by scope, excluding the revoked share,
-            // and batch-fetch their verified on-chain ReaderKey PDAs (skipping any closed/invalid
-            // existing reader keys so they cannot DoS unshare for surviving readers).
+            // and batch-fetch their verified on-chain Reader PDAs (skipping any closed/invalid
+            // existing readers so they cannot DoS unshare for surviving readers).
             let surviving_by_scope =
                 resolve_unshare_keyring_readers(self, &discovered.active_shares, target_addr)
                     .await?;
 
-            // Write & certify `K_next` at `index + 1` for every scope that still has >= 1 active reader
-            // with a valid ReaderKey PDA. Any failure here (e.g., NoSpace) aborts cleanly with Solana untouched.
+            // Write `K_next` at `index + 1` for every scope that still has >= 1 active reader
+            // with a valid Reader PDA. Any failure here (e.g., NoSpace) aborts cleanly with Solana untouched.
             for (scope_hash, readers) in surviving_by_scope {
                 let meta = discovered
                     .scopes
@@ -364,6 +365,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 write_key_input_track(
                     self,
                     operator,
+                    Some(discovered.tape.id),
                     KeyInput::Share(keyring_key_hash(scope_hash, next_index)),
                     &keyring_bytes,
                     None,
@@ -372,9 +374,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 .await?;
             }
 
-            // Commit: CloseShare + RotateTapeKey in one atomic Solana transaction.
+            // Commit: ClosePermission + RotateTapeKey in one atomic Solana transaction.
             let ixs = vec![
-                build_close_share_ix(
+                build_close_permission_ix(
                     payer_addr,
                     signer_addr,
                     tape_addr,
@@ -399,7 +401,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Revoke all shares on the operator's tape and rotate `Tape.encryption_index`.
     ///
     /// Discovers all shares via multi-peer fan-out, Merkle-verified `KeyKind::Share` tracks,
-    /// and Solana `getMultipleAccounts`, closes every `Share` PDA (putting `RotateTapeKey` in the
+    /// and Solana `getMultipleAccounts`, closes every `Permission` PDA (putting `RotateTapeKey` in the
     /// first transaction when any share belongs to the current tape incarnation), and on mutable
     /// tapes best-effort deletes old keyring tracks.
     pub async fn unshare_all(
@@ -416,7 +418,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         with_read_auth(Some(auth), async {
             let discovered = discover_tape_shares(self, &encryption_key, tape_addr).await?;
 
-            let mut shares_to_close: Vec<(Address, Share)> = Vec::new();
+            let mut shares_to_close: Vec<(Address, Permission)> = Vec::new();
             let mut seen = HashSet::new();
             for (addr, share) in discovered
                 .active_shares
@@ -447,7 +449,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 let close_ixs: Vec<Instruction> = shares_to_close
                     .iter()
                     .map(|(addr, share)| {
-                        build_close_share_ix(
+                        build_close_permission_ix(
                             payer_addr,
                             signer_addr,
                             tape_addr,
@@ -477,7 +479,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     }
 
     /// List all active, unexpired, Solana-verified shares on `tape`.
-    pub async fn list_shares(&self, tape: &Address) -> Result<Vec<ShareInfo>, TapedriveError> {
+    pub async fn list_shared(&self, tape: &Address) -> Result<Vec<ShareInfo>, TapedriveError> {
         let tape_account = self.get_tape(tape).await?;
         let items = fan_out_shares_by_tape(self, *tape).await?;
 
@@ -519,7 +521,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             }
         }
 
-        let verified_shares: Vec<(Address, Share)> = fetch_verified_shares(self, &candidates)
+        let verified_shares: Vec<(Address, Permission)> = fetch_verified_shares(self, &candidates)
             .await?
             .into_iter()
             .filter(|(_, share)| share.reader == *reader)
@@ -603,21 +605,21 @@ struct ScopeMeta {
 
 struct DiscoveredTapeShares {
     tape: Tape,
-    active_shares: Vec<(Address, Share)>,
-    stale_shares: Vec<(Address, Share)>,
+    active_shares: Vec<(Address, Permission)>,
+    stale_shares: Vec<(Address, Permission)>,
     scopes: HashMap<Hash, ScopeMeta>,
     curr_keyring_tracks: Vec<CompressedTrack>,
 }
 
 /// Resolve verified post-quantum reader encryption keys for `share()`, batch-fetching
-/// existing active readers' `ReaderKey` PDAs and skipping any whose PDA was closed or invalid.
+/// existing active readers' `Reader` PDAs and skipping any whose PDA was closed or invalid.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_share_keyring_readers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    verified_existing: &[(Address, Share)],
+    verified_existing: &[(Address, Permission)],
     tape_addr: Address,
     scope_hash: Hash,
-    created: &Share,
+    created: &Permission,
     now: i64,
     target_reader: Address,
     target_reader_key: ReaderEncryptionKey,
@@ -635,7 +637,7 @@ async fn resolve_share_keyring_readers<Blockchain: Rpc, Cluster: Api>(
         }
     }
 
-    let verified_keys = fetch_verified_reader_keys(client, &existing_addrs).await?;
+    let verified_keys = fetch_verified_readers(client, &existing_addrs).await?;
     let mut active_readers = Vec::with_capacity(verified_keys.len() + 1);
     for addr in existing_addrs {
         if let Some(key) = verified_keys.get(&addr) {
@@ -643,7 +645,7 @@ async fn resolve_share_keyring_readers<Blockchain: Rpc, Cluster: Api>(
         } else {
             debug!(
                 reader = %addr,
-                "skipping existing active reader whose ReaderKey PDA is missing or invalid"
+                "skipping existing active reader whose Reader PDA is missing or invalid"
             );
         }
     }
@@ -653,11 +655,11 @@ async fn resolve_share_keyring_readers<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Resolve verified post-quantum reader encryption keys per surviving scope for `unshare()`,
-/// batch-fetching all surviving readers' `ReaderKey` PDAs and skipping any whose PDA was
+/// batch-fetching all surviving readers' `Reader` PDAs and skipping any whose PDA was
 /// closed or invalid.
 async fn resolve_unshare_keyring_readers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    active_shares: &[(Address, Share)],
+    active_shares: &[(Address, Permission)],
     revoked_share_addr: Address,
 ) -> Result<BTreeMap<Hash, Vec<ReaderEncryptionKey>>, TapedriveError> {
     let mut by_scope: BTreeMap<Hash, Vec<Address>> = BTreeMap::new();
@@ -674,7 +676,7 @@ async fn resolve_unshare_keyring_readers<Blockchain: Rpc, Cluster: Api>(
         return Ok(BTreeMap::new());
     }
 
-    let verified_keys = fetch_verified_reader_keys(client, &all_surviving).await?;
+    let verified_keys = fetch_verified_readers(client, &all_surviving).await?;
     let mut surviving_by_scope: BTreeMap<Hash, Vec<ReaderEncryptionKey>> = BTreeMap::new();
     for (scope_hash, reader_addrs) in by_scope {
         let mut readers = Vec::with_capacity(reader_addrs.len());
@@ -688,7 +690,7 @@ async fn resolve_unshare_keyring_readers<Blockchain: Rpc, Cluster: Api>(
             } else {
                 debug!(
                     reader = %reader_addr,
-                    "skipping surviving reader whose ReaderKey PDA is missing or invalid during unshare"
+                    "skipping surviving reader whose Reader PDA is missing or invalid during unshare"
                 );
             }
         }
@@ -732,7 +734,7 @@ async fn decrypt_share_with_tape<Blockchain: Rpc, Cluster: Api>(
         if track.tape != share.tape
             || track.key_hash != target_key_hash
             || track.key_kind_enum() != Some(KeyKind::Share)
-            || !track.is_certified()
+            || !track.is_readable()
         {
             return Err(TapedriveError::InvalidArgument(
                 "peer returned an invalid keyring track".into(),
@@ -777,12 +779,12 @@ async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
         }
     }
 
-    // Group certified `KeyKind::Share` tracks by `key_hash`, keeping all tracks for cleanup
+    // Group readable `KeyKind::Share` tracks by `key_hash`, keeping all tracks for cleanup
     // and reading the latest track per `key_hash` to recover scopes and readers via the owner-encrypted keyring key.
     let mut latest_by_key_hash: HashMap<Hash, CompressedTrack> = HashMap::new();
     let mut all_by_key_hash: HashMap<Hash, Vec<CompressedTrack>> = HashMap::new();
     for track in verified_tracks {
-        if track.key_kind_enum() != Some(KeyKind::Share) || !track.is_certified() {
+        if track.key_kind_enum() != Some(KeyKind::Share) || !track.is_readable() {
             continue;
         }
         all_by_key_hash
@@ -895,7 +897,7 @@ async fn cleanup_keyring_tracks<Blockchain: Rpc, Cluster: Api>(
     }
 }
 
-/// Pack `CloseShare` instructions (plus optional `RotateTapeKey` in the first transaction) into
+/// Pack `ClosePermission` instructions (plus optional `RotateTapeKey` in the first transaction) into
 /// batches that fit both `MAX_CLOSES_PER_TX` and Solana's transaction size limit.
 fn pack_close_batches(
     payer: &Keypair,
@@ -915,7 +917,7 @@ fn pack_close_batches(
         }
 
         let close_count = current.len() + 1;
-        let cu = CLOSE_SHARE_CU
+        let cu = CLOSE_PERMISSION_CU
             .saturating_mul(close_count as u32)
             .saturating_add(if pending_rotate.is_some() {
                 ROTATE_TAPE_KEY_CU
@@ -1047,32 +1049,32 @@ where
     }
 }
 
-/// Fetch a single optional `Share` account from Solana, validating owner and discriminator.
-async fn fetch_optional_share<Blockchain: Rpc, Cluster: Api>(
+/// Fetch a single optional `Permission` account from Solana, validating owner and discriminator.
+async fn fetch_optional_permission<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     address: Address,
-) -> Result<Option<Share>, TapedriveError> {
+) -> Result<Option<Permission>, TapedriveError> {
     match client.rpc().rpc().get_account(&address).await {
         Ok(account) => {
             if account.owner != tapedrive::ID || account.data.is_empty() {
                 return Ok(None);
             }
-            let share = Share::unpack_with_discriminator(&account.data)
+            let permission = Permission::unpack_with_discriminator(&account.data)
                 .copied()
                 .map_err(|e| TapedriveError::Rpc(RpcError::Deserialization(e.to_string())))?;
-            Ok(Some(share))
+            Ok(Some(permission))
         }
         Err(RpcError::AccountNotFound(_)) => Ok(None),
         Err(error) => Err(TapedriveError::Rpc(error)),
     }
 }
 
-/// Batch-verify candidate `(tape, reader, key_hash)` `Share` PDAs on Solana via
+/// Batch-verify candidate `(tape, reader, key_hash)` `Permission` PDAs on Solana via
 /// `getMultipleAccounts` (in chunks of at most 100).
 async fn fetch_verified_shares<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     candidates: &[(Address, Address, Hash)],
-) -> Result<Vec<(Address, Share)>, TapedriveError> {
+) -> Result<Vec<(Address, Permission)>, TapedriveError> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -1080,7 +1082,7 @@ async fn fetch_verified_shares<Blockchain: Rpc, Cluster: Api>(
     let mut seen = HashSet::with_capacity(candidates.len());
     let mut addresses = Vec::with_capacity(candidates.len());
     for &(tape, reader, key_hash) in candidates {
-        let (addr, _) = share_pda(tape, reader, key_hash);
+        let (addr, _) = permission_pda(tape, reader, key_hash);
         if seen.insert(addr) {
             addresses.push(addr);
         }
@@ -1096,7 +1098,7 @@ async fn fetch_verified_shares<Blockchain: Rpc, Cluster: Api>(
             .map_err(TapedriveError::Rpc)?;
         if accounts.len() != chunk.len() {
             return Err(TapedriveError::Rpc(RpcError::Deserialization(format!(
-                "share batch returned {} accounts, expected {}",
+                "permission batch returned {} accounts, expected {}",
                 accounts.len(),
                 chunk.len()
             ))));
@@ -1109,13 +1111,13 @@ async fn fetch_verified_shares<Blockchain: Rpc, Cluster: Api>(
             if account.owner != tapedrive::ID || account.data.is_empty() {
                 continue;
             }
-            let Ok(share) = Share::unpack_with_discriminator(&account.data).copied() else {
+            let Ok(permission) = Permission::unpack_with_discriminator(&account.data).copied() else {
                 continue;
             };
-            if share_pda(share.tape, share.reader, share.key_hash).0 != addr {
+            if permission_pda(permission.tape, permission.reader, permission.key_hash).0 != addr {
                 continue;
             }
-            verified.push((addr, share));
+            verified.push((addr, permission));
         }
     }
 
@@ -1209,8 +1211,8 @@ fn parse_and_encrypt_scope(
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use tape_api::program::tapedrive::reader_key_pda;
-    use tape_api::state::{ReaderKey, Share, MLKEM768_EK_BYTES, READER_KEY_ALG_MLKEM768};
+    use tape_api::program::tapedrive::reader_pda;
+    use tape_api::state::{Permission, Reader, MLKEM768_EK_BYTES, READER_ALG_MLKEM768};
     use tape_core::types::{EpochNumber, StorageUnits, TapeNumber};
     use tape_crypto::ed25519::Keypair;
     use tape_crypto::hash::hash;
@@ -1251,18 +1253,18 @@ mod tests {
             .expect("put tape");
     }
 
-    fn put_share(cluster: &Cluster, share: &Share) -> Address {
-        let (addr, _) = share_pda(share.tape, share.reader, share.key_hash);
+    fn put_share(cluster: &Cluster, share: &Permission) -> Address {
+        let (addr, _) = permission_pda(share.tape, share.reader, share.key_hash);
         cluster
             .client
             .rpc()
             .rpc()
             .set_account_data(addr, tapedrive::ID, &share.pack())
-            .expect("put share");
+            .expect("put permission");
         addr
     }
 
-    fn to_list_item(share: &Share) -> ShareListItem {
+    fn to_list_item(share: &Permission) -> ShareListItem {
         ShareListItem {
             tape: share.tape,
             tape_number: share.tape_number,
@@ -1281,8 +1283,8 @@ mod tests {
         reader: Address,
         key_hash: Hash,
         expiry: i64,
-    ) -> Share {
-        Share {
+    ) -> Permission {
+        Permission {
             tape: tape_addr,
             tape_number: tape.id,
             tape_rewind_count: tape.rewind_count,
@@ -1333,9 +1335,9 @@ mod tests {
         ));
     }
 
-    // list_shares & list_shared_with fan out across peers, reject fake/stale/expired grants via Solana
+    // list_shared & list_shared_with fan out across peers, reject fake/stale/expired grants via Solana
     #[tokio::test]
-    async fn list_shares_verifies_onchain_and_defeats_liar() {
+    async fn list_shared_verifies_onchain_and_defeats_liar() {
         let cluster = Cluster::with_liar();
         let cassette = TapeKey::generate();
         let tape = make_tape(&cassette, 42, 2, 1);
@@ -1352,7 +1354,7 @@ mod tests {
         let expired = make_share(cassette.address(), &tape, bob, hash(b"scope-b"), now - 10);
         put_share(&cluster, &expired);
 
-        let stale_gen = Share {
+        let stale_gen = Permission {
             tape_rewind_count: 1,
             ..make_share(cassette.address(), &tape, bob, hash(b"scope-c"), now + 3600)
         };
@@ -1375,9 +1377,9 @@ mod tests {
 
         let by_tape = cluster
             .client
-            .list_shares(&cassette.address())
+            .list_shared(&cassette.address())
             .await
-            .expect("list_shares");
+            .expect("list_shared");
         assert_eq!(by_tape.len(), 1);
         assert_eq!(by_tape[0].address, active_addr);
         assert_eq!(by_tape[0].reader, alice);
@@ -1653,7 +1655,7 @@ mod tests {
         put_tape(&cluster, &cassette, &tape);
         cluster.hold(track, &keyring);
 
-        // No Share PDAs on Solana => unshare_all finishes cleanly after reading the keyring track
+        // No Permission PDAs on Solana => unshare_all finishes cleanly after reading the keyring track
         cluster.client.unshare_all(&cassette).await.expect("unshare_all");
 
         let shelf = cluster.shelf.lock().unwrap();
@@ -1678,7 +1680,7 @@ mod tests {
 
         let close_ixs: Vec<Instruction> = (0..25)
             .map(|_| {
-                build_close_share_ix(
+                build_close_permission_ix(
                     payer_addr,
                     op_addr,
                     tape,
@@ -1764,7 +1766,7 @@ mod tests {
         cluster.hold(track_k0, &photos_k0);
         cluster.hold(track_k1, &taxes_k1);
 
-        // Bob's Share PDA exists on Solana, but shelf.shares is completely empty (rogue omission).
+        // Bob's Permission PDA exists on Solana, but shelf.shares is completely empty (rogue omission).
         let now = unix_now();
         let bob_share = make_share(
             cassette.address(),
@@ -1859,27 +1861,26 @@ mod tests {
         ));
     }
 
-    fn put_reader_key(cluster: &Cluster, reader: &Keypair) -> Address {
-        let rk = ReaderKey {
+    fn put_reader(cluster: &Cluster, reader: &Keypair) -> Address {
+        let rk = Reader {
             reader: reader.address(),
-            rent_payer: reader.address(),
-            alg: READER_KEY_ALG_MLKEM768,
+            alg: READER_ALG_MLKEM768,
             updated_at: 1_900_000_000,
             ml_kem_ek: reader_mlkem_encapsulation_key(reader),
         };
-        let (pda, _) = reader_key_pda(reader.address());
+        let (pda, _) = reader_pda(reader.address());
         cluster
             .client
             .rpc()
             .rpc()
             .set_account_data(pda, tapedrive::ID, &rk.pack())
-            .expect("put reader key");
+            .expect("put reader");
         pda
     }
 
-    // share() fails closed with ReaderKeyNotRegistered (or InvalidArgument for bad key) BEFORE creating any Share PDA
+    // share() fails closed with ReaderNotRegistered (or InvalidArgument for bad key) BEFORE creating any Permission PDA
     #[tokio::test]
-    async fn share_fails_closed_without_valid_reader_key_before_creating_share_pda() {
+    async fn share_fails_closed_without_valid_reader_before_creating_permission_pda() {
         let cluster = Cluster::new();
         let payer = Keypair::new(&mut rand::thread_rng());
         let cassette = TapeKey::generate();
@@ -1891,7 +1892,7 @@ mod tests {
         let (_, _, scope_hash) =
             parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
 
-        // 1. Unregistered reader -> ReaderKeyNotRegistered, no Share PDA created.
+        // 1. Unregistered reader -> ReaderNotRegistered, no Permission PDA created.
         let unregistered = Keypair::new(&mut rand::thread_rng());
         let err = client
             .share(&cassette, FOLDER, unregistered.address(), TTL)
@@ -1899,24 +1900,23 @@ mod tests {
             .expect_err("unregistered reader must fail closed");
         assert!(matches!(
             err,
-            TapedriveError::ReaderKeyNotRegistered(addr) if addr == unregistered.address()
+            TapedriveError::ReaderNotRegistered(addr) if addr == unregistered.address()
         ));
-        let (unreg_share_pda, _) = share_pda(cassette.address(), unregistered.address(), scope_hash);
-        assert!(fetch_optional_share(&client, unreg_share_pda)
+        let (unreg_perm_pda, _) = permission_pda(cassette.address(), unregistered.address(), scope_hash);
+        assert!(fetch_optional_permission(&client, unreg_perm_pda)
             .await
-            .expect("check share pda")
+            .expect("check permission pda")
             .is_none());
 
-        // 2. ReaderKey with unsupported alg -> InvalidArgument, no Share PDA created.
+        // 2. Reader with unsupported alg -> InvalidArgument, no Permission PDA created.
         let bad_alg_reader = Keypair::new(&mut rand::thread_rng());
-        let bad_alg_rk = ReaderKey {
+        let bad_alg_rk = Reader {
             reader: bad_alg_reader.address(),
-            rent_payer: bad_alg_reader.address(),
             alg: 99,
             updated_at: 1_900_000_000,
             ml_kem_ek: reader_mlkem_encapsulation_key(&bad_alg_reader),
         };
-        let (bad_alg_pda, _) = reader_key_pda(bad_alg_reader.address());
+        let (bad_alg_pda, _) = reader_pda(bad_alg_reader.address());
         client
             .rpc()
             .rpc()
@@ -1927,23 +1927,22 @@ mod tests {
             .await
             .expect_err("bad alg must fail");
         assert!(matches!(err, TapedriveError::InvalidArgument(_)));
-        let (bad_alg_share_pda, _) =
-            share_pda(cassette.address(), bad_alg_reader.address(), scope_hash);
-        assert!(fetch_optional_share(&client, bad_alg_share_pda)
+        let (bad_alg_perm_pda, _) =
+            permission_pda(cassette.address(), bad_alg_reader.address(), scope_hash);
+        assert!(fetch_optional_permission(&client, bad_alg_perm_pda)
             .await
-            .expect("check share pda")
+            .expect("check permission pda")
             .is_none());
 
-        // 3. ReaderKey with corrupt ML-KEM-768 encapsulation key -> InvalidArgument, no Share PDA created.
+        // 3. Reader with corrupt ML-KEM-768 encapsulation key -> InvalidArgument, no Permission PDA created.
         let bad_ek_reader = Keypair::new(&mut rand::thread_rng());
-        let bad_ek_rk = ReaderKey {
+        let bad_ek_rk = Reader {
             reader: bad_ek_reader.address(),
-            rent_payer: bad_ek_reader.address(),
-            alg: READER_KEY_ALG_MLKEM768,
+            alg: READER_ALG_MLKEM768,
             updated_at: 1_900_000_000,
             ml_kem_ek: [0xFF; MLKEM768_EK_BYTES],
         };
-        let (bad_ek_pda, _) = reader_key_pda(bad_ek_reader.address());
+        let (bad_ek_pda, _) = reader_pda(bad_ek_reader.address());
         client
             .rpc()
             .rpc()
@@ -1954,18 +1953,18 @@ mod tests {
             .await
             .expect_err("invalid ml_kem_ek must fail");
         assert!(matches!(err, TapedriveError::InvalidArgument(_)));
-        let (bad_ek_share_pda, _) =
-            share_pda(cassette.address(), bad_ek_reader.address(), scope_hash);
-        assert!(fetch_optional_share(&client, bad_ek_share_pda)
+        let (bad_ek_perm_pda, _) =
+            permission_pda(cassette.address(), bad_ek_reader.address(), scope_hash);
+        assert!(fetch_optional_permission(&client, bad_ek_perm_pda)
             .await
-            .expect("check share pda")
+            .expect("check permission pda")
             .is_none());
     }
 
-    // share() and unshare() skip existing readers whose ReaderKey PDA was closed, while building
+    // share() and unshare() skip existing readers whose Reader PDA was closed, while building
     // valid hybrid PQ keyrings that decrypt cleanly through decrypt_share for surviving readers
     #[tokio::test]
-    async fn share_and_unshare_skip_closed_reader_keys_and_pq_roundtrip() {
+    async fn share_and_unshare_skip_closed_readers_and_pq_roundtrip() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let tape = make_tape(&cassette, 12, 0, 0);
@@ -1974,9 +1973,9 @@ mod tests {
         let alice = Keypair::new(&mut rand::thread_rng());
         let bob_closed = Keypair::new(&mut rand::thread_rng());
         let carol = Keypair::new(&mut rand::thread_rng());
-        // Only alice and carol have active on-chain ReaderKey PDAs; bob closed his.
-        put_reader_key(&cluster, &alice);
-        put_reader_key(&cluster, &carol);
+        // Only alice and carol have active on-chain Reader PDAs; bob closed his.
+        put_reader(&cluster, &alice);
+        put_reader(&cluster, &carol);
 
         let enc = cassette.encryption_key().unwrap().unwrap();
         let (_, _, photos_scope) =
@@ -1995,15 +1994,15 @@ mod tests {
         let carol_addr = put_share(&cluster, &carol_share);
         let bob_taxes_addr = put_share(&cluster, &bob_taxes_share);
 
-        // --- share() path: adding carol while alice is registered and bob closed his ReaderKey ---
+        // --- share() path: adding carol while alice is registered and bob closed his Reader ---
         let verified_existing = vec![(alice_addr, alice_share), (bob_addr, bob_share)];
         let carol_rk = cluster
             .client
-            .get_reader_key(&carol.address())
+            .get_reader(&carol.address())
             .await
             .expect("get carol rk")
             .expect("carol rk present");
-        let carol_key = validate_reader_key(carol.pubkey(), &carol_rk).expect("validate carol");
+        let carol_key = validate_reader(carol.pubkey(), &carol_rk).expect("validate carol");
 
         let share_readers = resolve_share_keyring_readers(
             &cluster.client,

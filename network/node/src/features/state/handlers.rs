@@ -10,11 +10,10 @@ use tape_api::event::{
 use tape_api::state::Epoch;
 use tape_blocks::ParsedInstruction;
 use tape_peer_manager::PeerNode;
-use tape_core::bls::BlsPubkey;
+use tape_core::types::coin::TAPE;
 use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_core::types::coin::TAPE;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
@@ -28,8 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::block::ingestor::ParsedBlock;
-use crate::features::vote::all_vote_groups_signed;
+use crate::features::ingest::ingestor::ParsedBlock;
 
 pub struct ProtocolStateHandlers<Db: Store, Cluster: Api, Blockchain: Rpc> {
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -75,7 +73,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                     name,
                     network_address,
                     network_tls,
-                    bls_pubkey,
+                    vote_authority,
                     preferences,
                     event,
                     ..
@@ -85,7 +83,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                         *name,
                         *network_address,
                         *network_tls,
-                        *bls_pubkey,
+                        *vote_authority,
                         *preferences,
                     )
                     .await?;
@@ -99,8 +97,8 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                 ParsedInstruction::SetNetworkTls { node, network_tls } => {
                     self.handle_set_network_tls(*node, *network_tls).await?;
                 }
-                ParsedInstruction::SetBlsPubkey { node, bls_pubkey } => {
-                    self.handle_set_bls_pubkey(*node, *bls_pubkey).await?;
+                ParsedInstruction::SetVoteAuthority { node, vote_authority } => {
+                    self.handle_set_vote_authority(*node, *vote_authority).await?;
                 }
                 ParsedInstruction::JoinCommittee { event, .. } => {
                     self.handle_join_committee(*event).await?;
@@ -111,8 +109,14 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
                 ParsedInstruction::StandbyVoted { event } => {
                     self.handle_standby(*event).await?;
                 }
-                ParsedInstruction::VoteSnapshot { event, .. } => {
-                    self.handle_snapshot_vote(*event).await?;
+                ParsedInstruction::VoteSnapshot {
+                    snapshot_hash,
+                    payout_root,
+                    event,
+                    ..
+                } => {
+                    self.handle_snapshot_vote(*event, *snapshot_hash, *payout_root)
+                        .await?;
                 }
                 ParsedInstruction::FinalizeSnapshot { event, .. } => {
                     self.handle_snapshot_finalized(*event).await?;
@@ -360,13 +364,13 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         name: [u8; 32],
         network_address: NetworkAddress,
         network_tls: NetworkTlsPubkey,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
         preferences: NodePreferences,
     ) -> Result<(), NodeError> {
         debug!(node = %event.node, "received node registration");
         self.context.peer_manager.upsert_registered(PeerNode {
             node: event.node,
-            bls_pubkey,
+            vote_authority,
             tls_pubkey: network_tls,
             network_address,
             preferences,
@@ -406,15 +410,15 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         Ok(())
     }
 
-    pub async fn handle_set_bls_pubkey(
+    pub async fn handle_set_vote_authority(
         &self,
         node: Address,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
     ) -> Result<(), NodeError> {
-        debug!(node = %node, "received bls pubkey change");
+        debug!(node = %node, "received vote authority change");
         self.context
             .peer_manager
-            .patch_peer(node, |peer| peer.bls_pubkey = bls_pubkey);
+            .patch_peer(node, |peer| peer.vote_authority = vote_authority);
         Ok(())
     }
 
@@ -489,8 +493,13 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         Ok(())
     }
 
-    pub async fn handle_snapshot_vote(&self, event: VoteRecorded) -> Result<(), NodeError> {
-        if event.kind != VoteKind::Snapshot as u64 || !all_vote_groups_signed(&event) {
+    pub async fn handle_snapshot_vote(
+        &self,
+        event: VoteRecorded,
+        snapshot_hash: Hash,
+        payout_root: Hash,
+    ) -> Result<(), NodeError> {
+        if event.kind != VoteKind::Snapshot as u64 || event.signed_groups != event.total_groups {
             return Ok(());
         }
 
@@ -500,13 +509,14 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
             return Ok(());
         }
 
-        // Record the canonical hash only; FinalizeSnapshot moves the epoch to Active.
+        // Record the canonical snapshot hash and payout commitment; FinalizeSnapshot moves the epoch to Active.
         if let Some(previous) = state
             .previous
             .as_mut()
             .filter(|previous| previous.epoch.id == target_epoch)
         {
-            previous.epoch.snapshot_hash = event.hash;
+            previous.epoch.snapshot_hash = snapshot_hash;
+            previous.epoch.payout_root = payout_root;
         }
 
         self.context.set_state(state)?;
@@ -548,7 +558,7 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         root: Hash,
         settings: NodePreferences,
     ) -> Result<(), NodeError> {
-        if event.kind != VoteKind::Assignment as u64 || !all_vote_groups_signed(&event) {
+        if event.kind != VoteKind::Assignment as u64 || event.signed_groups != event.total_groups {
             return Ok(());
         }
 
@@ -610,7 +620,7 @@ mod tests {
     use tape_api::event::{
         NodeEvicted, NodeJoinedCommittee, PoolAdvanced, SpoolSynced, StandbyVoted, VoteRecorded,
     };
-    use tape_core::cert::hash_assignment_vote;
+    use tape_core::system::hash_assignment_vote;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
     use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
     use tape_core::types::coin::TAPE;
@@ -664,7 +674,7 @@ mod tests {
             event: ReplayableEvent::JoinCommittee {
                 node: journaled,
                 stake: TAPE(1_000),
-                key: Zeroable::zeroed(),
+                vote_authority: Zeroable::zeroed(),
                 preferences: NodePreferences::zeroed(),
                 activation_epoch: entered.next(),
             },

@@ -18,8 +18,7 @@ pub use tapedrive::*;
 #[allow(ambiguous_glob_reexports)]
 pub mod prelude {
     pub use tape_core::bft::*;
-    pub use tape_core::bls::*;
-    pub use tape_core::cert::*;
+    pub use tape_core::block::*;
     pub use tape_core::erasure::*;
     pub use tape_core::prelude::*;
     pub use tape_core::spooler::*;
@@ -33,7 +32,7 @@ pub mod prelude {
 
     #[cfg(not(target_os = "solana"))]
     pub use tape_crypto::prelude::{Keypair, SecretKey, Signature};
-    pub use tape_crypto::prelude::{Address, BLSError, Hash, SignatureError};
+    pub use tape_crypto::prelude::{Address, Hash, SignatureError};
 
     pub use crate::compute::*;
     pub use crate::consts::*;

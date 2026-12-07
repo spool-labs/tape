@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rand::RngCore;
@@ -31,6 +31,7 @@ const MAX_RAW_UPLOAD_BYTES: usize = MAX_INLINE_WRITE;
 const MIN_RAW_UPLOAD_BYTES: usize = 64;
 const MIN_BLOB_UPLOAD_BYTES: usize = 1024 * 1024;
 const MAX_BLOB_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const CERT_WAIT_TIMEOUT: Duration = Duration::from_secs(240);
 
 struct UploadResult {
     certified: bool,
@@ -350,10 +351,52 @@ async fn run_upload(
         .write_track(tape_key, data)
         .await
         .context("write track")?;
+    let track_address = track.address();
+    let certified = if track.is_certified() {
+        true
+    } else {
+        // Coded tracks register on-chain as `Registered` and become `Certified`
+        // asynchronously once their block freezes and >= quorum `ProposeBlock`
+        // bitmaps land on Solana. Keep status `pending` while polling.
+        update_upload_status(
+            uploads,
+            &tape_address,
+            "pending",
+            Some(track_address.to_string()),
+            None,
+        );
+        wait_track_certified(&sdk, &track_address, CERT_WAIT_TIMEOUT).await
+    };
     Ok(UploadResult {
-        certified: track.is_certified(),
-        track: track.address(),
+        certified,
+        track: track_address,
     })
+}
+
+async fn wait_track_certified<Blockchain, Cluster>(
+    sdk: &Tapedrive<Blockchain, Cluster>,
+    track: &Address,
+    timeout: Duration,
+) -> bool
+where
+    Blockchain: tape_rpc::Rpc,
+    Cluster: tape_protocol::Api,
+{
+    let start = Instant::now();
+    loop {
+        if let Ok(found) = sdk.get_track(track).await {
+            if found.is_certified() {
+                return true;
+            }
+            if found.is_invalidated() {
+                return false;
+            }
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Unix milliseconds now

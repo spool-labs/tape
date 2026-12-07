@@ -1,12 +1,7 @@
-use tokio::sync::Mutex;
-use tracing::{debug, warn};
-
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::{CompressedTrack, StorageUnits};
 use tape_core::track::data::KeyInput;
-use tape_core::track::mirror::ArchiveMirror;
-use tape_core::types::ContentType;
-use tape_protocol::api::CertifyRes;
+use tape_core::types::{ContentType, TapeNumber};
 use tape_protocol::Api;
 use tape_rpc::Rpc;
 
@@ -15,12 +10,7 @@ use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
 use crate::metrics::{Operation, Phase};
 use crate::progress::{Step, UnitKind, LONE_UNIT};
-use crate::stream::certify::certify_track;
 use crate::tapedrive::Tapedrive;
-use crate::track::certify::{
-    certified_track, certify_once, certify_submit_with_retry, certify_with_retry,
-    collect_certification, confirm_certifies, should_retry_certification,
-};
 use crate::track::helpers::encrypt_if_private;
 use crate::track::plan::{check_plan_matches, encode_blob, UploadPlan};
 use crate::track::register::{inline_write_fits, register_coded, register_inline, to_key_input};
@@ -34,8 +24,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
     /// Write an unnamed content-addressed track to an existing tape.
     ///
-    /// Unnamed tracks are excluded from object listings. Returns once
-    /// certification is confirmed on-chain; peers may lag briefly.
+    /// Unnamed tracks are excluded from object listings. Inline tracks certify
+    /// atomically on registration; coded tracks return once registered and
+    /// stored on a quorum of storage nodes.
     pub async fn write_track(
         &self,
         tape_key: &TapeKey,
@@ -53,8 +44,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Write a named track to an existing tape.
     ///
     /// Named tracks on non-system tapes are materialized into object
-    /// listings. Returns once certification is confirmed on-chain; peers may
-    /// lag briefly.
+    /// listings. Inline tracks certify atomically on registration; coded tracks
+    /// return once registered and stored on a quorum of storage nodes.
     pub async fn write_named_track(
         &self,
         tape_key: &TapeKey,
@@ -153,11 +144,13 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = register_inline(
             self,
             tape_key,
+            None,
             key_input,
             raw,
             Operation::WriteInline,
             self.write_options.flags,
-        ).await;
+        )
+        .await;
 
         timer.finish_result(&result);
         result
@@ -222,7 +215,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let result = async {
             let plan = encode_blob(self, data, Operation::WriteCoded).await?;
             let key_input = to_key_input(name, content_type, size);
-            register_coded(self, tape_key, key_input, plan, Operation::WriteCoded, flags).await
+            register_coded(self, tape_key, None, key_input, plan, Operation::WriteCoded, flags)
+                .await
         }
         .await;
 
@@ -235,7 +229,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         &self,
         written: &CompressedTrack,
         plan: &UploadPlan,
-    ) -> Result<Vec<CertifyRes>, TapedriveError> {
+    ) -> Result<(), TapedriveError> {
         let bytes = plan.slices.iter().map(|slice| slice.data().len() as u64).sum();
         let timer = self
             .timer(Operation::Upload, Phase::Total)
@@ -255,67 +249,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         timer.finish_result(&result);
         result
     }
-
-    /// Collect signatures and submit the certify instruction for a written track.
-    pub async fn certify(
-        &self,
-        tape_key: &TapeKey,
-        written: &CompressedTrack,
-    ) -> Result<(), TapedriveError> {
-        let timer = self.timer(Operation::Certify, Phase::Total).chunks(1);
-
-        let result =
-            certify_once(self, tape_key, written, Operation::Certify, &mut None, &[]).await;
-
-        timer.finish_result(&result);
-        result
-    }
-
-    /// Certify a written track using receipts returned by [`Self::upload`].
-    ///
-    /// Tracks already certified during registration return immediately.
-    /// Otherwise this waits for certification to confirm and become visible
-    /// to storage peers. Supplying upload receipts avoids recollecting them.
-    pub async fn certify_with_receipts(
-        &self,
-        tape_key: &TapeKey,
-        written: &CompressedTrack,
-        receipts: &[CertifyRes],
-    ) -> Result<CompressedTrack, TapedriveError> {
-        self.certify_with_receipts_as(tape_key, written, receipts)
-            .await
-    }
-
-    /// Certify a written track as its owner or an authorized delegate.
-    pub async fn certify_with_receipts_as(
-        &self,
-        operator: &impl TapeOperator,
-        written: &CompressedTrack,
-        receipts: &[CertifyRes],
-    ) -> Result<CompressedTrack, TapedriveError> {
-        let timer = self.timer(Operation::Certify, Phase::Total).chunks(1);
-        let result = if written.is_certified() {
-            Ok(*written)
-        } else {
-            certify_with_retry(
-                self,
-                operator,
-                written,
-                Operation::Certify,
-                receipts,
-            )
-            .await
-        };
-
-        timer.finish_result(&result);
-        result
-    }
 }
 
-/// Write a single track, registering, uploading, and certifying it
+/// Write a single track, registering and uploading its slices when coded.
 ///
-/// Returns once certification is confirmed on-chain. Peers may lag briefly
-/// before reporting the track certified.
+/// Inline tracks certify atomically on registration; coded tracks return once
+/// registered on-chain and stored on a quorum of storage nodes.
 ///
 /// `plan` must be the encode of `data`; it only skips work, it does not change
 /// what is written. `prepare_plan` is a pure function of the profile and the
@@ -340,6 +279,7 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
     let written = write_stored_track(
         client,
         tape_key,
+        None,
         &stored.name,
         stored.content_type,
         stored.payload.as_slice(),
@@ -353,9 +293,11 @@ pub async fn write_track<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// Write a single track as it is, after the encryption step
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: Option<TapeNumber>,
     name: &[u8],
     content_type: ContentType,
     data: &[u8],
@@ -365,13 +307,15 @@ pub(crate) async fn write_stored_track<Blockchain: Rpc, Cluster: Api>(
     if let Some(plan) = &plan {
         check_plan_matches(plan, data)?;
     }
-    write_encoded_track(client, tape_key, name, content_type, data, plan, flags).await
+    write_encoded_track(client, tape_key, tape_id, name, content_type, data, plan, flags).await
 }
 
 /// Write a single track with a plan already known to be the encode of `data`
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: Option<TapeNumber>,
     name: &[u8],
     content_type: ContentType,
     data: &[u8],
@@ -381,14 +325,16 @@ pub(crate) async fn write_encoded_track<Blockchain: Rpc, Cluster: Api>(
     let size = StorageUnits::from_bytes(data.len() as u64);
     let key_input = to_key_input(name, content_type, size);
 
-    write_key_input_track(client, tape_key, key_input, data, plan, flags).await
+    write_key_input_track(client, tape_key, tape_id, key_input, data, plan, flags).await
 }
 
-/// Write and certify a single track for any [`KeyInput`] (including `KeyInput::Share`),
+/// Write a single track for any [`KeyInput`] (including `KeyInput::Share`),
 /// choosing inline when it fits the transaction limit and coded otherwise.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: Option<TapeNumber>,
     key_input: KeyInput,
     data: &[u8],
     plan: Option<UploadPlan>,
@@ -400,17 +346,19 @@ pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
     let result = async {
         let size = StorageUnits::from_bytes(data.len() as u64);
         if inline_write_fits(key_input.as_slice(), data.len()) {
-            return register_inline(client, tape_key, key_input, data, Operation::WriteTrack, flags)
-                .await;
+            return register_inline(
+                client,
+                tape_key,
+                tape_id,
+                key_input,
+                data,
+                Operation::WriteTrack,
+                flags,
+            )
+            .await;
         }
 
         client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
-
-        // The tape fetched before the register carries the track tree the
-        // certify proof is built against; the processed-level register lets
-        // the confirmed wait ride the event fetch.
-        let tape = client.get_tape(&tape_key.address()).await?;
-        let mut mirror = ArchiveMirror::new(&tape.tracks);
 
         let plan = match plan {
             Some(plan) => plan,
@@ -420,84 +368,25 @@ pub(crate) async fn write_key_input_track<Blockchain: Rpc, Cluster: Api>(
             }
         };
         client.report(Step::Registering { unit: LONE_UNIT });
-        let (written, plan) =
-            register_coded(client, tape_key, key_input, plan, Operation::WriteTrack, flags)
-                .await?;
+        let (written, plan) = register_coded(
+            client,
+            tape_key,
+            tape_id,
+            key_input,
+            plan,
+            Operation::WriteTrack,
+            flags,
+        )
+        .await?;
         let address = written.address();
         client.report(Step::Storing { unit: LONE_UNIT, track: address });
 
-        // A register landing between the tape fetch and ours breaks the
-        // mirror's sequence; those writes certify through the peer path.
-        let mirrored = mirror.append(&written).is_ok();
-
-        let receipts =
-            upload_with_retry(client, tape_key, &written, &plan, Operation::WriteTrack).await?;
-
-        if !mirrored {
-            let track = certify_with_retry(
-                client,
-                tape_key,
-                &written,
-                Operation::WriteTrack,
-                &receipts,
-            )
-            .await?;
-            client.report(Step::Done { track: address });
-            return Ok(track);
-        }
-
-        certify_with_mirror(
-            client,
-            tape_key,
-            mirror,
-            &written,
-            Operation::WriteTrack,
-            &receipts,
-        )
-        .await?;
+        upload_with_retry(client, tape_key, &written, &plan, Operation::WriteTrack).await?;
         client.report(Step::Done { track: address });
 
-        // The certify transaction is confirmed, so the on-chain leaf is
-        // final; readers poll peers, so their visibility is not waited on.
-        Ok(certified_track(&written))
+        Ok(written)
     }
     .await;
     timer.finish_result(&result);
     result
-}
-
-/// Certify a stored track against the mirror seeded before its register, and wait for the client's commitment
-///
-/// A failed signature collection and a certify that never confirms both go to
-/// the peer-proof path, which retries.
-async fn certify_with_mirror<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    mirror: ArchiveMirror,
-    written: &CompressedTrack,
-    operation: Operation,
-    banked: &[CertifyRes],
-) -> Result<(), TapedriveError> {
-    let collected = match collect_certification(client, written, operation, banked).await {
-        Ok(collected) => collected,
-        Err(err) if should_retry_certification(&err) => {
-            debug!(error = %err, "signature collection failed; falling back to peer proofs");
-            return certify_submit_with_retry(client, tape_key, written, operation, None, banked)
-                .await;
-        }
-        Err(err) => return Err(err),
-    };
-
-    let mirror = Mutex::new(mirror);
-    let signature =
-        certify_track(client, tape_key, &mirror, written, collected, banked, operation).await?;
-
-    match confirm_certifies(client, signature.as_slice(), operation).await {
-        Ok(()) => Ok(()),
-        Err(err) if should_retry_certification(&err) => {
-            warn!(error = %err, track = %written.address(), "certify did not confirm; falling back to peer proofs");
-            certify_submit_with_retry(client, tape_key, written, operation, None, banked).await
-        }
-        Err(err) => Err(err),
-    }
 }

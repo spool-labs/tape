@@ -2,8 +2,8 @@
 //! queries with direct `HttpApi` connections to storage nodes for writes and node-protocol calls.
 //!
 //! When a gateway is configured, reads, catalog queries, proofs, share listings, and health
-//! route through `gateway` while writes (`put_slice`, `certify`) and node-protocol calls
-//! (`get_slice_window`, `invalidate`, `sync_*`, `repair`, `vote`, `challenge`) go directly
+//! route through `gateway` while writes (`put_slice`) and node-protocol calls
+//! (`get_slice_window`, `sync_*`, `repair`, `challenge`) go directly
 //! to storage nodes via `direct`. When `gateway` is `None`, all calls go through `direct`.
 
 use std::sync::Arc;
@@ -250,22 +250,6 @@ impl Api for HybridApi {
         self.direct.repair(node, req).await
     }
 
-    async fn certify(&self, node: Address, req: &CertifyReq) -> Result<CertifyRes, ApiError> {
-        self.direct.certify(node, req).await
-    }
-
-    async fn invalidate(
-        &self,
-        node: Address,
-        req: &InvalidateReq,
-    ) -> Result<InvalidateRes, ApiError> {
-        self.direct.invalidate(node, req).await
-    }
-
-    async fn vote(&self, node: Address, req: &VoteReq) -> Result<VoteRes, ApiError> {
-        self.direct.vote(node, req).await
-    }
-
     async fn challenge(
         &self,
         node: Address,
@@ -298,12 +282,12 @@ mod tests {
     use axum::Router;
     use axum_server::tls_rustls::RustlsConfig;
     use rand::thread_rng;
-    use tape_core::bls::{BlsPrivateKey, BlsPubkey};
+    use tape_api::program::prelude::Zeroable;
     use tape_core::system::NodePreferences;
     use tape_core::types::coin::TAPE;
     use tape_core::types::network::NetworkAddress;
     use tape_core::types::tls::NetworkTlsPubkey;
-    use tape_core::types::{BasisPoints, EpochDuration, EpochNumber, SpoolIndex, StorageUnits};
+    use tape_core::types::SpoolIndex;
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair as EdKeypair;
     use tape_peer_manager::{PeerManager, PeerNode};
@@ -315,19 +299,7 @@ mod tests {
     use crate::HttpApi;
 
     fn test_preferences() -> NodePreferences {
-        NodePreferences {
-            network_capacity: StorageUnits::zero(),
-            storage_price: TAPE(0),
-            committee_size: 0,
-            spool_groups: 0,
-            burn_fee_bps: BasisPoints(0),
-            subsidy_decay_bps: BasisPoints(0),
-            epoch_duration: EpochDuration(0),
-            access_threshold: TAPE(0),
-            spool_size: StorageUnits::zero(),
-            max_reservation_epochs: 0,
-            challenge_cadence: 0,
-        }
+        NodePreferences::zeroed()
     }
 
     async fn serve_tls(
@@ -362,57 +334,31 @@ mod tests {
         let track = Address::new_unique();
         let tape = Address::new_unique();
 
-        let receipt = wincode::serialize(&BlsSignResponse {
-            signature: BlsPrivateKey::from_random().sign(b"cert").unwrap(),
-            node: node_addr,
-            epoch: EpochNumber(1),
-        })
-        .unwrap();
-
         let direct_puts = Arc::new(AtomicUsize::new(0));
-        let direct_certs = Arc::new(AtomicUsize::new(0));
         let direct_gets = Arc::new(AtomicUsize::new(0));
-        let direct_router = Router::new()
-            .route(
-                "/v1/tracks/{track}/slices/{spool}",
-                put({
+        let direct_router = Router::new().route(
+            "/v1/tracks/{track}/slices/{spool}",
+            put({
+                let direct_puts = direct_puts.clone();
+                move |_body: Bytes| {
                     let direct_puts = direct_puts.clone();
-                    let receipt = receipt.clone();
-                    move |_body: Bytes| {
-                        let direct_puts = direct_puts.clone();
-                        let receipt = receipt.clone();
-                        async move {
-                            direct_puts.fetch_add(1, Ordering::Relaxed);
-                            receipt
-                        }
+                    async move {
+                        direct_puts.fetch_add(1, Ordering::Relaxed);
+                        axum::http::StatusCode::OK
                     }
-                })
-                .get({
+                }
+            })
+            .get({
+                let direct_gets = direct_gets.clone();
+                move || {
                     let direct_gets = direct_gets.clone();
-                    move || {
-                        let direct_gets = direct_gets.clone();
-                        async move {
-                            direct_gets.fetch_add(1, Ordering::Relaxed);
-                            b"wrong-route".to_vec()
-                        }
+                    async move {
+                        direct_gets.fetch_add(1, Ordering::Relaxed);
+                        b"wrong-route".to_vec()
                     }
-                }),
-            )
-            .route(
-                "/v1/tracks/{track}/sign",
-                get({
-                    let direct_certs = direct_certs.clone();
-                    let receipt = receipt.clone();
-                    move || {
-                        let direct_certs = direct_certs.clone();
-                        let receipt = receipt.clone();
-                        async move {
-                            direct_certs.fetch_add(1, Ordering::Relaxed);
-                            receipt
-                        }
-                    }
-                }),
-            );
+                }
+            }),
+        );
         let (node_sock, node_handle) = serve_tls(node_tls, direct_router).await;
 
         let gw_gets = Arc::new(AtomicUsize::new(0));
@@ -450,7 +396,7 @@ mod tests {
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(PeerNode {
             node: node_addr,
-            bls_pubkey: BlsPubkey::new_unique(),
+            vote_authority: Address::default(),
             tls_pubkey: node_tls_pubkey,
             network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], node_sock.port()),
             preferences: test_preferences(),
@@ -463,7 +409,7 @@ mod tests {
         assert!(hybrid.is_gateway());
         assert!(hybrid.gateway().is_some());
 
-        // Write: put_slice + certify go to direct storage node, and accepted_bytes updates.
+        // Write: put_slice goes to direct storage node, and accepted_bytes updates.
         let payload = vec![0xabu8; 128];
         hybrid
             .put_slice(
@@ -476,14 +422,9 @@ mod tests {
             )
             .await
             .expect("put_slice");
-        hybrid
-            .certify(node_addr, &CertifyReq { track })
-            .await
-            .expect("certify");
 
         assert_eq!(hybrid.accepted_bytes(), payload.len() as u64);
         assert_eq!(direct_puts.load(Ordering::Relaxed), 1);
-        assert_eq!(direct_certs.load(Ordering::Relaxed), 1);
 
         // Read: get_slice goes to gateway with Authorization + x-tape-object-name.
         let signer = EdKeypair::new(&mut rng);
@@ -526,13 +467,6 @@ mod tests {
         let node_addr = Address::new_unique();
         let track = Address::new_unique();
 
-        let receipt = wincode::serialize(&BlsSignResponse {
-            signature: BlsPrivateKey::from_random().sign(b"cert").unwrap(),
-            node: node_addr,
-            epoch: EpochNumber(1),
-        })
-        .unwrap();
-
         let direct_puts = Arc::new(AtomicUsize::new(0));
         let direct_gets = Arc::new(AtomicUsize::new(0));
         let direct_health = Arc::new(AtomicUsize::new(0));
@@ -541,13 +475,11 @@ mod tests {
                 "/v1/tracks/{track}/slices/{spool}",
                 put({
                     let direct_puts = direct_puts.clone();
-                    let receipt = receipt.clone();
                     move |_body: Bytes| {
                         let direct_puts = direct_puts.clone();
-                        let receipt = receipt.clone();
                         async move {
                             direct_puts.fetch_add(1, Ordering::Relaxed);
-                            receipt
+                            axum::http::StatusCode::OK
                         }
                     }
                 })
@@ -580,7 +512,7 @@ mod tests {
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(PeerNode {
             node: node_addr,
-            bls_pubkey: BlsPubkey::new_unique(),
+            vote_authority: Address::default(),
             tls_pubkey: node_tls_pubkey,
             network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], node_sock.port()),
             preferences: test_preferences(),

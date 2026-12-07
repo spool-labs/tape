@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tape_protocol::api::{
-    Api, ApiError, CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackByNameReq,
+    Api, ApiError, ChallengeReq, ChallengeRes, FindTrackByNameReq,
     FindTrackByNameRes, FindTrackReq, FindTrackRes, GetHealthReq, GetHealthRes, GetSliceReq,
     GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes,
     GetTrackDataReq, GetTrackDataRes, GetTrackNameReq, GetTrackNameRes, GetTrackProofReq,
-    GetTrackProofRes, GetTrackReq, GetTrackRes, InvalidateReq, InvalidateRes, ListObjectsReq,
+    GetTrackProofRes, GetTrackReq, GetTrackRes, ListObjectsReq,
     ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq,
     ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes, PeerReq, PeerRes, PutSliceReq,
     PutSliceRes, RepairReq, RepairRes, SyncSlicesReq, SyncSlicesRes, SyncTrackDataReq,
-    SyncTrackDataRes, VoteReq, VoteRes,
+    SyncTrackDataRes,
 };
 use tape_crypto::Address;
 
@@ -46,9 +46,6 @@ impl MemoryApi {
             PeerReq::SyncSlices(_) => PeerRes::SyncSlices(Err(not_impl())),
             PeerReq::SyncTrackData(_) => PeerRes::SyncTrackData(Err(not_impl())),
             PeerReq::Repair(_) => PeerRes::Repair(Err(not_impl())),
-            PeerReq::Certify(_) => PeerRes::Certify(Err(not_impl())),
-            PeerReq::Invalidate(_) => PeerRes::Invalidate(Err(not_impl())),
-            PeerReq::Vote(_) => PeerRes::Vote(Err(not_impl())),
             PeerReq::Challenge(_) => PeerRes::Challenge(Err(not_impl())),
             PeerReq::GetHealth(_) => PeerRes::GetHealth(Err(not_impl())),
         })
@@ -180,24 +177,6 @@ impl Api for MemoryApi {
         dispatch!(self, node, RepairReq { track: req.track, helper_spool: req.helper_spool, stripes: req.stripes.clone() }, Repair)
     }
 
-    async fn certify(&self, node: Address, req: &CertifyReq) -> Result<CertifyRes, ApiError> {
-        dispatch!(self, node, CertifyReq { track: req.track }, Certify)
-    }
-
-    async fn vote(&self, node: Address, req: &VoteReq) -> Result<VoteRes, ApiError> {
-        dispatch!(
-            self,
-            node,
-            VoteReq {
-                signer: req.signer,
-                candidate: req.candidate,
-                group: req.group,
-                signature: req.signature,
-            },
-            Vote
-        )
-    }
-
     async fn challenge(&self, node: Address, req: &ChallengeReq) -> Result<ChallengeRes, ApiError> {
         dispatch!(
             self,
@@ -211,10 +190,6 @@ impl Api for MemoryApi {
         )
     }
 
-    async fn invalidate(&self, node: Address, req: &InvalidateReq) -> Result<InvalidateRes, ApiError> {
-        dispatch!(self, node, InvalidateReq { track: req.track, proof: req.proof.clone() }, Invalidate)
-    }
-
     async fn get_health(&self, node: Address, _req: &GetHealthReq) -> Result<GetHealthRes, ApiError> {
         dispatch!(self, node, GetHealthReq, GetHealth)
     }
@@ -224,31 +199,14 @@ impl Api for MemoryApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_core::bls::BlsPrivateKey;
-    use tape_core::bls::BlsSignature;
-    use tape_core::spooler::GroupIndex;
-    use tape_core::system::VoteKind;
     use tape_core::types::{ContentType, EpochNumber, RoundNumber, SpoolIndex};
     use tape_crypto::Hash;
-    use tape_protocol::api::{ChallengeData, ChallengeProof, VoteCandidate};
+    use tape_protocol::api::{ChallengeData, ChallengeProof};
 
     fn address(byte: u8) -> Address {
         let mut bytes = [0u8; 32];
         bytes[0] = byte;
         Address::new(bytes)
-    }
-
-    fn vote_signature(message: &[u8]) -> BlsSignature {
-        BlsPrivateKey::from_random().sign(message).unwrap()
-    }
-
-    fn candidate(kind: VoteKind) -> VoteCandidate {
-        VoteCandidate {
-            kind,
-            voting_epoch: EpochNumber(11),
-            target_epoch: EpochNumber(10),
-            hash: Hash::from([0xAB; 32]),
-        }
     }
 
     #[tokio::test]
@@ -264,10 +222,6 @@ mod tests {
             PeerReq::GetHealth(_) => PeerRes::GetHealth(Ok(GetHealthRes {
                 ok: node == address(1),
             })),
-            PeerReq::Vote(req) => {
-                assert_eq!(req.signer, address(9));
-                PeerRes::Vote(Ok(VoteRes))
-            }
             _ => PeerRes::GetHealth(Err(ApiError::Other("unexpected".into()))),
         });
 
@@ -276,36 +230,6 @@ mod tests {
 
         let res = client.get_health(address(2), &GetHealthReq).await.unwrap();
         assert!(!res.ok);
-    }
-
-    #[tokio::test]
-    async fn vote_dispatches_snapshot_candidate() {
-        let signature = vote_signature(b"snapshot");
-        let expected_candidate = candidate(VoteKind::Snapshot);
-        let client = MemoryApi::new(move |node, req| match req {
-            PeerReq::Vote(req) => {
-                assert_eq!(node, address(7));
-                assert_eq!(req.signer, address(9));
-                assert_eq!(req.candidate, expected_candidate);
-                assert_eq!(req.group, GroupIndex(4));
-                assert_eq!(req.signature, signature);
-                PeerRes::Vote(Ok(VoteRes))
-            }
-            _ => PeerRes::Vote(Err(ApiError::Other("unexpected".into()))),
-        });
-
-        client
-            .vote(
-                address(7),
-                &VoteReq {
-                    signer: address(9),
-                    candidate: expected_candidate,
-                    group: GroupIndex(4),
-                    signature,
-                },
-            )
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -384,36 +308,6 @@ mod tests {
 
         assert_eq!(named.name, b"photos/june.png".to_vec());
         assert_eq!(named.content_type, ContentType::ImagePng);
-    }
-
-    #[tokio::test]
-    async fn vote_dispatches_assignment_candidate() {
-        let signature = vote_signature(b"assignment");
-        let expected_candidate = candidate(VoteKind::Assignment);
-        let client = MemoryApi::new(move |node, req| match req {
-            PeerReq::Vote(req) => {
-                assert_eq!(node, address(7));
-                assert_eq!(req.signer, address(9));
-                assert_eq!(req.candidate, expected_candidate);
-                assert_eq!(req.group, GroupIndex(8));
-                assert_eq!(req.signature, signature);
-                PeerRes::Vote(Ok(VoteRes))
-            }
-            _ => PeerRes::Vote(Err(ApiError::Other("unexpected".into()))),
-        });
-
-        client
-            .vote(
-                address(7),
-                &VoteReq {
-                    signer: address(9),
-                    candidate: expected_candidate,
-                    group: GroupIndex(8),
-                    signature,
-                },
-            )
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

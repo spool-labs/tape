@@ -2,14 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tape_core::bls::BlsPrivateKey;
 use tape_api::consts::NAME_LENGTH;
 use tape_api::genesis::GenesisConfig;
 use tape_core::thresholds::{NetworkParams, ThresholdError};
 use tape_core::types::BasisPoints;
 use tape_crypto::ed25519::Keypair;
 use tape_protocol::api::SYNC_MAX_BYTES;
-use tape_sdk::keys::helpers::{ensure_ed25519_keypair, load_bls_keypair, load_ed25519_keypair};
 
 use crate::core::error::NodeError;
 use super::challenge::ChallengeConfig;
@@ -376,12 +374,12 @@ impl NodeConfig {
         })
     }
 
-    /// Load the BLS committee signing keypair referenced by the config.
-    pub fn load_bls_keypair(&self) -> Result<BlsPrivateKey, NodeError> {
-        load_bls_keypair(&self.node.bls_keypair).map_err(|error| {
+    /// Load the Ed25519 vote authority keypair referenced by the config.
+    pub fn load_vote_keypair(&self) -> Result<Keypair, NodeError> {
+        load_ed25519_keypair(&self.node.vote_keypair).map_err(|error| {
             NodeError::Keypair(format!(
-                "failed to load BLS keypair from {}: {error}",
-                self.node.bls_keypair.display()
+                "failed to load vote keypair from {}: {error}",
+                self.node.vote_keypair.display()
             ))
         })
     }
@@ -398,6 +396,37 @@ impl NodeConfig {
     }
 }
 
+fn load_ed25519_keypair(path: &Path) -> Result<Keypair, String> {
+    Keypair::try_load_json_file(path).map_err(|e| e.to_string())
+}
+
+fn ensure_ed25519_keypair(path: &Path) -> Result<Keypair, String> {
+    if path.exists() {
+        return load_ed25519_keypair(path);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut rng = rand::thread_rng();
+    let keypair = Keypair::new(&mut rng);
+    let bytes: [u8; 64] = keypair.to_keypair_bytes();
+    let json = serde_json::to_vec(&bytes.to_vec()).map_err(|e| e.to_string())?;
+    fs::write(path, &json).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        let _ = fs::set_permissions(path, perms);
+    }
+
+    Ok(keypair)
+}
+
 /// Operator-facing node identity settings.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct IdentityConfig {
@@ -412,12 +441,12 @@ pub struct IdentityConfig {
     )]
     pub node_keypair: PathBuf,
 
-    /// Path to the BLS committee signing keypair.
+    /// Path to the Ed25519 vote authority keypair.
     #[serde(
-        default = "default_bls_keypair_path",
+        default = "default_vote_keypair_path",
         deserialize_with = "deserialize_pathbuf"
     )]
-    pub bls_keypair: PathBuf,
+    pub vote_keypair: PathBuf,
 
     /// Commission rate to use for self-registration.
     #[serde(default = "default_commission")]
@@ -429,7 +458,7 @@ impl Default for IdentityConfig {
         Self {
             name: default_node_name(),
             node_keypair: default_node_keypair_path(),
-            bls_keypair: default_bls_keypair_path(),
+            vote_keypair: default_vote_keypair_path(),
             commission: default_commission(),
         }
     }
@@ -450,8 +479,8 @@ fn default_node_keypair_path() -> PathBuf {
     expand_path("~/.config/solana/id.json")
 }
 
-fn default_bls_keypair_path() -> PathBuf {
-    expand_path("~/.tape/bls.key")
+fn default_vote_keypair_path() -> PathBuf {
+    expand_path("~/.tape/vote.json")
 }
 
 fn default_commission() -> BasisPoints {
@@ -473,7 +502,7 @@ mod tests {
 node:
   name: "tape-node-1"
   node_keypair: "/etc/tape/node.json"
-  bls_keypair: "/etc/tape/bls.key"
+  vote_keypair: "/etc/tape/vote.json"
   commission: 0
 solana:
   rpc:
@@ -562,7 +591,7 @@ metrics:
 
         assert_eq!(config.node.name, "tape-node-1");
         assert_eq!(config.node.node_keypair, PathBuf::from("/etc/tape/node.json"));
-        assert_eq!(config.node.bls_keypair, PathBuf::from("/etc/tape/bls.key"));
+        assert_eq!(config.node.vote_keypair, PathBuf::from("/etc/tape/vote.json"));
         assert_eq!(config.node.commission, BasisPoints(0));
         assert_eq!(config.solana.rpc, vec!["http://127.0.0.1:8899"]);
         assert_eq!(config.solana.start_slot, Some(SlotNumber(12)));
@@ -638,7 +667,7 @@ metrics:
 node:
   name: "test"
   node_keypair: "~/.config/solana/id.json"
-  bls_keypair: "~/.tape/bls.key"
+  vote_keypair: "~/.tape/vote.json"
 network:
   host: "test"
 store:
@@ -650,7 +679,7 @@ https:
         .unwrap();
 
         assert!(!config.node.node_keypair.to_string_lossy().starts_with('~'));
-        assert!(!config.node.bls_keypair.to_string_lossy().starts_with('~'));
+        assert!(!config.node.vote_keypair.to_string_lossy().starts_with('~'));
         assert!(!config.store.path.to_string_lossy().starts_with('~'));
         assert!(!config.https.identity_keypair.to_string_lossy().starts_with('~'));
     }

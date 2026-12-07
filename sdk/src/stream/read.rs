@@ -107,12 +107,12 @@ pub(crate) async fn list_file_chunks<Blockchain: Rpc, Cluster: Api>(
 /// Read a file's own track as a manifest, when it is one
 ///
 /// A track whose size no manifest has is plain bytes and is not read. A
-/// track that isn't certified can't be read, so it counts as plain bytes too.
+/// track that isn't readable counts as plain bytes too.
 async fn read_file_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     file: &CompressedTrack,
 ) -> Result<Option<ChunkManifest>, TapedriveError> {
-    if !file.is_certified() || !ChunkManifest::is_size(file.size) {
+    if !file.is_readable() || !ChunkManifest::is_size(file.size) {
         return Ok(None);
     }
 

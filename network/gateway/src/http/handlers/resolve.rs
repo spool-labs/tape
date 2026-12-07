@@ -8,7 +8,7 @@ use tape_store_api::Store;
 use tape_core::types::ContentType;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
-use tape_node::features::block::pending_tracks::{PendingNamedObject, PendingTracks};
+use tape_node::features::ingest::pending_tracks::{PendingNamedObject, PendingTracks};
 use tape_store::TapeStore;
 use tape_store::error::TapeStoreError;
 use tape_store::ops::{ObjectListOps, TapeOps, object_has_left, track_has_left};

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use rand::{CryptoRng, RngCore, SeedableRng, rngs::OsRng};
 use rand_chacha::ChaCha20Rng;
-use tape_crypto::bls12254::min_sig::PrivKey as BlsPrivKey;
 use tape_crypto::ed25519::Keypair;
 
 #[derive(Debug, Args)]
@@ -94,18 +93,18 @@ where
     R: RngCore + CryptoRng,
 {
     let identity = Keypair::new(rng);
+    let vote = Keypair::new(rng);
     let tls = Keypair::new(rng);
-    let bls = BlsPrivKey::from_rng(rng);
 
     let identity_path = out.join("identity.json");
-    let bls_path = out.join("bls.json");
+    let vote_path = out.join("vote.json");
     let tls_path = out.join("tls.json");
     let yaml_path = out.join("node.yaml");
 
     write_ed25519(&identity_path, &identity)?;
+    write_ed25519(&vote_path, &vote)?;
     write_ed25519(&tls_path, &tls)?;
-    write_bls(&bls_path, &bls.0)?;
-    write_node_yaml(&yaml_path, name, &identity_path, &bls_path, &tls_path)?;
+    write_node_yaml(&yaml_path, name, &identity_path, &vote_path, &tls_path)?;
 
     println!("wrote keys and node.yaml to {}", out.display());
     Ok(())
@@ -113,11 +112,6 @@ where
 
 fn write_ed25519(path: &Path, keypair: &Keypair) -> Result<(), KeygenError> {
     let bytes: [u8; 64] = keypair.to_keypair_bytes();
-    let json = serde_json::to_vec(&bytes.to_vec())?;
-    write_secret(path, &json)
-}
-
-fn write_bls(path: &Path, bytes: &[u8; 32]) -> Result<(), KeygenError> {
     let json = serde_json::to_vec(&bytes.to_vec())?;
     write_secret(path, &json)
 }
@@ -145,14 +139,14 @@ fn write_node_yaml(
     path: &Path,
     name: &str,
     identity: &Path,
-    bls: &Path,
+    vote: &Path,
     tls: &Path,
 ) -> Result<(), KeygenError> {
     let contents = format!(
-        "node:\n  name: \"{name}\"\n  node_keypair: \"{identity}\"\n  bls_keypair: \"{bls}\"\n  commission: 0\nsolana:\n  rpc:\n    - \"http://127.0.0.1:8899\"\nhttps:\n  identity_keypair: \"{tls}\"\n",
+        "node:\n  name: \"{name}\"\n  node_keypair: \"{identity}\"\n  vote_keypair: \"{vote}\"\n  commission: 0\nsolana:\n  rpc:\n    - \"http://127.0.0.1:8899\"\nhttps:\n  identity_keypair: \"{tls}\"\n",
         name = name,
         identity = identity.display(),
-        bls = bls.display(),
+        vote = vote.display(),
         tls = tls.display(),
     );
     fs::write(path, contents.as_bytes()).map_err(|source| KeygenError::Write {
@@ -178,7 +172,7 @@ mod tests {
         .unwrap();
 
         assert!(dir.path().join("identity.json").exists());
-        assert!(dir.path().join("bls.json").exists());
+        assert!(dir.path().join("vote.json").exists());
         assert!(dir.path().join("tls.json").exists());
         assert!(dir.path().join("node.yaml").exists());
     }
@@ -218,8 +212,8 @@ mod tests {
             read(&b.path().join("identity.json"))
         );
         assert_eq!(
-            read(&a.path().join("bls.json")),
-            read(&b.path().join("bls.json"))
+            read(&a.path().join("vote.json")),
+            read(&b.path().join("vote.json"))
         );
         assert_eq!(
             read(&a.path().join("tls.json")),

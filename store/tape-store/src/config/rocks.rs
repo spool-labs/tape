@@ -64,8 +64,10 @@ const TOTAL_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// ## Event Log Column
 /// - `event_log` - 20-byte EventLogKey with 8-byte epoch prefix (BlockBased)
 ///
-/// ## Vote Coordination Columns
-/// - `vote_sig` - 96-byte key with 64-byte candidate/group prefix (BlockBased)
+/// ## Block Certification Columns
+/// - `track_height` - 8-byte TrackHeightKey (BlockBased)
+/// - `block` - 8-byte BlockNumberKey (BlockBased)
+/// - `block_bitmap` - 17-byte BlockBitmapKey (BlockBased)
 ///
 /// ## Snapshot Coordination Columns
 /// - `snapshot_artifact` - 24-byte key with 16-byte group prefix (BlobDB)
@@ -168,11 +170,6 @@ pub fn tape_store_column_configs(cache: &Cache) -> Vec<ColumnFamilyConfig> {
             .with_block_based(cache)
             .with_prefix_extractor(8),
 
-        // Vote signatures - prefix scans by (voting_epoch, kind, target_epoch, hash, group)
-        ColumnFamilyConfig::new("vote_sig")
-            .with_block_based(cache)
-            .with_prefix_extractor(64),
-
         // Snapshot artifacts - staged local slices indexed by (epoch, group, chunk)
         ColumnFamilyConfig::new("snapshot_artifact")
             .with_block_based(cache)
@@ -251,6 +248,18 @@ pub fn tape_store_column_configs(cache: &Cache) -> Vec<ColumnFamilyConfig> {
         ColumnFamilyConfig::new("share_by_reader")
             .with_block_based(cache)
             .with_prefix_extractor(32),
+
+        // Track height - 8-byte big-endian track_height, total-order range scans.
+        ColumnFamilyConfig::new("track_height")
+            .with_block_based(cache),
+
+        // Block cuts - 8-byte big-endian block_number, total-order scans.
+        ColumnFamilyConfig::new("block")
+            .with_block_based(cache),
+
+        // Block bitmaps - 17-byte BlockBitmapKey ([block_number 8B][group 8B][spool_index 1B]).
+        ColumnFamilyConfig::new("block_bitmap")
+            .with_block_based(cache),
     ]
 }
 

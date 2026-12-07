@@ -23,7 +23,7 @@ const STAKE: u64 = 1_000;
 const STEADY_EPOCH: u64 = 2;
 
 /// Slack rather than a budget: the repair is queued as soon as the victim
-/// replays the certify it missed.
+/// replays the track registration or block certification it missed.
 const HEAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Wait long enough for the uploader to push its slice to every holder
@@ -137,8 +137,8 @@ async fn strand(harness: &mut SimnetHarness) -> Gap {
 
     assert!(written.is_coded(), "the payload must take the coded path");
     assert!(
-        written.is_certified(),
-        "quorum without the stopped owner should still certify"
+        written.is_registered(),
+        "coded write returns Registered immediately before block certification"
     );
 
     // Read the gap from the store, not through a node that answers for a peer.

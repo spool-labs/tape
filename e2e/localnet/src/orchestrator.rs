@@ -33,6 +33,7 @@ pub struct Orchestrator {
 struct NodeSetupContext {
     id: usize,
     authority_pubkey: Pubkey,
+    vote_authority_pubkey: Pubkey,
     authority_keypair: Keypair,
 }
 
@@ -92,11 +93,15 @@ impl Orchestrator {
         let setup = self.prepare_node_setup().context("prepare node")?;
         let id = setup.id;
 
-        // Fund so node can pay for self-registration tx
+        // Fund node authority (registration/ops) and vote_authority (ProposeBlock tx fees).
         self.chain
             .airdrop(&setup.authority_pubkey, self.config.sol_airdrop)
             .await
             .context("airdrop SOL for node")?;
+        self.chain
+            .airdrop(&setup.vote_authority_pubkey, self.config.sol_airdrop)
+            .await
+            .context("airdrop SOL for node vote authority")?;
         info!(id, "airdropped SOL");
 
         self.processes
@@ -135,13 +140,16 @@ impl Orchestrator {
         if reused {
             info!(id, "reusing existing node identity");
         }
-        let authority_pubkey = self.processes.node(id).authority.pubkey();
-        info!(id, authority = %authority_pubkey, "prepared node");
+        let node = self.processes.node(id);
+        let authority_pubkey = node.authority.pubkey();
+        let vote_authority_pubkey = node.vote_keypair.pubkey();
+        info!(id, authority = %authority_pubkey, vote_authority = %vote_authority_pubkey, "prepared node");
 
         Ok(NodeSetupContext {
             id,
             authority_pubkey,
-            authority_keypair: clone_keypair(&self.processes.node(id).authority),
+            vote_authority_pubkey,
+            authority_keypair: clone_keypair(&node.authority),
         })
     }
 
@@ -220,7 +228,11 @@ impl Orchestrator {
             self.chain
                 .airdrop(&setup.authority_pubkey, self.config.sol_airdrop)
                 .await
-                .with_context(|| format!("airdrop SOL for node {}", setup.id))
+                .with_context(|| format!("airdrop SOL for node {}", setup.id))?;
+            self.chain
+                .airdrop(&setup.vote_authority_pubkey, self.config.sol_airdrop)
+                .await
+                .with_context(|| format!("airdrop SOL for node {} vote authority", setup.id))
         }))
         .await;
 

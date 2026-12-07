@@ -1,11 +1,12 @@
 //! Tapedrive event parsing from the data of `Event` inner instructions.
 
 use tape_api::event::{
-    AssignmentFinalized, CommissionClaimed, EpochAdvanced, EpochCommitted, EpochCreated, EventType,
-    NodeEvicted, NodeJoinedCommittee, NodeRegistered, PoolAdvanced, ShareClosed, ShareCreated,
-    SnapshotFinalized, SpoolSynced, StakeDeposited, StakeUnlockRequested, StakeWithdrawn,
-    StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound,
-    TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
+    AssignmentFinalized, BlockProposed, CommissionClaimed, EpochAdvanced, EpochCommitted,
+    EpochCreated, EventType, NodeEvicted, NodeJoinedCommittee, NodeRegistered, PermissionClosed,
+    PermissionCreated, PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
+    StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated,
+    TapeRenewed, TapeReserved, TapeRewound, TrackDeleted, TrackInvalidated, TrackWritten,
+    VoteProposed, VoteRecorded,
 };
 
 use crate::error::ParseError;
@@ -27,7 +28,7 @@ pub enum TapedriveEvent {
     EpochCreated(EpochCreated),
     EpochCommitted(EpochCommitted),
     EpochAdvanced(EpochAdvanced),
-    TrackCertified(TrackCertified),
+    BlockProposed(BlockProposed),
     TrackDeleted(TrackDeleted),
     TrackInvalidated(TrackInvalidated),
     TrackWritten(TrackWritten),
@@ -37,8 +38,8 @@ pub enum TapedriveEvent {
     TapeRewound(TapeRewound),
     TapeRenewed(TapeRenewed),
     TapeKeyRotated(TapeKeyRotated),
-    ShareCreated(ShareCreated),
-    ShareClosed(ShareClosed),
+    PermissionCreated(PermissionCreated),
+    PermissionClosed(PermissionClosed),
     NodeRegistered(NodeRegistered),
     NodeJoinedCommittee(NodeJoinedCommittee),
     NodeEvicted(NodeEvicted),
@@ -102,10 +103,10 @@ pub fn parse_event_data(data: &[u8]) -> Result<TapedriveEvent, ParseError> {
                 .map_err(|_| ParseError::InvalidEvent)?;
             Ok(TapedriveEvent::EpochAdvanced(event))
         }
-        EventType::TrackCertified => {
-            let event = bytemuck::try_pod_read_unaligned::<TrackCertified>(event_data)
+        EventType::BlockProposed => {
+            let event = bytemuck::try_pod_read_unaligned::<BlockProposed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(TapedriveEvent::TrackCertified(event))
+            Ok(TapedriveEvent::BlockProposed(event))
         }
         EventType::TrackDeleted => {
             let event = bytemuck::try_pod_read_unaligned::<TrackDeleted>(event_data)
@@ -137,15 +138,15 @@ pub fn parse_event_data(data: &[u8]) -> Result<TapedriveEvent, ParseError> {
                 .map_err(|_| ParseError::InvalidEvent)?;
             Ok(TapedriveEvent::TapeKeyRotated(event))
         }
-        EventType::ShareCreated => {
-            let event = bytemuck::try_pod_read_unaligned::<ShareCreated>(event_data)
+        EventType::PermissionCreated => {
+            let event = bytemuck::try_pod_read_unaligned::<PermissionCreated>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(TapedriveEvent::ShareCreated(event))
+            Ok(TapedriveEvent::PermissionCreated(event))
         }
-        EventType::ShareClosed => {
-            let event = bytemuck::try_pod_read_unaligned::<ShareClosed>(event_data)
+        EventType::PermissionClosed => {
+            let event = bytemuck::try_pod_read_unaligned::<PermissionClosed>(event_data)
                 .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(TapedriveEvent::ShareClosed(event))
+            Ok(TapedriveEvent::PermissionClosed(event))
         }
         EventType::NodeRegistered => {
             let event = bytemuck::try_pod_read_unaligned::<NodeRegistered>(event_data)
@@ -223,7 +224,7 @@ mod tests {
     use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::system::{NodePreferences, VoteKind};
     use tape_core::types::{BasisPoints, EpochDuration, SpoolBitmap, TapeNumber, TrackNumber};
-    use tape_core::types::coin::TAPE;
+    use tape_core::types::coin::{SOL, TAPE};
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
 
@@ -273,6 +274,9 @@ mod tests {
                 spool_size: StorageUnits::zero(),
                 max_reservation_epochs: 0,
                 challenge_cadence: 0,
+                block_size: 0,
+                upload_window: 0,
+                block_fee: SOL(0),
             },
             nonce: Hash::default(),
             subsidy: TAPE(0),
@@ -291,24 +295,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_track_certified_event() {
-        let track = Address::new_unique();
-        let event = TrackCertified {
-            track,
+    fn parse_block_proposed_event() {
+        let node = Address::new_unique();
+        let event = BlockProposed {
             epoch: EpochNumber(10),
-            signer_count: 5,
-            signer_weight: 100,
+            group: GroupIndex(2),
+            block_number: 7,
+            spool_index: 3,
+            node,
+            bitmap_hash: Hash::from([0x33; 32]),
+            bit_count: 16,
+            _padding: [0; 4],
         };
 
-        let data = encode_event(EventType::TrackCertified, &event);
+        let data = encode_event(EventType::BlockProposed, &event);
         let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
-            TapedriveEvent::TrackCertified(e) => {
-                assert_eq!(e.track, track);
-                assert_eq!(e.epoch, EpochNumber(10));
+            TapedriveEvent::BlockProposed(e) => {
+                assert_eq!(e, event);
             }
-            _ => panic!("Expected TrackCertified event"),
+            _ => panic!("Expected BlockProposed event"),
         }
     }
 
@@ -651,7 +658,7 @@ mod tests {
         let signer = Address::new_unique();
         let rent_payer = Address::new_unique();
 
-        let created = ShareCreated {
+        let created = PermissionCreated {
             tape,
             tape_number: TapeNumber(42),
             tape_rewind_count: 3,
@@ -661,9 +668,9 @@ mod tests {
             rent_payer,
             expiry: 1_900_000_000,
         };
-        let data = encode_event(EventType::ShareCreated, &created);
-        match parse_event_data(&data).expect("ShareCreated decodes") {
-            TapedriveEvent::ShareCreated(decoded) => {
+        let data = encode_event(EventType::PermissionCreated, &created);
+        match parse_event_data(&data).expect("PermissionCreated decodes") {
+            TapedriveEvent::PermissionCreated(decoded) => {
                 assert_eq!(decoded.tape, tape);
                 assert_eq!(decoded.tape_number, TapeNumber(42));
                 assert_eq!(decoded.tape_rewind_count, 3);
@@ -673,22 +680,22 @@ mod tests {
                 assert_eq!(decoded.rent_payer, rent_payer);
                 assert_eq!(decoded.expiry, 1_900_000_000);
             }
-            other => panic!("expected ShareCreated, got {other:?}"),
+            other => panic!("expected PermissionCreated, got {other:?}"),
         }
 
-        let closed = ShareClosed {
+        let closed = PermissionClosed {
             tape,
             reader,
             key_hash,
         };
-        let data = encode_event(EventType::ShareClosed, &closed);
-        match parse_event_data(&data).expect("ShareClosed decodes") {
-            TapedriveEvent::ShareClosed(decoded) => {
+        let data = encode_event(EventType::PermissionClosed, &closed);
+        match parse_event_data(&data).expect("PermissionClosed decodes") {
+            TapedriveEvent::PermissionClosed(decoded) => {
                 assert_eq!(decoded.tape, tape);
                 assert_eq!(decoded.reader, reader);
                 assert_eq!(decoded.key_hash, key_hash);
             }
-            other => panic!("expected ShareClosed, got {other:?}"),
+            other => panic!("expected PermissionClosed, got {other:?}"),
         }
 
         let rotated = TapeKeyRotated {

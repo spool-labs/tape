@@ -1,9 +1,12 @@
 use tape_solana::*;
+use tape_core::block::{
+    DEFAULT_CLOSE_GRACE_SLOTS, MAX_BLOCK_FEE, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW,
+};
 use tape_core::encoding::{EncodingProfile, ErasureCode};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, MAX_LIVE_GROUPS};
 use tape_core::system::{NodePreferences, PreferenceBounds};
 use tape_core::thresholds::{NetworkParams, Thresholds, TrustModel};
-use tape_core::types::coin::TAPE;
+use tape_core::types::coin::{SOL, TAPE};
 use tape_core::types::{
     BasisPoints, BitmapRead, EpochDuration, EpochNumber, SpoolBitmap, StorageUnits,
 };
@@ -43,9 +46,24 @@ pub struct System {
 
     /// Whether this is a permissionless or trusted network.
     pub trust_model: u64,
+
+    /// Grace window (in slots after `AdvanceEpoch`) during which previous-epoch
+    /// members may still land `ProposeBlock` close-out bitmaps. Zero falls back
+    /// to `DEFAULT_CLOSE_GRACE_SLOTS`.
+    pub close_grace_slots: u64,
 }
 
 impl System {
+    /// Effective close-out grace window in slots, falling back to
+    /// [`DEFAULT_CLOSE_GRACE_SLOTS`] when `close_grace_slots` is zero.
+    #[inline]
+    pub const fn effective_close_grace_slots(&self) -> u64 {
+        if self.close_grace_slots == 0 {
+            DEFAULT_CLOSE_GRACE_SLOTS
+        } else {
+            self.close_grace_slots
+        }
+    }
     /// The network's erasure code, parsed and checked.
     pub fn code(&self) -> Result<ErasureCode, ProgramError> {
         ErasureCode::try_from(self.profile)
@@ -137,6 +155,9 @@ impl System {
             spool_size: StorageUnits::zero(),
             max_reservation_epochs: 1,
             challenge_cadence: 1,
+            block_size: 1,
+            upload_window: 1,
+            block_fee: SOL(0),
         };
 
         let ceiling = NodePreferences {
@@ -151,6 +172,9 @@ impl System {
             spool_size: StorageUnits(u64::MAX),
             max_reservation_epochs: u64::MAX,
             challenge_cadence: u64::MAX,
+            block_size: MAX_BLOCK_SIZE,
+            upload_window: MAX_UPLOAD_WINDOW,
+            block_fee: MAX_BLOCK_FEE,
         };
 
         Ok(PreferenceBounds { floor, ceiling })
@@ -302,6 +326,9 @@ mod tests {
             epoch_duration: EpochDuration(60),
             max_reservation_epochs: 1,
             challenge_cadence: 1,
+            block_size: 1,
+            upload_window: 1,
+            block_fee: SOL(0),
             ..NodePreferences::zeroed()
         };
 
@@ -319,6 +346,9 @@ mod tests {
         assert_eq!(ceiling.burn_fee_bps, BasisPoints(10_000));
         assert_eq!(ceiling.subsidy_decay_bps, BasisPoints(500));
         assert_eq!(ceiling.epoch_duration, EpochDuration(1_209_600));
+        assert_eq!(ceiling.block_size, MAX_BLOCK_SIZE);
+        assert_eq!(ceiling.upload_window, MAX_UPLOAD_WINDOW);
+        assert_eq!(ceiling.block_fee, MAX_BLOCK_FEE);
         assert!(ceiling.is_within(&bounds));
 
         let over = [
@@ -326,6 +356,9 @@ mod tests {
             NodePreferences { burn_fee_bps: BasisPoints(10_001), ..ceiling },
             NodePreferences { subsidy_decay_bps: BasisPoints(501), ..ceiling },
             NodePreferences { epoch_duration: EpochDuration(1_209_601), ..ceiling },
+            NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..ceiling },
+            NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..ceiling },
+            NodePreferences { block_fee: SOL(MAX_BLOCK_FEE.0 + 1), ..ceiling },
         ];
         for settings in over {
             assert!(!settings.is_within(&bounds));

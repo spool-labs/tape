@@ -1,16 +1,14 @@
 //! Request/response types for peer operations.
 
 use bytes::Bytes;
-use tape_core::bls::BlsSignature;
 use tape_core::prelude::{BlobData, CompressedTrack, EpochNumber, SpoolIndex, TrackNumber};
 use tape_core::types::{ContentType, RoundNumber, StorageUnits};
-use tape_core::spooler::GroupIndex;
 use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_crypto::prelude::{Address, Hash};
 
 use crate::api::types::{
-    ChallengeProof, InconsistencyProof, ObjectListItem, ShareListItem, StripeSubChunkRequest,
-    SyncSliceEntry, SyncTrackDataEntry, VoteCandidate,
+    ChallengeProof, ObjectListItem, ShareListItem, StripeSubChunkRequest,
+    SyncSliceEntry, SyncTrackDataEntry,
 };
 use wincode_derive::{SchemaRead, SchemaWrite};
 
@@ -24,12 +22,9 @@ pub struct PutSliceReq {
     pub body: Bytes,
 }
 
-/// A stored slice comes back with the certify signature for its track, so the
-/// write path does not have to ask the same node again.
+/// Acknowledgement that a node accepted and stored a slice.
 #[derive(Clone, Debug)]
-pub struct PutSliceRes {
-    pub receipt: CertifyRes,
-}
+pub struct PutSliceRes;
 
 #[derive(Clone, Debug)]
 pub struct GetSliceReq {
@@ -228,42 +223,6 @@ pub struct RepairRes {
 }
 
 #[derive(Clone, Debug)]
-pub struct CertifyReq {
-    pub track: Address,
-}
-
-#[derive(Clone, Debug)]
-pub struct CertifyRes {
-    pub signature: BlsSignature,
-    pub node: Address,
-    pub epoch: EpochNumber,
-}
-
-#[derive(Clone, Debug)]
-pub struct InvalidateReq {
-    pub track: Address,
-    pub proof: InconsistencyProof,
-}
-
-#[derive(Clone, Debug)]
-pub struct InvalidateRes {
-    pub signature: BlsSignature,
-    pub node: Address,
-    pub epoch: EpochNumber,
-}
-
-#[derive(Clone, Debug)]
-pub struct VoteReq {
-    pub signer: Address,
-    pub candidate: VoteCandidate,
-    pub group: GroupIndex,
-    pub signature: BlsSignature,
-}
-
-#[derive(Clone, Debug)]
-pub struct VoteRes;
-
-#[derive(Clone, Debug)]
 pub struct ChallengeReq {
     pub epoch: EpochNumber,
     pub round: RoundNumber,
@@ -299,9 +258,6 @@ pub enum PeerReq {
     SyncSlices(SyncSlicesReq),
     SyncTrackData(SyncTrackDataReq),
     Repair(RepairReq),
-    Certify(CertifyReq),
-    Invalidate(InvalidateReq),
-    Vote(VoteReq),
     Challenge(ChallengeReq),
     GetHealth(GetHealthReq),
 }
@@ -323,9 +279,6 @@ pub enum PeerRes {
     SyncSlices(Result<SyncSlicesRes, ApiError>),
     SyncTrackData(Result<SyncTrackDataRes, ApiError>),
     Repair(Result<RepairRes, ApiError>),
-    Certify(Result<CertifyRes, ApiError>),
-    Invalidate(Result<InvalidateRes, ApiError>),
-    Vote(Result<VoteRes, ApiError>),
     Challenge(Result<ChallengeRes, ApiError>),
     GetHealth(Result<GetHealthRes, ApiError>),
 }

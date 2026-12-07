@@ -323,10 +323,10 @@ async fn poll_once(
         // The previous and the current size count holders. The next size
         // counts the nodes that joined, up to the cap.
         if let Some(current) = &epoch_account {
-            current_committee_size = current.holder_count;
+            current_committee_size = current.active_count;
         }
         if let Ok(previous) = state.rpc.get_epoch(system.current_epoch.prev()).await {
-            previous_committee_size = previous.holder_count;
+            previous_committee_size = previous.active_count;
         }
         if let Ok(next) = state.rpc.get_epoch(system.current_epoch.next()).await {
             next_committee_size = next.joined_count.min(system.committee_size);

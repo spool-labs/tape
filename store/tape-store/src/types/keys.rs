@@ -8,7 +8,9 @@
 //! - TrackLookupKey: (tape, tape_number BE, track_number BE) (48 bytes)
 //! - RemovalKey: (tape, tape_number BE, epoch BE) (48 bytes)
 //! - SnapshotArtifactKey: (epoch BE, group BE, chunk BE) (24 bytes)
-//! - VoteSigKey: (voting_epoch BE, kind BE, target_epoch BE, hash, group BE, signer) (96 bytes)
+//! - TrackHeightKey: track_height BE (8 bytes)
+//! - BlockNumberKey: block_number BE (8 bytes)
+//! - BlockBitmapKey: (block_number BE, group BE, spool_index) (17 bytes)
 //! - MissingTrackKey: (position, origin, virtual group BE, track) (36 bytes)
 //! - SpoolStateKey: (position, virtual group BE) (3 bytes)
 //! - OwnerKey: (epoch BE, stored spool BE) (10 bytes)
@@ -21,7 +23,6 @@ use std::mem::MaybeUninit;
 use serde::{Deserialize, Serialize};
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{VoteCandidate, VoteKind};
 use tape_core::types::{EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -516,61 +517,21 @@ impl<'de> SchemaRead<'de> for SnapshotArtifactKey {
     }
 }
 
-/// Key for generic pushed vote signatures (96 bytes)
+/// Key for the append-only coded track height index (8 bytes).
 ///
-/// Format:
-/// [voting_epoch BE 8 bytes][kind BE 8 bytes][target_epoch BE 8 bytes]
-/// [hash 32 bytes][group BE 8 bytes][signer address 32 bytes]
-///
-/// Ordering supports scans by voting epoch, candidate, and candidate group.
+/// Format: `[track_height BE 8 bytes]`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct VoteSigKey {
-    pub candidate: VoteCandidate,
-    pub group: GroupIndex,
-    pub signer: Address,
-}
+pub struct TrackHeightKey(pub u64);
 
-impl VoteSigKey {
-    pub const SIZE: usize = 96;
-    pub const EPOCH_PREFIX_SIZE: usize = 8;
-    pub const CANDIDATE_PREFIX_SIZE: usize = 56;
-    pub const GROUP_PREFIX_SIZE: usize = 64;
+impl TrackHeightKey {
+    pub const SIZE: usize = 8;
 
-    pub fn new(candidate: VoteCandidate, group: GroupIndex, signer: Address) -> Self {
-        Self {
-            candidate,
-            group,
-            signer,
-        }
-    }
-
-    pub fn epoch_prefix(voting_epoch: EpochNumber) -> [u8; Self::EPOCH_PREFIX_SIZE] {
-        voting_epoch.0.to_be_bytes()
-    }
-
-    pub fn candidate_prefix(candidate: VoteCandidate) -> [u8; Self::CANDIDATE_PREFIX_SIZE] {
-        let mut buf = [0u8; Self::CANDIDATE_PREFIX_SIZE];
-        let kind: u64 = candidate.kind.into();
-        buf[0..8].copy_from_slice(&candidate.voting_epoch.0.to_be_bytes());
-        buf[8..16].copy_from_slice(&kind.to_be_bytes());
-        buf[16..24].copy_from_slice(&candidate.target_epoch.0.to_be_bytes());
-        buf[24..56].copy_from_slice(&candidate.hash.0);
-        buf
-    }
-
-    pub fn group_prefix(
-        candidate: VoteCandidate,
-        group: GroupIndex,
-    ) -> [u8; Self::GROUP_PREFIX_SIZE] {
-        let mut buf = [0u8; Self::GROUP_PREFIX_SIZE];
-        buf[0..Self::CANDIDATE_PREFIX_SIZE].copy_from_slice(&Self::candidate_prefix(candidate));
-        buf[Self::CANDIDATE_PREFIX_SIZE..Self::GROUP_PREFIX_SIZE]
-            .copy_from_slice(&group.0.to_be_bytes());
-        buf
+    pub fn new(height: u64) -> Self {
+        Self(height)
     }
 }
 
-impl SchemaWrite for VoteSigKey {
+impl SchemaWrite for TrackHeightKey {
     type Src = Self;
 
     fn size_of(_src: &Self::Src) -> WriteResult<usize> {
@@ -578,38 +539,114 @@ impl SchemaWrite for VoteSigKey {
     }
 
     fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        let kind: u64 = src.candidate.kind.into();
-        writer.write_exact(&src.candidate.voting_epoch.0.to_be_bytes())?;
-        writer.write_exact(&kind.to_be_bytes())?;
-        writer.write_exact(&src.candidate.target_epoch.0.to_be_bytes())?;
-        writer.write_exact(&src.candidate.hash.0)?;
-        writer.write_exact(&src.group.0.to_be_bytes())?;
-        writer.write_exact(src.signer.as_ref())?;
+        writer.write_exact(&src.0.to_be_bytes())?;
         Ok(())
     }
 }
 
-impl<'de> SchemaRead<'de> for VoteSigKey {
+impl<'de> SchemaRead<'de> for TrackHeightKey {
     type Dst = Self;
 
-    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<VoteSigKey>) -> ReadResult<()> {
-        let voting_epoch_bytes: [u8; 8] = unsafe { reader.get_t()? };
-        let kind_bytes: [u8; 8] = unsafe { reader.get_t()? };
-        let target_epoch_bytes: [u8; 8] = unsafe { reader.get_t()? };
-        let hash: [u8; 32] = unsafe { reader.get_t()? };
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<TrackHeightKey>) -> ReadResult<()> {
+        let bytes: [u8; 8] = unsafe { reader.get_t()? };
+        dst.write(TrackHeightKey(u64::from_be_bytes(bytes)));
+        Ok(())
+    }
+}
+
+/// Key for global certification block cuts (8 bytes).
+///
+/// Format: `[block_number BE 8 bytes]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockNumberKey(pub u64);
+
+impl BlockNumberKey {
+    pub const SIZE: usize = 8;
+
+    pub fn new(block_number: u64) -> Self {
+        Self(block_number)
+    }
+}
+
+impl SchemaWrite for BlockNumberKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(&src.0.to_be_bytes())?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for BlockNumberKey {
+    type Dst = Self;
+
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockNumberKey>) -> ReadResult<()> {
+        let bytes: [u8; 8] = unsafe { reader.get_t()? };
+        dst.write(BlockNumberKey(u64::from_be_bytes(bytes)));
+        Ok(())
+    }
+}
+
+/// Key for per-spool certification bitmaps (17 bytes).
+///
+/// Format: `[block_number BE 8 bytes][group BE 8 bytes][spool_index 1 byte]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockBitmapKey {
+    pub block_number: u64,
+    pub group: GroupIndex,
+    pub spool_index: u8,
+}
+
+impl BlockBitmapKey {
+    pub const SIZE: usize = 17;
+    pub const GROUP_PREFIX_SIZE: usize = 16;
+
+    pub fn new(block_number: u64, group: GroupIndex, spool_index: u8) -> Self {
+        Self {
+            block_number,
+            group,
+            spool_index,
+        }
+    }
+
+    pub fn group_prefix(block_number: u64, group: GroupIndex) -> [u8; Self::GROUP_PREFIX_SIZE] {
+        let mut buf = [0u8; Self::GROUP_PREFIX_SIZE];
+        buf[0..8].copy_from_slice(&block_number.to_be_bytes());
+        buf[8..16].copy_from_slice(&group.0.to_be_bytes());
+        buf
+    }
+}
+
+impl SchemaWrite for BlockBitmapKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(&src.block_number.to_be_bytes())?;
+        writer.write_exact(&src.group.0.to_be_bytes())?;
+        writer.write_exact(&[src.spool_index])?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for BlockBitmapKey {
+    type Dst = Self;
+
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockBitmapKey>) -> ReadResult<()> {
+        let block_bytes: [u8; 8] = unsafe { reader.get_t()? };
         let group_bytes: [u8; 8] = unsafe { reader.get_t()? };
-        let signer: [u8; 32] = unsafe { reader.get_t()? };
-        let kind =
-            VoteKind::try_from(u64::from_be_bytes(kind_bytes)).unwrap_or(VoteKind::Unknown);
-        dst.write(VoteSigKey {
-            candidate: VoteCandidate {
-                kind,
-                voting_epoch: EpochNumber(u64::from_be_bytes(voting_epoch_bytes)),
-                target_epoch: EpochNumber(u64::from_be_bytes(target_epoch_bytes)),
-                hash: Hash(hash),
-            },
+        let spool_bytes: [u8; 1] = unsafe { reader.get_t()? };
+        dst.write(BlockBitmapKey {
+            block_number: u64::from_be_bytes(block_bytes),
             group: GroupIndex(u64::from_be_bytes(group_bytes)),
-            signer: Address::from(signer),
+            spool_index: spool_bytes[0],
         });
         Ok(())
     }

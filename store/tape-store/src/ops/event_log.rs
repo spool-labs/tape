@@ -147,7 +147,6 @@ impl<S: Store> EventLogOps for TapeStore<S> {
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
-    use tape_core::bls::BlsPubkey;
     use tape_core::system::NodePreferences;
     use tape_core::types::coin::TAPE;
     use tape_core::types::NodeId;
@@ -214,15 +213,20 @@ mod tests {
             blob: None,
             object: None,
         }));
-        let certify = record(ReplayableEvent::CertifyTrack {
-            track: Address::new([1u8; 32]),
+        let block_proposed = record(ReplayableEvent::BlockProposed {
             epoch: EpochNumber(1),
+            group: GroupIndex(0),
+            block_number: 0,
+            spool_index: 1,
+            node: Address::new([1u8; 32]),
+            bit_count: 1,
+            bitmap: vec![0b0000_0001],
         });
         store
             .journal_slot(
                 SlotNumber(150),
                 Some(1_700_000_050),
-                &[(epoch, &track), (epoch, &certify)],
+                &[(epoch, &track), (epoch, &block_proposed)],
             )
             .unwrap();
 
@@ -251,7 +255,7 @@ mod tests {
                 &[(epoch, &record(ReplayableEvent::JoinCommittee {
                     node: Address::new([1u8; 32]),
                     stake: TAPE(0),
-                    key: BlsPubkey::zeroed(),
+                    vote_authority: Address::new([2u8; 32]),
                     preferences: NodePreferences::zeroed(),
                     activation_epoch: EpochNumber(0),
                 }))],

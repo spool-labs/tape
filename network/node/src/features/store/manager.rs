@@ -20,7 +20,7 @@ use crate::context::NodeContext;
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
 use crate::features::replay::types::{RawTrack, ReplayBatch};
-use crate::features::store::apply::{apply_slot, DeletePolicy};
+use crate::features::store::apply::{apply_slot, ApplyParams, DeletePolicy};
 use crate::features::store::util::is_responsible_for_group;
 
 /// How often the store is asked for one maintenance pass
@@ -143,8 +143,9 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> StoreManager<Db, Cluste
     }
 
     fn store_batch(&self, batch: &ReplayBatch) -> Result<(), NodeError> {
-        let profile = self.context.params().profile;
-        persist_batch(self.context.store.as_ref(), batch, profile)?;
+        let close_grace = self.context.state().system.effective_close_grace_slots();
+        let params = ApplyParams::from_network(self.context.params(), close_grace);
+        persist_batch(self.context.store.as_ref(), batch, params)?;
         if let Some(epoch) = batch.advanced_epoch {
             self.context.store_epoch.reach(epoch);
         }
@@ -174,14 +175,14 @@ pub enum RawTrackPolicy {
 pub fn persist_batch<Db: Store>(
     store: &TapeStore<Db>,
     batch: &ReplayBatch,
-    profile: ErasureCode,
+    params: ApplyParams,
 ) -> Result<(), NodeError> {
     persist_batch_with(
         store,
         batch,
         RawTrackPolicy::OwnedGroups,
         DeletePolicy::NextEpoch,
-        profile,
+        params,
     )
 }
 
@@ -190,10 +191,10 @@ pub fn persist_batch_with<Db: Store>(
     batch: &ReplayBatch,
     policy: RawTrackPolicy,
     deletes: DeletePolicy,
-    profile: ErasureCode,
+    params: ApplyParams,
 ) -> Result<(), NodeError> {
-    apply_records(store, batch.slot, batch.block_time, &batch.records, profile, deletes)?;
-    persist_raw_tracks(store, &batch.raw_tracks, policy, profile)?;
+    apply_records(store, batch.slot, batch.block_time, &batch.records, params, deletes)?;
+    persist_raw_tracks(store, &batch.raw_tracks, policy, params.profile)?;
 
     store
         .set_sync_cursor(batch.slot, Some(batch.blockhash))
@@ -205,11 +206,11 @@ fn apply_records<Db: Store>(
     slot: SlotNumber,
     block_time: Option<i64>,
     records: &[ReplayRecord],
-    profile: ErasureCode,
+    params: ApplyParams,
     deletes: DeletePolicy,
 ) -> Result<(), NodeError> {
     let events: Vec<_> = records.iter().map(|record| record.event.clone()).collect();
-    apply_slot(store, slot, block_time, &events, profile, deletes)
+    apply_slot(store, slot, block_time, &events, params, deletes)
 }
 
 fn persist_raw_tracks<Db: Store>(
@@ -249,8 +250,12 @@ mod tests {
     use tape_store::ops::{MetaOps, SpoolOps, TrackDataOps};
     use tape_store::TapeStore;
 
-    use super::persist_batch;
+    use super::{persist_batch, ApplyParams};
     use crate::features::replay::types::{RawTrack, ReplayBatch};
+
+    fn test_params() -> ApplyParams {
+        ApplyParams::for_profile(TAPENET_PROFILE)
+    }
 
     fn test_store() -> TapeStore<MemoryStore> {
         TapeStore::new(MemoryStore::new())
@@ -276,7 +281,7 @@ mod tests {
             advanced_epoch: None,
         };
 
-        persist_batch(&store, &batch, TAPENET_PROFILE).expect("persist batch");
+        persist_batch(&store, &batch, test_params()).expect("persist batch");
 
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(99)));
     }
@@ -311,7 +316,7 @@ mod tests {
             advanced_epoch: None,
         };
 
-        persist_batch(&store, &batch, TAPENET_PROFILE).expect("persist batch");
+        persist_batch(&store, &batch, test_params()).expect("persist batch");
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(77)));
     }
 
@@ -339,7 +344,7 @@ mod tests {
             advanced_epoch: None,
         };
 
-        persist_batch(&store, &batch, TAPENET_PROFILE).expect("persist batch");
+        persist_batch(&store, &batch, test_params()).expect("persist batch");
         assert_eq!(store.get_track_data(track).expect("track data"), Some(BlobData::Inline(raw)));
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(78)));
     }
@@ -363,7 +368,7 @@ mod tests {
             advanced_epoch: None,
         };
 
-        persist_batch(&store, &batch, TAPENET_PROFILE).expect("persist batch");
+        persist_batch(&store, &batch, test_params()).expect("persist batch");
         assert_eq!(store.get_track_data(track).expect("track data"), None);
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(79)));
     }

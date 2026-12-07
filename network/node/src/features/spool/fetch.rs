@@ -92,6 +92,7 @@ pub fn get_call_failure(error: &ApiError) -> AttemptFailure {
         | ApiError::BlacklistedObject
         | ApiError::NotInCommittee
         | ApiError::StaleTrackProof
+        | ApiError::UploadWindowExpired
         | ApiError::Other(_) => AttemptFailure::Refused,
     }
 }

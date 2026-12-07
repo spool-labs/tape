@@ -13,7 +13,6 @@ use crate::error::TapedriveError;
 use crate::metrics::{Operation, Outcome, Phase};
 use crate::tapedrive::Tapedrive;
 
-pub(crate) mod certify;
 mod delete;
 pub(crate) mod helpers;
 pub mod plan;

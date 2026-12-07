@@ -281,7 +281,7 @@ async fn serve_site<
     };
 
     let track = track.ok_or(RouteError::NotFound)?;
-    if !track.is_certified() {
+    if !track.is_readable() {
         return Err(RouteError::NotFound);
     }
     let served = Some(served_name.as_bytes());

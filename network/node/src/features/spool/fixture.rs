@@ -143,9 +143,6 @@ fn answer(track: &Coded, peers: Peers, req: PeerReq) -> PeerRes {
         | PeerReq::GetTrackProof(_)
         | PeerReq::GetTrackName(_)
         | PeerReq::SyncTrackData(_)
-        | PeerReq::Certify(_)
-        | PeerReq::Invalidate(_)
-        | PeerReq::Vote(_)
         | PeerReq::Challenge(_)
         | PeerReq::GetHealth(_) => PeerRes::GetHealth(Err(not_served())),
     }

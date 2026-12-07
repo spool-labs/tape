@@ -5,11 +5,10 @@
 //! prints one table and fails when a row passes a limit or its budget, or
 //! when an instruction's reading moves with the number of joined nodes.
 //!
-//! Two costs have no bound to run at. Every address the program derives
-//! costs 1,500 compute units for each bump it misses, and a BLS vote costs
-//! about 3,300 units and 128 heap bytes for each hash-to-curve try that
-//! fails. The cases take their addresses and messages as the seed gives
-//! them, and the budgets leave room for both.
+//! One cost has no bound to run at: every address the program derives
+//! costs 1,500 compute units for each bump it misses. The cases take their
+//! addresses and messages as the seed gives them, and the budgets leave
+//! room for missed bumps.
 //!
 //! Rerun it alone with:
 //!
@@ -26,7 +25,6 @@ use solana_account::Account;
 use solana_hash::Hash as Blockhash;
 
 use tape_api::program::prelude::*;
-use tape_crypto::bls12254::min_sig::PrivKey;
 use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes};
 use tape_crypto::signer::Signer;
 use tape_rpc_client::{sign_transaction, transaction_len, MAX_TRANSACTION_SIZE};
@@ -121,15 +119,16 @@ fn limits() {
     rows.push(measure(&mut env, &record_standby()));
     rows.extend(measure_flat(&mut env, &joined.map(advance_epoch)));
     rows.extend(measure_flat(&mut env, &joined.map(advance_pool)));
-    rows.push(measure(&mut env, &set_bls_pubkey()));
+    rows.push(measure(&mut env, &set_vote_authority()));
+    rows.push(measure(&mut env, &propose_block()));
     rows.push(measure(&mut env, &stage_genesis_node()));
     rows.push(measure(&mut env, &start_network()));
-    rows.push(measure(&mut env, &create_share_new(now)));
-    rows.push(measure(&mut env, &close_share_active(now)));
-    rows.push(measure(&mut env, &close_share_closed_tape(now)));
-    rows.push(measure(&mut env, &register_reader_key_create()));
-    rows.push(measure(&mut env, &register_reader_key_update(now)));
-    rows.push(measure(&mut env, &close_reader_key(now)));
+    rows.push(measure(&mut env, &create_permission_new(now)));
+    rows.push(measure(&mut env, &close_permission_active(now)));
+    rows.push(measure(&mut env, &close_permission_closed_tape(now)));
+    rows.push(measure(&mut env, &register_reader_create()));
+    rows.push(measure(&mut env, &register_reader_update(now)));
+    rows.push(measure(&mut env, &close_reader(now)));
     rows.push(measure(&mut env, &rotate_tape_key()));
 
     print_table(&rows);
@@ -340,7 +339,7 @@ fn commit_epoch(joined: Joined, now: i64) -> Case {
     }
 }
 
-// The Vote account a proposal creates holds one bit for every current group.
+// The Proposal account a proposal creates holds one bit for every current group.
 fn propose_assignment() -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
@@ -357,7 +356,7 @@ fn propose_assignment() -> Case {
         make_account(system_pda().0, system.pack()),
         pack_epoch(voting_epoch),
         pack_epoch(make_epoch(NEXT, EpochPhase::Unknown)),
-        empty(assignment_vote_pda(CURR, NEXT, vote_hash).0),
+        empty(assignment_proposal_pda(CURR, NEXT, vote_hash).0),
         system_program(),
     ];
 
@@ -371,8 +370,8 @@ fn propose_assignment() -> Case {
     }
 }
 
-// Every spool of the last group signs, after `signed_groups` other groups. The
-// vote lands when they are all the others.
+// The crossing spool of the last group votes after `signed_groups` other groups.
+// The vote lands when they are all the others.
 fn vote_assignment(name: &str, signed_groups: u64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
@@ -380,10 +379,14 @@ fn vote_assignment(name: &str, signed_groups: u64) -> Case {
 
     let settings = make_settings();
     let vote_hash = hash_assignment_vote(&ROOT, &settings);
-    let vote_address = assignment_vote_pda(CURR, NEXT, vote_hash).0;
-    let message = AssignmentVoteMessage::new(NEXT, NONCE, vote_hash).to_bytes();
+    let proposal_address = assignment_proposal_pda(CURR, NEXT, vote_hash).0;
+    let (vote_address, _) = vote_pda(proposal_address, LAST_GROUP);
 
     let system = System { current_epoch: CURR, ..make_system() };
+    let threshold = system.thresholds().expect("thresholds").assignment as usize;
+    let signer_idx = threshold - 1;
+    let pre_members: Vec<usize> = (0..signer_idx).collect();
+
     let voting_epoch = Epoch {
         total_groups: MAX_LIVE_GROUPS,
         ..make_epoch(CURR, EpochPhase::Closing)
@@ -393,20 +396,29 @@ fn vote_assignment(name: &str, signed_groups: u64) -> Case {
         joined_count: WIDTH,
         ..make_epoch(NEXT, EpochPhase::Unknown)
     };
-    let vote = Vote {
+    let proposal = Proposal {
         kind: VoteKind::Assignment as u64,
         hash: vote_hash,
         registered_by: fee_payer.address().into(),
-        ..Vote::zeroed()
+        ..Proposal::zeroed()
     };
+    let vote = Vote {
+        proposal: proposal_address,
+        group: LAST_GROUP,
+        members: SpoolBitmap::from_indices(&pre_members),
+    };
+    let signer = keys.into_iter().nth(signer_idx).expect("signer");
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
+        sol(signer.address(), 0),
         make_account(system_pda().0, system.pack()),
         pack_epoch(voting_epoch),
         pack_epoch(target_epoch),
         make_account(group_pda(CURR, LAST_GROUP).0, group.pack()),
-        make_account(vote_address, pack_vote(vote, signed_groups)),
+        make_account(proposal_address, pack_proposal(proposal, signed_groups)),
+        make_account(vote_address, vote.pack()),
+        system_program(),
     ];
 
     Case {
@@ -415,23 +427,23 @@ fn vote_assignment(name: &str, signed_groups: u64) -> Case {
         budget: VOTE_ASSIGNMENT_CU,
         ix: build_vote_assignment_ix(
             fee_payer.address(),
+            signer.address(),
             CURR,
             vote_hash,
             LAST_GROUP,
-            make_full_bitmap(),
-            sign_as_group(&keys, &message),
+            signer_idx as u64,
             ROOT,
             settings,
         ),
         accounts,
-        signers: vec![fee_payer],
+        signers: vec![fee_payer, signer],
     }
 }
 
 // The last group of a full assignment tree, whose members are all different
 // nodes with no spool yet, so the Group account is created and every seat
 // makes a new holder.
-fn finalize_group(name: &str, committee_size: u64, holder_count: u64) -> Case {
+fn finalize_group(name: &str, committee_size: u64, active_count: u64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
 
@@ -466,7 +478,7 @@ fn finalize_group(name: &str, committee_size: u64, holder_count: u64) -> Case {
     let target_epoch = Epoch {
         assignment_hash: root,
         total_groups: LAST_GROUP.0,
-        holder_count,
+        active_count,
         ..make_epoch(NEXT, EpochPhase::Unknown)
     };
 
@@ -518,7 +530,7 @@ fn record_eviction() -> Case {
     vote_eviction(name, joined, 0)
 }
 
-// Every spool of the last group signs, after `signed_groups` other groups,
+// The crossing spool of the last group votes after `signed_groups` other groups,
 // against a node that joined the target epoch and has a seat to give up.
 fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
@@ -527,14 +539,18 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
     let (node_address, _) = node_pda(authority.address());
     let (keys, group) = make_signing_group(&mut rng);
 
-    let vote_address = eviction_vote_pda(CURR, NEXT, node_address).0;
-    let message = NodeEvictMessage::new(CURR, NONCE, node_address).to_bytes();
+    let proposal_address = eviction_proposal_pda(CURR, NEXT, node_address).0;
+    let (vote_address, _) = vote_pda(proposal_address, LAST_GROUP);
 
     let system = System {
         current_epoch: CURR,
         committee_size: joined.count,
         ..make_system()
     };
+    let threshold = system.thresholds().expect("thresholds").evict as usize;
+    let signer_idx = threshold - 1;
+    let pre_members: Vec<usize> = (0..signer_idx).collect();
+
     let voting_epoch = Epoch {
         nonce: NONCE,
         total_groups: MAX_LIVE_GROUPS,
@@ -550,21 +566,30 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
     node.set_seat(Seat::new(CURR, STAKE));
     node.set_seat(Seat::new(NEXT, STAKE));
 
-    let vote = Vote {
+    let proposal = Proposal {
         kind: VoteKind::Eviction as u64,
         hash: eviction_vote_hash(node_address),
         registered_by: fee_payer.address().into(),
-        ..Vote::zeroed()
+        ..Proposal::zeroed()
     };
+    let vote = Vote {
+        proposal: proposal_address,
+        group: LAST_GROUP,
+        members: SpoolBitmap::from_indices(&pre_members),
+    };
+    let signer = keys.into_iter().nth(signer_idx).expect("signer");
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
+        sol(signer.address(), 0),
         make_account(system_pda().0, system.pack()),
         pack_epoch(voting_epoch),
         pack_epoch(target_epoch),
         make_account(group_pda(CURR, LAST_GROUP).0, group.pack()),
-        make_account(vote_address, pack_vote(vote, signed_groups)),
+        make_account(proposal_address, pack_proposal(proposal, signed_groups)),
+        make_account(vote_address, vote.pack()),
         make_account(node_address, node.pack()),
+        system_program(),
     ];
 
     Case {
@@ -573,18 +598,18 @@ fn vote_eviction(name: String, joined: Joined, signed_groups: u64) -> Case {
         budget: VOTE_EVICTION_CU,
         ix: build_vote_eviction_ix(
             fee_payer.address(),
+            signer.address(),
             CURR,
             node_address,
             LAST_GROUP,
-            make_full_bitmap(),
-            sign_as_group(&keys, &message),
+            signer_idx as u64,
         ),
         accounts,
-        signers: vec![fee_payer],
+        signers: vec![fee_payer, signer],
     }
 }
 
-// The Vote account a standby proposal creates holds one bit for every live group.
+// The Proposal account a standby proposal creates holds one bit for every live group.
 fn propose_standby() -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
@@ -602,7 +627,7 @@ fn propose_standby() -> Case {
         sol(fee_payer.address(), LAMPORTS),
         make_account(system_pda().0, system.pack()),
         pack_epoch(voting_epoch),
-        empty(standby_vote_pda(CURR, NEXT, vote_hash).0),
+        empty(standby_proposal_pda(CURR, NEXT, vote_hash).0),
         system_program(),
     ];
 
@@ -630,7 +655,7 @@ fn record_standby() -> Case {
     vote_standby("records", 0)
 }
 
-// Every spool of the last group signs a standby vote after `signed_groups` other groups.
+// The crossing spool of the last group votes on a standby vote after `signed_groups` other groups.
 fn vote_standby(name: &str, signed_groups: u64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
@@ -639,28 +664,41 @@ fn vote_standby(name: &str, signed_groups: u64) -> Case {
     let (keys, group) = make_signing_group(&mut rng);
 
     let vote_hash = standby_vote_hash(standby, spool);
-    let vote_address = standby_vote_pda(CURR, NEXT, vote_hash).0;
-    let message = StandbyVoteMessage::new(CURR, NONCE, standby, spool).to_bytes();
+    let proposal_address = standby_proposal_pda(CURR, NEXT, vote_hash).0;
+    let (vote_address, _) = vote_pda(proposal_address, LAST_GROUP);
 
     let system = System { current_epoch: CURR, ..make_system() };
+    let threshold = system.thresholds().expect("thresholds").evict as usize;
+    let signer_idx = threshold - 1;
+    let pre_members: Vec<usize> = (0..signer_idx).collect();
+
     let voting_epoch = Epoch {
         nonce: NONCE,
         total_groups: MAX_LIVE_GROUPS,
         ..make_epoch(CURR, EpochPhase::Active)
     };
-    let vote = Vote {
+    let proposal = Proposal {
         kind: VoteKind::Standby as u64,
         hash: vote_hash,
         registered_by: fee_payer.address().into(),
-        ..Vote::zeroed()
+        ..Proposal::zeroed()
     };
+    let vote = Vote {
+        proposal: proposal_address,
+        group: LAST_GROUP,
+        members: SpoolBitmap::from_indices(&pre_members),
+    };
+    let signer = keys.into_iter().nth(signer_idx).expect("signer");
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
+        sol(signer.address(), 0),
         make_account(system_pda().0, system.pack()),
         pack_epoch(voting_epoch),
         make_account(group_pda(CURR, LAST_GROUP).0, group.pack()),
-        make_account(vote_address, pack_vote(vote, signed_groups)),
+        make_account(proposal_address, pack_proposal(proposal, signed_groups)),
+        make_account(vote_address, vote.pack()),
+        system_program(),
     ];
 
     Case {
@@ -669,15 +707,15 @@ fn vote_standby(name: &str, signed_groups: u64) -> Case {
         budget: VOTE_STANDBY_CU,
         ix: build_vote_standby_ix(
             fee_payer.address(),
+            signer.address(),
             CURR,
             standby,
             spool,
             LAST_GROUP,
-            make_full_bitmap(),
-            sign_as_group(&keys, &message),
+            signer_idx as u64,
         ),
         accounts,
-        signers: vec![fee_payer],
+        signers: vec![fee_payer, signer],
     }
 }
 
@@ -713,7 +751,7 @@ fn advance_epoch(joined: Joined) -> Case {
         assignment_hash: ROOT,
         joined_count: joined.count,
         joined_stake: joined.stake,
-        holder_count: joined.count,
+        active_count: joined.count,
         preferences: make_settings(),
         ..make_epoch(next, EpochPhase::Unknown)
     };
@@ -788,7 +826,7 @@ fn advance_pool(joined: Joined) -> Case {
         total_assigned: StorageUnits(GROUP_SIZE.0 * WIDTH * MAX_LIVE_GROUPS),
         joined_count: joined.count,
         joined_stake: joined.stake,
-        holder_count: joined.count,
+        active_count: joined.count,
         ..make_epoch(PREV, EpochPhase::Completed)
     };
 
@@ -831,12 +869,12 @@ fn advance_pool(joined: Joined) -> Case {
     }
 }
 
-fn set_bls_pubkey() -> Case {
+fn set_vote_authority() -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let authority = Keypair::new(&mut rng);
     let (node_address, _) = node_pda(authority.address());
-    let key = BlsPrivateKey(PrivKey::from_rng(&mut rng));
+    let new_vote_auth = Keypair::new(&mut rng).address();
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
@@ -845,18 +883,58 @@ fn set_bls_pubkey() -> Case {
     ];
 
     Case {
-        instruction: "SetBlsPubkey",
+        instruction: "SetVoteAuthority",
         name: "new key".to_string(),
-        budget: DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
-        ix: build_set_bls_pubkey_ix(
+        budget: SET_VOTE_AUTHORITY_CU,
+        ix: build_set_vote_authority_ix(
             fee_payer.address(),
             authority.address(),
             node_address,
-            key.public_key().expect("pubkey"),
-            key.proof_of_possession().expect("proof of possession"),
+            new_vote_auth,
         ),
         accounts,
         signers: vec![fee_payer, authority],
+    }
+}
+
+fn propose_block() -> Case {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let (keys, group) = make_signing_group(&mut rng);
+    let system = System {
+        current_epoch: CURR,
+        ..make_system()
+    };
+    let epoch = Epoch {
+        nonce: NONCE,
+        total_groups: MAX_LIVE_GROUPS,
+        ..make_epoch(CURR, EpochPhase::Active)
+    };
+    let signer = keys.into_iter().next().expect("signer");
+
+    let bitmap = vec![0xFFu8; MAX_BLOCK_BITMAP_BYTES];
+    let header = ProposeBlockHeader {
+        epoch: CURR,
+        group: LAST_GROUP,
+        block_number: 42,
+        spool_index: 0,
+        bit_count: MAX_GROUP_BLOCK_TRACKS as u32,
+        bitmap_len: MAX_BLOCK_BITMAP_BYTES as u32,
+    };
+
+    let accounts = vec![
+        sol(signer.address(), LAMPORTS),
+        make_account(system_pda().0, system.pack()),
+        pack_epoch(epoch),
+        make_account(group_pda(CURR, LAST_GROUP).0, group.pack()),
+    ];
+
+    Case {
+        instruction: "ProposeBlock",
+        name: format!("{MAX_BLOCK_BITMAP_BYTES}B bitmap"),
+        budget: PROPOSE_BLOCK_CU,
+        ix: build_propose_block_ix(signer.address(), CURR, header, &bitmap).expect("propose ix"),
+        accounts,
+        signers: vec![signer],
     }
 }
 
@@ -979,14 +1057,14 @@ fn start_network() -> Case {
     }
 }
 
-fn create_share_new(now: i64) -> Case {
+fn create_permission_new(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let authority = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng).address();
     let key_hash = Hash([0x42; 32]);
     let (tape_address, _) = tape_pda(authority.address());
-    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+    let (permission_address, _) = permission_pda(tape_address, reader, key_hash);
 
     let system = System { current_epoch: CURR, ..make_system() };
     let tape = Tape {
@@ -1004,16 +1082,16 @@ fn create_share_new(now: i64) -> Case {
         sol(fee_payer.address(), LAMPORTS),
         sol(authority.address(), 0),
         make_account(tape_address, tape.pack()),
-        empty(share_address),
+        empty(permission_address),
         make_account(system_pda().0, system.pack()),
         system_program(),
     ];
 
     Case {
-        instruction: "CreateShare",
+        instruction: "CreatePermission",
         name: "new pda".to_string(),
-        budget: CREATE_SHARE_CU,
-        ix: build_create_share_ix(
+        budget: CREATE_PERMISSION_CU,
+        ix: build_create_permission_ix(
             fee_payer.address(),
             authority.address(),
             tape_address,
@@ -1026,7 +1104,7 @@ fn create_share_new(now: i64) -> Case {
     }
 }
 
-fn close_share_active(now: i64) -> Case {
+fn close_permission_active(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let authority = Keypair::new(&mut rng);
@@ -1034,7 +1112,7 @@ fn close_share_active(now: i64) -> Case {
     let reader = Keypair::new(&mut rng).address();
     let key_hash = Hash([0x42; 32]);
     let (tape_address, _) = tape_pda(authority.address());
-    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+    let (permission_address, _) = permission_pda(tape_address, reader, key_hash);
 
     let tape = Tape {
         id: TapeNumber(7),
@@ -1046,7 +1124,7 @@ fn close_share_active(now: i64) -> Case {
         encryption_index: 2,
         ..Tape::zeroed()
     };
-    let share = Share {
+    let permission = Permission {
         tape: tape_address,
         tape_number: tape.id,
         tape_rewind_count: tape.rewind_count,
@@ -1061,19 +1139,19 @@ fn close_share_active(now: i64) -> Case {
         sol(fee_payer.address(), LAMPORTS),
         sol(authority.address(), 0),
         make_account(tape_address, tape.pack()),
-        make_account(share_address, share.pack()),
+        make_account(permission_address, permission.pack()),
         sol(rent_payer, 0),
     ];
 
     Case {
-        instruction: "CloseShare",
+        instruction: "ClosePermission",
         name: "active operator".to_string(),
-        budget: CLOSE_SHARE_CU,
-        ix: build_close_share_ix(
+        budget: CLOSE_PERMISSION_CU,
+        ix: build_close_permission_ix(
             fee_payer.address(),
             authority.address(),
             tape_address,
-            share_address,
+            permission_address,
             rent_payer,
         ),
         accounts,
@@ -1081,7 +1159,7 @@ fn close_share_active(now: i64) -> Case {
     }
 }
 
-fn close_share_closed_tape(now: i64) -> Case {
+fn close_permission_closed_tape(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let authority = Keypair::new(&mut rng);
@@ -1089,9 +1167,9 @@ fn close_share_closed_tape(now: i64) -> Case {
     let reader = Keypair::new(&mut rng).address();
     let key_hash = Hash([0x42; 32]);
     let (tape_address, _) = tape_pda(authority.address());
-    let (share_address, _) = share_pda(tape_address, reader, key_hash);
+    let (permission_address, _) = permission_pda(tape_address, reader, key_hash);
 
-    let share = Share {
+    let permission = Permission {
         tape: tape_address,
         tape_number: TapeNumber(7),
         tape_rewind_count: 1,
@@ -1105,19 +1183,19 @@ fn close_share_closed_tape(now: i64) -> Case {
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
         empty(tape_address),
-        make_account(share_address, share.pack()),
+        make_account(permission_address, permission.pack()),
         sol(rent_payer, 0),
     ];
 
     Case {
-        instruction: "CloseShare",
+        instruction: "ClosePermission",
         name: "closed tape".to_string(),
-        budget: CLOSE_SHARE_CU,
-        ix: build_close_share_ix(
+        budget: CLOSE_PERMISSION_CU,
+        ix: build_close_permission_ix(
             fee_payer.address(),
             fee_payer.address(),
             tape_address,
-            share_address,
+            permission_address,
             rent_payer,
         ),
         accounts,
@@ -1164,11 +1242,11 @@ fn rotate_tape_key() -> Case {
     }
 }
 
-fn register_reader_key_create() -> Case {
+fn register_reader_create() -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let (pda_addr, _) = reader_key_pda(reader.address());
+    let (pda_addr, _) = reader_pda(reader.address());
     let ek = [0x42u8; MLKEM768_EK_BYTES];
 
     let accounts = vec![
@@ -1179,13 +1257,13 @@ fn register_reader_key_create() -> Case {
     ];
 
     Case {
-        instruction: "RegisterReaderKey",
+        instruction: "RegisterReader",
         name: "create".to_string(),
-        budget: REGISTER_READER_KEY_CU,
-        ix: build_register_reader_key_ix(
+        budget: REGISTER_READER_CU,
+        ix: build_register_reader_ix(
             fee_payer.address(),
             reader.address(),
-            READER_KEY_ALG_MLKEM768,
+            READER_ALG_MLKEM768,
             &ek,
         ),
         accounts,
@@ -1193,16 +1271,14 @@ fn register_reader_key_create() -> Case {
     }
 }
 
-fn register_reader_key_update(now: i64) -> Case {
+fn register_reader_update(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let rent_payer = Keypair::new(&mut rng).address();
-    let (pda_addr, _) = reader_key_pda(reader.address());
-    let existing = ReaderKey {
+    let (pda_addr, _) = reader_pda(reader.address());
+    let existing = Reader {
         reader: reader.address(),
-        rent_payer,
-        alg: READER_KEY_ALG_MLKEM768,
+        alg: READER_ALG_MLKEM768,
         updated_at: now - 10,
         ml_kem_ek: [0x11u8; MLKEM768_EK_BYTES],
     };
@@ -1216,13 +1292,13 @@ fn register_reader_key_update(now: i64) -> Case {
     ];
 
     Case {
-        instruction: "RegisterReaderKey",
+        instruction: "RegisterReader",
         name: "update".to_string(),
-        budget: REGISTER_READER_KEY_CU,
-        ix: build_register_reader_key_ix(
+        budget: REGISTER_READER_CU,
+        ix: build_register_reader_ix(
             fee_payer.address(),
             reader.address(),
-            READER_KEY_ALG_MLKEM768,
+            READER_ALG_MLKEM768,
             &new_ek,
         ),
         accounts,
@@ -1230,32 +1306,31 @@ fn register_reader_key_update(now: i64) -> Case {
     }
 }
 
-fn close_reader_key(now: i64) -> Case {
+fn close_reader(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
+    let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let rent_payer = Keypair::new(&mut rng).address();
-    let (pda_addr, _) = reader_key_pda(reader.address());
-    let existing = ReaderKey {
+    let (pda_addr, _) = reader_pda(reader.address());
+    let existing = Reader {
         reader: reader.address(),
-        rent_payer,
-        alg: READER_KEY_ALG_MLKEM768,
+        alg: READER_ALG_MLKEM768,
         updated_at: now,
         ml_kem_ek: [0x33u8; MLKEM768_EK_BYTES],
     };
 
     let accounts = vec![
-        sol(reader.address(), LAMPORTS),
+        sol(fee_payer.address(), LAMPORTS),
+        sol(reader.address(), 0),
         make_account(pda_addr, existing.pack()),
-        sol(rent_payer, 0),
     ];
 
     Case {
-        instruction: "CloseReaderKey",
+        instruction: "CloseReader",
         name: "close".to_string(),
-        budget: CLOSE_READER_KEY_CU,
-        ix: build_close_reader_key_ix(reader.address(), rent_payer),
+        budget: CLOSE_READER_CU,
+        ix: build_close_reader_ix(fee_payer.address(), reader.address()),
         accounts,
-        signers: vec![reader],
+        signers: vec![fee_payer, reader],
     }
 }
 
@@ -1306,8 +1381,8 @@ fn make_node(authority: Address) -> Node {
     }
 }
 
-// The current epoch's last group with a key from the seed on every spool.
-fn make_signing_group(rng: &mut StdRng) -> (Vec<BlsPrivateKey>, Group) {
+// The current epoch's last group with a vote_authority keypair from the seed on every spool.
+fn make_signing_group(rng: &mut StdRng) -> (Vec<Keypair>, Group) {
     let mut group = Group {
         id: LAST_GROUP,
         epoch: CURR,
@@ -1317,10 +1392,10 @@ fn make_signing_group(rng: &mut StdRng) -> (Vec<BlsPrivateKey>, Group) {
 
     let mut keys = Vec::with_capacity(MAX_GROUP_SIZE);
     for position in 0..MAX_GROUP_SIZE {
-        let key = BlsPrivateKey(PrivKey::from_rng(rng));
+        let key = Keypair::new(rng);
         group.spools[position] = Spool {
             node: Keypair::new(rng).address(),
-            bls_pubkey: key.public_key().expect("pubkey"),
+            vote_authority: key.address(),
             ..Spool::zeroed()
         };
         keys.push(key);
@@ -1329,25 +1404,9 @@ fn make_signing_group(rng: &mut StdRng) -> (Vec<BlsPrivateKey>, Group) {
     (keys, group)
 }
 
-fn sign_as_group(keys: &[BlsPrivateKey], message: &[u8]) -> BlsSignature {
-    let mut partials = Vec::with_capacity(keys.len());
-    for key in keys {
-        partials.push(key.sign(message).expect("partial"));
-    }
-
-    BlsSignature::aggregate(&partials).expect("aggregate")
-}
-
-// Every spool of a group signs.
-fn make_full_bitmap() -> SpoolBitmap {
-    let positions: Vec<usize> = (0..MAX_GROUP_SIZE).collect();
-
-    SpoolBitmap::from_indices(&positions)
-}
-
-// The Vote account of a vote from the current epoch on the next one, with a
+// The Proposal account of a vote from the current epoch on the next one, with a
 // bit for every live group and the first `signed_groups` of them set.
-fn pack_vote(vote: Vote, signed_groups: u64) -> Vec<u8> {
+fn pack_proposal(proposal: Proposal, signed_groups: u64) -> Vec<u8> {
     let bits = MAX_LIVE_GROUPS as usize;
     let mut bytes = vec![0u8; bytes_for_members(bits)];
 
@@ -1357,14 +1416,14 @@ fn pack_vote(vote: Vote, signed_groups: u64) -> Vec<u8> {
     }
 
     let len = bytes.len() as u64;
-    let vote = Vote {
+    let proposal = Proposal {
         voting_epoch: CURR,
         target_epoch: NEXT,
         bitmap: Tail::new(len, len),
-        ..vote
+        ..proposal
     };
 
-    vote.pack_with(&bytes)
+    proposal.pack_with(&bytes)
 }
 
 // Addresses in ascending order that differ in their last byte only, so a

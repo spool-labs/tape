@@ -8,14 +8,16 @@ use axum::response::IntoResponse;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar, SLICE_TREE_HEIGHT};
+use tape_core::spooler::GroupFold;
 use tape_core::track::data::BlobData;
 use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use tape_crypto::merkle::verify_proof_hash;
 use tape_protocol::Api;
-use tape_protocol::api::{BINARY_CONTENT, BlsSignResponse, SliceBody, encode_slice_window};
-use tape_store::ops::{SliceOps, SpoolOps, TrackDataOps};
+use tape_protocol::api::{BINARY_CONTENT, SliceBody, encode_slice_window};
+use tape_store::ops::{BlockOps, MetaOps, ObjectInfoOps, SliceOps, SpoolOps, TrackDataOps};
 use tape_store::types::slice::fuse;
+use tape_store::types::ObjectInfo;
 use tracing::{debug, trace};
 
 use crate::features::blacklist::refuses_object;
@@ -200,18 +202,41 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::BadRequest("track data is not blob metadata".into()));
     };
 
-    // Settle ownership and proof shape before hashing, so a slice we would drop
-    // anyway never costs a sub-leaf tree build.
-    let spool_state = state
+    // Check ownership against state.current ONLY so previous-epoch nodes stop
+    // accepting uploads immediately on AdvanceEpoch.
+    let leaf_pos = track
+        .group
+        .position_of(spool_id)
+        .ok_or_else(|| RouteError::BadRequest("spool outside the track's group".into()))?;
+    let protocol_state = state.context.state();
+    let fold = GroupFold::new(protocol_state.current.epoch.total_groups)
+        .ok_or(RouteError::NotResponsible)?;
+    let live_group = fold.live_group(track.group);
+    let is_current_owner = protocol_state
+        .current
+        .groups()
+        .iter()
+        .find(|g| g.id == live_group)
+        .and_then(|g| g.spools.get(leaf_pos))
+        .is_some_and(|s| s.node == state.context.node_address());
+    if !is_current_owner {
+        return Err(RouteError::NotResponsible);
+    }
+
+    // Idempotent check BEFORE upload_window lockout: a retry for a slice we
+    // already hold returns 200 OK even if the upload window has since closed.
+    if state
         .context
         .store
-        .get_spool_state(spool_id)
+        .has_slice(spool_id, track_key)
         .map_err(store_error)?
-        .ok_or(RouteError::NotResponsible)?;
+    {
+        return Ok(StatusCode::OK);
+    }
 
-    // A spool we lost takes no new uploads
-    if spool_state.is_lost() {
-        return Err(RouteError::NotResponsible);
+    // Enforce block-freeze / epoch-turn lockout before reading the body.
+    if is_upload_window_expired(&state, epoch, track_key)? {
+        return Err(RouteError::UploadWindowExpired);
     }
 
     // Read under the route's body limit, as a `Bytes` extractor would.
@@ -228,10 +253,6 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     // The registered leaf is already on hand, so settle the claim with a 32 byte
     // compare before hashing the slice to check the claim is honest.
-    let leaf_pos = track
-        .group
-        .position_of(spool_id)
-        .ok_or_else(|| RouteError::BadRequest("spool outside the track's group".into()))?;
     if payload.leaf_hash != blob.leaves[leaf_pos] {
         return Err(RouteError::BadRequest("leaf hash mismatch".into()));
     }
@@ -268,26 +289,60 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .map_err(store_error)?;
     state.context.metrics.add_uploaded(data_len);
 
-    let signature = state
-        .context
-        .sign_track_write(epoch, track.get_hash())
-        .map_err(|error| RouteError::Internal(format!("bls sign: {error:?}")))?;
-
-    let receipt = BlsSignResponse {
-        signature,
-        node: state.context.node_address(),
-        epoch,
-    };
-    let bytes = wincode::serialize(&receipt)
-        .map_err(|error| RouteError::Internal(format!("serialize slice receipt: {error}")))?;
-
     debug!(track_id = %track_id, spool_id = %spool_id, "http put_slice success");
 
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, BINARY_CONTENT)],
-        bytes,
-    ))
+    Ok(StatusCode::OK)
+}
+
+fn is_upload_window_expired<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    state: &AppState<Db, Cluster, Blockchain>,
+    current_epoch: tape_core::types::EpochNumber,
+    track_key: Address,
+) -> Result<bool, RouteError> {
+    let Some(ObjectInfo::Valid {
+        registered_epoch,
+        slot: write_slot,
+        ..
+    }) = state
+        .context
+        .store
+        .get_object_info(track_key)
+        .map_err(store_error)?
+    else {
+        return Ok(false);
+    };
+
+    if registered_epoch < current_epoch {
+        return Ok(true);
+    }
+
+    let curr_slot = state
+        .context
+        .store
+        .get_sync_cursor()
+        .map_err(store_error)?
+        .unwrap_or(write_slot);
+
+    let cuts = state
+        .context
+        .store
+        .iter_blocks_for_epoch(current_epoch)
+        .map_err(store_error)?;
+    for (_, cut) in cuts.into_iter().rev() {
+        if curr_slot < cut.freeze_slot {
+            continue;
+        }
+        let entries = state
+            .context
+            .store
+            .iter_track_heights_in_range(cut.start_height, cut.end_height)
+            .map_err(store_error)?;
+        if entries.iter().any(|(_, entry)| entry.track == track_key) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 fn store_error(error: impl Display) -> RouteError {
@@ -308,7 +363,6 @@ mod tests {
     use futures::stream::poll_fn;
 
     use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress};
-    use tape_core::cert::track::TrackWriteMessage;
     use tape_core::erasure::{slice_root, MAX_GROUP_SIZE, SLICE_TREE_HEIGHT};
     use tape_recover::state::SpoolState;
     use tape_snapshot::snapshot_chunk_key;
@@ -335,10 +389,13 @@ mod tests {
         AUTHORIZATION_HEADER, OBJECT_NAME_HEADER, ReadAuth, SlicePayload, encode_object_name,
         format_authorization_header,
     };
-    use tape_store::ops::{ObjectInfoOps, ShareOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
-    use tape_store::types::{ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo};
+    use tape_store::ops::{BlockOps, MetaOps, ObjectInfoOps, ShareOps, SpoolOps, TapeOps, TrackDataOps, TrackOps};
+    use tape_store::types::{
+        BlockCut, ObjectInfo, ShareKey, ShareRecord, SystemObjectKind, TapeInfo, TrackHeightEntry,
+    };
 
     use super::*;
+    use crate::features::assignment::submit::owned_current_group_spools;
     use crate::features::blacklist::tests::seed_entry;
     use crate::features::http::state::AppState;
     use crate::harness::{NodeHarness, TestContext};
@@ -1023,12 +1080,16 @@ mod tests {
         assert_eq!(body.as_ref(), slice_bytes.as_slice());
     }
 
-    // A coded track whose commitment matches a real slice, so put_slice accepts
-    // it and answers with the certify signature.
+    // A coded track whose commitment matches a real slice owned by `ctx` in `state.current`.
     fn seed_writable_track(ctx: &TestContext) -> (Address, SpoolIndex, SlicePayload) {
-        let group = VirtualGroup(2);
+        let state = ctx.state();
+        let (live_group, pos) = owned_current_group_spools(&state, ctx.node_address())
+            .into_iter()
+            .next()
+            .expect("node owns at least one spool in current epoch");
+        let group = VirtualGroup(live_group.0);
         let track_number = TrackNumber(11);
-        let owned_spool = group.spool_at(5);
+        let owned_spool = group.spool_at(pos as usize);
         let leaf_pos = group.position_of(owned_spool).expect("spool in group");
 
         let slice_bytes = vec![0x5C; 128];
@@ -1091,6 +1152,22 @@ mod tests {
             .expect("seed track data");
 
         ctx.store
+            .put_object_info(
+                track_address,
+                ObjectInfo::Valid {
+                    track_address,
+                    registered_epoch: state.epoch(),
+                    certified_epoch: None,
+                    slot: SlotNumber(10),
+                },
+            )
+            .expect("seed object info");
+
+        ctx.store
+            .set_sync_cursor(SlotNumber(10), None)
+            .expect("seed sync cursor");
+
+        ctx.store
             .put_spool_states(&[(owned_spool, SpoolState::new_scanning())])
             .expect("set spool row");
 
@@ -1101,70 +1178,145 @@ mod tests {
         )
     }
 
+    // 7. put_slice returns 200 OK, checks idempotent has_slice BEFORE 410 Gone,
+    // rejects expired upload_window / frozen block with 410 Gone, and rejects
+    // non-current owners immediately after AdvanceEpoch
     #[tokio::test]
-    async fn stored_slice_answers_with_a_certify_receipt() {
+    async fn put_slice_lockout() {
         let ctx = test_context().await;
-        let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
-        let track = ctx.store.get_track(track_address).expect("track").expect("track present");
+        let mut state = (*ctx.state()).clone();
+        state.current.epoch.preferences.upload_window = 20;
+        ctx.set_state(state).expect("set upload_window");
+        let epoch = ctx.state().epoch();
 
+        let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
         let body = wincode::serialize(&payload).expect("serialize payload");
+
+        // Initial upload inside upload_window -> 200 OK (empty body).
         let response = put_slice(
             State(AppState { context: ctx.clone() }),
             Path((track_address.to_string(), owned_spool)),
-            Request::new(Body::from(body)),
+            Request::new(Body::from(body.clone())),
         )
         .await
         .expect("put_slice")
         .into_response();
-
         assert_eq!(response.status(), StatusCode::OK);
-
-        let bytes = to_bytes(response.into_body(), usize::MAX)
+        let resp_bytes = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
-        let receipt: BlsSignResponse = wincode::deserialize(&bytes).expect("receipt");
+        assert!(resp_bytes.is_empty());
 
-        assert_eq!(receipt.node, ctx.node_address());
-        assert_eq!(receipt.epoch, ctx.state().epoch());
+        // Advance slot far past write_slot + upload_window while the track's
+        // block has NOT cut/frozen yet: a fresh upload MUST still succeed!
+        ctx.store
+            .delete_slice(owned_spool, track_address)
+            .expect("drop slice");
+        ctx.store
+            .set_sync_cursor(SlotNumber(500), None)
+            .expect("advance cursor past per-track window");
+        let late_open_block = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body.clone())),
+        )
+        .await
+        .expect("late upload while block still open")
+        .into_response();
+        assert_eq!(late_open_block.status(), StatusCode::OK);
 
-        // The signature has to be the one the certify route would have issued.
-        let message = TrackWriteMessage::new(receipt.epoch, track.get_hash());
-        let pubkey = ctx.bls_pubkey().expect("bls pubkey");
-        receipt
-            .signature
-            .verify_aggregate(message.to_bytes(), &[pubkey])
-            .expect("receipt signs the track write message");
-    }
+        // Now cut and freeze the track's block: an idempotent retry for the
+        // already-held slice MUST still return 200 OK (checked before 410)!
+        let live_group = GroupFold::new(ctx.state().current.epoch.total_groups)
+            .unwrap()
+            .live_group(ctx.store.get_track(track_address).unwrap().unwrap().group);
+        ctx.store
+            .put_track_height(
+                0,
+                TrackHeightEntry {
+                    track: track_address,
+                    group: live_group,
+                    write_slot: SlotNumber(10),
+                    epoch,
+                },
+            )
+            .unwrap();
+        ctx.store
+            .put_block_cut(
+                0,
+                BlockCut {
+                    epoch,
+                    start_height: 0,
+                    end_height: 1,
+                    freeze_slot: SlotNumber(500),
+                },
+            )
+            .unwrap();
+        let retry = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body.clone())),
+        )
+        .await
+        .expect("idempotent retry on frozen block")
+        .into_response();
+        assert_eq!(retry.status(), StatusCode::OK);
 
-    #[tokio::test]
-    async fn a_receipt_does_not_verify_against_another_epoch() {
-        let ctx = test_context().await;
-        let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
-        let track = ctx.store.get_track(track_address).expect("track").expect("track present");
+        // Drop the local slice on the frozen block: now upload MUST return 410 Gone.
+        ctx.store
+            .delete_slice(owned_spool, track_address)
+            .expect("drop slice");
+        let frozen = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body.clone())),
+        )
+        .await;
+        assert!(matches!(frozen, Err(RouteError::UploadWindowExpired)));
+        assert_eq!(
+            frozen.err().unwrap().into_response().status(),
+            StatusCode::GONE
+        );
 
-        let body = wincode::serialize(&payload).expect("serialize payload");
-        let response = put_slice(
+        // AdvanceEpoch: previous-epoch track is rejected with 410 Gone even if
+        // still owned, and if the node is no longer owner in state.current it
+        // immediately returns NotResponsible!
+        let mut next_state = (*ctx.state()).clone();
+        next_state.current.epoch.id = epoch.next();
+        ctx.set_state(next_state).expect("advance state epoch");
+        let stale_epoch = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body.clone())),
+        )
+        .await;
+        assert!(matches!(stale_epoch, Err(RouteError::UploadWindowExpired)));
+
+        // Remove node from state.current ownership -> immediate NotResponsible
+        // even though SpoolState still exists in store!
+        let mut lost_state = (*ctx.state()).clone();
+        let other_node = Address::new_unique();
+        let mut updated_groups = lost_state.current.groups().to_vec();
+        for group in &mut updated_groups {
+            for spool in &mut group.spools {
+                if spool.node == ctx.node_address() {
+                    spool.node = other_node;
+                }
+            }
+        }
+        lost_state.current = tape_protocol::EpochBundle::new(
+            lost_state.current.epoch,
+            updated_groups,
+        );
+        ctx.set_state(lost_state).expect("remove current ownership");
+
+        let not_owner = put_slice(
             State(AppState { context: ctx.clone() }),
             Path((track_address.to_string(), owned_spool)),
             Request::new(Body::from(body)),
         )
-        .await
-        .expect("put_slice")
-        .into_response();
-
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let receipt: BlsSignResponse = wincode::deserialize(&bytes).expect("receipt");
-
-        let wrong = TrackWriteMessage::new(EpochNumber(receipt.epoch.0 + 1), track.get_hash());
-        let pubkey = ctx.bls_pubkey().expect("bls pubkey");
-        assert!(
-            receipt
-                .signature
-                .verify_aggregate(wrong.to_bytes(), &[pubkey])
-                .is_err()
-        );
+        .await;
+        assert!(matches!(not_owner, Err(RouteError::NotResponsible)));
     }
 
     /// A body past any limit that records whether anything read it

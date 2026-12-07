@@ -1,6 +1,5 @@
 use tape_api::event::AssignmentFinalized;
 use tape_api::program::prelude::*;
-use tape_core::cert::verify_assignment_group_payload;
 
 pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let args = FinalizeGroup::try_from_bytes(data)?;
@@ -117,7 +116,7 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
 
         group.spools[i] = Spool::new(
             member,
-            node.metadata.bls_pubkey,
+            node.metadata.vote_authority,
             node.metadata.network_address,
             node.metadata.network_tls,
         );
@@ -130,12 +129,12 @@ pub fn process_finalize_group(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         // A seat's first spool makes its node a holder. The committee size
         // caps how many nodes hold spools in an epoch.
         let is_new_holder = seat.spools == 0;
-        target_epoch.holder_count = target_epoch
-            .holder_count
+        target_epoch.active_count = target_epoch
+            .active_count
             .checked_add(u64::from(is_new_holder))
             .ok_or(ProgramError::ArithmeticOverflow)?;
 
-        if target_epoch.holder_count > system.committee_size {
+        if target_epoch.active_count > system.committee_size {
             return Err(TapeError::CommitteeFull.into());
         }
 
@@ -303,7 +302,7 @@ mod tests {
                 let metadata = self.nodes[position].metadata;
                 group.spools[position] = Spool::new(
                     self.addresses[position],
-                    metadata.bls_pubkey,
+                    metadata.vote_authority,
                     metadata.network_address,
                     metadata.network_tls,
                 );
@@ -377,8 +376,8 @@ mod tests {
         }
 
         // Expects the finalize to land: the group account, one more spool on
-        // every seat, and the epoch's totals with `holder_count` holders.
-        fn lands(&self, holder_count: u64) {
+        // every seat, and the epoch's totals with `active_count` active holders.
+        fn lands(&self, active_count: u64) {
             let width = self.width() as u64;
             let epoch_key = Pubkey::from(epoch_pda(TARGET_EPOCH).0);
             let group_key = Pubkey::from(group_pda(TARGET_EPOCH, GROUP_ID).0);
@@ -388,7 +387,7 @@ mod tests {
                 total_assigned: StorageUnits(
                     self.epoch.total_assigned.0 + self.payload.size.0 * width,
                 ),
-                holder_count,
+                active_count,
                 ..self.target_epoch()
             }
             .pack();
@@ -429,10 +428,10 @@ mod tests {
 
     // a storage node with its own keys and address that joined the target epoch
     fn joined_node(position: usize) -> Node {
-        let bls_pubkey = BlsPrivateKey::from_random().public_key().expect("pubkey");
+        let vote_authority: Address = Pubkey::new_unique().into();
         let mut node = Node {
             metadata: NodeMetadata {
-                bls_pubkey,
+                vote_authority,
                 network_address: NetworkAddress::new_ipv4([10, 0, 0, position as u8 + 1], 9_000),
                 network_tls: NetworkTlsPubkey::new_unique(),
                 ..NodeMetadata::zeroed()
@@ -479,7 +478,7 @@ mod tests {
         }
         fixture.epoch.total_groups = 1;
         fixture.epoch.total_assigned = StorageUnits(StorageUnits::gb(1).0 * width);
-        fixture.epoch.holder_count = width;
+        fixture.epoch.active_count = width;
 
         fixture.lands(width);
     }
@@ -493,7 +492,7 @@ mod tests {
         seat.spools = 1;
         seat.assigned = StorageUnits::gb(1);
         fixture.epoch.total_groups = 1;
-        fixture.epoch.holder_count = 1;
+        fixture.epoch.active_count = 1;
 
         fixture.lands(width);
     }
@@ -504,7 +503,7 @@ mod tests {
     fn past_cap() {
         let mut fixture = Fixture::new(permissionless_system());
         fixture.epoch.total_groups = 1;
-        fixture.epoch.holder_count = 1;
+        fixture.epoch.active_count = 1;
 
         fixture.fails(TapeError::CommitteeFull);
     }
@@ -561,7 +560,7 @@ mod tests {
     #[test]
     fn holder_overflow() {
         let mut fixture = Fixture::new(permissionless_system());
-        fixture.epoch.holder_count = u64::MAX;
+        fixture.epoch.active_count = u64::MAX;
 
         fixture.run(&[Check::err(ProgramError::ArithmeticOverflow)]);
     }

@@ -4,7 +4,7 @@ use tape_rpc::{Rpc, RpcError};
 use tape_store_api::Store;
 use tape_api::compute::FINALIZE_GROUP_CU;
 use tape_api::instruction::build_finalize_group_ix;
-use tape_core::cert::{ASSIGNMENT_TREE_HEIGHT, AssignmentGroupPayload};
+use tape_core::system::{ASSIGNMENT_TREE_HEIGHT, AssignmentGroupPayload};
 use tape_core::types::EpochNumber;
 use tape_crypto::{Hash, tx::Txid};
 use tape_protocol::Api;

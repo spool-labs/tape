@@ -6,8 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
-use tape_core::bls::BlsPrivateKey;
-use tape_sdk::keys::helpers::{load_bls_keypair, load_solana_keypair};
+use tape_sdk::keys::helpers::load_solana_keypair;
 use tokio::process::{Child, Command};
 use tracing::info;
 
@@ -35,7 +34,7 @@ pub struct NodeHandle {
     pub port: u16,
     pub plaintext_port: u16,
     pub authority: Keypair,
-    pub bls_keypair: BlsPrivateKey,
+    pub vote_keypair: Keypair,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
     child: Option<Child>,
@@ -201,14 +200,14 @@ impl ProcessSupervisor {
             .with_context(|| format!("create node dir: {}", node_dir.display()))?;
 
         let authority = Keypair::new();
-        let bls_keypair = BlsPrivateKey::from_random();
+        let vote_keypair = Keypair::new();
         let tls_keypair = Keypair::new();
 
         let keypair_path = node_dir.join("id.json");
         write_solana_keypair(&keypair_path, &authority)?;
 
-        let bls_path = node_dir.join("bls.key");
-        write_bls_keypair(&bls_path, &bls_keypair)?;
+        let vote_path = node_dir.join("vote.key");
+        write_solana_keypair(&vote_path, &vote_keypair)?;
 
         let tls_path = node_dir.join("tls.json");
         write_solana_keypair(&tls_path, &tls_keypair)?;
@@ -220,7 +219,7 @@ impl ProcessSupervisor {
             port,
             plaintext_port,
             &keypair_path,
-            &bls_path,
+            &vote_path,
             &tls_path,
             &store_path,
             &self.rpc_url,
@@ -235,7 +234,7 @@ impl ProcessSupervisor {
             port,
             plaintext_port,
             authority,
-            bls_keypair,
+            vote_keypair,
             config_path,
             data_dir: node_dir,
             child: None,
@@ -387,11 +386,11 @@ impl ProcessSupervisor {
 
     fn load_node_handle(&self, id: usize, node_dir: &Path) -> Result<NodeHandle> {
         let keypair_path = node_dir.join("id.json");
-        let bls_path = node_dir.join("bls.key");
+        let vote_path = node_dir.join("vote.key");
         let config_path = node_dir.join("config.yaml");
 
         let authority = load_solana_keypair(&keypair_path)?;
-        let bls_keypair = load_bls_keypair(&bls_path)?;
+        let vote_keypair = load_solana_keypair(&vote_path)?;
 
         if !config_path.exists() {
             anyhow::bail!("missing config file: {}", config_path.display());
@@ -403,7 +402,7 @@ impl ProcessSupervisor {
             port,
             plaintext_port: port + PLAINTEXT_PORT_OFFSET,
             authority,
-            bls_keypair,
+            vote_keypair,
             config_path,
             data_dir: node_dir.to_path_buf(),
             child: None,
@@ -415,12 +414,6 @@ pub fn write_solana_keypair(path: &Path, keypair: &Keypair) -> Result<()> {
     let bytes = keypair.to_bytes().to_vec();
     let json = serde_json::to_vec(&bytes).context("serialize keypair")?;
     std::fs::write(path, json).with_context(|| format!("write keypair: {}", path.display()))
-}
-
-fn write_bls_keypair(path: &Path, key: &BlsPrivateKey) -> Result<()> {
-    let bytes = key.0 .0.to_vec();
-    let json = serde_json::to_vec(&bytes).context("serialize bls keypair")?;
-    std::fs::write(path, json).with_context(|| format!("write bls keypair: {}", path.display()))
 }
 
 /// Rate and burst every admission bucket gets when the harness opens admission,
@@ -453,7 +446,7 @@ fn build_node_yaml(
     port: u16,
     plaintext_port: u16,
     keypair_path: &Path,
-    bls_path: &Path,
+    vote_path: &Path,
     tls_path: &Path,
     store_path: &Path,
     rpc_url: &str,
@@ -468,7 +461,7 @@ fn build_node_yaml(
         r#"node:
   name: "localnet-node-{id}"
   node_keypair: "{keypair}"
-  bls_keypair: "{bls}"
+  vote_keypair: "{vote}"
   commission: 4500
 
 genesis_preset: localnet
@@ -505,7 +498,7 @@ logging:
   format: compact
 "#,
         keypair = keypair_path.display(),
-        bls = bls_path.display(),
+        vote = vote_path.display(),
         store = store_path.display(),
         tls = tls_path.display(),
     )
@@ -542,7 +535,7 @@ mod tests {
             4003,
             14003,
             Path::new("/tmp/node-3/id.json"),
-            Path::new("/tmp/node-3/bls.key"),
+            Path::new("/tmp/node-3/vote.key"),
             Path::new("/tmp/node-3/tls.json"),
             Path::new("/tmp/node-3/data"),
             "http://127.0.0.1:8899",

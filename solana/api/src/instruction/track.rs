@@ -1,20 +1,19 @@
 use core::mem::size_of;
 
-use tape_core::bls::BlsSignature;
-use tape_core::spooler::GroupIndex;
+use tape_core::block::FEE_VAULT_COUNT;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::{
     BlobData, BlobDataSlice, BlobInfo, BlobInfoSlice, KeyInput, KeyInputSlice,
     TrackObjectInfo, TrackObjectInfoSlice,
 };
 use tape_core::track::types::{CompressedTrackProof, KeyKind, ValueKind};
-use tape_core::types::{ContentType, EpochNumber, SpoolBitmap, StorageUnits, StripeCount};
+use tape_core::types::{ContentType, EpochNumber, StorageUnits, StripeCount, TapeNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use tape_solana::*;
 
 use crate::helpers::read_instruction_pod;
-use crate::program::tapedrive::{self, event_pda, group_pda, system_pda};
+use crate::program::tapedrive::{self, epoch_pda, event_pda, fee_vault_pda, system_pda};
 
 /// Largest inline payload.
 pub const MAX_INLINE_WRITE: usize = 1024;
@@ -42,30 +41,20 @@ pub struct DeleteTrack {
     pub track: CompressedTrackProof,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct CertifyTrack {
-    pub track: CompressedTrackProof,
-    pub bitmap: SpoolBitmap,
-    pub signature: BlsSignature,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct InvalidateTrack {
-    pub track: CompressedTrackProof,
-    pub bitmap: SpoolBitmap,
-    pub signature: BlsSignature,
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn build_track_write_ix(
     fee_payer: Address,
     signer: Address,
     tape: Address,
+    tape_id: TapeNumber,
+    epoch: EpochNumber,
     blob: BlobInfo,
     flags: u64,
 ) -> Result<Instruction, ProgramError> {
     let (system_address, _) = system_pda();
+    let (epoch_address, _) = epoch_pda(epoch);
+    let vault_index = (tape_id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
+    let (fee_vault_address, _) = fee_vault_pda(vault_index);
     let (event_address, _) = event_pda();
 
     Ok(Instruction {
@@ -75,8 +64,11 @@ pub fn build_track_write_ix(
             AccountMeta::new_readonly(signer.into(), true),
 
             AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(epoch_address.into(), false),
             AccountMeta::new(tape.into(), false),
+            AccountMeta::new(fee_vault_address.into(), false),
             AccountMeta::new_readonly(sysvar::slot_hashes::ID, false),
+            AccountMeta::new_readonly(system_program::ID, false),
 
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -102,72 +94,6 @@ pub fn build_delete_track_ix(
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: DeleteTrack { track }.to_bytes(),
-    }
-}
-
-pub fn build_certify_track_ix(
-    fee_payer: Address,
-    authority: Address,
-    track: CompressedTrackProof,
-    epoch: EpochNumber,
-    group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
-) -> Instruction {
-    let (system_address, _) = system_pda();
-    let (group_address, _) = group_pda(epoch, group);
-    let (event_address, _) = event_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(authority.into(), true),
-
-            AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(group_address.into(), false),
-            AccountMeta::new(track.state.tape.into(), false),
-
-            AccountMeta::new_readonly(event_address.into(), false),
-            AccountMeta::new_readonly(tapedrive::ID, false),
-        ],
-        data: CertifyTrack {
-            track,
-            bitmap,
-            signature,
-        }.to_bytes(),
-    }
-}
-
-pub fn build_invalidate_track_ix(
-    fee_payer: Address,
-    track: CompressedTrackProof,
-    epoch: EpochNumber,
-    group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
-) -> Instruction {
-    let (system_address, _) = system_pda();
-    let (group_address, _) = group_pda(epoch, group);
-    let (event_address, _) = event_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-
-            AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(group_address.into(), false),
-            AccountMeta::new(track.state.tape.into(), false),
-
-            AccountMeta::new_readonly(event_address.into(), false),
-            AccountMeta::new_readonly(tapedrive::ID, false),
-        ],
-        data: InvalidateTrack {
-            track,
-            bitmap,
-            signature,
-        }.to_bytes(),
     }
 }
 
@@ -445,6 +371,8 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
             BlobInfo {
                 key_input: key_input.clone(),
                 data: BlobData::Coded(blob),
@@ -480,6 +408,8 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(payload.clone()),
@@ -509,6 +439,8 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(b"secret".to_vec()),
@@ -528,6 +460,8 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(b"chunk-data".to_vec()),
@@ -556,6 +490,8 @@ mod tests {
                 Address::new_unique(),
                 Address::new_unique(),
                 Address::new_unique(),
+                TapeNumber(1),
+                EpochNumber(1),
                 BlobInfo {
                     key_input: key_input.clone(),
                     data: BlobData::Inline(payload.clone()),

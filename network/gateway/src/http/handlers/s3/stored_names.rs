@@ -11,7 +11,7 @@ use tape_core::tape::TapeFlags;
 use tape_core::track::types::TrackFlags;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
-use tape_node::features::block::pending_tracks::PendingTracks;
+use tape_node::features::ingest::pending_tracks::PendingTracks;
 use tape_privacy::errors::PrivacyError;
 use tape_store::TapeStore;
 use tape_store::error::TapeStoreError;

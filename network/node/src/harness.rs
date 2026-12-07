@@ -68,7 +68,7 @@ impl NodeHarness {
             let ctx = NodeContextBuilder::new(
                 config.clone(),
                 clone_keypair(node.keypair()),
-                *node.bls_keypair(),
+                clone_keypair(node.vote_keypair()),
                 tls,
                 store,
                 rpc,
@@ -294,7 +294,7 @@ fn clone_keypair(keypair: &solana_keypair::Keypair) -> Keypair {
 fn test_config() -> NodeConfig {
     let mut config = NodeConfig::default();
     config.node.node_keypair = PathBuf::from("/dev/null");
-    config.node.bls_keypair = PathBuf::from("/dev/null");
+    config.node.vote_keypair = PathBuf::from("/dev/null");
     config.solana.rpc = vec!["http://localhost:8899".into()];
     config.solana.start_slot = Some(SlotNumber(0));
     config.store.path = PathBuf::from("/tmp");

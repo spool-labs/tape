@@ -6,7 +6,7 @@ use tape_core::prelude::CompressedTrack;
 use tape_core::track::data::{get_key_hash, KeyInputSlice, TrackMeta};
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::prelude::Address;
-use tape_protocol::{api::CertifyRes, Api};
+use tape_protocol::Api;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
@@ -33,9 +33,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Store a named object from a reader.
     ///
     /// The SDK chooses the smallest representation that fits: an atomic inline
-    /// track, one coded track, or a multi-track stream. Inline results are
-    /// already certified. Coded results have landed on storage peers and can be
-    /// passed to [`Self::certify_with_receipts`] for final certification.
+    /// track, one coded track, or a multi-track stream. Inline tracks certify
+    /// atomically on registration; coded tracks and streams return once
+    /// registered on-chain and uploaded to a quorum of storage nodes.
     /// Readers for single-track objects are buffered in memory; larger objects
     /// are consumed incrementally by the stream writer.
     pub async fn store_named_object<Reader: AsyncRead + Unpin>(
@@ -45,7 +45,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         size: StorageUnits,
         reader: Reader,
-    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<CompressedTrack, TapedriveError> {
         let name = name.as_ref();
         let flags = self.write_options.flags;
         // a name that can't be stored is refused before the reader is read
@@ -61,7 +61,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 .bytes(size.to_bytes());
             let result = store_reader(self, bucket, name, content_type, size, None, reader).await;
             timer.finish_result(&result);
-            return result.map(|manifest| (manifest.written, manifest.receipts));
+            return result.map(|manifest| manifest.written);
         }
 
         let data = read_object(size, reader).await?;
@@ -69,12 +69,12 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let key_input = to_key_input(&stored.name, stored.content_type, stored.size);
         let mode = object_write_mode(key_input.as_slice(), stored.size, profile);
         let payload = stored.payload.into_vec();
-        let (written, receipts) = self
+        let written = self
             .store_track_object(bucket, &stored.name, stored.content_type, payload, mode)
             .await?;
         stored.encrypted_by.check_landed(&written)?;
 
-        Ok((written, receipts))
+        Ok(written)
     }
 
     /// Store bytes that fit one track as they are, inline or coded
@@ -85,19 +85,18 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         data: Vec<u8>,
         mode: ObjectWriteMode,
-    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<CompressedTrack, TapedriveError> {
         if mode == ObjectWriteMode::Inline {
-            let track = self
+            return self
                 .write_stored_inline(bucket, name, content_type, &data)
-                .await?;
-            return Ok((track, Vec::new()));
+                .await;
         }
 
         let (written, plan) = self
             .write_owned_coded(bucket, name, content_type, data)
             .await?;
-        let receipts = upload_with_retry(self, bucket, &written, &plan, Operation::Upload).await?;
-        Ok((written, receipts))
+        upload_with_retry(self, bucket, &written, &plan, Operation::Upload).await?;
+        Ok(written)
     }
 
     /// Write a named object into a bucket.
@@ -154,6 +153,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let written = write_stored_track(
             self,
             bucket,
+            None,
             &stored.name,
             stored.content_type,
             stored.payload.as_slice(),
@@ -276,9 +276,9 @@ fn object_write_mode(
 /// `existing` is where the caller located this object's current track, if any:
 /// the resolved object for the gateway, find_track for an SDK append. A
 /// matching certified track is returned as is; a matching registered track is
-/// finished (upload the missing slices, then certify); a missing track is
-/// written fresh. A track whose content differs is overwritten: the new
-/// content is written and the old track deleted.
+/// finished by uploading any missing slices; a missing track is written fresh.
+/// A track whose content differs is overwritten: the new content is written and
+/// the old track deleted.
 ///
 /// `plan` is the encode of `data`, and an inline write has none.
 async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
@@ -292,15 +292,25 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
     let Some(track_address) = existing else {
-        return write_encoded_track(client, operator, name, content_type, data, plan, flags).await;
+        return write_encoded_track(client, operator, None, name, content_type, data, plan, flags)
+            .await;
     };
 
     let existing_track = match client.get_track(&track_address).await {
         Ok(track) => track,
         // The located track is gone or never landed: write fresh.
         Err(TapedriveError::NotFound) => {
-            return write_encoded_track(client, operator, name, content_type, data, plan, flags)
-                .await;
+            return write_encoded_track(
+                client,
+                operator,
+                None,
+                name,
+                content_type,
+                data,
+                plan,
+                flags,
+            )
+            .await;
         }
         Err(other) => return Err(other),
     };
@@ -323,7 +333,7 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
     if is_same {
         // Same content: an inline track is certified at register, so a match is
         // already complete; a coded track is finished in place (skip if certified,
-        // else upload + certify).
+        // else upload missing slices).
         return match plan {
             Some(plan) => {
                 client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
@@ -336,8 +346,17 @@ async fn resume_or_write_track<Blockchain: Rpc, Cluster: Api>(
 
     // Different content under this name. The identity encode is the write's
     // encode too.
-    let written =
-        write_encoded_track(client, operator, name, content_type, data, plan, flags).await?;
+    let written = write_encoded_track(
+        client,
+        operator,
+        Some(existing_track.tape_number),
+        name,
+        content_type,
+        data,
+        plan,
+        flags,
+    )
+    .await?;
     // Delete the old file, with the chunks of a large one; best-effort, never
     // fails the write that already landed. A failure leaves it for a later
     // overwrite or sweep. The new file is one track, so it shares no chunk

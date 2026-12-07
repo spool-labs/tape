@@ -67,10 +67,8 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     rent_sysvar_info
         .is_sysvar(&sysvar::rent::ID)?;
 
-    let bls_pubkey = args.bls_pubkey;
-    let bls_signature = args.bls_pop;
-    if !bls_pubkey.is_valid(bls_signature) {
-        return Err(TapeError::BadBlsProof.into());
+    if args.vote_authority == Address::zeroed() {
+        return Err(ProgramError::InvalidArgument);
     }
 
     create_program_account::<Node>(
@@ -113,7 +111,7 @@ pub fn process_register_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         name: args.name,
         network_address: args.network_address,
         network_tls: args.network_tls,
-        bls_pubkey: args.bls_pubkey,
+        vote_authority: args.vote_authority,
     };
 
     node.preferences = preferences;
@@ -170,9 +168,7 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
 
-        let secret = BlsPrivateKey::from_random();
-        let bls_pubkey = secret.public_key().expect("pubkey");
-        let bls_pop = secret.proof_of_possession().expect("pop");
+        let vote_authority: Address = Pubkey::new_unique().into();
 
         let instruction = build_register_node_ix(
             fee_payer.into(),
@@ -182,8 +178,7 @@ mod tests {
             BasisPoints(100),
             NetworkAddress::default(),
             NetworkTlsPubkey::new_unique(),
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             preferences,
         );
 
@@ -218,9 +213,7 @@ mod tests {
         let network_address = NetworkAddress::default();
         let network_tls = NetworkTlsPubkey::new_unique();
 
-        let secret = BlsPrivateKey::from_random();
-        let bls_pubkey = secret.public_key().expect("pubkey");
-        let bls_pop = secret.proof_of_possession().expect("pop");
+        let vote_authority: Address = Pubkey::new_unique().into();
 
         let preferences = NodePreferences::from(&GenesisConfig::simnet());
 
@@ -232,8 +225,7 @@ mod tests {
             commission_rate,
             network_address,
             network_tls,
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             preferences,
         );
 
@@ -282,7 +274,7 @@ mod tests {
                             name,
                             network_address,
                             network_tls,
-                            bls_pubkey,
+                            vote_authority,
                         },
                         preferences,
                         registered_epoch: system.current_epoch,
@@ -360,9 +352,7 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
 
-        let secret = BlsPrivateKey::from_random();
-        let bls_pubkey = secret.public_key().expect("pubkey");
-        let bls_pop = secret.proof_of_possession().expect("pop");
+        let vote_authority: Address = Pubkey::new_unique().into();
 
         let instruction = build_register_node_ix(
             fee_payer.into(),
@@ -372,8 +362,7 @@ mod tests {
             BasisPoints(BasisPoints::MAX + 1),
             NetworkAddress::default(),
             NetworkTlsPubkey::new_unique(),
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             NodePreferences::from(&GenesisConfig::simnet()),
         );
 
@@ -409,9 +398,7 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
 
-        let secret = BlsPrivateKey::from_random();
-        let bls_pubkey = secret.public_key().expect("pubkey");
-        let bls_pop = secret.proof_of_possession().expect("pop");
+        let vote_authority: Address = Pubkey::new_unique().into();
 
         let mut instruction = build_register_node_ix(
             fee_payer.into(),
@@ -421,8 +408,7 @@ mod tests {
             BasisPoints(100),
             NetworkAddress::default(),
             NetworkTlsPubkey::new_unique(),
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             NodePreferences::from(&GenesisConfig::simnet()),
         );
         // The kind is the first field after the instruction byte.

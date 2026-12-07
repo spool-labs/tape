@@ -112,7 +112,7 @@ pub fn process_stage_genesis_node(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
     NodeJoinedCommittee {
         node: node_address,
         stake,
-        key: node.metadata.bls_pubkey,
+        vote_authority: node.metadata.vote_authority,
         preferences: node.preferences,
         activation_epoch: target,
     }
@@ -132,13 +132,12 @@ mod tests {
 
     // a registered node with the given pool stake and no seat
     fn staked_node(authority: Pubkey, stake: Coin<TAPE>) -> Node {
-        let bls_sk = BlsPrivateKey::from_random();
-        let bls_pubkey = bls_sk.public_key().expect("bls pk");
+        let vote_authority: Address = Pubkey::new_unique().into();
 
         Node {
             authority: authority.into(),
             metadata: NodeMetadata {
-                bls_pubkey,
+                vote_authority,
                 ..NodeMetadata::zeroed()
             },
             preferences: NodePreferences {

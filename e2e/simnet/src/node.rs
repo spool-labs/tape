@@ -11,7 +11,6 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use tape_store_reel::ReelStore;
-use tape_core::bls::BlsPrivateKey;
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
@@ -50,7 +49,7 @@ pub struct TestNode {
     public_host: IpAddr,
     public_port: u16,
     keypair: Keypair,
-    bls_keypair: BlsPrivateKey,
+    vote_keypair: Keypair,
     tls_keypair: CryptoKeypair,
     rpc: LiteSvmRpc,
     app_config: NodeConfig,
@@ -71,7 +70,7 @@ impl TestNode {
         simnet: &SimnetConfig,
     ) -> Result<Self> {
         let keypair = Keypair::new();
-        let bls_keypair = BlsPrivateKey::from_random();
+        let vote_keypair = Keypair::new();
         let tls_keypair = {
             let mut rng = rand::thread_rng();
             CryptoKeypair::new(&mut rng)
@@ -87,7 +86,7 @@ impl TestNode {
             public_host,
             public_port: bind_addr.port(),
             keypair,
-            bls_keypair,
+            vote_keypair,
             tls_keypair,
             rpc,
             app_config,
@@ -151,8 +150,12 @@ impl TestNode {
         &self.keypair
     }
 
-    pub fn bls_keypair(&self) -> &BlsPrivateKey {
-        &self.bls_keypair
+    pub fn vote_authority(&self) -> Pubkey {
+        self.vote_keypair.pubkey()
+    }
+
+    pub fn vote_keypair(&self) -> &Keypair {
+        &self.vote_keypair
     }
 
     pub fn network_address(&self) -> NetworkAddress {
@@ -248,7 +251,7 @@ impl TestNode {
         let context = NodeContextBuilder::<ReelStore, HttpApi, LiteSvmRpc>::new(
             self.app_config.clone(),
             clone_keypair(&self.keypair),
-            self.bls_keypair,
+            clone_keypair(&self.vote_keypair),
             tls_identity,
             store,
             rpc,
@@ -268,7 +271,7 @@ fn test_app_config(bind_addr: SocketAddr, simnet: &SimnetConfig) -> Result<NodeC
     config.genesis_preset = GenesisPreset::Simnet;
     config.challenge = simnet.challenge.clone();
     config.node.node_keypair = PathBuf::from("/dev/null");
-    config.node.bls_keypair = PathBuf::from("/dev/null");
+    config.node.vote_keypair = PathBuf::from("/dev/null");
     config.solana.rpc = vec!["http://127.0.0.1:8899".into()];
     config.solana.start_slot = None;
     config.https.listen = bind_addr;

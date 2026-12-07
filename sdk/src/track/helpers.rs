@@ -145,20 +145,6 @@ pub(crate) async fn resolve_write_read_key<Blockchain: Rpc, Cluster: Api>(
     Ok(operator.derive_read_key(&tape)?)
 }
 
-/// Resolve the live write `ReadKey` once for a batch of objects.
-pub(crate) async fn resolve_batch_read_key<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    operator: &impl TapeOperator,
-    flags: u64,
-) -> Result<Option<ReadKey>, TapedriveError> {
-    if find_name_key(operator, flags)?.is_none() {
-        return Ok(None);
-    }
-    let tape = client.get_tape(&operator.address()).await?;
-
-    Ok(operator.derive_read_key(&tape)?)
-}
-
 /// Derive a write `ReadKey` from an already-fetched `Tape` when the write is private.
 pub(crate) fn derive_write_read_key(
     operator: &impl TapeOperator,

@@ -391,9 +391,6 @@ fn answer(shelf: &Mutex<Shelf>, request: PeerReq) -> PeerRes {
         | PeerReq::SyncSlices(_)
         | PeerReq::SyncTrackData(_)
         | PeerReq::Repair(_)
-        | PeerReq::Certify(_)
-        | PeerReq::Invalidate(_)
-        | PeerReq::Vote(_)
         | PeerReq::Challenge(_)
         | PeerReq::GetHealth(_) => {
             let unexpected = ApiError::Other("unexpected request".into());
@@ -421,9 +418,6 @@ fn get_kind(request: &PeerReq) -> &'static str {
         | PeerReq::SyncSlices(_)
         | PeerReq::SyncTrackData(_)
         | PeerReq::Repair(_)
-        | PeerReq::Certify(_)
-        | PeerReq::Invalidate(_)
-        | PeerReq::Vote(_)
         | PeerReq::Challenge(_)
         | PeerReq::GetHealth(_) => OTHER,
     }

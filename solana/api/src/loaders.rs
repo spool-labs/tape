@@ -1,19 +1,24 @@
 use tape_solana::*;
 use tape_core::spooler::GroupIndex;
 use tape_core::types::EpochNumber;
+use tape_crypto::Address;
 
 use crate::program::{
     metaplex, tapedrive, ARCHIVE_ADDRESS, ARCHIVE_ATA, EVENT_ADDRESS, METADATA_ADDRESS,
     MINT_ADDRESS, SUBSIDY_ADDRESS, SUBSIDY_ATA, SYSTEM_ADDRESS, TREASURY_ADDRESS,
 };
 use crate::errors::TapeError;
-use crate::program::tapedrive::{epoch_pda, group_pda, snapshot_tape_pda};
-use crate::state::{Archive, Epoch, Group, System, Tape, Treasury};
+use crate::program::tapedrive::{
+    epoch_pda, fee_vault_pda, group_pda, snapshot_tape_pda, vote_pda,
+};
+use crate::state::{Archive, Epoch, FeeVault, Group, System, Tape, Treasury, Vote};
 
 pub trait AccountInfoLoader {
     fn is_system(&self) -> Result<&Self, ProgramError>;
     fn is_epoch(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
     fn is_group(&self, epoch: EpochNumber, group: GroupIndex) -> Result<&Self, ProgramError>;
+    fn is_vote(&self, proposal: Address, group: GroupIndex) -> Result<&Self, ProgramError>;
+    fn is_fee_vault(&self, vault_index: u8) -> Result<&Self, ProgramError>;
     fn is_snapshot_tape(&self, epoch: EpochNumber) -> Result<&Self, ProgramError>;
     fn is_archive(&self) -> Result<&Self, ProgramError>;
     fn is_archive_ata(&self) -> Result<&Self, ProgramError>;
@@ -47,6 +52,22 @@ impl AccountInfoLoader for AccountInfo<'_> {
 
         self.has_address(&group_address)?
             .is_type::<Group>(&tapedrive::ID)
+    }
+
+    fn is_vote(&self, proposal: Address, group: GroupIndex) -> Result<&Self, ProgramError> {
+        let (vote_address, _) = vote_pda(proposal, group);
+        let vote_address: Pubkey = vote_address.into();
+
+        self.has_address(&vote_address)?
+            .is_type::<Vote>(&tapedrive::ID)
+    }
+
+    fn is_fee_vault(&self, vault_index: u8) -> Result<&Self, ProgramError> {
+        let (vault_address, _) = fee_vault_pda(vault_index);
+        let vault_address: Pubkey = vault_address.into();
+
+        self.has_address(&vault_address)?
+            .is_type::<FeeVault>(&tapedrive::ID)
     }
 
     fn is_snapshot_tape(&self, epoch: EpochNumber) -> Result<&Self, ProgramError> {

@@ -2,19 +2,22 @@ use bytemuck::{Pod, Zeroable};
 use solana_program::instruction::{AccountMeta, Instruction};
 use tape_solana::system_program;
 
-use tape_core::bls::BlsSignature;
-use tape_core::cert::{standby_vote_hash, AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT};
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
-use tape_core::system::NodePreferences;
-use tape_core::types::{EpochNumber, SpoolBitmap, SpoolIndex};
+use tape_core::system::{
+    invalidation_vote_hash, standby_vote_hash, AssignmentGroupPayload, NodePreferences,
+    ASSIGNMENT_TREE_HEIGHT,
+};
+use tape_core::track::types::CompressedTrackProof;
+use tape_core::types::{EpochNumber, SpoolIndex};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    assignment_vote_pda, epoch_pda, event_pda, eviction_vote_pda, group_pda,
-    snapshot_tape_pda, snapshot_vote_pda, standby_vote_pda, system_pda,
+    assignment_proposal_pda, epoch_pda, event_pda, eviction_proposal_pda, group_pda,
+    invalidation_proposal_pda, snapshot_proposal_pda, snapshot_tape_pda, standby_proposal_pda,
+    system_pda, vote_pda,
 };
 use crate::state::Tape;
 
@@ -28,9 +31,10 @@ pub struct ProposeSnapshot {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct VoteSnapshot {
     pub hash: Hash,
+    pub snapshot_hash: Hash,
+    pub payout_root: Hash,
     pub group: GroupIndex,
-    pub bitmap: SpoolBitmap,
-    pub signature: BlsSignature,
+    pub spool_index: u64,
 }
 
 #[repr(C)]
@@ -56,11 +60,8 @@ pub struct VoteAssignment {
     /// This group of the current epoch signed.
     pub group: GroupIndex,
 
-    /// The holders of these spools signed.
-    pub bitmap: SpoolBitmap,
-
-    /// The signers' aggregate signature.
-    pub signature: BlsSignature,
+    /// Group-local spool index of the voting member.
+    pub spool_index: u64,
 
     /// The assignment root. With `settings` it hashes to `hash`.
     pub root: Hash,
@@ -88,39 +89,60 @@ pub struct ProposeEviction {
 pub struct VoteEviction {
     pub node: Address,
     pub group: GroupIndex,
-    pub bitmap: SpoolBitmap,
-    pub signature: BlsSignature,
+    pub spool_index: u64,
 }
 
-/// Propose a standby vote for a live spool in the current epoch
+/// Propose a standby vote for a live spool in the current epoch.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ProposeStandby {
-    /// Standby node address
+    /// Standby node address.
     pub standby: Address,
 
-    /// Live spool the standby stands by for
+    /// Live spool the standby stands by for.
     pub spool: SpoolIndex,
 }
 
-/// Record one group's aggregate signature for a standby vote
+/// Record one member's vote for a standby candidate.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct VoteStandby {
-    /// Standby node address
+    /// Standby node address.
     pub standby: Address,
 
-    /// Live spool the standby stands by for
+    /// Live spool the standby stands by for.
     pub spool: SpoolIndex,
 
-    /// Group of the current epoch that signed
+    /// Group of the current epoch voting.
     pub group: GroupIndex,
 
-    /// Holders in the group that signed
-    pub bitmap: SpoolBitmap,
+    /// Group-local spool index of the voting member.
+    pub spool_index: u64,
+}
 
-    /// Aggregate BLS signature over the standby vote message
-    pub signature: BlsSignature,
+/// Propose a single-group invalidation vote for a track leaf hash.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ProposeInvalidation {
+    /// `CompressedTrack::get_hash()` of the track to invalidate.
+    pub track_hash: Hash,
+}
+
+/// Record one member's vote to invalidate a track in its assigned live group.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct VoteInvalidation {
+    /// `invalidation_vote_hash(proof.state.get_hash())`.
+    pub hash: Hash,
+
+    /// Assigned live group in the current epoch.
+    pub group: GroupIndex,
+
+    /// Group-local spool index of the voting member.
+    pub spool_index: u64,
+
+    /// Track leaf and Merkle proof against `tape.tracks`.
+    pub proof: CompressedTrackProof,
 }
 
 pub fn build_propose_snapshot_ix(
@@ -132,7 +154,7 @@ pub fn build_propose_snapshot_ix(
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
-    let (vote_address, _) = snapshot_vote_pda(current_epoch, target_epoch, hash);
+    let (proposal_address, _) = snapshot_proposal_pda(current_epoch, target_epoch, hash);
     let (event_address, _) = event_pda();
 
     Instruction {
@@ -142,7 +164,7 @@ pub fn build_propose_snapshot_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new_readonly(target_epoch_address.into(), false),
-            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -151,39 +173,47 @@ pub fn build_propose_snapshot_ix(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_vote_snapshot_ix(
     fee_payer: Address,
+    vote_authority: Address,
     current_epoch: EpochNumber,
     hash: Hash,
+    snapshot_hash: Hash,
+    payout_root: Hash,
     group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
+    spool_index: u64,
 ) -> Instruction {
     let target_epoch = current_epoch.prev();
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
-    let (vote_address, _) = snapshot_vote_pda(current_epoch, target_epoch, hash);
+    let (proposal_address, _) = snapshot_proposal_pda(current_epoch, target_epoch, hash);
+    let (vote_address, _) = vote_pda(proposal_address, group);
     let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(vote_authority.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new(curr_epoch_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteSnapshot {
             hash,
+            snapshot_hash,
+            payout_root,
             group,
-            bitmap,
-            signature,
+            spool_index,
         }
         .to_bytes(),
     }
@@ -213,11 +243,7 @@ pub fn build_finalize_snapshot_ix(
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
-        data: FinalizeSnapshot {
-            epoch,
-            tape,
-        }
-        .to_bytes(),
+        data: FinalizeSnapshot { epoch, tape }.to_bytes(),
     }
 }
 
@@ -230,7 +256,7 @@ pub fn build_propose_assignment_ix(
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
-    let (vote_address, _) = assignment_vote_pda(current_epoch, target_epoch, hash);
+    let (proposal_address, _) = assignment_proposal_pda(current_epoch, target_epoch, hash);
     let (event_address, _) = event_pda();
 
     Instruction {
@@ -240,7 +266,7 @@ pub fn build_propose_assignment_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new_readonly(target_epoch_address.into(), false),
-            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -249,13 +275,14 @@ pub fn build_propose_assignment_ix(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_vote_assignment_ix(
     fee_payer: Address,
+    vote_authority: Address,
     current_epoch: EpochNumber,
     hash: Hash,
     group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
+    spool_index: u64,
     root: Hash,
     settings: NodePreferences,
 ) -> Instruction {
@@ -264,26 +291,29 @@ pub fn build_vote_assignment_ix(
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
-    let (vote_address, _) = assignment_vote_pda(current_epoch, target_epoch, hash);
+    let (proposal_address, _) = assignment_proposal_pda(current_epoch, target_epoch, hash);
+    let (vote_address, _) = vote_pda(proposal_address, group);
     let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(vote_authority.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new(curr_epoch_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteAssignment {
             hash,
             group,
-            bitmap,
-            signature,
+            spool_index,
             root,
             settings,
         }
@@ -344,7 +374,7 @@ pub fn build_propose_eviction_ix(
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
-    let (vote_address, _) = eviction_vote_pda(current_epoch, target_epoch, node);
+    let (proposal_address, _) = eviction_proposal_pda(current_epoch, target_epoch, node);
     let (event_address, _) = event_pda();
 
     Instruction {
@@ -354,7 +384,7 @@ pub fn build_propose_eviction_ix(
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new_readonly(target_epoch_address.into(), false),
-            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -363,46 +393,50 @@ pub fn build_propose_eviction_ix(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_vote_eviction_ix(
     fee_payer: Address,
+    vote_authority: Address,
     current_epoch: EpochNumber,
     node: Address,
     group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
+    spool_index: u64,
 ) -> Instruction {
     let target_epoch = current_epoch.next();
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (target_epoch_address, _) = epoch_pda(target_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
-    let (vote_address, _) = eviction_vote_pda(current_epoch, target_epoch, node);
+    let (proposal_address, _) = eviction_proposal_pda(current_epoch, target_epoch, node);
+    let (vote_address, _) = vote_pda(proposal_address, group);
     let (event_address, _) = event_pda();
 
     Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
             AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(vote_authority.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new(target_epoch_address.into(), false),
             AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new(vote_address.into(), false),
             AccountMeta::new(node.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
         data: VoteEviction {
             node,
             group,
-            bitmap,
-            signature,
+            spool_index,
         }
         .to_bytes(),
     }
 }
 
-/// Build the instruction that opens a Vote account for a standby vote
+/// Build the instruction that opens a Proposal account for a standby vote.
 pub fn build_propose_standby_ix(
     fee_payer: Address,
     current_epoch: EpochNumber,
@@ -413,7 +447,7 @@ pub fn build_propose_standby_ix(
     let vote_hash = standby_vote_hash(standby, spool);
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
-    let (vote_address, _) = standby_vote_pda(current_epoch, target_epoch, vote_hash);
+    let (proposal_address, _) = standby_proposal_pda(current_epoch, target_epoch, vote_hash);
     let (event_address, _) = event_pda();
 
     Instruction {
@@ -422,7 +456,7 @@ pub fn build_propose_standby_ix(
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
-            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -431,22 +465,60 @@ pub fn build_propose_standby_ix(
     }
 }
 
-/// Build the instruction that records a group's signature on a standby vote
+/// Build the instruction that records one member's vote on a standby vote.
+#[allow(clippy::too_many_arguments)]
 pub fn build_vote_standby_ix(
     fee_payer: Address,
+    vote_authority: Address,
     current_epoch: EpochNumber,
     standby: Address,
     spool: SpoolIndex,
     group: GroupIndex,
-    bitmap: SpoolBitmap,
-    signature: BlsSignature,
+    spool_index: u64,
 ) -> Instruction {
     let target_epoch = current_epoch.next();
     let vote_hash = standby_vote_hash(standby, spool);
     let (system_address, _) = system_pda();
     let (curr_epoch_address, _) = epoch_pda(current_epoch);
     let (curr_group_address, _) = group_pda(current_epoch, group);
-    let (vote_address, _) = standby_vote_pda(current_epoch, target_epoch, vote_hash);
+    let (proposal_address, _) = standby_proposal_pda(current_epoch, target_epoch, vote_hash);
+    let (vote_address, _) = vote_pda(proposal_address, group);
+    let (event_address, _) = event_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(vote_authority.into(), true),
+            AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
+            AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
+            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
+        ],
+        data: VoteStandby {
+            standby,
+            spool,
+            group,
+            spool_index,
+        }
+        .to_bytes(),
+    }
+}
+
+/// Build the instruction that opens a Proposal account for a track invalidation vote.
+pub fn build_propose_invalidation_ix(
+    fee_payer: Address,
+    current_epoch: EpochNumber,
+    track_hash: Hash,
+) -> Instruction {
+    let vote_hash = invalidation_vote_hash(track_hash);
+    let (system_address, _) = system_pda();
+    let (curr_epoch_address, _) = epoch_pda(current_epoch);
+    let (proposal_address, _) = invalidation_proposal_pda(current_epoch, vote_hash);
     let (event_address, _) = event_pda();
 
     Instruction {
@@ -455,17 +527,53 @@ pub fn build_vote_standby_ix(
             AccountMeta::new(fee_payer.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
-            AccountMeta::new_readonly(curr_group_address.into(), false),
-            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
-        data: VoteStandby {
-            standby,
-            spool,
+        data: ProposeInvalidation { track_hash }.to_bytes(),
+    }
+}
+
+/// Build the instruction that records one member's vote on a track invalidation vote.
+#[allow(clippy::too_many_arguments)]
+pub fn build_vote_invalidation_ix(
+    fee_payer: Address,
+    vote_authority: Address,
+    current_epoch: EpochNumber,
+    group: GroupIndex,
+    spool_index: u64,
+    proof: CompressedTrackProof,
+) -> Instruction {
+    let hash = invalidation_vote_hash(proof.state.get_hash());
+    let (system_address, _) = system_pda();
+    let (curr_epoch_address, _) = epoch_pda(current_epoch);
+    let (curr_group_address, _) = group_pda(current_epoch, group);
+    let (proposal_address, _) = invalidation_proposal_pda(current_epoch, hash);
+    let (vote_address, _) = vote_pda(proposal_address, group);
+    let (event_address, _) = event_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(vote_authority.into(), true),
+            AccountMeta::new_readonly(system_address.into(), false),
+            AccountMeta::new_readonly(curr_epoch_address.into(), false),
+            AccountMeta::new_readonly(curr_group_address.into(), false),
+            AccountMeta::new(proof.state.tape.into(), false),
+            AccountMeta::new(proposal_address.into(), false),
+            AccountMeta::new(vote_address.into(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(event_address.into(), false),
+            AccountMeta::new_readonly(tapedrive::ID, false),
+        ],
+        data: VoteInvalidation {
+            hash,
             group,
-            bitmap,
-            signature,
+            spool_index,
+            proof,
         }
         .to_bytes(),
     }
@@ -481,42 +589,39 @@ mod tests {
 
     use super::*;
 
-    const VOTE_ASSIGNMENT_SIZE: usize = 200;
-    const FINALIZE_GROUP_SIZE: usize = 1_336;
+    const VOTE_SNAPSHOT_SIZE: usize = 112;
+    const VOTE_ASSIGNMENT_SIZE: usize = 192;
     const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 7;
 
     fn payload() -> AssignmentGroupPayload {
-        let mut members = [Address::new([0; 32]); MAX_GROUP_SIZE];
-        for (position, member) in members.iter_mut().enumerate() {
-            *member = Address::new([position as u8 + 1; 32]);
-        }
-
         AssignmentGroupPayload::new(
-            GroupIndex(2),
-            members,
-            StorageUnits::mb(100),
+            GroupIndex(1),
+            core::array::from_fn(|i| Address::new([i as u8 + 1; 32])),
+            StorageUnits::mb(64),
             [StorageUnits::zero(); MAX_GROUP_SIZE],
         )
     }
 
-    // hash 32, group 8, bitmap 8, signature 32, root 32 and settings 88
     #[test]
-    fn vote_assignment_size() {
+    fn vote_sizes() {
+        assert_eq!(size_of::<VoteSnapshot>(), VOTE_SNAPSHOT_SIZE);
         assert_eq!(size_of::<VoteAssignment>(), VOTE_ASSIGNMENT_SIZE);
     }
 
-    // the root and the settings ride in the data and read back as sent
     #[test]
-    fn vote_assignment_data() {
+    fn vote_assignment_roundtrip() {
         let root = Hash::from([5; 32]);
-        let settings = NodePreferences { spool_groups: 4, ..NodePreferences::zeroed() };
+        let settings = NodePreferences {
+            spool_groups: 4,
+            ..NodePreferences::zeroed()
+        };
         let ix = build_vote_assignment_ix(
+            Address::new_unique(),
             Address::new_unique(),
             EpochNumber(9),
             Hash::from([7; 32]),
             GroupIndex(1),
-            SpoolBitmap::from_indices(&[0, 1]),
-            BlsSignature::zeroed(),
+            3,
             root,
             settings,
         );
@@ -524,17 +629,11 @@ mod tests {
         let decoded = VoteAssignment::try_from_bytes(&ix.data[1..]).expect("decode");
 
         assert_eq!(decoded.hash, Hash::from([7; 32]));
+        assert_eq!(decoded.spool_index, 3);
         assert_eq!(decoded.root, root);
         assert_eq!(decoded.settings, settings);
     }
 
-    // epoch 8, payload 816 and a proof of sixteen hashes
-    #[test]
-    fn finalize_group_size() {
-        assert_eq!(size_of::<FinalizeGroup>(), FINALIZE_GROUP_SIZE);
-    }
-
-    // the holders follow the fixed accounts, writable, in payload order
     #[test]
     fn finalize_group_accounts() {
         let payload = payload();
@@ -557,7 +656,6 @@ mod tests {
         }
     }
 
-    // a narrow group passes only its first n holders
     #[test]
     fn finalize_group_narrow() {
         let narrow = ErasureCode::ReedSolomon(RSParams::new(3, 1));
@@ -574,35 +672,33 @@ mod tests {
         assert_eq!(ix.accounts.len(), FINALIZE_GROUP_FIXED_ACCOUNTS + 4);
     }
 
-    // the target epoch is writable, since an eviction takes a join off it
     #[test]
     fn vote_eviction_accounts() {
         let node = Address::new_unique();
         let ix = build_vote_eviction_ix(
             Address::new_unique(),
+            Address::new_unique(),
             EpochNumber(9),
             node,
             GroupIndex(0),
-            SpoolBitmap::from_indices(&[0]),
-            BlsSignature::zeroed(),
+            2,
         );
 
         let (target_epoch_address, _) = epoch_pda(EpochNumber(10));
 
-        assert_eq!(ix.accounts.len(), 9);
-        assert_eq!(Address::from(ix.accounts[3].pubkey), target_epoch_address);
-        assert!(ix.accounts[3].is_writable);
-        assert_eq!(Address::from(ix.accounts[6].pubkey), node);
+        assert_eq!(ix.accounts.len(), 12);
+        assert_eq!(Address::from(ix.accounts[4].pubkey), target_epoch_address);
+        assert!(ix.accounts[4].is_writable);
+        assert_eq!(Address::from(ix.accounts[8].pubkey), node);
     }
 
-    // propose standby passes only fee payer, system, current epoch, vote, system program, event and program
     #[test]
     fn propose_standby_accounts() {
         let fee_payer = Address::new_unique();
         let standby = Address::new_unique();
         let spool = SpoolIndex(7);
         let vote_hash = standby_vote_hash(standby, spool);
-        let (vote_address, _) = standby_vote_pda(EpochNumber(9), EpochNumber(10), vote_hash);
+        let (proposal_address, _) = standby_proposal_pda(EpochNumber(9), EpochNumber(10), vote_hash);
 
         let ix = build_propose_standby_ix(fee_payer, EpochNumber(9), standby, spool);
 
@@ -610,7 +706,7 @@ mod tests {
         assert_eq!(Address::from(ix.accounts[0].pubkey), fee_payer);
         assert_eq!(Address::from(ix.accounts[2].pubkey), epoch_pda(EpochNumber(9)).0);
         assert!(!ix.accounts[2].is_writable);
-        assert_eq!(Address::from(ix.accounts[3].pubkey), vote_address);
+        assert_eq!(Address::from(ix.accounts[3].pubkey), proposal_address);
         assert!(ix.accounts[3].is_writable);
 
         let decoded = ProposeStandby::try_from_bytes(&ix.data[1..]).expect("decode");
@@ -618,37 +714,43 @@ mod tests {
         assert_eq!(decoded.spool, spool);
     }
 
-    // vote standby passes current epoch, group and vote with no target epoch or node account
     #[test]
     fn vote_standby_accounts() {
         let fee_payer = Address::new_unique();
+        let vote_authority = Address::new_unique();
         let standby = Address::new_unique();
         let spool = SpoolIndex(21);
         let group = GroupIndex(1);
         let vote_hash = standby_vote_hash(standby, spool);
-        let (vote_address, _) = standby_vote_pda(EpochNumber(9), EpochNumber(10), vote_hash);
+        let (proposal_address, _) = standby_proposal_pda(EpochNumber(9), EpochNumber(10), vote_hash);
+        let (vote_address, _) = vote_pda(proposal_address, group);
 
         let ix = build_vote_standby_ix(
             fee_payer,
+            vote_authority,
             EpochNumber(9),
             standby,
             spool,
             group,
-            SpoolBitmap::from_indices(&[0, 1]),
-            BlsSignature::zeroed(),
+            5,
         );
 
-        assert_eq!(ix.accounts.len(), 7);
-        assert_eq!(Address::from(ix.accounts[2].pubkey), epoch_pda(EpochNumber(9)).0);
-        assert!(!ix.accounts[2].is_writable);
-        assert_eq!(Address::from(ix.accounts[3].pubkey), group_pda(EpochNumber(9), group).0);
+        assert_eq!(ix.accounts.len(), 10);
+        assert_eq!(Address::from(ix.accounts[1].pubkey), vote_authority);
+        assert!(ix.accounts[1].is_signer);
+        assert_eq!(Address::from(ix.accounts[3].pubkey), epoch_pda(EpochNumber(9)).0);
         assert!(!ix.accounts[3].is_writable);
-        assert_eq!(Address::from(ix.accounts[4].pubkey), vote_address);
-        assert!(ix.accounts[4].is_writable);
+        assert_eq!(Address::from(ix.accounts[4].pubkey), group_pda(EpochNumber(9), group).0);
+        assert!(!ix.accounts[4].is_writable);
+        assert_eq!(Address::from(ix.accounts[5].pubkey), proposal_address);
+        assert!(ix.accounts[5].is_writable);
+        assert_eq!(Address::from(ix.accounts[6].pubkey), vote_address);
+        assert!(ix.accounts[6].is_writable);
 
         let decoded = VoteStandby::try_from_bytes(&ix.data[1..]).expect("decode");
         assert_eq!(decoded.standby, standby);
         assert_eq!(decoded.spool, spool);
         assert_eq!(decoded.group, group);
+        assert_eq!(decoded.spool_index, 5);
     }
 }

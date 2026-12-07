@@ -27,10 +27,11 @@ use tape_store::ops::{EventLogOps, MetaOps};
 use crate::config::node::NodeConfig;
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::block::fetch::fetch_blocks_ordered;
+use crate::features::ingest::fetch::fetch_blocks_ordered;
 use crate::features::bootstrap::{block, discovery, fetch, validate};
 use crate::features::replay::engine::{ReplayEngine, ReplayPersistFn};
 use crate::features::state::handlers::ProtocolStateHandlers;
+use crate::features::store::apply::{seed_epoch_block_meta, ApplyParams};
 use crate::features::store::manager::persist_batch;
 
 const BOOTSTRAP_EPOCH: EpochNumber = EpochNumber(0);
@@ -191,10 +192,11 @@ where
         .get_sync_cursor()
         .map_err(|error| NodeError::Store(format!("get_sync_cursor: {error}")))?;
 
+    let close_grace = checkpoint.state.system.effective_close_grace_slots();
     let mut replay = ReplayEngine::new(
         context.store.as_ref(),
         BOOTSTRAP_EPOCH,
-        context.params().profile,
+        ApplyParams::from_network(context.params(), close_grace),
     );
 
     if let Some(cursor) = cursor {
@@ -315,6 +317,7 @@ where
                 .rpc
                 .get_epoch_with_commitment(FIRST_LIVE_EPOCH, CommitmentLevel::Finalized, None)
                 .await?;
+            seed_epoch_block_meta(context.store.as_ref(), &epoch, None)?;
 
             execute_block_phase(
                 context,
@@ -444,6 +447,7 @@ where
         .rpc
         .get_epoch_with_commitment(FIRST_LIVE_EPOCH, CommitmentLevel::Finalized, None)
         .await?;
+    seed_epoch_block_meta(context.store.as_ref(), &epoch, None)?;
 
     execute_block_phase(
         context,
@@ -572,6 +576,21 @@ where
     }
 
     context.bootstrap.begin_snapshot_replay(epoch.0);
+    if !epoch.is_zero() {
+        if let Ok(epoch_account) = context
+            .rpc
+            .get_epoch_with_commitment(epoch, CommitmentLevel::Finalized, None)
+            .await
+        {
+            let closed_at = context
+                .rpc
+                .get_epoch_with_commitment(epoch.next(), CommitmentLevel::Finalized, None)
+                .await
+                .ok()
+                .map(|next| next.start_slot);
+            seed_epoch_block_meta(context.store.as_ref(), &epoch_account, closed_at)?;
+        }
+    }
     let decoded = fetch::fetch_and_decode_epoch(context, epoch, scores, cancel).await?;
     replay.apply_snapshot_log(&decoded.log)?;
     fetch::persist_snapshot_metadata(context.store.as_ref(), epoch, &decoded)?;
@@ -658,6 +677,14 @@ where
     Blockchain: Rpc,
 {
     context.set_state(checkpoint.state.clone())?;
+    seed_epoch_block_meta(context.store.as_ref(), &checkpoint.state.current.epoch, None)?;
+    if let Some(prev) = checkpoint.state.previous.as_ref() {
+        seed_epoch_block_meta(
+            context.store.as_ref(),
+            &prev.epoch,
+            Some(checkpoint.state.current.epoch.start_slot),
+        )?;
+    }
     if let Err(error) = context.refresh_peers().await {
         warn!(error = %error, "peer resolution failed during bootstrap");
     }
@@ -749,8 +776,9 @@ mod tests {
     };
     use crate::chain::{submit_advance_epoch, submit_join_committee, submit_set_network_tls};
     use crate::core::error::NodeError;
-    use crate::features::block::fetch::fetch_and_parse_block;
+    use crate::features::ingest::fetch::fetch_and_parse_block;
     use crate::features::replay::engine::ReplayEngine;
+    use crate::features::store::apply::ApplyParams;
     use crate::features::store::manager::persist_batch;
     use tape_crypto::Hash;
 
@@ -941,7 +969,14 @@ mod tests {
         let joined = SlotNumber(context.rpc.get_slot().await.expect("tip"));
 
         // Before the restart the node ingested both blocks.
-        let mut replay = ReplayEngine::new(context.store.as_ref(), EPOCH, context.params().profile);
+        let mut replay = ReplayEngine::new(
+            context.store.as_ref(),
+            EPOCH,
+            ApplyParams::from_network(
+                context.params(),
+                context.state().system.effective_close_grace_slots(),
+            ),
+        );
         let mut parent = None;
         for slot in [advanced, joined] {
             let block = fetch_and_parse_block(context.clone(), cancel.clone(), slot)

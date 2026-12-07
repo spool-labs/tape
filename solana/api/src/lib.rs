@@ -13,10 +13,10 @@ pub mod loaders;
 pub mod state;
 pub mod utils;
 
-pub use crate::compute::{CLOSE_READER_KEY_CU, REGISTER_READER_KEY_CU};
-pub use crate::instruction::{build_close_reader_key_ix, build_register_reader_key_ix};
-pub use crate::program::tapedrive::reader_key_pda;
-pub use crate::state::{ReaderKey, MLKEM768_EK_BYTES, READER_KEY_ALG_MLKEM768};
+pub use crate::compute::{CLOSE_READER_CU, REGISTER_READER_CU};
+pub use crate::instruction::{build_close_reader_ix, build_register_reader_ix};
+pub use crate::program::tapedrive::reader_pda;
+pub use crate::state::{Reader, MLKEM768_EK_BYTES, READER_ALG_MLKEM768};
 
 pub mod prelude {
     pub use tape_core::prelude::*;
@@ -30,13 +30,15 @@ pub mod prelude {
         epoch_pda,
         exchange_ata,
         exchange_pda,
+        fee_vault_pda,
         group_pda,
         history_pda,
+        invalidation_proposal_pda,
         metadata_pda,
         mint_pda,
         node_pda,
-        reader_key_pda,
-        share_pda,
+        permission_pda,
+        reader_pda,
         snapshot_tape_pda,
         stake_pda,
         subsidy_ata,
@@ -46,6 +48,7 @@ pub mod prelude {
         track_pda,
         treasury_pda,
         vault_pda,
+        vote_pda,
         TrackAddress,
     };
     pub use crate::state::{
@@ -53,17 +56,20 @@ pub mod prelude {
         Archive,
         Epoch,
         Exchange,
+        FeeVault,
         Group,
         Node,
-        ReaderKey,
-        Share,
+        Permission,
+        Proposal,
+        Reader,
         Stake,
         System,
         Tape,
         Treasury,
+        Vote,
         MLKEM768_EK_BYTES,
-        READER_KEY_ALG_MLKEM768,
+        READER_ALG_MLKEM768,
     };
-    pub use crate::compute::{CLOSE_READER_KEY_CU, REGISTER_READER_KEY_CU};
-    pub use crate::instruction::{build_close_reader_key_ix, build_register_reader_key_ix};
+    pub use crate::compute::{CLOSE_READER_CU, REGISTER_READER_CU};
+    pub use crate::instruction::{build_close_reader_ix, build_register_reader_ix};
 }

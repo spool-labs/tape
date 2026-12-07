@@ -4,9 +4,9 @@ use crate::error::ParseError;
 use crate::event::TapedriveEvent;
 use crate::instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
 use std::collections::VecDeque;
-use tape_api::program::tapedrive::share_pda;
-use tape_core::cert::{eviction_vote_hash, standby_vote_hash};
-use tape_core::system::VoteKind;
+use tape_api::program::tapedrive::permission_pda;
+use tape_core::system::{eviction_vote_hash, invalidation_vote_hash, standby_vote_hash, VoteKind};
+use tape_crypto::hash::hash;
 
 /// Merge each raw instruction with the events it emitted.
 ///
@@ -72,10 +72,19 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 ParsedInstruction::ProposeSnapshot { hash, proposer, event }
             }
 
-            RawInstruction::VoteSnapshot { hash, group, submitter } => {
+            RawInstruction::VoteSnapshot {
+                hash,
+                snapshot_hash,
+                payout_root,
+                group,
+                submitter,
+            } => {
+                // Direct member votes emit nothing until the group crosses its threshold.
+                if events.is_empty() {
+                    continue;
+                }
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
-                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Snapshot as u64
@@ -84,7 +93,14 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 {
                     return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
                 }
-                ParsedInstruction::VoteSnapshot { hash, group, submitter, event }
+                ParsedInstruction::VoteSnapshot {
+                    hash,
+                    snapshot_hash,
+                    payout_root,
+                    group,
+                    submitter,
+                    event,
+                }
             }
 
             RawInstruction::FinalizeSnapshot { epoch } => {
@@ -122,9 +138,12 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 root,
                 settings,
             } => {
+                // Direct member votes emit nothing until the group crosses its threshold.
+                if events.is_empty() {
+                    continue;
+                }
                 let event = match events.pop_front() {
                     Some(TapedriveEvent::VoteRecorded(e)) => e,
-                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
                     _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
                 };
                 if event.kind != VoteKind::Assignment as u64
@@ -179,6 +198,9 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
             // record. Emit the removal so a replay takes the node out of the
             // joined set, then drain the vote record.
             RawInstruction::VoteEviction => {
+                if events.is_empty() {
+                    continue;
+                }
                 if let Some(TapedriveEvent::NodeEvicted(evicted)) = events.front() {
                     result.push(ParsedInstruction::NodeEvicted { event: *evicted });
                     events.pop_front();
@@ -220,6 +242,9 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
             // the vote record. Surface StandbyVoted for replay, then drain the
             // vote record.
             RawInstruction::VoteStandby => {
+                if events.is_empty() {
+                    continue;
+                }
                 if let Some(TapedriveEvent::StandbyVoted(voted)) = events.front() {
                     result.push(ParsedInstruction::StandbyVoted { event: *voted });
                     events.pop_front();
@@ -265,13 +290,22 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 }
             }
 
-            RawInstruction::CertifyTrack { track } => {
+            RawInstruction::ProposeBlock { header, bitmap } => {
                 let event = match events.pop_front() {
-                    Some(TapedriveEvent::TrackCertified(e)) => e,
-                    None => return Err(ParseError::MissingEvent("TrackCertified")),
-                    _ => return Err(ParseError::EventMismatch("expected TrackCertified event")),
+                    Some(TapedriveEvent::BlockProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("BlockProposed")),
+                    _ => return Err(ParseError::EventMismatch("expected BlockProposed event")),
                 };
-                ParsedInstruction::CertifyTrack { track, event }
+                if event.epoch != header.epoch
+                    || event.group != header.group
+                    || event.block_number != header.block_number
+                    || event.spool_index != header.spool_index
+                    || event.bit_count != header.bit_count
+                    || hash(&bitmap) != event.bitmap_hash
+                {
+                    return Err(ParseError::EventMismatch("unexpected BlockProposed event"));
+                }
+                ParsedInstruction::BlockProposed { event, bitmap }
             }
 
             RawInstruction::DeleteTrack { owner, track } => {
@@ -291,19 +325,48 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 }
             }
 
-            RawInstruction::InvalidateTrack { track } => {
+            RawInstruction::ProposeInvalidation { track_hash, proposer } => {
                 let event = match events.pop_front() {
+                    Some(TapedriveEvent::VoteProposed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteProposed")),
+                    _ => return Err(ParseError::EventMismatch("expected VoteProposed event")),
+                };
+                if event.kind != VoteKind::Invalidate as u64
+                    || event.hash != invalidation_vote_hash(track_hash)
+                {
+                    return Err(ParseError::EventMismatch("unexpected VoteProposed event"));
+                }
+                ParsedInstruction::ProposeInvalidation {
+                    track_hash,
+                    proposer,
+                    event,
+                }
+            }
+
+            RawInstruction::VoteInvalidation { track } => {
+                // Direct member votes below threshold emit no events.
+                if events.is_empty() {
+                    continue;
+                }
+                let invalidated = match events.pop_front() {
                     Some(TapedriveEvent::TrackInvalidated(e)) => e,
-                    None => return Err(ParseError::MissingEvent("TrackInvalidated")),
                     _ => {
                         return Err(ParseError::EventMismatch(
                             "expected TrackInvalidated event",
                         ))
                     }
                 };
+                let recorded = match events.pop_front() {
+                    Some(TapedriveEvent::VoteRecorded(e)) => e,
+                    None => return Err(ParseError::MissingEvent("VoteRecorded")),
+                    _ => return Err(ParseError::EventMismatch("expected VoteRecorded event")),
+                };
+                if recorded.kind != VoteKind::Invalidate as u64 {
+                    return Err(ParseError::EventMismatch("unexpected VoteRecorded event"));
+                }
                 ParsedInstruction::InvalidateTrack {
                     track,
-                    event,
+                    event: invalidated,
                 }
             }
 
@@ -349,7 +412,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 name,
                 network_address,
                 network_tls,
-                bls_pubkey,
+                vote_authority,
                 preferences,
             } => {
                 let event = match events.pop_front() {
@@ -366,7 +429,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                     name,
                     network_address,
                     network_tls,
-                    bls_pubkey,
+                    vote_authority,
                     preferences,
                     event,
                 }
@@ -376,7 +439,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 ParsedInstruction::SetTapeDelegate { tape, delegate }
             }
 
-            RawInstruction::CreateShare {
+            RawInstruction::CreatePermission {
                 signer,
                 tape,
                 reader,
@@ -384,11 +447,11 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 expiry,
             } => {
                 let event = match events.pop_front() {
-                    Some(TapedriveEvent::ShareCreated(e)) => e,
-                    None => return Err(ParseError::MissingEvent("ShareCreated")),
+                    Some(TapedriveEvent::PermissionCreated(e)) => e,
+                    None => return Err(ParseError::MissingEvent("PermissionCreated")),
                     _ => {
                         return Err(ParseError::EventMismatch(
-                            "expected ShareCreated event",
+                            "expected PermissionCreated event",
                         ))
                     }
                 };
@@ -398,26 +461,31 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                     || event.key_hash != key_hash
                     || event.expiry != expiry
                 {
-                    return Err(ParseError::EventMismatch("unexpected ShareCreated event"));
+                    return Err(ParseError::EventMismatch(
+                        "unexpected PermissionCreated event",
+                    ));
                 }
-                ParsedInstruction::CreateShare { signer, tape, event }
+                ParsedInstruction::CreatePermission { signer, tape, event }
             }
 
-            RawInstruction::CloseShare { signer, tape, share } => {
+            RawInstruction::ClosePermission { signer, tape, permission } => {
                 let event = match events.pop_front() {
-                    Some(TapedriveEvent::ShareClosed(e)) => e,
-                    None => return Err(ParseError::MissingEvent("ShareClosed")),
+                    Some(TapedriveEvent::PermissionClosed(e)) => e,
+                    None => return Err(ParseError::MissingEvent("PermissionClosed")),
                     _ => {
                         return Err(ParseError::EventMismatch(
-                            "expected ShareClosed event",
+                            "expected PermissionClosed event",
                         ))
                     }
                 };
-                let (expected_share, _) = share_pda(event.tape, event.reader, event.key_hash);
-                if event.tape != tape || expected_share != share {
-                    return Err(ParseError::EventMismatch("unexpected ShareClosed event"));
+                let (expected_permission, _) =
+                    permission_pda(event.tape, event.reader, event.key_hash);
+                if event.tape != tape || expected_permission != permission {
+                    return Err(ParseError::EventMismatch(
+                        "unexpected PermissionClosed event",
+                    ));
                 }
-                ParsedInstruction::CloseShare { signer, tape, event }
+                ParsedInstruction::ClosePermission { signer, tape, event }
             }
 
             RawInstruction::RotateTapeKey { signer, tape } => {
@@ -492,8 +560,8 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
             RawInstruction::SetNetworkTls { node, network_tls } => {
                 ParsedInstruction::SetNetworkTls { node, network_tls }
             }
-            RawInstruction::SetBlsPubkey { node, bls_pubkey } => {
-                ParsedInstruction::SetBlsPubkey { node, bls_pubkey }
+            RawInstruction::SetVoteAuthority { node, vote_authority } => {
+                ParsedInstruction::SetVoteAuthority { node, vote_authority }
             }
 
             RawInstruction::JoinCommittee { node } => {
@@ -661,13 +729,13 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use tape_api::event::{
-        AssignmentFinalized, EpochAdvanced, EpochCommitted, NodeEvicted, NodeJoinedCommittee,
-        NodeRegistered, PoolAdvanced, ShareClosed, ShareCreated, SnapshotFinalized, SpoolSynced,
-        StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved,
-        TapeRewound, TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed,
-        VoteRecorded,
+        AssignmentFinalized, BlockProposed, EpochAdvanced, EpochCommitted, NodeEvicted,
+        NodeJoinedCommittee, NodeRegistered, PermissionClosed, PermissionCreated, PoolAdvanced,
+        SnapshotFinalized, SpoolSynced, StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated,
+        TapeRenewed, TapeReserved, TapeRewound, TrackDeleted, TrackInvalidated, TrackWritten,
+        VoteProposed, VoteRecorded,
     };
-    use tape_core::bls::BlsPubkey;
+    use tape_api::instruction::ProposeBlockHeader;
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::prelude::*;
     use tape_core::spooler::{GroupIndex, VirtualGroup};
@@ -809,6 +877,8 @@ mod tests {
         let merged = merge(vec![emitted(
             RawInstruction::VoteSnapshot {
                 hash: Hash::from([0x55; 32]),
+                snapshot_hash: Hash::from([0x11; 32]),
+                payout_root: Hash::from([0x22; 32]),
                 group: GroupIndex(3),
                 submitter: Address::new_unique(),
             },
@@ -1137,29 +1207,54 @@ mod tests {
     }
 
     #[test]
-    fn merge_certify_track() {
-        let track = Address::new_unique();
-        let event = TrackCertified {
-            track,
+    fn merge_propose_block() {
+        let bitmap = vec![0b0000_0101];
+        let header = ProposeBlockHeader {
             epoch: EpochNumber(10),
-            signer_count: 0,
-            signer_weight: 0,
+            group: GroupIndex(1),
+            block_number: 4,
+            spool_index: 2,
+            bit_count: 3,
+            bitmap_len: 1,
+        };
+        let event = BlockProposed {
+            epoch: header.epoch,
+            group: header.group,
+            block_number: header.block_number,
+            spool_index: header.spool_index,
+            node: Address::new_unique(),
+            bitmap_hash: hash(&bitmap),
+            bit_count: header.bit_count,
+            _padding: [0; 4],
         };
 
         let merged = merge(vec![emitted(
-            RawInstruction::CertifyTrack { track },
-            vec![TapedriveEvent::TrackCertified(event)],
+            RawInstruction::ProposeBlock {
+                header,
+                bitmap: bitmap.clone(),
+            },
+            vec![TapedriveEvent::BlockProposed(event)],
         )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {
-            ParsedInstruction::CertifyTrack { track: t, event } => {
-                assert_eq!(*t, track);
-                assert_eq!(event.epoch, EpochNumber(10));
+            ParsedInstruction::BlockProposed { event: e, bitmap: b } => {
+                assert_eq!(*e, event);
+                assert_eq!(b, &bitmap);
             }
-            _ => panic!("Expected CertifyTrack"),
+            _ => panic!("Expected BlockProposed"),
         }
+
+        // Bad bitmap hash is rejected.
+        let bad = merge(vec![emitted(
+            RawInstruction::ProposeBlock {
+                header,
+                bitmap: vec![0b0000_0111],
+            },
+            vec![TapedriveEvent::BlockProposed(event)],
+        )]);
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -1169,16 +1264,28 @@ mod tests {
     }
 
     #[test]
-    fn merge_certify_track_missing_event() {
-        let track = Address::new_unique();
-        let result = merge(vec![emitted(RawInstruction::CertifyTrack { track }, vec![])]);
-        assert!(matches!(result, Err(ParseError::MissingEvent("TrackCertified"))));
+    fn merge_propose_block_missing_event() {
+        let header = ProposeBlockHeader {
+            epoch: EpochNumber(10),
+            group: GroupIndex(0),
+            block_number: 1,
+            spool_index: 0,
+            bit_count: 1,
+            bitmap_len: 1,
+        };
+        let result = merge(vec![emitted(
+            RawInstruction::ProposeBlock {
+                header,
+                bitmap: vec![1],
+            },
+            vec![],
+        )]);
+        assert!(matches!(result, Err(ParseError::MissingEvent("BlockProposed"))));
     }
 
     #[test]
     fn merge_multiple_instructions() {
         let track1 = Address::new_unique();
-        let track2 = Address::new_unique();
         let owner = Address::new_unique();
 
         let epoch_event = epoch_advanced_event();
@@ -1194,11 +1301,24 @@ mod tests {
             track_hash: Hash::default(),
         };
 
-        let certify_event = TrackCertified {
-            track: track2,
+        let bitmap = vec![0b0000_0001];
+        let block_header = ProposeBlockHeader {
             epoch: EpochNumber(2),
-            signer_count: 0,
-            signer_weight: 0,
+            group: GroupIndex(0),
+            block_number: 0,
+            spool_index: 0,
+            bit_count: 1,
+            bitmap_len: 1,
+        };
+        let block_event = BlockProposed {
+            epoch: EpochNumber(2),
+            group: GroupIndex(0),
+            block_number: 0,
+            spool_index: 0,
+            node: Address::new_unique(),
+            bitmap_hash: hash(&bitmap),
+            bit_count: 1,
+            _padding: [0; 4],
         };
 
         let instructions = vec![
@@ -1223,8 +1343,11 @@ mod tests {
                 vec![TapedriveEvent::TrackWritten(register_event)],
             ),
             emitted(
-                RawInstruction::CertifyTrack { track: track2 },
-                vec![TapedriveEvent::TrackCertified(certify_event)],
+                RawInstruction::ProposeBlock {
+                    header: block_header,
+                    bitmap: bitmap.clone(),
+                },
+                vec![TapedriveEvent::BlockProposed(block_event)],
             ),
         ];
 
@@ -1248,11 +1371,11 @@ mod tests {
         }
 
         match &merged[2] {
-            ParsedInstruction::CertifyTrack { track, event } => {
-                assert_eq!(*track, track2);
-                assert_eq!(event.epoch, EpochNumber(2));
+            ParsedInstruction::BlockProposed { event, bitmap: b } => {
+                assert_eq!(*event, block_event);
+                assert_eq!(b, &bitmap);
             }
-            _ => panic!("Expected CertifyTrack"),
+            _ => panic!("Expected BlockProposed"),
         }
     }
 
@@ -1279,17 +1402,17 @@ mod tests {
                     leaves: [Hash::default(); MAX_GROUP_SIZE],
                 }),
             },
-            RawInstruction::CreateShare {
+            RawInstruction::CreatePermission {
                 signer: Address::new_unique(),
                 tape: Address::new_unique(),
                 reader: Address::new_unique(),
                 key_hash: Hash::new_unique(),
                 expiry: 1_900_000_000,
             },
-            RawInstruction::CloseShare {
+            RawInstruction::ClosePermission {
                 signer: Address::new_unique(),
                 tape: Address::new_unique(),
-                share: Address::new_unique(),
+                permission: Address::new_unique(),
             },
             RawInstruction::RotateTapeKey {
                 signer: Address::new_unique(),
@@ -1299,8 +1422,9 @@ mod tests {
                 owner: Address::new_unique(),
                 track: Address::new_unique(),
             },
-            RawInstruction::InvalidateTrack {
-                track: Address::new_unique(),
+            RawInstruction::ProposeInvalidation {
+                track_hash: Hash::from([0x88; 32]),
+                proposer: Address::new_unique(),
             },
             RawInstruction::ReserveTape {
                 owner: Address::new_unique(),
@@ -1311,7 +1435,7 @@ mod tests {
                 name: [0u8; 32],
                 network_address: NetworkAddress::zeroed(),
                 network_tls: NetworkTlsPubkey::zeroed(),
-                bls_pubkey: BlsPubkey::zeroed(),
+                vote_authority: Address::new_unique(),
                 preferences: NodePreferences::zeroed(),
             },
             RawInstruction::JoinCommittee {
@@ -1337,7 +1461,7 @@ mod tests {
         let register_tape = Address::new_unique();
         let delete_track = Address::new_unique();
         let delete_tape = Address::new_unique();
-        let invalid_track = Address::new_unique();
+        let invalid_track_hash = Hash::from([0x88; 32]);
         let reserve_tape = Address::new_unique();
         let register_node = Address::new_unique();
         let join_node = Address::new_unique();
@@ -1381,12 +1505,17 @@ mod tests {
                 }),
             ),
             (
-                RawInstruction::InvalidateTrack {
-                    track: invalid_track,
+                RawInstruction::ProposeInvalidation {
+                    track_hash: invalid_track_hash,
+                    proposer: Address::new_unique(),
                 },
-                TapedriveEvent::TrackInvalidated(TrackInvalidated {
-                    track: invalid_track,
-                    epoch: EpochNumber(3),
+                TapedriveEvent::VoteProposed(VoteProposed {
+                    kind: VoteKind::Invalidate as u64,
+                    vote: Address::new_unique(),
+                    voting_epoch: EpochNumber(3),
+                    target_epoch: EpochNumber(3),
+                    hash: invalidation_vote_hash(invalid_track_hash),
+                    total_groups: 1,
                 }),
             ),
             (
@@ -1413,7 +1542,7 @@ mod tests {
                     name: [0u8; 32],
                     network_address: NetworkAddress::zeroed(),
                     network_tls: NetworkTlsPubkey::zeroed(),
-                    bls_pubkey: BlsPubkey::zeroed(),
+                    vote_authority: Address::new_unique(),
                     preferences: NodePreferences::zeroed(),
                 },
                 TapedriveEvent::NodeRegistered(NodeRegistered {
@@ -1430,7 +1559,7 @@ mod tests {
                 TapedriveEvent::NodeJoinedCommittee(NodeJoinedCommittee {
                     node: join_node,
                     stake: TAPE(0),
-                    key: BlsPubkey::new_unique(),
+                    vote_authority: Address::new_unique(),
                     preferences: NodePreferences::zeroed(),
                     activation_epoch: EpochNumber(1),
                 }),
@@ -1447,7 +1576,7 @@ mod tests {
             match &merged[0] {
                 ParsedInstruction::TrackWrite { .. }
                 | ParsedInstruction::DeleteTrack { .. }
-                | ParsedInstruction::InvalidateTrack { .. }
+                | ParsedInstruction::ProposeInvalidation { .. }
                 | ParsedInstruction::ReserveTape { .. }
                 | ParsedInstruction::RegisterNode { .. }
                 | ParsedInstruction::JoinCommittee { .. } => {}
@@ -1486,9 +1615,9 @@ mod tests {
         let key_hash = Hash::new_unique();
         let rent_payer = Address::new_unique();
         let expiry = 1_900_000_000;
-        let (share, _) = share_pda(tape, reader, key_hash);
+        let (permission, _) = permission_pda(tape, reader, key_hash);
 
-        let created = ShareCreated {
+        let created = PermissionCreated {
             tape,
             tape_number: TapeNumber(7),
             tape_rewind_count: 2,
@@ -1498,7 +1627,7 @@ mod tests {
             rent_payer,
             expiry,
         };
-        let closed = ShareClosed {
+        let closed = PermissionClosed {
             tape,
             reader,
             key_hash,
@@ -1510,18 +1639,18 @@ mod tests {
 
         let merged = merge(vec![
             emitted(
-                RawInstruction::CreateShare {
+                RawInstruction::CreatePermission {
                     signer,
                     tape,
                     reader,
                     key_hash,
                     expiry,
                 },
-                vec![TapedriveEvent::ShareCreated(created)],
+                vec![TapedriveEvent::PermissionCreated(created)],
             ),
             emitted(
-                RawInstruction::CloseShare { signer, tape, share },
-                vec![TapedriveEvent::ShareClosed(closed)],
+                RawInstruction::ClosePermission { signer, tape, permission },
+                vec![TapedriveEvent::PermissionClosed(closed)],
             ),
             emitted(
                 RawInstruction::RotateTapeKey { signer, tape },
@@ -1532,8 +1661,8 @@ mod tests {
 
         match &merged[..] {
             [
-                ParsedInstruction::CreateShare { signer: s1, tape: t1, event: e1 },
-                ParsedInstruction::CloseShare { signer: s2, tape: t2, event: e2 },
+                ParsedInstruction::CreatePermission { signer: s1, tape: t1, event: e1 },
+                ParsedInstruction::ClosePermission { signer: s2, tape: t2, event: e2 },
                 ParsedInstruction::RotateTapeKey { signer: s3, tape: t3, event: e3 },
             ] => {
                 assert_eq!(*s1, signer);
@@ -1548,17 +1677,17 @@ mod tests {
                 assert_eq!(*t3, tape);
                 assert_eq!(e3.encryption_index, 3);
             }
-            _ => panic!("Expected CreateShare, CloseShare, RotateTapeKey"),
+            _ => panic!("Expected CreatePermission, ClosePermission, RotateTapeKey"),
         }
 
-        // Mismatched share PDA on CloseShare is rejected.
+        // Mismatched permission PDA on ClosePermission is rejected.
         let bad_close = merge(vec![emitted(
-            RawInstruction::CloseShare {
+            RawInstruction::ClosePermission {
                 signer,
                 tape,
-                share: Address::new_unique(),
+                permission: Address::new_unique(),
             },
-            vec![TapedriveEvent::ShareClosed(closed)],
+            vec![TapedriveEvent::PermissionClosed(closed)],
         )]);
         assert!(matches!(bad_close, Err(ParseError::EventMismatch(_))));
     }
@@ -1757,15 +1886,68 @@ mod tests {
     }
 
     #[test]
+    fn merge_vote_invalidation_and_zero_event_member_votes() {
+        let track = Address::new_unique();
+        // Individual votes below threshold emit zero events and merge cleanly to empty.
+        let skipped = merge(vec![
+            emitted(
+                RawInstruction::VoteSnapshot {
+                    hash: Hash::from([0x11; 32]),
+                    snapshot_hash: Hash::from([0x22; 32]),
+                    payout_root: Hash::from([0x33; 32]),
+                    group: GroupIndex(0),
+                    submitter: Address::new_unique(),
+                },
+                vec![],
+            ),
+            emitted(RawInstruction::VoteEviction, vec![]),
+            emitted(RawInstruction::VoteStandby, vec![]),
+            emitted(RawInstruction::VoteInvalidation { track }, vec![]),
+        ])
+        .unwrap();
+        assert!(skipped.is_empty());
+
+        let invalidated = TrackInvalidated {
+            track,
+            epoch: EpochNumber(4),
+        };
+        let recorded = VoteRecorded {
+            kind: VoteKind::Invalidate as u64,
+            vote: Address::new_unique(),
+            voting_epoch: EpochNumber(4),
+            target_epoch: EpochNumber(4),
+            hash: Hash::from([0x33; 32]),
+            group: GroupIndex(0),
+            signer_count: 14,
+            signed_groups: 1,
+            total_groups: 1,
+            bitmap: SpoolBitmap::from_indices(&[0, 1, 2]),
+        };
+
+        let merged = merge(vec![emitted(
+            RawInstruction::VoteInvalidation { track },
+            vec![
+                TapedriveEvent::TrackInvalidated(invalidated),
+                TapedriveEvent::VoteRecorded(recorded),
+            ],
+        )])
+        .unwrap();
+
+        assert_eq!(merged.len(), 1);
+        match &merged[0] {
+            ParsedInstruction::InvalidateTrack { track: t, event } => {
+                assert_eq!(*t, track);
+                assert_eq!(event.epoch, EpochNumber(4));
+            }
+            other => panic!("Expected InvalidateTrack, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn merge_wrong_event_type() {
         let result = merge(vec![emitted(
             RawInstruction::AdvanceEpoch,
-            vec![TapedriveEvent::TrackCertified(TrackCertified {
-                track: Address::new_unique(),
-                epoch: EpochNumber(1),
-                signer_count: 0,
-                signer_weight: 0,
-            })],
+            vec![TapedriveEvent::BlockProposed(BlockProposed::zeroed())],
         )]);
         assert!(result.is_err());
     }

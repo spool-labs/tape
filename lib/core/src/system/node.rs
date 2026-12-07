@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
-use crate::bls::BlsPubkey;
+use tape_crypto::Address;
+
 use crate::types::*;
 
 #[repr(u64)]
@@ -29,8 +30,8 @@ pub struct NodeMetadata {
     /// The TLS public key of this node.
     pub network_tls: NetworkTlsPubkey,
 
-    /// The BLS public key of this node.
-    pub bls_pubkey: BlsPubkey,
+    /// The hot vote authority signing key of this node.
+    pub vote_authority: Address,
 }
 
 #[repr(C)]
@@ -73,6 +74,15 @@ pub struct NodePreferences {
     /// The preferred number of slots between challenge rounds, at least one.
     /// A value longer than the epoch gives the epoch no rounds.
     pub challenge_cadence: u64,
+
+    /// The preferred target number of coded tracks per group in a certification block.
+    pub block_size: u64,
+
+    /// The preferred upload window in slots before a block freezes.
+    pub upload_window: u64,
+
+    /// The preferred SOL fee per coded non-system track paid into `FeeVault`.
+    pub block_fee: Coin<SOL>,
 }
 
 impl NodePreferences {
@@ -104,6 +114,9 @@ impl NodePreferences {
                 floor.challenge_cadence,
                 ceiling.challenge_cadence,
             )
+            && is_between(self.block_size, floor.block_size, ceiling.block_size)
+            && is_between(self.upload_window, floor.upload_window, ceiling.upload_window)
+            && is_between(self.block_fee, floor.block_fee, ceiling.block_fee)
     }
 }
 
@@ -128,6 +141,8 @@ fn is_between<Value: PartialOrd>(value: Value, floor: Value, ceiling: Value) -> 
 mod tests {
     use super::*;
 
+    use crate::block::{MAX_BLOCK_FEE, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
+
     const HIGHEST: NodePreferences = NodePreferences {
         committee_size: u64::MAX,
         spool_groups: 1_024,
@@ -140,6 +155,9 @@ mod tests {
         spool_size: StorageUnits(u64::MAX),
         max_reservation_epochs: u64::MAX,
         challenge_cadence: u64::MAX,
+        block_size: MAX_BLOCK_SIZE,
+        upload_window: MAX_UPLOAD_WINDOW,
+        block_fee: MAX_BLOCK_FEE,
     };
 
     const LOWEST: NodePreferences = NodePreferences {
@@ -154,6 +172,9 @@ mod tests {
         spool_size: StorageUnits(0),
         max_reservation_epochs: 1,
         challenge_cadence: 1,
+        block_size: 1,
+        upload_window: 1,
+        block_fee: SOL(0),
     };
 
     const BOUNDS: PreferenceBounds = PreferenceBounds { floor: LOWEST, ceiling: HIGHEST };
@@ -176,6 +197,8 @@ mod tests {
             NodePreferences { epoch_duration: EpochDuration(3_599), ..LOWEST },
             NodePreferences { max_reservation_epochs: 0, ..LOWEST },
             NodePreferences { challenge_cadence: 0, ..LOWEST },
+            NodePreferences { block_size: 0, ..LOWEST },
+            NodePreferences { upload_window: 0, ..LOWEST },
         ];
 
         for result in results {
@@ -191,6 +214,9 @@ mod tests {
             NodePreferences { burn_fee_bps: BasisPoints(BasisPoints::MAX + 1), ..HIGHEST },
             NodePreferences { subsidy_decay_bps: BasisPoints(501), ..HIGHEST },
             NodePreferences { epoch_duration: EpochDuration(1_209_601), ..HIGHEST },
+            NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..HIGHEST },
+            NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..HIGHEST },
+            NodePreferences { block_fee: SOL(MAX_BLOCK_FEE.0 + 1), ..HIGHEST },
         ];
 
         for result in results {

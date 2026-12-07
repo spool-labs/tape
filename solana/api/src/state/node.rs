@@ -23,9 +23,6 @@ pub struct Node {
     /// Metadata about this storage node.
     pub metadata: NodeMetadata,
 
-    /// Preferences for this storage node.
-    pub preferences: NodePreferences,
-
     /// The node's seats for the previous, current, and next epoch.
     pub seats: [Seat; SEAT_COUNT],
 
@@ -41,11 +38,17 @@ pub struct Node {
     /// The last epoch this node's pool was advanced via AdvancePool.
     pub latest_advance_epoch: EpochNumber,
 
+    /// The last epoch this node claimed block fees via ClaimBlockFees.
+    pub latest_claim_epoch: EpochNumber,
+
     /// First epoch covered by the current open pool rate span.
     pub rate_span_start: EpochNumber,
 
     /// Epoch through which this node is barred from joining a committee.
     pub suspended_until: EpochNumber,
+
+    /// Preferences for this storage node.
+    pub preferences: NodePreferences,
 }
 
 impl Node {
@@ -109,9 +112,9 @@ mod tests {
 
     use super::*;
 
-    const NODE_SIZE: usize = 880;
+    const NODE_SIZE: usize = 816;
 
-    // a Node grows by three 40-byte seats, with no padding
+    // Node layout is 816 bytes with no trailing padding.
     #[test]
     fn node_size() {
         assert_eq!(size_of::<Node>(), NODE_SIZE);

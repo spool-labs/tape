@@ -35,9 +35,9 @@ mod tests {
 
     use super::*;
 
-    const GROUP_SIZE: usize = 5_152;
+    const GROUP_SIZE: usize = 3_232;
 
-    // four 8-byte fields and twenty 256-byte entries, with no padding
+    // four 8-byte fields and twenty 160-byte entries, with no padding
     #[test]
     fn group_size() {
         assert_eq!(size_of::<Group>(), GROUP_SIZE);

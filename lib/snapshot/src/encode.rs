@@ -202,7 +202,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use bytemuck::Zeroable;
-    use tape_core::bls::BlsPubkey;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent, SnapshotEntry};
     use tape_core::system::NodePreferences;
     use tape_core::track::archive::TrackArchive;
@@ -287,7 +286,7 @@ mod tests {
                 ReplayableEvent::JoinCommittee {
                     node: [9u8; 32].into(),
                     stake: TAPE(0),
-                    key: BlsPubkey::zeroed(),
+                    vote_authority: [10u8; 32].into(),
                     preferences: NodePreferences::zeroed(),
                     activation_epoch: EpochNumber(0),
                 },
@@ -297,6 +296,8 @@ mod tests {
             epoch,
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(150),
+            next_block_number: 2,
+            next_track_height: 120,
             entries,
         }
     }
@@ -330,6 +331,8 @@ mod tests {
 
         let decoded = assemble_snapshot_log(&symbols_by_segment, epoch, TEST_GROUP_COUNT).unwrap();
         assert_eq!(decoded.epoch, epoch);
+        assert_eq!(decoded.next_block_number, 2);
+        assert_eq!(decoded.next_track_height, 120);
         assert_eq!(decoded.entries.len(), 2);
         assert!(matches!(
             decoded.entries[0].records[0].event,

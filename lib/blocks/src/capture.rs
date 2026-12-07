@@ -5,7 +5,8 @@ use tape_api::event::{TapeExtended, TapeReserved, TrackDeleted, TrackWritten};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
 use tape_core::snapshot::replay::{
-    ReplayRecord, ReplayShare, ReplayShareKey, ReplayTrack, ReplayTrackObject, ReplayableEvent,
+    ReplayPermission, ReplayPermissionKey, ReplayRecord, ReplayTrack, ReplayTrackObject,
+    ReplayableEvent,
 };
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::data::BlobDataSlice;
@@ -226,7 +227,8 @@ fn capture_instruction(
         ParsedInstruction::ProposeSnapshot { event, .. }
         | ParsedInstruction::ProposeAssignment { event, .. }
         | ParsedInstruction::ProposeEviction { event, .. }
-        | ParsedInstruction::ProposeStandby { event, .. } => Captured {
+        | ParsedInstruction::ProposeStandby { event, .. }
+        | ParsedInstruction::ProposeInvalidation { event, .. } => Captured {
             event: captured_event(
                 *current_epoch,
                 tx_id,
@@ -284,14 +286,19 @@ fn capture_instruction(
         ParsedInstruction::DeleteTrack { event, .. } => {
             capture_delete(*current_epoch, tx_id, actor, event)
         }
-        ParsedInstruction::CertifyTrack { track, event } => Captured {
+        ParsedInstruction::BlockProposed { event, bitmap } => Captured {
             event: captured_event(
-                *current_epoch,
+                event.epoch,
                 tx_id,
                 actor,
-                ReplayableEvent::CertifyTrack {
-                    track: (*track),
+                ReplayableEvent::BlockProposed {
                     epoch: event.epoch,
+                    group: event.group,
+                    block_number: event.block_number,
+                    spool_index: event.spool_index,
+                    node: event.node,
+                    bit_count: event.bit_count,
+                    bitmap: bitmap.clone(),
                 },
             ),
             raw_track: None,
@@ -326,12 +333,12 @@ fn capture_instruction(
             ),
             raw_track: None,
         },
-        ParsedInstruction::CreateShare { event, .. } => Captured {
+        ParsedInstruction::CreatePermission { event, .. } => Captured {
             event: captured_event(
                 *current_epoch,
                 tx_id,
                 actor,
-                ReplayableEvent::ShareCreated(ReplayShare {
+                ReplayableEvent::PermissionCreated(ReplayPermission {
                     tape: event.tape,
                     tape_number: event.tape_number,
                     tape_rewind_count: event.tape_rewind_count,
@@ -344,12 +351,12 @@ fn capture_instruction(
             ),
             raw_track: None,
         },
-        ParsedInstruction::CloseShare { event, .. } => Captured {
+        ParsedInstruction::ClosePermission { event, .. } => Captured {
             event: captured_event(
                 *current_epoch,
                 tx_id,
                 actor,
-                ReplayableEvent::ShareClosed(ReplayShareKey {
+                ReplayableEvent::PermissionClosed(ReplayPermissionKey {
                     tape: event.tape,
                     reader: event.reader,
                     key_hash: event.key_hash,
@@ -438,7 +445,7 @@ fn capture_instruction(
                 ReplayableEvent::JoinCommittee {
                     node: (*node),
                     stake: event.stake,
-                    key: event.key,
+                    vote_authority: event.vote_authority,
                     preferences: event.preferences,
                     activation_epoch: event.activation_epoch,
                 },
@@ -504,7 +511,7 @@ fn capture_instruction(
         | ParsedInstruction::SetName { .. }
         | ParsedInstruction::SetNetworkAddress { .. }
         | ParsedInstruction::SetNetworkTls { .. }
-        | ParsedInstruction::SetBlsPubkey { .. } => return Ok(None),
+        | ParsedInstruction::SetVoteAuthority { .. } => return Ok(None),
     };
 
     Ok(Some(captured))
@@ -685,13 +692,14 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         ParsedInstruction::ProposeSnapshot { proposer, .. }
         | ParsedInstruction::ProposeAssignment { proposer, .. }
         | ParsedInstruction::ProposeEviction { proposer, .. }
-        | ParsedInstruction::ProposeStandby { proposer, .. } => Some(*proposer),
+        | ParsedInstruction::ProposeStandby { proposer, .. }
+        | ParsedInstruction::ProposeInvalidation { proposer, .. } => Some(*proposer),
 
         ParsedInstruction::VoteSnapshot { submitter, .. }
         | ParsedInstruction::VoteAssignment { submitter, .. } => Some(*submitter),
 
-        ParsedInstruction::CreateShare { signer, .. }
-        | ParsedInstruction::CloseShare { signer, .. }
+        ParsedInstruction::CreatePermission { signer, .. }
+        | ParsedInstruction::ClosePermission { signer, .. }
         | ParsedInstruction::RotateTapeKey { signer, .. } => Some(*signer),
 
         ParsedInstruction::CreateEpoch { .. }
@@ -701,12 +709,12 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         | ParsedInstruction::StandbyVoted { .. }
         | ParsedInstruction::FinalizeSnapshot { .. }
         | ParsedInstruction::FinalizeGroup { .. }
-        | ParsedInstruction::CertifyTrack { .. }
+        | ParsedInstruction::BlockProposed { .. }
         | ParsedInstruction::InvalidateTrack { .. }
         | ParsedInstruction::SetName { .. }
         | ParsedInstruction::SetNetworkAddress { .. }
         | ParsedInstruction::SetNetworkTls { .. }
-        | ParsedInstruction::SetBlsPubkey { .. }
+        | ParsedInstruction::SetVoteAuthority { .. }
         | ParsedInstruction::SetTapeDelegate { .. }
         | ParsedInstruction::StartNetwork => None,
     }
@@ -716,15 +724,16 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
 mod tests {
     use bytemuck::{bytes_of, Zeroable};
     use tape_api::event::{
-        EpochAdvanced, ShareClosed, ShareCreated, SnapshotFinalized, StandbyVoted, TapeClosed,
-        TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound, TrackCertified,
+        BlockProposed, EpochAdvanced, PermissionClosed, PermissionCreated, SnapshotFinalized,
+        StandbyVoted,
+        TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound,
         TrackWritten, VoteProposed,
     };
     use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress};
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::{MAX_GROUP_SIZE, SLICE_TREE_HEIGHT, slice_root};
-    use tape_core::snapshot::replay::{ReplayShare, ReplayShareKey, ReplayableEvent};
-    use tape_core::spooler::VirtualGroup;
+    use tape_core::snapshot::replay::{ReplayPermission, ReplayPermissionKey, ReplayableEvent};
+    use tape_core::spooler::{GroupIndex, VirtualGroup};
     use tape_core::system::{BlacklistEntry, NodePreferences, VoteKind};
     use tape_core::track::blob::BlobEncoding;
     use tape_core::track::data::BlobData;
@@ -884,15 +893,20 @@ mod tests {
         ParsedInstruction::AddToBlacklist { node, entry, event }
     }
 
-    fn certify_track_instruction(track: Address, epoch: EpochNumber) -> ParsedInstruction {
-        ParsedInstruction::CertifyTrack {
-            track,
-            event: TrackCertified {
-                track,
+    fn block_proposed_instruction(epoch: EpochNumber) -> ParsedInstruction {
+        let bitmap = vec![0b0000_0001];
+        ParsedInstruction::BlockProposed {
+            event: BlockProposed {
                 epoch,
-                signer_count: 7,
-                signer_weight: 9,
+                group: GroupIndex(0),
+                block_number: 1,
+                spool_index: 0,
+                node: Address::new_unique(),
+                bitmap_hash: tape_crypto::hash::hash(&bitmap),
+                bit_count: 1,
+                _padding: [0; 4],
             },
+            bitmap,
         }
     }
 
@@ -965,7 +979,7 @@ mod tests {
             SlotNumber(42),
             vec![
                 blob_track_write_instruction(track, tape, EpochNumber(7)),
-                certify_track_instruction(track, EpochNumber(8)),
+                block_proposed_instruction(EpochNumber(7)),
                 reserve_tape_instruction(tape, EpochNumber(7), EpochNumber(12)),
             ],
         );
@@ -975,7 +989,7 @@ mod tests {
         assert!(matches!(captured.events[0].record.event, ReplayableEvent::Track(_)));
         assert!(matches!(
             captured.events[1].record.event,
-            ReplayableEvent::CertifyTrack { .. }
+            ReplayableEvent::BlockProposed { .. }
         ));
         assert!(matches!(
             captured.events[2].record.event,
@@ -1346,10 +1360,10 @@ mod tests {
             EpochNumber(7),
             SlotNumber(42),
             vec![
-                ParsedInstruction::CreateShare {
+                ParsedInstruction::CreatePermission {
                     signer,
                     tape,
-                    event: ShareCreated {
+                    event: PermissionCreated {
                         tape,
                         tape_number: TapeNumber(5),
                         tape_rewind_count: 1,
@@ -1360,10 +1374,10 @@ mod tests {
                         expiry,
                     },
                 },
-                ParsedInstruction::CloseShare {
+                ParsedInstruction::ClosePermission {
                     signer,
                     tape,
-                    event: ShareClosed {
+                    event: PermissionClosed {
                         tape,
                         reader,
                         key_hash,
@@ -1386,7 +1400,7 @@ mod tests {
         }
         assert_eq!(
             captured.events[0].record.event,
-            ReplayableEvent::ShareCreated(ReplayShare {
+            ReplayableEvent::PermissionCreated(ReplayPermission {
                 tape,
                 tape_number: TapeNumber(5),
                 tape_rewind_count: 1,
@@ -1399,7 +1413,7 @@ mod tests {
         );
         assert_eq!(
             captured.events[1].record.event,
-            ReplayableEvent::ShareClosed(ReplayShareKey {
+            ReplayableEvent::PermissionClosed(ReplayPermissionKey {
                 tape,
                 reader,
                 key_hash,

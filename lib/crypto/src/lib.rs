@@ -1,5 +1,4 @@
 pub mod address;
-pub mod bls12254;
 pub mod ed25519;
 pub mod hash;
 pub mod merkle;
@@ -11,7 +10,6 @@ pub use address::Address;
 
 pub mod prelude {
     pub use crate::address::Address;
-    pub use crate::bls12254::BLSError;
     pub use crate::ed25519::SignatureError;
     pub use crate::Hash;
 

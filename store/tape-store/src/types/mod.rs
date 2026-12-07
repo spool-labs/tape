@@ -17,18 +17,18 @@ pub use enums::{
 
 // Re-export key types
 pub use keys::{
-    AuditKey, EpochKey, EventLogKey, LedgerReservationKey,
-    MultipartPartChunkKey, MultipartPartKey, PendingWriteChunkKey, PendingWriteKey,
-    ObjectListKey, PolicyRuleKey, RemovalKey, ShareByReaderKey, ShareKey, SliceKey,
-    SnapshotArtifactKey, TrackLookupKey, UnitKey, VoteSigKey,
+    AuditKey, BlockBitmapKey, BlockNumberKey, EpochKey, EventLogKey, LedgerReservationKey,
+    MultipartPartChunkKey, MultipartPartKey, ObjectListKey, PendingWriteChunkKey, PendingWriteKey,
+    PolicyRuleKey, RemovalKey, ShareByReaderKey, ShareKey, SliceKey, SnapshotArtifactKey,
+    TrackHeightKey, TrackLookupKey, UnitKey,
 };
 
 // Re-export value types
 pub use values::{
-    AppliedMigration, AuditEntry, AuthState, BudgetLimits, CountedTrack, Credential,
-    CredentialCaps, InvalidationProof,
-    LedgerEntry, LedgerReservation, MultipartPart, MultipartPartChunk, MultipartUpload,
-    MULTIPART_CHUNK_BYTES, ObjectListEntry, ObjectMetadata, PendingOp, PendingState, PendingWrite,
-    PendingWriteChunk, PENDING_WRITE_CHUNK_BYTES, PolicyRule, ShareRecord, SliceWrite,
-    SnapshotArtifact, TapeInfo,
+    AppliedMigration, AuditEntry, AuthState, BlockBitmapRecord, BlockCursor, BlockCut,
+    BudgetLimits, CountedTrack, Credential, CredentialCaps, EpochBlockMeta, LedgerEntry,
+    LedgerReservation, MultipartPart, MultipartPartChunk, MultipartUpload, MULTIPART_CHUNK_BYTES,
+    ObjectListEntry, ObjectMetadata, PendingOp, PendingState, PendingWrite, PendingWriteChunk,
+    PENDING_WRITE_CHUNK_BYTES, PolicyRule, ShareRecord, SliceWrite, SnapshotArtifact, TapeInfo,
+    TrackHeightEntry,
 };

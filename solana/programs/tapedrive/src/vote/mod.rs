@@ -1,3 +1,4 @@
+pub mod helpers;
 pub mod propose_snapshot;
 pub mod vote_snapshot;
 pub mod finalize_snapshot;
@@ -8,6 +9,8 @@ pub mod propose_eviction;
 pub mod vote_eviction;
 pub mod propose_standby;
 pub mod vote_standby;
+pub mod propose_invalidation;
+pub mod vote_invalidation;
 
 pub use propose_snapshot::*;
 pub use vote_snapshot::*;
@@ -19,3 +22,5 @@ pub use propose_eviction::*;
 pub use vote_eviction::*;
 pub use propose_standby::*;
 pub use vote_standby::*;
+pub use propose_invalidation::*;
+pub use vote_invalidation::*;

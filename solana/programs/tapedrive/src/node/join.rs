@@ -107,7 +107,7 @@ pub fn process_join_committee(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
     NodeJoinedCommittee {
         node: node_address,
         stake,
-        key: node.metadata.bls_pubkey,
+        vote_authority: node.metadata.vote_authority,
         preferences: node.preferences,
         activation_epoch: next,
     }.emit(event_info, program_info)?;

@@ -5,7 +5,7 @@
 //! so the original stream can be reconstructed during reads.
 //!
 //! This file holds the manifest's format and the write of the manifest track:
-//! it stores the track, new or resumed, and certifies it.
+//! it stores the track, new or resumed.
 
 use serde::{Deserialize, Serialize};
 use wincode_derive::{SchemaRead, SchemaWrite};
@@ -15,12 +15,12 @@ use tape_core::object::object_etag;
 use tape_core::prelude::CompressedTrack;
 use tape_core::track::data::{KeyInput, KeyInputSlice, TrackObjectInfo};
 use tape_core::track::TRACK_TREE_HEIGHT;
-use tape_core::types::{ContentType, StorageUnits, TrackNumber};
+use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::HASH_BYTES;
 use tape_crypto::Hash;
 use tape_protocol::Api;
-use tape_protocol::api::{CertifyRes, SLICE_BYTES_LIMIT};
+use tape_protocol::api::SLICE_BYTES_LIMIT;
 use tape_rpc::Rpc;
 use tape_slicer::{stripe_chunk_len, SliceMetadata, STRIPE_CAP};
 
@@ -28,7 +28,6 @@ use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::Operation;
 use crate::tapedrive::Tapedrive;
-use crate::track::certify::certify_with_retry;
 use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
 use crate::track::register::{inline_write_fits, register_coded, register_inline};
 use crate::track::resume::TapeContents;
@@ -203,10 +202,9 @@ impl ChunkManifest {
     }
 }
 
-/// A stream's stored manifest track, which may still need its certify
+/// A stream's stored manifest track
 pub(crate) struct StoredManifest {
     pub(crate) written: CompressedTrack,
-    pub(crate) receipts: Vec<CertifyRes>,
     etag: Hash,
 }
 
@@ -232,6 +230,7 @@ pub fn max_single_tape_stream_size(profile: ErasureCode) -> u64 {
 pub(crate) async fn finish_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: TapeNumber,
     contents: Option<&TapeContents>,
     name: &[u8],
     content_type: ContentType,
@@ -246,30 +245,15 @@ pub(crate) async fn finish_manifest<Blockchain: Rpc, Cluster: Api>(
 
     match contents {
         Some(contents) => {
-            ensure_stream_manifest(client, tape_key, contents, key_input, &manifest_bytes).await
+            ensure_stream_manifest(client, tape_key, tape_id, contents, key_input, &manifest_bytes)
+                .await
         }
-        None => store_manifest(client, tape_key, key_input, &manifest_bytes, None).await,
+        None => store_manifest(client, tape_key, tape_id, key_input, &manifest_bytes, None).await,
     }
 }
 
-pub(crate) async fn complete_stream<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    manifest: &StoredManifest,
-) -> Result<StreamReceipt, TapedriveError> {
-    let track = if manifest.written.is_certified() {
-        manifest.written
-    } else {
-        certify_with_retry(
-            client,
-            tape_key,
-            &manifest.written,
-            Operation::WriteStream,
-            &manifest.receipts,
-        )
-        .await?
-    };
-    Ok(StreamReceipt::from_manifest_track(&track, manifest.etag))
+pub(crate) fn complete_stream(manifest: &StoredManifest) -> StreamReceipt {
+    StreamReceipt::from_manifest_track(&manifest.written, manifest.etag)
 }
 
 /// Build a chunk manifest from ordered entries.
@@ -325,6 +309,7 @@ fn to_file_key_input(
 async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: TapeNumber,
     contents: &TapeContents,
     key_input: KeyInput,
     manifest_bytes: &[u8],
@@ -336,12 +321,12 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
         ManifestWriteMode::Inline => {
             let held = contents.find_inline(tape, key_input.as_slice(), manifest_bytes, flags)?;
             let Some(existing) = held else {
-                return store_manifest(client, tape_key, key_input, manifest_bytes, None).await;
+                return store_manifest(client, tape_key, tape_id, key_input, manifest_bytes, None)
+                    .await;
             };
             // Inline tracks certify at register, so one found is complete.
             Ok(StoredManifest {
                 written: existing,
-                receipts: Vec::new(),
                 etag: object_etag(&existing, None),
             })
         }
@@ -349,19 +334,23 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
             let plan = encode_blob(client, manifest_bytes.to_vec(), Operation::WriteStream).await?;
             let held = contents.find_coded(tape, key_input.as_slice(), &plan, flags)?;
             let Some(existing) = held else {
-                return store_manifest(client, tape_key, key_input, manifest_bytes, Some(plan))
-                    .await;
+                return store_manifest(
+                    client,
+                    tape_key,
+                    tape_id,
+                    key_input,
+                    manifest_bytes,
+                    Some(plan),
+                )
+                .await;
             };
-            let receipts = if existing.is_certified() {
-                Vec::new()
-            } else {
+            if !existing.is_certified() {
                 upload_with_retry(client, tape_key, &existing, &plan, Operation::WriteStream)
-                    .await?
-            };
+                    .await?;
+            }
             Ok(StoredManifest {
                 etag: object_etag(&existing, Some(&plan_blob(&plan))),
                 written: existing,
-                receipts,
             })
         }
     }
@@ -373,6 +362,7 @@ async fn ensure_stream_manifest<Blockchain: Rpc, Cluster: Api>(
 async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    tape_id: TapeNumber,
     key_input: KeyInput,
     manifest_bytes: &[u8],
     plan: Option<UploadPlan>,
@@ -381,6 +371,7 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         let written = register_inline(
             client,
             tape_key,
+            Some(tape_id),
             key_input,
             manifest_bytes,
             Operation::WriteStream,
@@ -390,7 +381,6 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
         return Ok(StoredManifest {
             etag: object_etag(&written, None),
             written,
-            receipts: Vec::new(),
         });
     }
 
@@ -401,18 +391,17 @@ async fn store_manifest<Blockchain: Rpc, Cluster: Api>(
     let (written, plan) = register_coded(
         client,
         tape_key,
+        Some(tape_id),
         key_input,
         plan,
         Operation::WriteStream,
         client.write_options.flags,
     )
     .await?;
-    let receipts =
-        upload_with_retry(client, tape_key, &written, &plan, Operation::WriteStream).await?;
+    upload_with_retry(client, tape_key, &written, &plan, Operation::WriteStream).await?;
     Ok(StoredManifest {
         etag: object_etag(&written, Some(&plan_blob(&plan))),
         written,
-        receipts,
     })
 }
 
@@ -815,13 +804,17 @@ mod tests {
         let client = manifest_client(track);
         let contents = TapeContents::from_tracks(vec![track], tape_flags, track.tape_number);
 
-        let manifest = ensure_stream_manifest(&client, &tape_key, &contents, key_input, &bytes)
-            .await
-            .expect("resume manifest");
-        assert!(manifest.receipts.is_empty());
-        let receipt = complete_stream(&client, &tape_key, &manifest)
-            .await
-            .expect("complete stream");
+        let manifest = ensure_stream_manifest(
+            &client,
+            &tape_key,
+            track.tape_number,
+            &contents,
+            key_input,
+            &bytes,
+        )
+        .await
+        .expect("resume manifest");
+        let receipt = complete_stream(&manifest);
 
         assert_eq!(receipt.manifest, track.address());
         assert_eq!(receipt.manifest_track_number, track.track_number);

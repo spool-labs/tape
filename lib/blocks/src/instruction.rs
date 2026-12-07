@@ -1,10 +1,12 @@
 use crate::wire::CompiledInstruction;
 use tape_api::event::{
-    AssignmentFinalized, CommissionClaimed, EpochAdvanced, EpochCommitted, EpochCreated,
-    NodeEvicted, NodeJoinedCommittee, NodeRegistered, PoolAdvanced, ShareClosed, ShareCreated,
-    SnapshotFinalized, SpoolSynced, StakeDeposited, StakeUnlockRequested, StakeWithdrawn,
-    StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound,
-    TrackCertified, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
+    AssignmentFinalized, BlockProposed, CommissionClaimed, EpochAdvanced, EpochCommitted,
+    EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered, PermissionClosed,
+    PermissionCreated, PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
+    StakeUnlockRequested,
+    StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated, TapeRenewed,
+    TapeReserved, TapeRewound, TrackDeleted, TrackInvalidated, TrackWritten, VoteProposed,
+    VoteRecorded,
 };
 use tape_api::instruction::{self as ix, TapeInstruction};
 use tape_api::program::tapedrive::{TrackAddress, ID as TAPE_PROGRAM_ID};
@@ -12,7 +14,6 @@ use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::snapshot::replay::ReplayTrackObject;
 use tape_core::staking::RateSpan;
-use tape_core::bls::BlsPubkey;
 use tape_core::system::{BlacklistEntry, NodePreferences};
 use tape_core::track::data::{get_key_hash, BlobData, KeyInputSlice};
 use tape_core::track::types::{CompressedTrackProof, KeyKind};
@@ -49,6 +50,8 @@ pub enum RawInstruction {
     },
     VoteSnapshot {
         hash: Hash,
+        snapshot_hash: Hash,
+        payout_root: Hash,
         group: GroupIndex,
         submitter: Address,
     },
@@ -115,10 +118,15 @@ pub enum RawInstruction {
         owner: Address,
         track: Address,
     },
-    CertifyTrack {
-        track: Address,
+    ProposeBlock {
+        header: ix::ProposeBlockHeader,
+        bitmap: Vec<u8>,
     },
-    InvalidateTrack {
+    ProposeInvalidation {
+        track_hash: Hash,
+        proposer: Address,
+    },
+    VoteInvalidation {
         track: Address,
     },
     ReserveTape {
@@ -133,17 +141,17 @@ pub enum RawInstruction {
         tape: Address,
         delegate: Address,
     },
-    CreateShare {
+    CreatePermission {
         signer: Address,
         tape: Address,
         reader: Address,
         key_hash: Hash,
         expiry: i64,
     },
-    CloseShare {
+    ClosePermission {
         signer: Address,
         tape: Address,
-        share: Address,
+        permission: Address,
     },
     RotateTapeKey {
         signer: Address,
@@ -166,7 +174,7 @@ pub enum RawInstruction {
         name: [u8; 32],
         network_address: NetworkAddress,
         network_tls: NetworkTlsPubkey,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
         preferences: NodePreferences,
     },
     SetName {
@@ -181,9 +189,9 @@ pub enum RawInstruction {
         node: Address,
         network_tls: NetworkTlsPubkey,
     },
-    SetBlsPubkey {
+    SetVoteAuthority {
         node: Address,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
     },
     JoinCommittee {
         node: Address,
@@ -235,6 +243,8 @@ pub enum ParsedInstruction {
     },
     VoteSnapshot {
         hash: Hash,
+        snapshot_hash: Hash,
+        payout_root: Hash,
         group: GroupIndex,
         submitter: Address,
         event: VoteRecorded,
@@ -305,9 +315,14 @@ pub enum ParsedInstruction {
         track: Address,
         event: TrackDeleted,
     },
-    CertifyTrack {
-        track: Address,
-        event: TrackCertified,
+    BlockProposed {
+        event: BlockProposed,
+        bitmap: Vec<u8>,
+    },
+    ProposeInvalidation {
+        track_hash: Hash,
+        proposer: Address,
+        event: VoteProposed,
     },
     InvalidateTrack {
         track: Address,
@@ -328,15 +343,15 @@ pub enum ParsedInstruction {
         tape: Address,
         delegate: Address,
     },
-    CreateShare {
+    CreatePermission {
         signer: Address,
         tape: Address,
-        event: ShareCreated,
+        event: PermissionCreated,
     },
-    CloseShare {
+    ClosePermission {
         signer: Address,
         tape: Address,
-        event: ShareClosed,
+        event: PermissionClosed,
     },
     RotateTapeKey {
         signer: Address,
@@ -365,7 +380,7 @@ pub enum ParsedInstruction {
         name: [u8; 32],
         network_address: NetworkAddress,
         network_tls: NetworkTlsPubkey,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
         preferences: NodePreferences,
         event: NodeRegistered,
     },
@@ -381,9 +396,9 @@ pub enum ParsedInstruction {
         node: Address,
         network_tls: NetworkTlsPubkey,
     },
-    SetBlsPubkey {
+    SetVoteAuthority {
         node: Address,
-        bls_pubkey: BlsPubkey,
+        vote_authority: Address,
     },
     JoinCommittee {
         node: Address,
@@ -530,6 +545,8 @@ pub fn parse_raw_instruction(
             let submitter = get_account(0)?;
             Ok(Some(RawInstruction::VoteSnapshot {
                 hash: args.hash,
+                snapshot_hash: args.snapshot_hash,
+                payout_root: args.payout_root,
                 group: args.group,
                 submitter,
             }))
@@ -600,18 +617,30 @@ pub fn parse_raw_instruction(
             Ok(Some(RawInstruction::DeleteTrack { owner, track }))
         }
 
-        TapeInstruction::CertifyTrack => {
-            let args = ix::CertifyTrack::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(e.to_string()))?;
-            let track = args.track.state.address();
-            Ok(Some(RawInstruction::CertifyTrack { track }))
+        TapeInstruction::ProposeBlock => {
+            let (header, bitmap) = ix::parse_propose_block(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("propose_block: {e:?}")))?;
+            Ok(Some(RawInstruction::ProposeBlock {
+                header,
+                bitmap: bitmap.to_vec(),
+            }))
         }
 
-        TapeInstruction::InvalidateTrack => {
-            let args = ix::InvalidateTrack::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(e.to_string()))?;
-            let track = args.track.state.address();
-            Ok(Some(RawInstruction::InvalidateTrack { track }))
+        TapeInstruction::ProposeInvalidation => {
+            let args = ix::ProposeInvalidation::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("propose_invalidation: {e:?}")))?;
+            let proposer = get_account(0)?;
+            Ok(Some(RawInstruction::ProposeInvalidation {
+                track_hash: args.track_hash,
+                proposer,
+            }))
+        }
+
+        TapeInstruction::VoteInvalidation => {
+            let args = ix::VoteInvalidation::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("vote_invalidation: {e:?}")))?;
+            let track = args.proof.state.address();
+            Ok(Some(RawInstruction::VoteInvalidation { track }))
         }
 
         TapeInstruction::ReserveTape => {
@@ -644,12 +673,12 @@ pub fn parse_raw_instruction(
             }))
         }
 
-        TapeInstruction::CreateShare => {
-            let args = ix::CreateShare::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(format!("create_share: {e:?}")))?;
+        TapeInstruction::CreatePermission => {
+            let args = ix::CreatePermission::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("create_permission: {e:?}")))?;
             let signer = get_account(1)?;
             let tape = get_account(2)?;
-            Ok(Some(RawInstruction::CreateShare {
+            Ok(Some(RawInstruction::CreatePermission {
                 signer,
                 tape,
                 reader: args.reader,
@@ -658,14 +687,14 @@ pub fn parse_raw_instruction(
             }))
         }
 
-        TapeInstruction::CloseShare => {
+        TapeInstruction::ClosePermission => {
             let signer = get_account(1)?;
             let tape = get_account(2)?;
-            let share = get_account(3)?;
-            Ok(Some(RawInstruction::CloseShare {
+            let permission = get_account(3)?;
+            Ok(Some(RawInstruction::ClosePermission {
                 signer,
                 tape,
-                share,
+                permission,
             }))
         }
 
@@ -703,7 +732,7 @@ pub fn parse_raw_instruction(
                 name: args.name,
                 network_address: args.network_address,
                 network_tls: args.network_tls,
-                bls_pubkey: args.bls_pubkey,
+                vote_authority: args.vote_authority,
                 preferences: args.preferences,
             }))
         }
@@ -735,12 +764,12 @@ pub fn parse_raw_instruction(
             }))
         }
 
-        TapeInstruction::SetBlsPubkey => {
-            let args = ix::SetBlsPubkey::try_from_bytes(&ix_data[1..])
-                .map_err(|e| ParseError::Deserialization(format!("set_bls_pubkey: {e:?}")))?;
-            Ok(Some(RawInstruction::SetBlsPubkey {
+        TapeInstruction::SetVoteAuthority => {
+            let args = ix::SetVoteAuthority::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_vote_authority: {e:?}")))?;
+            Ok(Some(RawInstruction::SetVoteAuthority {
                 node: get_account(2)?,
-                bls_pubkey: args.bls_pubkey,
+                vote_authority: args.vote_authority,
             }))
         }
 
@@ -830,10 +859,14 @@ pub fn parse_raw_instruction(
         | TapeInstruction::SetSpoolSize
         | TapeInstruction::SetMaxReservationEpochs
         | TapeInstruction::SetChallengeCadence
+        | TapeInstruction::SetBlockSize
+        | TapeInstruction::SetUploadWindow
+        | TapeInstruction::SetBlockFee
+        | TapeInstruction::ClaimBlockFees
         | TapeInstruction::SplitPoolStake
         | TapeInstruction::MergePoolStake
-        | TapeInstruction::RegisterReaderKey
-        | TapeInstruction::CloseReaderKey
+        | TapeInstruction::RegisterReader
+        | TapeInstruction::CloseReader
         // The block walk hands an event to the instruction that emitted it.
         | TapeInstruction::Event => Ok(None),
     }
@@ -860,36 +893,35 @@ mod tests {
     use solana_instruction::Instruction;
     use tape_api::instruction::{
         build_add_to_blacklist_ix, build_advance_pool_ix, build_claim_commission_ix,
-        build_close_share_ix, build_close_tape_ix, build_create_share_ix, build_delete_track_ix,
+        build_close_permission_ix, build_close_tape_ix, build_create_permission_ix,
+        build_delete_track_ix,
         build_extend_tape_capacity_ix, build_extend_tape_expiry_ix, build_finalize_group_ix,
-        build_join_committee_ix, build_propose_assignment_ix, build_propose_eviction_ix,
-        build_propose_snapshot_ix, build_propose_standby_ix, build_register_node_ix,
-        build_remove_from_blacklist_ix, build_renew_tape_ix, build_request_stake_unlock_ix,
-        build_reserve_tape_ix, build_revoke_tape_delegate_ix, build_rewind_tape_ix,
-        build_rotate_tape_key_ix, build_set_bls_pubkey_ix, build_set_name_ix,
-        build_set_network_address_ix, build_set_network_tls_ix, build_set_tape_delegate_ix,
-        build_stage_genesis_node_ix, build_stake_with_pool_ix, build_sync_spool_ix,
-        build_track_write_ix, build_unstake_from_pool_ix, build_vote_assignment_ix,
-        build_vote_snapshot_ix,
+        build_join_committee_ix, build_propose_assignment_ix, build_propose_block_ix,
+        build_propose_eviction_ix, build_propose_invalidation_ix, build_propose_snapshot_ix,
+        build_propose_standby_ix, build_register_node_ix, build_remove_from_blacklist_ix,
+        build_renew_tape_ix, build_request_stake_unlock_ix, build_reserve_tape_ix,
+        build_revoke_tape_delegate_ix, build_rewind_tape_ix, build_rotate_tape_key_ix,
+        build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
+        build_set_tape_delegate_ix, build_set_vote_authority_ix, build_stage_genesis_node_ix,
+        build_stake_with_pool_ix, build_sync_spool_ix, build_track_write_ix,
+        build_unstake_from_pool_ix, build_vote_assignment_ix, build_vote_snapshot_ix,
     };
-    use tape_api::program::tapedrive::{share_pda, stake_pda, tape_pda};
+    use tape_api::program::tapedrive::{permission_pda, stake_pda, tape_pda};
     use tape_core::staking::PoolRate;
     use tape_core::tape::TapeFlags;
-    use tape_core::types::SpoolIndex;
-    use tape_core::bls::BlsPubkey;
-    use tape_core::system::{NodeKind, NodePreferences};
+    use tape_core::types::{SpoolIndex, TapeNumber};
+    use tape_core::system::{
+        AssignmentGroupPayload, NodeKind, NodePreferences, VoteKind, ASSIGNMENT_TREE_HEIGHT,
+    };
     use tape_core::track::data::{BlobInfo, KeyInput, TrackObjectInfo};
     use tape_core::track::types::TrackFlags;
     use tape_core::types::network::NetworkAddress;
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_core::types::BasisPoints;
     use tape_api::program::tapedrive::ID as TAPE_PROGRAM_ID;
-    use tape_core::bls::BlsSignature;
-    use tape_core::cert::{AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT};
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::GroupIndex;
-    use tape_core::system::VoteKind;
     use tape_core::types::{ContentType, EpochNumber, SpoolBitmap, StorageUnits};
     use tape_crypto::address::Address;
     use tape_crypto::hash::hash;
@@ -929,6 +961,8 @@ mod tests {
             Address::new_unique(),
             Address::new_unique(),
             Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
             blob,
             TrackFlags::NONE,
         )
@@ -978,7 +1012,7 @@ mod tests {
         let authority = Address::new_unique();
         let network_address = NetworkAddress::new_ipv4([10, 0, 0, 1], 4433);
         let network_tls = NetworkTlsPubkey::new([7u8; 32]);
-        let bls_pubkey = BlsPubkey::new_unique();
+        let vote_authority = Address::new_unique();
         let (ix, keys) = compiled_instruction(&build_register_node_ix(
             Address::new_unique(),
             authority,
@@ -987,8 +1021,7 @@ mod tests {
             BasisPoints(100),
             network_address,
             network_tls,
-            bls_pubkey,
-            BlsSignature::zeroed(),
+            vote_authority,
             NodePreferences::zeroed(),
         ));
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
@@ -997,14 +1030,14 @@ mod tests {
                 name,
                 network_address: parsed_address,
                 network_tls: parsed_tls,
-                bls_pubkey: parsed_bls,
+                vote_authority: parsed_vote_authority,
                 ..
             }) => {
                 assert_eq!(parsed_authority, authority);
                 assert_eq!(name, [3u8; 32]);
                 assert_eq!(parsed_address, network_address);
                 assert_eq!(parsed_tls, network_tls);
-                assert_eq!(parsed_bls, bls_pubkey);
+                assert_eq!(parsed_vote_authority, vote_authority);
             }
             other => panic!("expected RawInstruction::RegisterNode, got {other:?}"),
         }
@@ -1060,20 +1093,67 @@ mod tests {
             other => panic!("expected RawInstruction::SetNetworkTls, got {other:?}"),
         }
 
-        let bls_pubkey = BlsPubkey::new_unique();
-        let (ix, keys) = compiled_instruction(&build_set_bls_pubkey_ix(
+        let vote_authority = Address::new_unique();
+        let (ix, keys) = compiled_instruction(&build_set_vote_authority_ix(
             Address::new_unique(),
             authority,
             node,
-            bls_pubkey,
-            BlsSignature::zeroed(),
+            vote_authority,
         ));
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
-            Some(RawInstruction::SetBlsPubkey { node: parsed, bls_pubkey: value }) => {
+            Some(RawInstruction::SetVoteAuthority {
+                node: parsed,
+                vote_authority: value,
+            }) => {
                 assert_eq!(parsed, node);
-                assert_eq!(value, bls_pubkey);
+                assert_eq!(value, vote_authority);
             }
-            other => panic!("expected RawInstruction::SetBlsPubkey, got {other:?}"),
+            other => panic!("expected RawInstruction::SetVoteAuthority, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_propose_block_and_invalidation() {
+        let bitmap = vec![0b0000_0101];
+        let header = ix::ProposeBlockHeader {
+            epoch: EpochNumber(7),
+            group: GroupIndex(2),
+            block_number: 11,
+            spool_index: 4,
+            bit_count: 3,
+            bitmap_len: 1,
+        };
+        let (ix, keys) = compiled_instruction(
+            &build_propose_block_ix(Address::new_unique(), EpochNumber(7), header, &bitmap)
+                .expect("propose block ix"),
+        );
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::ProposeBlock {
+                header: parsed_header,
+                bitmap: parsed_bitmap,
+            }) => {
+                assert_eq!(parsed_header, header);
+                assert_eq!(parsed_bitmap, bitmap);
+            }
+            other => panic!("expected RawInstruction::ProposeBlock, got {other:?}"),
+        }
+
+        let track_hash = Hash::from([0xAB; 32]);
+        let proposer = Address::new_unique();
+        let (ix, keys) = compiled_instruction(&build_propose_invalidation_ix(
+            proposer,
+            EpochNumber(7),
+            track_hash,
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::ProposeInvalidation {
+                track_hash: parsed_hash,
+                proposer: parsed_proposer,
+            }) => {
+                assert_eq!(parsed_hash, track_hash);
+                assert_eq!(parsed_proposer, proposer);
+            }
+            other => panic!("expected RawInstruction::ProposeInvalidation, got {other:?}"),
         }
     }
 
@@ -1081,15 +1161,25 @@ mod tests {
     fn parses_vote_snapshot() {
         let (ix, keys) = compiled_instruction(&build_vote_snapshot_ix(
             Address::new_unique(),
+            Address::new_unique(),
             EpochNumber(7),
             Hash::from([0x55; 32]),
+            Hash::from([0x11; 32]),
+            Hash::from([0x22; 32]),
             GroupIndex(3),
-            SpoolBitmap::zeroed(),
-            BlsSignature::zeroed(),
+            2,
         ));
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
-            Some(RawInstruction::VoteSnapshot { hash, group, .. }) => {
+            Some(RawInstruction::VoteSnapshot {
+                hash,
+                snapshot_hash,
+                payout_root,
+                group,
+                ..
+            }) => {
                 assert_eq!(hash, Hash::from([0x55; 32]));
+                assert_eq!(snapshot_hash, Hash::from([0x11; 32]));
+                assert_eq!(payout_root, Hash::from([0x22; 32]));
                 assert_eq!(group, GroupIndex(3));
             }
             other => panic!("expected RawInstruction::VoteSnapshot, got {other:?}"),
@@ -1184,39 +1274,50 @@ mod tests {
 
         let reader = Address::new_unique();
         let key_hash = Hash::new_unique();
-        let share_expiry = 1_900_000_000;
-        let create_share =
-            build_create_share_ix(fee_payer, authority, tape, reader, key_hash, share_expiry);
-        let RawInstruction::CreateShare {
-            signer: share_signer,
-            tape: shared_tape,
-            reader: share_reader,
-            key_hash: share_key_hash,
+        let permission_expiry = 1_900_000_000;
+        let create_permission = build_create_permission_ix(
+            fee_payer,
+            authority,
+            tape,
+            reader,
+            key_hash,
+            permission_expiry,
+        );
+        let RawInstruction::CreatePermission {
+            signer: permission_signer,
+            tape: permission_tape,
+            reader: permission_reader,
+            key_hash: permission_key_hash,
             expiry: parsed_expiry,
-        } = parse_built(&create_share)
+        } = parse_built(&create_permission)
         else {
-            panic!("expected CreateShare");
+            panic!("expected CreatePermission");
         };
-        assert_eq!(share_signer, authority);
-        assert_eq!(shared_tape, tape);
-        assert_eq!(share_reader, reader);
-        assert_eq!(share_key_hash, key_hash);
-        assert_eq!(parsed_expiry, share_expiry);
+        assert_eq!(permission_signer, authority);
+        assert_eq!(permission_tape, tape);
+        assert_eq!(permission_reader, reader);
+        assert_eq!(permission_key_hash, key_hash);
+        assert_eq!(parsed_expiry, permission_expiry);
 
-        let (share_addr, _) = share_pda(tape, reader, key_hash);
-        let close_share =
-            build_close_share_ix(fee_payer, authority, tape, share_addr, fee_payer);
-        let RawInstruction::CloseShare {
+        let (permission_addr, _) = permission_pda(tape, reader, key_hash);
+        let close_permission = build_close_permission_ix(
+            fee_payer,
+            authority,
+            tape,
+            permission_addr,
+            fee_payer,
+        );
+        let RawInstruction::ClosePermission {
             signer: close_signer,
             tape: closed_tape,
-            share: parsed_share,
-        } = parse_built(&close_share)
+            permission: parsed_permission,
+        } = parse_built(&close_permission)
         else {
-            panic!("expected CloseShare");
+            panic!("expected ClosePermission");
         };
         assert_eq!(close_signer, authority);
         assert_eq!(closed_tape, tape);
-        assert_eq!(parsed_share, share_addr);
+        assert_eq!(parsed_permission, permission_addr);
 
         let rotate = build_rotate_tape_key_ix(fee_payer, authority, tape);
         let RawInstruction::RotateTapeKey {
@@ -1256,9 +1357,16 @@ mod tests {
             data: BlobData::Inline(PAYLOAD.to_vec()),
         };
 
-        let write =
-            build_track_write_ix(fee_payer, authority, Address::new_unique(), blob, TrackFlags::NONE)
-                .expect("track write instruction");
+        let write = build_track_write_ix(
+            fee_payer,
+            authority,
+            Address::new_unique(),
+            TapeNumber(1),
+            EpochNumber(1),
+            blob,
+            TrackFlags::NONE,
+        )
+        .expect("track write instruction");
         let RawInstruction::TrackWrite { authority: writer, .. } = parse_built(&write) else {
             panic!("expected TrackWrite");
         };
@@ -1367,11 +1475,11 @@ mod tests {
         let settings = NodePreferences { spool_groups: 4, ..NodePreferences::zeroed() };
         let (ix, keys) = compiled_instruction(&build_vote_assignment_ix(
             Address::new_unique(),
+            Address::new_unique(),
             EpochNumber(7),
             Hash::from([0x66; 32]),
             GroupIndex(3),
-            SpoolBitmap::zeroed(),
-            BlsSignature::zeroed(),
+            2,
             root,
             settings,
         ));
@@ -1437,6 +1545,8 @@ mod tests {
         let instructions = vec![EmittedInstruction {
             instruction: RawInstruction::VoteSnapshot {
                 hash: Hash::from([0x55; 32]),
+                snapshot_hash: Hash::from([0x11; 32]),
+                payout_root: Hash::from([0x22; 32]),
                 group: GroupIndex(4),
                 submitter: Address::new_unique(),
             },

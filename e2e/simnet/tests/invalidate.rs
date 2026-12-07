@@ -2,19 +2,12 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
-use solana_signer::Signer;
-use tape_api::compute::INVALIDATE_TRACK_CU;
-use tape_api::instruction::build_invalidate_track_ix;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
-use tape_core::bls::BlsSignature;
-use tape_core::cert::track::TrackInvalidateMessage;
 use tape_core::track::types::CompressedTrackProof;
-use tape_core::types::{BasisPoints, SpoolBitmap, StorageUnits};
+use tape_core::types::{BasisPoints, StorageUnits};
 use tape_crypto::address::Address;
-use tape_e2e_simnet::{
-    NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, run_simnet_test,
-};
+use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, SimnetHarness, run_simnet_test};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_store::ops::{ObjectInfoOps, TrackDataOps};
@@ -100,7 +93,7 @@ async fn invalidate_track_inner() {
 
     let tape_key = TapeKey::generate();
     let tape_address = tape_key.address();
-    sdk.reserve(&tape_key, reserve_capacity, 4)
+    sdk.reserve(&tape_key, reserve_capacity, 8)
         .await
         .expect("reserve tape");
 
@@ -108,12 +101,22 @@ async fn invalidate_track_inner() {
         .write_track(&tape_key, &blob_data)
         .await
         .expect("write blob track");
-    assert!(track.is_certified(), "blob track should be certified");
+    assert!(track.is_registered(), "coded blob track starts Registered");
 
     let track_address = track.address();
+    let certified = scenario
+        .wait_for_certified_track(&track_address, epoch_timeout)
+        .await
+        .expect("blob track should certify via block");
+    assert!(certified.is_certified(), "blob track should be certified");
 
-    // Peers only serve the proof once they have ingested the finalized track.
-    let proof = wait_track_proof(&sdk, &track_address, active_timeout, |_| true).await;
+    // `get_track_proof` returns the on-chain `Tape.tracks` leaf (`onchain_leaf`),
+    // which stays `Registered` for non-system coded tracks even after block
+    // certification marks the track `Certified`.
+    let proof = wait_track_proof(&sdk, &track_address, active_timeout, |proof| {
+        proof.state.is_registered() || proof.state.is_certified()
+    })
+    .await;
 
     let tape_before = sdk.get_tape(&tape_address).await.expect("tape before");
     assert_eq!(
@@ -158,7 +161,12 @@ async fn invalidate_track_inner() {
         .write_track(&tape_key, &blob_data_b)
         .await
         .expect("write blob track after invalidate");
-    assert!(track_b.is_certified(), "second blob track should be certified");
+    assert!(track_b.is_registered(), "second coded blob track starts Registered");
+    let certified_b = scenario
+        .wait_for_certified_track(&track_b.address(), epoch_timeout)
+        .await
+        .expect("second blob track should certify via block");
+    assert!(certified_b.is_certified(), "second blob track should be certified");
 
     let tape_final = sdk.get_tape(&tape_address).await.expect("tape final");
     assert_eq!(
@@ -166,22 +174,31 @@ async fn invalidate_track_inner() {
         "returned capacity should be reusable"
     );
 
-    // The second track was certified in epoch 3, so the round of epoch 4
-    // counts it. An invalidate in epoch 4 must leave every node counting it,
-    // or the round finds no agreement and the epoch never turns.
-    let epoch4 = scenario
+    // The second track was certified before this epoch turn, so the next
+    // epoch's round counts it. An invalidate in that epoch must leave every
+    // node counting it, or the round finds no agreement and the epoch never
+    // turns.
+    let epoch_before_counted = scenario
+        .current_epoch_number()
+        .await
+        .expect("read epoch before counted round");
+    let counted_epoch = scenario
         .self_advance_epoch(epoch_timeout)
         .await
-        .expect("advance to epoch 4");
-    assert_eq!(epoch4, 4, "expected epoch 4");
+        .expect("advance to counted epoch");
+    assert_eq!(
+        counted_epoch,
+        epoch_before_counted + 1,
+        "expected epoch to advance by 1"
+    );
     scenario
         .wait_nodes_active(&all, active_timeout)
         .await
-        .expect("all nodes active at epoch 4");
+        .expect("all nodes active at counted epoch");
 
     let counted_address = track_b.address();
     let counted_proof = wait_track_proof(&sdk, &counted_address, active_timeout, |proof| {
-        proof.state.is_certified()
+        proof.state.is_registered() || proof.state.is_certified()
     })
     .await;
     submit_invalidate(&harness, &counted_proof)
@@ -189,84 +206,30 @@ async fn invalidate_track_inner() {
         .expect("invalidate a counted track");
     wait_kept_counted(&harness, counted_address, active_timeout).await;
 
-    let epoch5 = scenario
+    let final_epoch = scenario
         .self_advance_epoch(epoch_timeout)
         .await
-        .expect("advance to epoch 5");
-    assert_eq!(epoch5, 5, "expected epoch 5");
+        .expect("advance past counted epoch");
+    assert_eq!(
+        final_epoch,
+        counted_epoch + 1,
+        "expected epoch to advance past counted epoch"
+    );
     scenario
         .wait_nodes_active(&all, active_timeout)
         .await
-        .expect("all nodes active at epoch 5");
+        .expect("all nodes active at final epoch");
 
     drop(sdk);
     harness.stop_all().await.expect("stop runtimes");
 }
 
-// Sign the invalidate message with every group spool owned by a harness node
-// and submit the instruction as the admin.
+// Propose and submit `VoteInvalidation` txs from the live group.
 async fn submit_invalidate(
     harness: &SimnetHarness,
     proof: &CompressedTrackProof,
 ) -> anyhow::Result<()> {
-    let scenario = harness.scenario();
-    let sdk = scenario.sdk(harness.admin());
-
-    let system = sdk.rpc().get_system().await?;
-    let epoch = system.current_epoch;
-    let live_group = system
-        .live_group(proof.state.group)
-        .map_err(|_| anyhow::anyhow!("no spool group is live"))?;
-    let group = sdk.rpc().get_group(epoch, live_group).await?;
-
-    let message = TrackInvalidateMessage::new(epoch, proof.state.get_hash()).to_bytes();
-
-    // Derive each node pubkey once; matching per spool is then byte equality.
-    let node_keys: Vec<_> = harness
-        .nodes()
-        .iter()
-        .map(|node| {
-            let pubkey = node.bls_keypair().public_key().expect("derive bls pubkey");
-            (pubkey, node.bls_keypair())
-        })
-        .collect();
-
-    let mut indices = Vec::new();
-    let mut partials = Vec::new();
-    for (spool_index, spool) in group.spools.iter().enumerate() {
-        let Some((_, secret)) = node_keys
-            .iter()
-            .find(|(pubkey, _)| *pubkey == spool.bls_pubkey)
-        else {
-            continue;
-        };
-
-        partials.push(secret.sign(message).expect("sign invalidate"));
-        indices.push(spool_index);
-    }
-    assert_eq!(
-        indices.len(),
-        TAPENET_GROUP_SIZE,
-        "every group spool should belong to a harness node"
-    );
-
-    let bitmap = SpoolBitmap::from_indices(&indices);
-    let signature = BlsSignature::aggregate(&partials).expect("aggregate signatures");
-
-    let admin: Address = harness.admin().pubkey().into();
-    let ix = build_invalidate_track_ix(admin, *proof, epoch, live_group, bitmap, signature);
-
-    harness
-        .chain()
-        .send_capped_and_advance(
-            harness.admin(),
-            INVALIDATE_TRACK_CU,
-            vec![ix],
-            harness.config().slot_advance_per_tx,
-        )
-        .await?;
-
-    Ok(())
+    harness.scenario().vote_invalidation(proof).await
 }
 
 // Wait until every node holds the invalid record that keeps the track counted, and its data.

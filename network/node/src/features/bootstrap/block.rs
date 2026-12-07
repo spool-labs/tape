@@ -18,7 +18,7 @@ use tracing::info;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::block::fetch::fetch_blocks_ordered;
+use crate::features::ingest::fetch::fetch_blocks_ordered;
 use crate::features::replay::engine::{ReplayEngine, ReplayPersistFn};
 
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);

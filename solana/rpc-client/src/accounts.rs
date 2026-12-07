@@ -709,7 +709,6 @@ mod tests {
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
     use tape_api::program::tapedrive;
-    use tape_core::bls::BlsPrivateKey;
     use tape_core::types::{NodeId, StorageUnits};
 
     fn client() -> RpcClient<LiteSvmRpc> {
@@ -738,9 +737,8 @@ mod tests {
                 ..Group::zeroed()
             };
 
-            let sk = BlsPrivateKey::from_random();
             group.spools[0].node = address((idx + 1) as u8);
-            group.spools[0].bls_pubkey = sk.public_key().expect("bls pubkey");
+            group.spools[0].vote_authority = address((idx + 11) as u8);
 
             client
                 .rpc()

@@ -9,7 +9,6 @@ use tape_rpc_client::RpcClient;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::{self, group_pda, tape_pda, TrackAddress};
 use tape_api::state::{Epoch, Group, System, Tape};
-use tape_core::bls::BlsPubkey;
 use tape_core::encoding::TAPENET_PROFILE;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::system::{NodePreferences, Spool};
@@ -85,10 +84,7 @@ fn unexpected_peer_response(request: &PeerReq) -> PeerRes {
         PeerReq::SyncSlices(_) => PeerRes::SyncSlices(Err(unexpected_error())),
         PeerReq::SyncTrackData(_) => PeerRes::SyncTrackData(Err(unexpected_error())),
         PeerReq::Repair(_) => PeerRes::Repair(Err(unexpected_error())),
-        PeerReq::Certify(_) => PeerRes::Certify(Err(unexpected_error())),
-        PeerReq::Vote(_) => PeerRes::Vote(Err(unexpected_error())),
         PeerReq::Challenge(_) => PeerRes::Challenge(Err(unexpected_error())),
-        PeerReq::Invalidate(_) => PeerRes::Invalidate(Err(unexpected_error())),
         PeerReq::GetHealth(_) => PeerRes::GetHealth(Err(unexpected_error())),
         PeerReq::PutSlice(_) => PeerRes::PutSlice(Err(unexpected_error())),
         PeerReq::GetSlice(_) => PeerRes::GetSlice(Err(unexpected_error())),
@@ -318,10 +314,7 @@ fn setup() -> Fixture {
             PeerReq::ListSharesByReader(_) => unexpected_peer_response(&req),
             PeerReq::SyncTrackData(_) => unexpected_peer_response(&req),
             PeerReq::Repair(_) => unexpected_peer_response(&req),
-            PeerReq::Certify(_) => unexpected_peer_response(&req),
-            PeerReq::Vote(_) => unexpected_peer_response(&req),
             PeerReq::Challenge(_) => unexpected_peer_response(&req),
-            PeerReq::Invalidate(_) => unexpected_peer_response(&req),
             PeerReq::GetHealth(_) => unexpected_peer_response(&req),
             PeerReq::PutSlice(_) => unexpected_peer_response(&req),
             PeerReq::GetSlice(_) => unexpected_peer_response(&req),
@@ -393,10 +386,7 @@ fn request_kind(request: &PeerReq) -> &'static str {
         PeerReq::SyncSlices(_) => "sync_slices",
         PeerReq::SyncTrackData(_) => "sync_track_data",
         PeerReq::Repair(_) => "repair",
-        PeerReq::Certify(_) => "certify",
-        PeerReq::Vote(_) => "vote",
         PeerReq::Challenge(_) => "challenge",
-        PeerReq::Invalidate(_) => "invalidate",
         PeerReq::GetHealth(_) => "get_health",
         PeerReq::PutSlice(_) => "put_slice",
         PeerReq::GetSlice(_) => "get_slice",
@@ -415,7 +405,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn make_peer(node: Address, port: u16) -> PeerNode {
     PeerNode {
         node,
-        bls_pubkey: BlsPubkey::zeroed(),
+        vote_authority: Address::default(),
         tls_pubkey: NetworkTlsPubkey::new_unique(),
         network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], port),
         preferences: NodePreferences::zeroed(),
@@ -738,23 +728,6 @@ async fn verify_raw_track() {
 
     assert!(fixture.client.verify(&address, raw).await.unwrap());
     assert!(!fixture.client.verify(&address, b"wrong").await.unwrap());
-}
-
-#[tokio::test]
-async fn certified_receipt() {
-    let fixture = setup();
-    let tape_key = TapeKey::generate();
-    let key_hash = hash::hash(b"certified");
-    let (track, _) = make_raw_track(tape_key.address(), key_hash, 0, b"done");
-
-    let certified = fixture
-        .client
-        .certify_with_receipts(&tape_key, &track, &[])
-        .await
-        .expect("certified tracks are complete");
-
-    assert_eq!(certified.track_number, track.track_number);
-    assert!(certified.is_certified());
 }
 
 // a delegate signs no delete for a track on a tape it isn't acting for

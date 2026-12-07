@@ -13,12 +13,14 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_api::state::Tape;
 use tape_core::snapshot::replay::SnapshotLog;
+use tape_core::system::hash_snapshot_vote;
 use tape_core::tape::{snapshot_tape_number, TapeFlags};
 use tape_core::prelude::SpoolIndex;
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
+use tape_core::types::coin::SOL;
 use tape_core::types::{ChunkNumber, EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash as hash_bytes;
@@ -26,13 +28,14 @@ use tape_crypto::hash::Hash;
 use tape_protocol::{Api, ProtocolState};
 use tape_snapshot::{encode_snapshot_streaming, SnapshotChunk};
 use tape_store::ops::{
-    EventLogOps, ObjectInfoOps, SliceOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps,
+    BlockOps, EventLogOps, ObjectInfoOps, SliceOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps,
 };
 use tape_store::types::{ObjectInfo, SnapshotArtifact, SystemObjectKind, TapeInfo};
 use tokio_util::sync::CancellationToken;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
+use crate::features::block::payouts::compute_epoch_payouts;
 
 /// Canonical snapshot candidate derived from the local event log.
 #[derive(Debug, Clone)]
@@ -40,7 +43,9 @@ pub struct SnapshotCandidate {
     pub voting_epoch: EpochNumber,
     pub target_epoch: EpochNumber,
     pub end_slot: SlotNumber,
-    pub hash: Hash,
+    pub snapshot_hash: Hash,
+    pub payout_root: Hash,
+    pub vote_hash: Hash,
     pub tape: Tape,
     pub tracks: Vec<SnapshotTrack>,
 }
@@ -114,10 +119,14 @@ where
     let start_slot = entries.first().map(|e| e.slot).unwrap_or(SlotNumber(0));
     let end_slot = entries.last().map(|e| e.slot).unwrap_or(SlotNumber(0));
 
+    let (next_block_number, next_track_height) = sealed_block_counters(ctx.store.as_ref(), epoch)?;
+
     let snapshot_log = SnapshotLog {
         epoch,
         start_slot,
         end_slot,
+        next_block_number,
+        next_track_height,
         entries,
     };
 
@@ -138,16 +147,61 @@ where
         },
     )?;
 
-    let hash = hash_bytes(bytes_of(&tape));
+    let snapshot_hash = hash_bytes(bytes_of(&tape));
+
+    let block_fee = state
+        .previous
+        .as_ref()
+        .filter(|prev| prev.epoch.id == epoch)
+        .map(|prev| prev.epoch.preferences.block_fee)
+        .unwrap_or_else(|| {
+            ctx.store
+                .get_epoch_block_meta(epoch)
+                .ok()
+                .flatten()
+                .map(|m| m.block_fee)
+                .unwrap_or(SOL(0))
+        });
+
+    let payouts = compute_epoch_payouts(ctx.store.as_ref(), epoch, block_fee)?;
+    let vote_hash = hash_snapshot_vote(snapshot_hash, payouts.payout_root);
 
     Ok(Some(SnapshotCandidate {
         voting_epoch,
         target_epoch: epoch,
         end_slot,
-        hash,
+        snapshot_hash,
+        payout_root: payouts.payout_root,
+        vote_hash,
         tape,
         tracks,
     }))
+}
+
+/// Sealed global `(next_block_number, next_track_height)` counters for `epoch`.
+fn sealed_block_counters<Db: Store>(
+    store: &tape_store::TapeStore<Db>,
+    epoch: EpochNumber,
+) -> Result<(u64, u64), NodeError> {
+    if let Some(meta) = store
+        .get_epoch_block_meta(epoch)
+        .map_err(store_err("get_epoch_block_meta"))?
+    {
+        if let (Some(next_block), Some(next_height)) =
+            (meta.sealed_next_block_number, meta.sealed_next_track_height)
+        {
+            return Ok((next_block, next_height));
+        }
+    }
+
+    let blocks = store
+        .iter_blocks_for_epoch(epoch)
+        .map_err(store_err("iter_blocks_for_epoch"))?;
+    if let Some(&(last_block, last_cut)) = blocks.last() {
+        return Ok((last_block.saturating_add(1), last_cut.end_height));
+    }
+
+    Ok((0, 0))
 }
 
 /// Fold one chunk's track into the candidate tape and keep only the slice of a spool this node owns
@@ -297,9 +351,14 @@ mod tests {
         ReplayRecord {
             tx_id: Txid::default(),
             actor: None,
-            event: ReplayableEvent::CertifyTrack {
-                track: Address::from([3u8; 32]),
+            event: ReplayableEvent::BlockProposed {
                 epoch: EPOCH,
+                group: tape_core::spooler::GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::from([3u8; 32]),
+                bit_count: 1,
+                bitmap: vec![0b1],
             },
         }
     }
@@ -335,6 +394,8 @@ mod tests {
             epoch: EPOCH,
             start_slot: EVENT_SLOT,
             end_slot: EVENT_SLOT,
+            next_block_number: 0,
+            next_track_height: 0,
             entries: ctx.store.get_epoch_events(EPOCH).expect("epoch events"),
         };
         let full = encode_snapshot(
@@ -351,7 +412,7 @@ mod tests {
             expected_tape.write_track(&chunk.track).expect("write track");
         }
 
-        assert_eq!(candidate.hash, hash_bytes(bytes_of(&expected_tape)));
+        assert_eq!(candidate.snapshot_hash, hash_bytes(bytes_of(&expected_tape)));
         assert_eq!(candidate.tracks.len(), full.len());
         for (kept, chunk) in candidate.tracks.iter().zip(full.iter()) {
             assert_eq!(kept.group, chunk.group);

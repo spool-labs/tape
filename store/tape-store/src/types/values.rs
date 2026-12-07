@@ -1,9 +1,10 @@
 //! Value types for tape-store columns
 
 use serde::{Deserialize, Serialize};
-use tape_core::bls::BlsSignature;
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
+use tape_core::spooler::GroupIndex;
 use tape_core::track::blob::BlobEncoding;
+use tape_core::types::coin::{Coin, SOL};
 use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
     WallTime,
@@ -134,16 +135,16 @@ impl TapeInfo {
     }
 }
 
-/// Stored metadata for an active on-chain `Share` PDA.
+/// Stored metadata for an active on-chain `Permission` PDA.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
 pub struct ShareRecord {
     /// Tape's monotonic `Tape.id` when the share was created.
     pub tape_number: TapeNumber,
     /// Tape's `Tape.rewind_count` when the share was created.
     pub tape_rewind_count: u64,
-    /// Operator (`authority` or `delegate`) who signed `CreateShare`.
+    /// Operator (`authority` or `delegate`) who signed `CreatePermission`.
     pub signer: Address,
-    /// Account that paid rent for the Share PDA and receives the refund on close.
+    /// Account that paid rent for the Permission PDA and receives the refund on close.
     pub rent_payer: Address,
     /// Unix timestamp (seconds) after which this share is expired (`now >= expiry`).
     pub expiry: i64,
@@ -167,12 +168,50 @@ pub struct CountedTrack {
     pub certified_epoch: EpochNumber,
 }
 
-/// Proof data needed to submit an on-chain track invalidation
-#[derive(Clone, Debug, Deserialize, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct InvalidationProof {
-    pub bitmap: u128,
-    pub signature: BlsSignature,
-    pub computed_root: [u8; 32],
+/// Append-only coded track entry indexed by global `track_height`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct TrackHeightEntry {
+    pub track: Address,
+    pub group: GroupIndex,
+    pub write_slot: SlotNumber,
+    pub epoch: EpochNumber,
+}
+
+/// Global certification block cut covering `[start_height, end_height)`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct BlockCut {
+    pub epoch: EpochNumber,
+    pub start_height: u64,
+    pub end_height: u64,
+    pub freeze_slot: SlotNumber,
+}
+
+/// First valid certification bitmap submitted by a group spool for a cut block.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct BlockBitmapRecord {
+    pub node: Address,
+    pub bitmap: Vec<u8>,
+}
+
+/// Persisted global counters for deterministic block cutting and snapshot handoff.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct BlockCursor {
+    pub next_block_number: u64,
+    pub next_track_height: u64,
+    pub open_block_start_height: u64,
+}
+
+/// Deterministic per-epoch block parameters persisted in `MetaCol` for replay and close-out.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
+pub struct EpochBlockMeta {
+    pub start_slot: SlotNumber,
+    pub total_groups: u64,
+    pub block_size: u64,
+    pub upload_window: u64,
+    pub block_fee: Coin<SOL>,
+    pub closed_at_slot: Option<SlotNumber>,
+    pub sealed_next_block_number: Option<u64>,
+    pub sealed_next_track_height: Option<u64>,
 }
 
 /// Listing-plane metadata for one object, keyed in `object_list` by

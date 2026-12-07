@@ -20,6 +20,7 @@ use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use tape_core::block::DEFAULT_UPLOAD_WINDOW;
 use tape_core::encoding::ErasureCode;
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupFold, VirtualGroup};
@@ -38,10 +39,13 @@ use tape_recover::history::{
     PositionPeer,
 };
 use tape_recover::limits::SpoolLimits;
-use tape_recover::track::MissingTrack;
+use tape_recover::track::{MissingTrack, TrackOrigin};
 use tape_rpc::Rpc;
 use tape_slicer::coded_slice_len;
-use tape_store::ops::{SpoolOps, TrackDataOps, TrackOps};
+use tape_store::ops::{
+    track_has_left, MetaOps, ObjectInfoOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
+};
+use tape_store::types::ObjectInfo;
 use tape_store::TapeStore;
 use tape_store_api::Store;
 use tracing::warn;
@@ -143,7 +147,7 @@ where
         if is_running || is_queued || !can_try {
             return Ok(TurnStep::NextEntry);
         }
-        let Some(live) = self.get_live_track(&missing)? else {
+        let Some(live) = self.get_live_track(turn, &missing)? else {
             self.context.store.delete_missing_track(&missing)?;
             return Ok(TurnStep::NextEntry);
         };
@@ -158,18 +162,53 @@ where
     }
 
     /// The missing track's track and its encoding, or nothing when it was
-    /// deleted, isn't certified, left its tape, or has nothing missing
+    /// deleted, left its tape, has nothing missing, or (for an uncertified
+    /// `Upload`) has expired past `upload_window` or the epoch turn.
     fn get_live_track(
         &self,
+        turn: &Turn,
         missing: &MissingTrack,
     ) -> Result<Option<LiveTrack>, SpoolError> {
         let store = &self.context.store;
         let Some(track) = store.get_track(missing.track)? else {
             return Ok(None);
         };
-        if !is_track_live(store, &track)? {
+
+        if track.is_certified() {
+            if !is_track_live(store, &track)? {
+                return Ok(None);
+            }
+        } else if missing.origin == TrackOrigin::Upload && track.is_registered() {
+            let tape = store.get_tape(track.tape)?;
+            if track_has_left(tape.as_ref(), &track) {
+                return Ok(None);
+            }
+            let Some(ObjectInfo::Valid {
+                registered_epoch,
+                slot: write_slot,
+                ..
+            }) = store.get_object_info(missing.track)?
+            else {
+                return Ok(None);
+            };
+            let current_epoch = turn.state.epoch();
+            if registered_epoch != current_epoch {
+                return Ok(None);
+            }
+            let raw_window = turn.state.current.epoch.preferences.upload_window;
+            let upload_window = if raw_window == 0 {
+                DEFAULT_UPLOAD_WINDOW
+            } else {
+                raw_window
+            };
+            let curr_slot = store.get_sync_cursor()?.unwrap_or(write_slot);
+            if curr_slot.0 >= write_slot.0.saturating_add(upload_window) {
+                return Ok(None);
+            }
+        } else {
             return Ok(None);
         }
+
         let spool = missing.spool;
         if !is_track_missing(store, spool, missing.track, &track)? {
             return Ok(None);
@@ -565,5 +604,120 @@ mod tests {
             .choose_next_attempt(&mut turn, &missing, &live_inline)
             .expect("no sync peer");
         assert_eq!(none_left, NextAttempt::NotNow);
+    }
+
+    // 8. SpoolManager TrackOrigin::Upload allows Registered tracks inside upload_window
+    // and expires abandoned Registered tracks past upload_window or across an epoch turn
+    #[tokio::test]
+    async fn upload_origin_expiry() {
+        use tape_core::track::types::TrackState;
+        use tape_core::types::SlotNumber;
+
+        let lacking = lacking(Peers::Serve).await;
+        let mut state = (*lacking.ctx.state()).clone();
+        state.current.epoch.preferences.upload_window = 10;
+        lacking.ctx.set_state(state).expect("set state");
+        let state = lacking.ctx.state();
+        let current_epoch = state.epoch();
+
+        // Mark track Registered (uncertified) written at slot 100 in current_epoch.
+        let mut reg_track = lacking.track.track;
+        reg_track.state = TrackState::Registered as u8;
+        lacking
+            .ctx
+            .store
+            .put_track(lacking.address, reg_track)
+            .expect("put registered track");
+        lacking
+            .ctx
+            .store
+            .put_object_info(
+                lacking.address,
+                ObjectInfo::Valid {
+                    track_address: lacking.address,
+                    registered_epoch: current_epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(100),
+                },
+            )
+            .expect("put object info");
+
+        let manager = SpoolManager::new(
+            Arc::clone(&lacking.ctx),
+            RecoveryConfig::default(),
+            CancellationToken::new(),
+        );
+        let turn = Turn::new(lacking.spool, lacking.fold, current_epoch, Arc::clone(&state));
+        let upload_missing =
+            MissingTrack::new_upload(lacking.stored(), lacking.address, WallTime::now());
+        let handover_missing =
+            MissingTrack::new_handover(lacking.stored(), lacking.address, WallTime::now());
+
+        // Inside upload_window (slot 109 < 110): TrackOrigin::Upload is live; Handover is not.
+        lacking
+            .ctx
+            .store
+            .set_sync_cursor(SlotNumber(109), None)
+            .expect("set cursor");
+        assert!(manager
+            .get_live_track(&turn, &upload_missing)
+            .expect("live check")
+            .is_some());
+        assert!(manager
+            .get_live_track(&turn, &handover_missing)
+            .expect("handover check")
+            .is_none());
+
+        // Past upload_window (slot 110 >= 110): abandoned Registered Upload expires -> None.
+        lacking
+            .ctx
+            .store
+            .set_sync_cursor(SlotNumber(110), None)
+            .expect("set cursor");
+        assert!(manager
+            .get_live_track(&turn, &upload_missing)
+            .expect("expired check")
+            .is_none());
+
+        // Back inside upload_window slot, but registered in a previous epoch -> None.
+        lacking
+            .ctx
+            .store
+            .set_sync_cursor(SlotNumber(105), None)
+            .expect("set cursor");
+        lacking
+            .ctx
+            .store
+            .put_object_info(
+                lacking.address,
+                ObjectInfo::Valid {
+                    track_address: lacking.address,
+                    registered_epoch: current_epoch.prev(),
+                    certified_epoch: None,
+                    slot: SlotNumber(100),
+                },
+            )
+            .expect("put prev epoch info");
+        assert!(manager
+            .get_live_track(&turn, &upload_missing)
+            .expect("prev epoch check")
+            .is_none());
+
+        // Once certified, even past upload_window and across epochs, it remains live!
+        reg_track.state = TrackState::Certified as u8;
+        lacking
+            .ctx
+            .store
+            .put_track(lacking.address, reg_track)
+            .expect("put certified track");
+        lacking
+            .ctx
+            .store
+            .set_sync_cursor(SlotNumber(500), None)
+            .expect("set cursor");
+        assert!(manager
+            .get_live_track(&turn, &upload_missing)
+            .expect("certified check")
+            .is_some());
     }
 }

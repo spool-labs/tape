@@ -1,10 +1,11 @@
-use tape_api::program::tapedrive::DEFAULT_SUBSIDY_DECAY_BPS;
+use tape_api::program::tapedrive::{DEFAULT_BLOCK_FEE, DEFAULT_SUBSIDY_DECAY_BPS};
+use tape_core::block::{DEFAULT_BLOCK_SIZE, DEFAULT_UPLOAD_WINDOW};
 
 use crate::{TEST_CHALLENGE_CADENCE, TEST_EPOCH_DURATION};
 use tape_core::encoding::ErasureCode;
 use tape_core::system::{EpochPhase, EpochState};
 use tape_core::thresholds::TrustModel;
-use tape_core::types::coin::{Coin, TAPE};
+use tape_core::types::coin::{Coin, SOL, TAPE};
 use tape_core::types::{BasisPoints, EpochNumber, StorageUnits};
 use bytemuck::Zeroable;
 
@@ -14,6 +15,8 @@ pub struct HarnessSpec {
     pub profile: ErasureCode,
     /// What the network assumes about its nodes.
     pub trust_model: TrustModel,
+    /// Grace slots after `AdvanceEpoch` for previous-epoch block close-out.
+    pub close_grace_slots: u64,
     pub epoch: EpochNumber,
     pub phase: EpochPhase,
     pub last_epoch: i64,
@@ -57,6 +60,9 @@ pub struct HarnessNodeSpec {
     pub subsidy_decay_bps: BasisPoints,
     pub max_reservation_epochs: u64,
     pub challenge_cadence: u64,
+    pub block_size: u64,
+    pub upload_window: u64,
+    pub block_fee: Coin<SOL>,
 }
 
 impl HarnessNodeSpec {
@@ -73,6 +79,9 @@ impl HarnessNodeSpec {
             subsidy_decay_bps: DEFAULT_SUBSIDY_DECAY_BPS,
             max_reservation_epochs: 520,
             challenge_cadence: TEST_CHALLENGE_CADENCE,
+            block_size: DEFAULT_BLOCK_SIZE,
+            upload_window: DEFAULT_UPLOAD_WINDOW,
+            block_fee: DEFAULT_BLOCK_FEE,
         }
     }
 }

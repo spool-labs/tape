@@ -28,8 +28,10 @@
 //! ## Event Log Column
 //! - `event_log`: Per-epoch replayable events (EventLogKey -> CapturedEvent)
 //!
-//! ## Vote Coordination Columns
-//! - `vote_sig`: Per-group BLS signatures keyed by vote candidate and signer
+//! ## Block Certification Columns
+//! - `track_height`: Append-only coded track height index (TrackHeightKey -> TrackHeightEntry)
+//! - `block`: Global certification block cuts (BlockNumberKey -> BlockCut)
+//! - `block_bitmap`: Per-spool valid certification bitmaps (BlockBitmapKey -> BlockBitmapRecord)
 //!
 //! ## Snapshot Coordination Columns
 //! - `snapshot_artifact`: Local build artifacts retained until snapshot finalization
@@ -49,6 +51,7 @@
 
 pub mod audit_log;
 pub mod auth_state;
+pub mod block;
 pub mod credential;
 pub mod event_log;
 pub mod gc;
@@ -71,11 +74,11 @@ pub mod track;
 pub mod track_data;
 pub mod track_group_index;
 pub mod track_lookup;
-pub mod vote;
 
 // Re-export all column types
 pub use audit_log::AuditLogCol;
 pub use auth_state::AuthStateCol;
+pub use block::{BlockBitmapCol, BlockCol, TrackHeightCol};
 pub use credential::CredentialCol;
 pub use event_log::EventLogCol;
 pub use gc::GcCol;
@@ -98,7 +101,6 @@ pub use track::TrackCol;
 pub use track_data::TrackDataCol;
 pub use track_group_index::TrackGroupIndexCol;
 pub use track_lookup::TrackLookupCol;
-pub use vote::VoteSigCol;
 
 /// List of all column family names in the store.
 pub const ALL_COLUMN_FAMILIES: &[&str] = &[
@@ -118,7 +120,6 @@ pub const ALL_COLUMN_FAMILIES: &[&str] = &[
     "spool_owner_history",
     "slice",
     "event_log",
-    "vote_sig",
     "snapshot_artifact",
     "credential",
     "policy_rule",
@@ -134,4 +135,7 @@ pub const ALL_COLUMN_FAMILIES: &[&str] = &[
     "removal_log",
     "share",
     "share_by_reader",
+    "track_height",
+    "block",
+    "block_bitmap",
 ];

@@ -15,7 +15,7 @@ use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use bytes::Bytes;
 use tape_peer_http::with_slice_watch;
-use tape_protocol::api::{Api, ApiError, CertifyRes, GetTrackReq, PutSliceReq, SlicePayload, SLICE_BODY_HEADROOM};
+use tape_protocol::api::{Api, ApiError, GetTrackReq, PutSliceReq, SlicePayload, SLICE_BODY_HEADROOM};
 use tape_protocol::ProtocolState;
 use tape_retry::{Backoff, RetryConfig, Retryable};
 use tokio::sync::{mpsc, Semaphore};
@@ -134,19 +134,18 @@ pub struct DistributedUploader {
     stragglers: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// Earlier upload attempts of one track landed these spools and receipts
+/// Earlier upload attempts of one track landed these spools
 #[derive(Default)]
 pub struct UploadProgress {
     epoch: Option<EpochNumber>,
     stored: HashSet<SpoolIndex>,
-    receipts: HashMap<Address, CertifyRes>,
 }
 
 struct NodeUploadResult {
     stored: Vec<SpoolIndex>,
     failed: Vec<(SpoolIndex, ApiError)>,
     not_responsible: Vec<SpoolIndex>,
-    receipt: Option<CertifyRes>,
+    window_expired: Vec<SpoolIndex>,
 }
 
 impl NodeUploadResult {
@@ -248,7 +247,7 @@ impl DistributedUploader {
         &self,
         peer_client: Arc<P>,
         progress: &mut UploadProgress,
-    ) -> Result<Vec<CertifyRes>, UploadError> {
+    ) -> Result<(), UploadError> {
         if self.group_peers.is_empty() {
             return Err(UploadError::NoNodesAvailable);
         }
@@ -361,7 +360,9 @@ impl DistributedUploader {
         // Count members that stored all assigned slices and total landed slices.
         let mut total_failed_slices = 0;
         let mut not_responsible_count = 0usize;
+        let mut window_expired_count = 0usize;
         let mut member_failures = 0;
+        let spare = self.params.n().saturating_sub(required_slices);
 
         // Each push ends on its own: stored, refused, out of attempts, or quiet
         // on the wire for the client's idle limit. A slow link keeps its pushes
@@ -385,8 +386,7 @@ impl DistributedUploader {
                     "slice upload quorum reached, draining remaining uploads in the background"
                 );
                 self.release_stragglers();
-                // One receipt per owner: every slice that node stored signs the same track hash.
-                return Ok(progress.receipts.values().cloned().collect());
+                return Ok(());
             }
 
             let Some(result) = result_receiver.recv().await else {
@@ -397,13 +397,18 @@ impl DistributedUploader {
                 Ok(node) => {
                     total_failed_slices += node.failed.len();
                     not_responsible_count += node.not_responsible.len();
+                    window_expired_count += node.window_expired.len();
                     progress.stored.extend(node.stored.iter().copied());
                     stored_slices.extend(node.stored);
-                    if let Some(receipt) = node.receipt {
-                        progress.receipts.insert(receipt.node, receipt);
-                    }
-                    if node.failed.is_empty() && node.not_responsible.is_empty() {
+                    if node.failed.is_empty()
+                        && node.not_responsible.is_empty()
+                        && node.window_expired.is_empty()
+                    {
                         fully_successful_members += 1;
+                    }
+                    if window_expired_count > spare {
+                        self.abort_stragglers();
+                        return Err(UploadError::UploadWindowExpired);
                     }
                 }
                 Err(error) => {
@@ -416,10 +421,9 @@ impl DistributedUploader {
         // Nothing more will land for this call, so the pushes stop here.
         self.abort_stragglers();
 
-        // Certify can lose at most `spare` slices. More rejections than that
+        // Reaching quorum can lose at most `spare` slices. More rejections than that
         // as NotResponsible mean the epoch has changed, and on tapenet a
         // Byzantine minority (at most `spare` nodes) cannot fake this.
-        let spare = self.params.n().saturating_sub(required_slices);
         if not_responsible_count > spare {
             return Err(UploadError::EpochChanged {
                 not_responsible: not_responsible_count,
@@ -539,13 +543,12 @@ async fn upload_node_slices<P: Api>(
     let mut stored = Vec::new();
     let mut failed = Vec::new();
     let mut not_responsible = Vec::new();
-    let mut receipt = None;
+    let mut window_expired = Vec::new();
 
     for (global_spool, result) in join_all(uploads).await {
         match result {
-            Ok(signed) => {
+            Ok(()) => {
                 stored.push(global_spool);
-                receipt.get_or_insert(signed);
             }
             Err(error) => {
                 warn!(
@@ -555,15 +558,16 @@ async fn upload_node_slices<P: Api>(
                     error = %error,
                     "slice upload failed, left for recovery"
                 );
-                match matches!(error, ApiError::NotResponsible) {
-                    true => not_responsible.push(global_spool),
-                    false => failed.push((global_spool, error)),
+                match error {
+                    ApiError::NotResponsible => not_responsible.push(global_spool),
+                    ApiError::UploadWindowExpired => window_expired.push(global_spool),
+                    other => failed.push((global_spool, other)),
                 }
             }
         }
     }
 
-    Ok(NodeUploadResult { stored, failed, not_responsible, receipt })
+    Ok(NodeUploadResult { stored, failed, not_responsible, window_expired })
 }
 
 /// Whether a slice push should retry
@@ -620,7 +624,7 @@ async fn upload_slice_with_retry<P: Api>(
     budget: AttemptBudget,
     gate: Option<Arc<PushGate>>,
     report: Option<&SliceReport>,
-) -> Result<CertifyRes, ApiError> {
+) -> Result<(), ApiError> {
     let mut started = None;
     let mut backoff = Backoff::new(slice_retry_config());
     let mut pushes: u32 = 0;
@@ -664,7 +668,7 @@ async fn upload_slice_with_retry<P: Api>(
             pass.finish(PushPace::of(&result, attempt_started.elapsed()));
         }
         match result {
-            Ok(response) => {
+            Ok(_) => {
                 debug!(
                     track = %track,
                     node = %node,
@@ -675,7 +679,7 @@ async fn upload_slice_with_retry<P: Api>(
                     attempts = pushes,
                     "slice accepted"
                 );
-                return Ok(response.receipt);
+                return Ok(());
             }
             Err(error) => {
                 if probes && matches!(error, ApiError::NotFound) {
@@ -761,7 +765,6 @@ mod tests {
     use bytemuck::Zeroable;
     use peer_memory::MemoryApi;
     use tape_api::state::{Epoch, Group, System};
-    use tape_core::bls::BlsSignature;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::spooler::GroupIndex;
     use tape_core::system::Spool;
@@ -784,11 +787,6 @@ mod tests {
 
     /// Spools in a tapenet group.
     const WIDTH: usize = TAPENET_PROFILE.n() as usize;
-
-    /// Signatures that certify a track on this state's network.
-    fn certify(state: &ProtocolState) -> usize {
-        state.system.params().expect("params").thresholds.certify as usize
-    }
 
     fn make_test_slices(count: usize) -> Vec<SliceWithProof> {
         (0..count)
@@ -836,14 +834,6 @@ mod tests {
         ProtocolState::new(system, EpochBundle::new(epoch, vec![group]))
     }
 
-    fn receipt(node: Address) -> CertifyRes {
-        CertifyRes {
-            signature: BlsSignature::zeroed(),
-            node,
-            epoch: EpochNumber(1),
-        }
-    }
-
     // a retry after a failed quorum pushes only the spools that never landed
     #[tokio::test]
     async fn missing_spools() {
@@ -860,7 +850,7 @@ mod tests {
                     if failing.contains(&node) && !is_healed.load(Ordering::SeqCst) {
                         return PeerRes::PutSlice(Err(ApiError::Other("down".into())));
                     }
-                    PeerRes::PutSlice(Ok(PutSliceRes { receipt: receipt(node) }))
+                    PeerRes::PutSlice(Ok(PutSliceRes))
                 }
                 _ => PeerRes::GetHealth(Err(ApiError::Other("unexpected".into()))),
             }
@@ -880,7 +870,7 @@ mod tests {
         assert_eq!(pushes.load(Ordering::SeqCst), WIDTH);
 
         is_healed.store(true, Ordering::SeqCst);
-        let receipts = uploader
+        uploader
             .upload_all(api, &mut progress)
             .await
             .expect("second attempt");
@@ -888,7 +878,6 @@ mod tests {
         // Stragglers past the quorum finish in the background.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(pushes.load(Ordering::SeqCst), WIDTH + WIDTH / 2);
-        assert!(receipts.len() >= certify(&state));
     }
 
         #[test]
@@ -935,14 +924,8 @@ mod tests {
         }))
     }
 
-    fn accepted(node: Address) -> PeerRes {
-        PeerRes::PutSlice(Ok(PutSliceRes {
-            receipt: CertifyRes {
-                signature: BlsSignature::zeroed(),
-                node,
-                epoch: EpochNumber(1),
-            },
-        }))
+    fn accepted() -> PeerRes {
+        PeerRes::PutSlice(Ok(PutSliceRes))
     }
 
     fn refused(error: ApiError) -> PeerRes {
@@ -962,7 +945,7 @@ mod tests {
             };
             match node == straggler {
                 true => script(counter.fetch_add(1, Ordering::Relaxed) + 1),
-                false => accepted(node),
+                false => accepted(),
             }
         });
         (Arc::new(api), attempts)
@@ -993,15 +976,14 @@ mod tests {
         let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, move |attempt| match attempt < 5 {
             true => refused(ApiError::NotFound),
-            false => accepted(straggler),
+            false => accepted(),
         });
         let reputation = ephemeral_reputation();
 
         let uploader = uploader_for(&state, reputation.clone());
-        let receipts = uploader.upload_all(api, &mut UploadProgress::default()).await.expect("quorum reached");
+        uploader.upload_all(api, &mut UploadProgress::default()).await.expect("quorum reached");
         sleep(STRAGGLER_LIMIT * 2).await;
 
-        assert!(receipts.len() >= certify(&state));
         assert_eq!(attempts.load(Ordering::Relaxed), 5);
         let record = peer_record(&reputation, straggler).expect("straggler recorded");
         assert_eq!(record.consecutive_failures, 0);
@@ -1014,16 +996,15 @@ mod tests {
         let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, move |attempt| match attempt < 2 {
             true => refused(ApiError::NotFound),
-            false => accepted(straggler),
+            false => accepted(),
         });
         let reputation = ephemeral_reputation();
         let started = Instant::now();
 
         let uploader = uploader_for(&state, reputation.clone());
-        let receipts = uploader.upload_all(api, &mut UploadProgress::default()).await.expect("quorum reached");
+        uploader.upload_all(api, &mut UploadProgress::default()).await.expect("quorum reached");
         sleep(STRAGGLER_STEP / 2).await;
 
-        assert!(receipts.len() >= certify(&state));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert!(started.elapsed() < STRAGGLER_STEP, "{:?}", started.elapsed());
         let record = peer_record(&reputation, straggler).expect("straggler recorded");
@@ -1048,7 +1029,7 @@ mod tests {
                 if node == straggler {
                     pushed.fetch_add(1, Ordering::Relaxed);
                 }
-                accepted(node)
+                accepted()
             }
             _ => refused(ApiError::Other("unexpected call".into())),
         }));
@@ -1139,7 +1120,7 @@ mod tests {
         let straggler = member(0);
         let (api, _attempts) = api_with_straggler(straggler, move |attempt| match attempt < 3 {
             true => refused(ApiError::Timeout),
-            false => accepted(straggler),
+            false => accepted(),
         });
         let recorder = Arc::new(Recorder::default());
         let progress: Arc<dyn Progress> = recorder.clone();
@@ -1217,7 +1198,7 @@ mod tests {
         state.current = EpochBundle::new(state.current.epoch, groups);
         let (api, _) = api_with_straggler(straggler, move |attempt| match attempt {
             1 => refused(ApiError::NotResponsible),
-            _ => accepted(straggler),
+            _ => accepted(),
         });
         let reputation = ephemeral_reputation();
         reputation.record_failure(straggler);
@@ -1248,5 +1229,28 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         let record = peer_record(&reputation, down).expect("owner recorded");
         assert_eq!(record.consecutive_failures, QUARANTINE_THRESHOLD);
+    }
+
+    // an expired upload window fails immediately without retrying or penalizing peers
+    #[tokio::test(start_paused = true)]
+    async fn upload_window_expired_fails_without_retry() {
+        let state = make_test_state(WIDTH);
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let counter = pushes.clone();
+        let api = Arc::new(MemoryApi::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            refused(ApiError::UploadWindowExpired)
+        }));
+        let reputation = ephemeral_reputation();
+
+        let uploader = uploader_for(&state, reputation.clone());
+        let error = uploader
+            .upload_all(api, &mut UploadProgress::default())
+            .await
+            .expect_err("window expired");
+
+        assert!(matches!(error, UploadError::UploadWindowExpired), "{error}");
+        assert!(pushes.load(Ordering::SeqCst) <= WIDTH);
+        assert!(peer_record(&reputation, member(0)).is_none());
     }
 }

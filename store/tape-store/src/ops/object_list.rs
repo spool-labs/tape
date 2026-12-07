@@ -8,7 +8,7 @@ use crate::error::{Result, TapeStoreError};
 use crate::ops::object_info::ObjectInfoOps;
 use crate::ops::removal::object_has_left;
 use crate::ops::tape::TapeOps;
-use crate::types::{ObjectListEntry, ObjectListKey};
+use crate::types::{ObjectInfo, ObjectListEntry, ObjectListKey};
 use crate::TapeStore;
 
 /// One page of a listing scan.
@@ -160,14 +160,13 @@ impl<S: Store> ObjectListOps for TapeStore<S> {
                     if object_has_left(tape.as_ref(), &entry) {
                         continue;
                     }
-                    // Hide uncertified objects: the track is registered but not
-                    // yet servable, so listing it would return a key that 404s on
-                    // GET. Skipped entries do not count against max_keys, so pages
-                    // stay full of servable objects.
-                    let certified = self
+                    // Hide missing, deleted, invalidated, or system entries. Both
+                    // registered coded objects (awaiting block finality) and
+                    // certified objects are `ObjectInfo::Valid` and servable on GET.
+                    let visible = self
                         .get_object_info(entry.track)?
-                        .is_some_and(|info| info.is_certified());
-                    if !certified {
+                        .is_some_and(|info| matches!(info, ObjectInfo::Valid { .. }));
+                    if !visible {
                         continue;
                     }
                     if page.objects.len() + page.common_prefixes.len() >= max_keys {
@@ -448,16 +447,43 @@ mod tests {
         assert_eq!(names(&page), vec![b"photos/".to_vec(), b"photos/a".to_vec()]);
     }
 
-    // entries without a certified ObjectInfo are left out of listings
+    // entries without a valid ObjectInfo are left out, while registered coded
+    // objects (`ObjectInfo::Valid` with `certified_epoch: None`) are listed immediately
     #[test]
-    fn hides_uncertified() {
+    fn lists_registered_valid_and_hides_missing_or_invalid() {
         let s = store();
         let b = Address::new_unique();
         put_certified(&s, b, b"live", entry(1));
-        // An entry with no certified ObjectInfo (an interrupted write) is skipped.
-        s.put_object_entry(b, b"pending", entry(2)).unwrap();
+
+        let registered = entry(2);
+        s.put_object_info(
+            registered.track,
+            ObjectInfo::Valid {
+                track_address: registered.track,
+                registered_epoch: EpochNumber(1),
+                certified_epoch: None,
+                slot: registered.slot,
+            },
+        )
+        .unwrap();
+        s.put_object_entry(b, b"registered", registered).unwrap();
+
+        // An entry with no ObjectInfo (or invalidated/deleted) is skipped.
+        s.put_object_entry(b, b"orphan", entry(3)).unwrap();
+        let invalid = entry(4);
+        s.put_object_info(
+            invalid.track,
+            ObjectInfo::Invalid {
+                epoch: EpochNumber(1),
+                slot: invalid.slot,
+                counted: None,
+            },
+        )
+        .unwrap();
+        s.put_object_entry(b, b"invalid", invalid).unwrap();
+
         let page = s.list_objects(b, b"", None, None, 100).unwrap();
-        assert_eq!(names(&page), vec![b"live".to_vec()]);
+        assert_eq!(names(&page), vec![b"live".to_vec(), b"registered".to_vec()]);
     }
 
     // after a rewind the listing holds the objects written since, and a folder

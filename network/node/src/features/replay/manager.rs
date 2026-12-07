@@ -11,9 +11,10 @@ use crate::core::channels::send_replay_batch;
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::replay::engine::ReplayEngine;
 use crate::features::replay::types::ReplayBatch;
+use crate::features::store::apply::ApplyParams;
 
 pub struct ReplayManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -43,10 +44,11 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> ReplayManager<Db, Cluster, Blockc
             "replay manager started"
         );
 
+        let close_grace = self.context.state().system.effective_close_grace_slots();
         let mut replay = ReplayEngine::new(
             self.context.store.as_ref(),
             self.context.state().epoch(),
-            self.context.params().profile,
+            ApplyParams::from_network(self.context.params(), close_grace),
         );
 
         loop {

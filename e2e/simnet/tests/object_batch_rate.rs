@@ -343,7 +343,7 @@ async fn run_batch<Blockchain: Rpc>(
     for (index, receipt) in receipts.iter().enumerate() {
         assert_eq!(receipt.name, format!("{prefix}/object-{index:02}.bin"), "receipts keep input order");
         assert!(
-            is_certified(sdk, &receipt.address, Duration::from_secs(10)).await,
+            is_certified(sdk, &receipt.address, Duration::from_secs(60)).await,
             "{} is certified",
             receipt.name
         );

@@ -1,6 +1,7 @@
 //! Matches a write against the tracks on its tape, then finishes, skips or writes it
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use tokio::time::sleep;
 
@@ -15,7 +16,7 @@ use tape_core::types::{ContentType, TapeNumber};
 use tape_crypto::merkle::{hash_leaf, MerkleLeafTree};
 use tape_crypto::prelude::{Address, Hash};
 use tape_protocol::{api::{ApiError, ListTracksByTapeReq}, Api};
-use tape_retry::Backoff;
+use tape_retry::{Backoff, RetryConfig};
 use tape_rpc::Rpc;
 
 use crate::error::TapedriveError;
@@ -23,11 +24,10 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::Operation;
 use crate::progress::{Step, UnitKind, LONE_UNIT};
 use crate::tapedrive::Tapedrive;
-use crate::track::certify::{certify_with_retry, completion_poll_config};
 use crate::track::plan::{encode_blob, plan_blob, UploadPlan};
 use crate::track::query::queryable_peers;
 use crate::track::register::{inline_write_fits, to_key_input};
-use crate::track::upload::upload_with_retry;
+use crate::track::upload::{upload_with_retry, POLL_INTERVAL_MS};
 use crate::track::write::{write_encoded_track, write_stored_track};
 
 /// Tracks one listing page of a resumed write asks for
@@ -65,7 +65,7 @@ impl TapeContents {
             let mut listed = list_tape(client, tape).await?;
             listed.retain(|track| archive.position(track.track_number).is_some());
 
-            if listed_root(&listed, &archive) == Some(archive.tree.root()) {
+            if listed_root(&listed, &archive, account.is_system()) == Some(archive.tree.root()) {
                 return Ok(Self::from_tracks(listed, flags, account.id));
             }
             match backoff.next_delay() {
@@ -121,6 +121,11 @@ impl TapeContents {
         Ok(self.tracks.get(&content).copied())
     }
 
+    /// The tape's numeric identifier from chain.
+    pub(crate) fn tape_number(&self) -> TapeNumber {
+        self.tape_number
+    }
+
     /// A write lands with the tape's flags added, and a content-address
     /// lookup has to match that
     pub(crate) fn track_flags(&self, flags: u64) -> u64 {
@@ -148,8 +153,17 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
         // Inline tracks certify at register, so one found is complete.
         return match contents.find_inline(tape, key_input.as_slice(), data, flags)? {
             Some(existing) => Ok(existing),
-            None => write_stored_track(client, tape_key, name, content_type, data, None, flags)
-                .await,
+            None => write_stored_track(
+                client,
+                tape_key,
+                Some(contents.tape_number),
+                name,
+                content_type,
+                data,
+                None,
+                flags,
+            )
+            .await,
         };
     }
 
@@ -159,15 +173,22 @@ pub(crate) async fn resume_track<Blockchain: Rpc, Cluster: Api>(
             client.report(Step::Planned { kind: UnitKind::Track, sizes: vec![size] });
             finish_coded_track(client, tape_key, existing, &plan, Operation::Write, LONE_UNIT).await
         }
-        None => write_encoded_track(client, tape_key, name, content_type, data, Some(plan), flags)
-            .await,
+        None => write_encoded_track(
+            client,
+            tape_key,
+            Some(contents.tape_number),
+            name,
+            content_type,
+            data,
+            Some(plan),
+            flags,
+        )
+        .await,
     }
 }
 
 /// Complete a matching but incomplete coded track in place: return it if already
-/// certified, else upload the missing slices and certify. Certification uses the
-/// order-independent peer-proof path, not write_track's mirror shortcut, whose
-/// proof is only valid for tracks certified in tape order.
+/// certified, else upload any missing slices.
 ///
 /// `unit` is the track's unit in its transfer's plan, which the client's
 /// progress hears as skipped or as stored and done.
@@ -185,10 +206,17 @@ pub(crate) async fn finish_coded_track<Blockchain: Rpc, Cluster: Api>(
     }
     let address = existing.address();
     client.report(Step::Storing { unit, track: address });
-    let receipts = upload_with_retry(client, operator, &existing, plan, operation).await?;
-    let certified = certify_with_retry(client, operator, &existing, operation, &receipts).await?;
+    upload_with_retry(client, operator, &existing, plan, operation).await?;
     client.report(Step::Done { track: address });
-    Ok(certified)
+    Ok(existing)
+}
+
+fn completion_poll_config() -> RetryConfig {
+    RetryConfig {
+        base_delay: Duration::from_millis(POLL_INTERVAL_MS),
+        max_delay: Duration::from_millis(POLL_INTERVAL_MS),
+        max_retries: Some(40),
+    }
 }
 
 /// The content address of a coded track registered with this plan and key input
@@ -276,7 +304,9 @@ pub(crate) async fn load_verified_tracks<Blockchain: Rpc, Cluster: Api>(
             match list_tape_from_peer(client, node, tape).await {
                 Ok(mut listed) => {
                     listed.retain(|track| archive.position(track.track_number).is_some());
-                    if listed_root(&listed, &archive) == Some(archive.tree.root()) {
+                    if listed_root(&listed, &archive, account.is_system())
+                        == Some(archive.tree.root())
+                    {
                         return Ok((account, listed));
                     }
                     last_error = Some(TapedriveError::Peer(ApiError::StaleTrackProof));
@@ -342,12 +372,16 @@ async fn list_tape<Blockchain: Rpc, Cluster: Api>(
 
 /// The root the listed tracks give the tape's tree, or nothing when a track
 /// sits outside the tree as the chain has it
-fn listed_root(listed: &[CompressedTrack], archive: &TrackArchive) -> Option<Hash> {
+fn listed_root(
+    listed: &[CompressedTrack],
+    archive: &TrackArchive,
+    is_system: bool,
+) -> Option<Hash> {
     let leaf_count = usize::try_from(archive.tree.next_index).ok()?;
     let mut leaves = vec![hash_leaf(&[]); leaf_count];
     for track in listed {
         let position = usize::try_from(archive.position(track.track_number)?).ok()?;
-        *leaves.get_mut(position)? = track.get_hash();
+        *leaves.get_mut(position)? = track.onchain_leaf(is_system).get_hash();
     }
     let tree = MerkleLeafTree::new(&leaves, TRACK_TREE_HEIGHT).ok()?;
     Some(tree.root())
@@ -495,10 +529,31 @@ mod tests {
         }
         let root = Some(archive.tree.root());
 
-        assert_eq!(listed_root(&tracks, &archive), root);
-        assert_ne!(listed_root(&tracks[..2], &archive), root);
-        assert_eq!(listed_root(&[listed(40)], &archive), None);
-        assert_eq!(listed_root(&[listed(44)], &archive), None);
+        assert_eq!(listed_root(&tracks, &archive, false), root);
+        assert_ne!(listed_root(&tracks[..2], &archive, false), root);
+        assert_eq!(listed_root(&[listed(40)], &archive, false), None);
+        assert_eq!(listed_root(&[listed(44)], &archive, false), None);
+    }
+
+    // a user coded track certified via Tapedrive block finality keeps its
+    // Registered leaf on-chain, so listed_root normalizes it back to match
+    #[test]
+    fn listed_root_normalizes_certified_coded_tracks() {
+        let mut archive = TrackArchive::zeroed();
+        let onchain_coded = CompressedTrack {
+            value_kind: ValueKind::Coded as u8,
+            state: TrackState::Registered as u8,
+            ..listed(0)
+        };
+        archive.append(&onchain_coded).expect("append");
+        let certified_offchain = CompressedTrack {
+            state: TrackState::Certified as u8,
+            ..onchain_coded
+        };
+        assert_eq!(
+            listed_root(&[certified_offchain], &archive, false),
+            Some(archive.tree.root())
+        );
     }
 
     // a small profile plans n slices, zero leaves past n, and a blob whose

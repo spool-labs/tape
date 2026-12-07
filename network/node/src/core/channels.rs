@@ -6,7 +6,7 @@ use tracing::debug;
 
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::replay::types::ReplayBatch;
 
 const PARSED_BLOCK_CHANNEL_CAPACITY: usize = 256;

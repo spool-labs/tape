@@ -17,7 +17,7 @@ use tape_core::types::{EpochNumber, NodeId, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
-use crate::types::{AppliedMigration, InvalidationProof, UnitKey};
+use crate::types::{AppliedMigration, UnitKey};
 
 // Meta keys
 const CLUSTER_HASH_KEY: &str = "cluster_hash";
@@ -68,11 +68,6 @@ pub trait MetaOps {
     fn set_gc_started_epoch(&self, epoch: EpochNumber) -> Result<()>;
     fn get_gc_completed_epoch(&self) -> Result<Option<EpochNumber>>;
     fn set_gc_completed_epoch(&self, epoch: EpochNumber) -> Result<()>;
-
-    // Invalidation proofs
-    fn get_invalidation_proof(&self, track: Address) -> Result<Option<InvalidationProof>>;
-    fn set_invalidation_proof(&self, track: Address, proof: InvalidationProof) -> Result<()>;
-    fn delete_invalidation_proof(&self, track: Address) -> Result<()>;
 
     // Epoch nonce (randomness seed for leader schedule)
     fn get_epoch_nonce(&self, epoch: EpochNumber) -> Result<Option<Hash>>;
@@ -245,33 +240,6 @@ impl<S: Store> MetaOps for TapeStore<S> {
         Ok(())
     }
 
-    fn get_invalidation_proof(&self, track: Address) -> Result<Option<InvalidationProof>> {
-        let key = format!("invalidation:{}", track);
-        match self.get::<MetaCol>(&key)? {
-            Some(bytes) => {
-                let proof: InvalidationProof = wincode::deserialize(&bytes).map_err(|e| {
-                    TapeStoreError::Serialization(format!("invalidation proof: {}", e))
-                })?;
-                Ok(Some(proof))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn set_invalidation_proof(&self, track: Address, proof: InvalidationProof) -> Result<()> {
-        let key = format!("invalidation:{}", track);
-        let bytes = wincode::serialize(&proof)
-            .map_err(|e| TapeStoreError::Serialization(format!("invalidation proof: {}", e)))?;
-        self.put::<MetaCol>(&key, &bytes)?;
-        Ok(())
-    }
-
-    fn delete_invalidation_proof(&self, track: Address) -> Result<()> {
-        let key = format!("invalidation:{}", track);
-        self.delete::<MetaCol>(&key)?;
-        Ok(())
-    }
-
     fn get_epoch_nonce(&self, epoch: EpochNumber) -> Result<Option<Hash>> {
         let key = format!("epoch_nonce:{}", epoch.as_u64());
         match self.get::<MetaCol>(&key)? {
@@ -381,9 +349,7 @@ fn put_meta_row(rows: &mut WriteBatch, key: String, value: Vec<u8>) -> Result<()
 mod tests {
     use super::*;
     use tape_store_memory::MemoryStore;
-    use tape_core::bls::BlsSignature;
     use tape_core::types::WallTime;
-    use tape_crypto::bls12254::min_sig::G1CompressedPoint;
 
     use crate::SCHEMA_VERSION;
 
@@ -522,24 +488,5 @@ mod tests {
         assert_eq!(store.get_schema_version().unwrap(), Some(1));
         let row = store.inner().inner().get(GcCol::CF_NAME, b"row").unwrap();
         assert_eq!(row.as_deref(), Some(b"value".as_slice()));
-    }
-
-    #[test]
-    fn test_invalidation_proof_roundtrip() {
-        let store = test_store();
-        let track = Address::new_unique();
-        let proof = InvalidationProof {
-            bitmap: 0xFF,
-            signature: BlsSignature(G1CompressedPoint([1u8; 32])),
-            computed_root: [2u8; 32],
-        };
-
-        assert!(store.get_invalidation_proof(track).unwrap().is_none());
-
-        store.set_invalidation_proof(track, proof.clone()).unwrap();
-        assert_eq!(store.get_invalidation_proof(track).unwrap(), Some(proof));
-
-        store.delete_invalidation_proof(track).unwrap();
-        assert!(store.get_invalidation_proof(track).unwrap().is_none());
     }
 }

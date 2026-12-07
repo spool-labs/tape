@@ -91,9 +91,9 @@ fn resolve_planned_chunks<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 planned.index
             )));
         }
-        if !chunk.is_certified() {
+        if !chunk.is_readable() {
             return Err(RouteError::BadGateway(format!(
-                "manifest chunk {} is not certified",
+                "manifest chunk {} is not readable",
                 planned.index
             )));
         }

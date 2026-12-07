@@ -6,12 +6,11 @@ use std::sync::{Arc, Mutex};
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::errors::TapeError;
-use tape_core::bls::BlsSignature;
+use tape_core::spooler::GroupIndex;
 use tape_core::system::EpochPhase;
-use tape_core::types::{EpochNumber, SpoolBitmap};
-use tape_crypto::Hash;
+use tape_core::types::EpochNumber;
+use tape_crypto::{Address, Hash};
 use tape_protocol::{Api, ProtocolState};
-use tape_store::ops::VoteOps;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -20,8 +19,23 @@ use crate::context::NodeContext;
 use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::core::error::NodeError;
 use crate::features::assignment::build::AssignmentCandidate;
-use crate::features::assignment::vote::vote_candidate;
-use crate::features::vote::{bitmap_index_in_group, member_groups};
+
+/// Live `(group, spool_index)` positions owned by `node` in `state.current`, sorted by group.
+pub(crate) fn owned_current_group_spools(
+    state: &ProtocolState,
+    node: Address,
+) -> Vec<(GroupIndex, u64)> {
+    let mut positions = Vec::new();
+    for group in state.current.groups() {
+        for (position, spool) in group.spools.iter().enumerate() {
+            if spool.node == node {
+                positions.push((group.id, position as u64));
+            }
+        }
+    }
+    positions.sort_by_key(|&(group, pos)| (group.0, pos));
+    positions
+}
 
 pub async fn submit_assignment_proposal<Db, Cluster, Blockchain>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -65,7 +79,7 @@ where
         submit_propose_assignment(ctx, candidate.voting_epoch, candidate.hash),
     )
     .await;
-    // Both outcomes mean the vote account for this hash exists.
+    // Both outcomes mean the proposal account for this hash exists.
     if matches!(
         outcome,
         TxOutcome::Confirmed(_)
@@ -191,32 +205,7 @@ where
     Blockchain: Rpc + 'static,
 {
     let me = ctx.node_address();
-    let vote = vote_candidate(candidate);
-    for group in member_groups(&state, me) {
-        let sigs = ctx
-            .store
-            .iter_vote_sigs(vote, group)
-            .map_err(|e| NodeError::Store(format!("iter_vote_sigs: {e}")))?;
-
-        let mut indices = Vec::with_capacity(sigs.len());
-        let mut partials = Vec::with_capacity(sigs.len());
-
-        for (signer, signature) in sigs {
-            let Some(index) = bitmap_index_in_group(state, group, signer) else {
-                continue;
-            };
-            indices.push(index as usize);
-            partials.push(signature);
-        }
-
-        if (partials.len() as u64) < ctx.params().thresholds.assignment {
-            continue;
-        }
-
-        let bitmap = SpoolBitmap::from_indices(&indices);
-        let aggregate = BlsSignature::aggregate(&partials)
-            .map_err(|e| NodeError::Store(format!("aggregate assignment sigs: {e:?}")))?;
-
+    for (group, spool_index) in owned_current_group_spools(state, me) {
         let outcome = submit_if_at_tip(
             &ctx.ingest,
             "vote_assignment",
@@ -225,8 +214,7 @@ where
                 candidate.voting_epoch,
                 candidate.hash,
                 group,
-                bitmap,
-                aggregate,
+                spool_index,
                 candidate.root,
                 candidate.settings,
             ),
@@ -464,7 +452,7 @@ where
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use tape_api::program::tapedrive::assignment_vote_pda;
+    use tape_api::program::tapedrive::assignment_proposal_pda;
     use tape_crypto::Hash;
 
     use super::*;
@@ -494,7 +482,7 @@ mod tests {
     }
 
     async fn has_vote_account(ctx: &TestContext, candidate: &AssignmentCandidate) -> bool {
-        let (vote, _) = assignment_vote_pda(
+        let (vote, _) = assignment_proposal_pda(
             candidate.voting_epoch,
             candidate.target_epoch,
             candidate.hash,
@@ -566,7 +554,7 @@ mod tests {
         assert!(!has_vote_account(&ctx, &candidate).await);
     }
 
-    // a node that proposes a hash another node got in first learns the vote account exists
+    // a node that proposes a hash another node got in first learns the proposal account exists
     #[tokio::test]
     async fn lost_race_is_recorded() {
         let harness = closing_harness().await;

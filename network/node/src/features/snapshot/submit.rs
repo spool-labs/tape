@@ -6,12 +6,10 @@ use std::sync::{Arc, Mutex};
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::errors::TapeError;
-use tape_core::bls::BlsSignature;
 use tape_core::system::EpochPhase;
-use tape_core::types::{EpochNumber, SpoolBitmap};
+use tape_core::types::EpochNumber;
 use tape_crypto::Hash;
 use tape_protocol::{Api, ProtocolState};
-use tape_store::ops::VoteOps;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -19,9 +17,8 @@ use crate::chain::{submit_finalize_snapshot, submit_propose_snapshot, submit_vot
 use crate::context::NodeContext;
 use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::core::error::NodeError;
+use crate::features::assignment::submit::owned_current_group_spools;
 use crate::features::snapshot::build::{persist_snapshot_candidate, SnapshotCandidate};
-use crate::features::snapshot::vote::vote_candidate;
-use crate::features::vote::{bitmap_index_in_group, member_groups};
 
 pub async fn submit_snapshot_proposal<Db, Cluster, Blockchain>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -44,10 +41,10 @@ where
         return Ok(());
     }
 
-    // Skip proposing if a proposal for this same hash already landed, or the
+    // Skip proposing if a proposal for this same vote hash already landed, or the
     // round already reached a canonical snapshot hash. A proposal for any
     // other hash says nothing about this one.
-    let own = (candidate.voting_epoch, candidate.hash);
+    let own = (candidate.voting_epoch, candidate.vote_hash);
     if proposed.lock().is_ok_and(|seen| seen.contains(&own)) {
         return Ok(());
     }
@@ -62,11 +59,11 @@ where
     let outcome = submit_if_at_tip(
         &ctx.ingest,
         "propose_snapshot",
-        submit_propose_snapshot(ctx, candidate.voting_epoch, candidate.hash),
+        submit_propose_snapshot(ctx, candidate.voting_epoch, candidate.vote_hash),
     )
     .await;
 
-    // Both outcomes mean the vote account for this hash exists.
+    // Both outcomes mean the proposal account for this hash exists.
     if matches!(
         outcome,
         TxOutcome::Confirmed(_)
@@ -84,7 +81,7 @@ where
         TxOutcome::Confirmed(txid) => {
             info!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 %txid,
                 "snapshot: proposal submitted"
             );
@@ -95,7 +92,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 ?err,
                 "snapshot: proposal program error"
             );
@@ -106,7 +103,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 %err,
                 "snapshot: proposal already submitted"
             );
@@ -117,7 +114,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 %err,
                 "snapshot: stale proposal ignored"
             );
@@ -128,7 +125,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 %err,
                 "snapshot: proposal transaction rejected"
             );
@@ -139,7 +136,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 %err,
                 "snapshot: proposal transport error"
             );
@@ -147,7 +144,7 @@ where
         TxOutcome::SkippedStale => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.vote_hash,
                 "snapshot: proposal deferred, ingest stale"
             );
         }
@@ -192,42 +189,18 @@ where
     Blockchain: Rpc + 'static,
 {
     let me = ctx.node_address();
-    let vote = vote_candidate(candidate);
-    for group in member_groups(&state, me) {
-        let sigs = ctx
-            .store
-            .iter_vote_sigs(vote, group)
-            .map_err(|e| NodeError::Store(format!("iter_vote_sigs: {e}")))?;
-
-        let mut indices = Vec::with_capacity(sigs.len());
-        let mut partials = Vec::with_capacity(sigs.len());
-
-        for (signer, signature) in sigs {
-            let Some(index) = bitmap_index_in_group(state, group, signer) else {
-                continue;
-            };
-            indices.push(index as usize);
-            partials.push(signature);
-        }
-
-        if (partials.len() as u64) < ctx.params().thresholds.snapshot {
-            continue;
-        }
-
-        let bitmap = SpoolBitmap::from_indices(&indices);
-        let aggregate = BlsSignature::aggregate(&partials)
-            .map_err(|e| NodeError::Store(format!("aggregate snapshot sigs: {e:?}")))?;
-
+    for (group, spool_index) in owned_current_group_spools(state, me) {
         let outcome = submit_if_at_tip(
             &ctx.ingest,
             "vote_snapshot",
             submit_vote_snapshot(
                 ctx,
                 candidate.voting_epoch,
-                candidate.hash,
+                candidate.vote_hash,
+                candidate.snapshot_hash,
+                candidate.payout_root,
                 group,
-                bitmap,
-                aggregate,
+                spool_index,
             ),
         )
         .await;
@@ -237,8 +210,9 @@ where
                 info!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     %txid,
-                    "snapshot: group vote submitted"
+                    "snapshot: vote submitted"
                 );
             }
             TxOutcome::Rejected {
@@ -248,7 +222,8 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
-                    "snapshot: group already voted"
+                    spool_index,
+                    "snapshot: already voted"
                 );
             }
             TxOutcome::Rejected {
@@ -258,6 +233,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     "snapshot: vote phase already changed"
                 );
             }
@@ -268,6 +244,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     ?err,
                     "snapshot: vote program error"
                 );
@@ -279,6 +256,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     %err,
                     "snapshot: vote already applied"
                 );
@@ -290,6 +268,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     %err,
                     "snapshot: stale vote ignored"
                 );
@@ -301,6 +280,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     %err,
                     "snapshot: vote transaction rejected"
                 );
@@ -312,6 +292,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     %err,
                     "snapshot: vote transport error"
                 );
@@ -320,6 +301,7 @@ where
                 debug!(
                     epoch = candidate.target_epoch.0,
                     group = group.0,
+                    spool_index,
                     "snapshot: vote deferred, ingest stale"
                 );
             }
@@ -368,7 +350,7 @@ where
         TxOutcome::Confirmed(txid) => {
             info!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 %txid,
                 "snapshot: finalized"
             );
@@ -379,7 +361,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 "snapshot: finalize phase already changed"
             );
         }
@@ -389,7 +371,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 ?err,
                 "snapshot: finalize program error"
             );
@@ -400,7 +382,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: finalization already applied"
             );
@@ -411,7 +393,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: stale finalization ignored"
             );
@@ -422,7 +404,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: finalize transaction rejected"
             );
@@ -433,7 +415,7 @@ where
         } => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 %err,
                 "snapshot: finalize transport error"
             );
@@ -441,7 +423,7 @@ where
         TxOutcome::SkippedStale => {
             debug!(
                 epoch = candidate.target_epoch.0,
-                hash = %candidate.hash,
+                hash = %candidate.snapshot_hash,
                 "snapshot: finalize deferred, ingest stale"
             );
         }
@@ -452,8 +434,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use tape_api::program::tapedrive::snapshot_vote_pda;
+    use bytemuck::Zeroable;
+    use tape_api::program::tapedrive::snapshot_proposal_pda;
     use tape_api::state::Tape;
+    use tape_core::system::hash_snapshot_vote;
     use tape_core::types::SlotNumber;
 
     use super::*;
@@ -461,11 +445,16 @@ mod tests {
     use crate::harness::{NodeHarness, TestContext};
 
     fn candidate(epoch: EpochNumber) -> SnapshotCandidate {
+        let snapshot_hash = Hash::new_unique();
+        let payout_root = Hash::zeroed();
+        let vote_hash = hash_snapshot_vote(snapshot_hash, payout_root);
         SnapshotCandidate {
             voting_epoch: epoch,
             target_epoch: epoch.prev(),
             end_slot: SlotNumber(1),
-            hash: Hash::new_unique(),
+            snapshot_hash,
+            payout_root,
+            vote_hash,
             tape: Tape::snapshot(epoch.prev()),
             tracks: Vec::new(),
         }
@@ -482,10 +471,10 @@ mod tests {
     }
 
     async fn has_vote_account(ctx: &TestContext, candidate: &SnapshotCandidate) -> bool {
-        let (vote, _) = snapshot_vote_pda(
+        let (vote, _) = snapshot_proposal_pda(
             candidate.voting_epoch,
             candidate.target_epoch,
-            candidate.hash,
+            candidate.vote_hash,
         );
         ctx.rpc.rpc().get_account(&vote).await.is_ok()
     }
@@ -515,7 +504,7 @@ mod tests {
         ctx.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.hash);
+        let own = (candidate.voting_epoch, candidate.vote_hash);
         let other = (candidate.voting_epoch, Hash::new_unique());
         let proposed = Mutex::new(HashSet::from([other]));
 
@@ -535,7 +524,7 @@ mod tests {
         ctx.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.hash);
+        let own = (candidate.voting_epoch, candidate.vote_hash);
         let proposed = Mutex::new(HashSet::from([own]));
 
         submit_snapshot_proposal(&ctx, &candidate, &CancellationToken::new(), &proposed)
@@ -545,7 +534,7 @@ mod tests {
         assert!(!has_vote_account(&ctx, &candidate).await);
     }
 
-    // a node that proposes a hash another node got in first learns the vote account exists
+    // a node that proposes a hash another node got in first learns the proposal account exists
     #[tokio::test]
     async fn lost_race_is_recorded() {
         let harness = snapshot_harness().await;
@@ -554,7 +543,7 @@ mod tests {
         second.ingest.publish(IngestState::AtTip);
 
         let candidate = candidate(harness.epoch());
-        let own = (candidate.voting_epoch, candidate.hash);
+        let own = (candidate.voting_epoch, candidate.vote_hash);
         let cancel = CancellationToken::new();
         submit_snapshot_proposal(&first, &candidate, &cancel, &Mutex::new(HashSet::new()))
             .await

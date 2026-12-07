@@ -1,15 +1,16 @@
+use tape_core::block::FEE_VAULT_COUNT;
 use tape_core::encoding::EncodingProfile;
 use tape_core::spooler::GroupIndex;
 use tape_core::types::{BasisPoints, EpochDuration, EpochNumber, StorageUnits};
-use tape_core::types::coin::{Coin, TAPE};
+use tape_core::types::coin::{Coin, SOL, TAPE};
 use tape_solana::*;
 use tape_crypto::address::Address;
 
 use crate::genesis::GenesisConfig;
 use crate::program::tapedrive;
 use crate::program::tapedrive::{
-    archive_ata, archive_pda, epoch_pda, event_pda, group_pda, subsidy_ata, subsidy_pda,
-    system_pda, EVENT_ADDRESS,
+    archive_ata, archive_pda, epoch_pda, event_pda, fee_vault_pda, group_pda, subsidy_ata,
+    subsidy_pda, system_pda, EVENT_ADDRESS,
 };
 use crate::program::token::mint_pda;
 use crate::utils::ata;
@@ -29,6 +30,9 @@ pub struct CreateSystem {
 
     /// What the network assumes about its nodes (TrustModel as u64).
     pub trust_model: u64,
+
+    /// Grace slots after `AdvanceEpoch` for previous-epoch block close-out.
+    pub close_grace_slots: u64,
 }
 
 #[repr(C)]
@@ -57,6 +61,15 @@ pub struct StartNetwork {
 
     /// TAPE flux units transferred into the subsidy vault.
     pub subsidy_amount: Coin<TAPE>,
+
+    /// Initial target coded tracks per group in a certification block.
+    pub block_size: u64,
+
+    /// Initial upload window in slots before a block freezes.
+    pub upload_window: u64,
+
+    /// Initial block fee per coded track written to epoch.preferences.
+    pub block_fee: Coin<SOL>,
 }
 
 
@@ -67,15 +80,22 @@ pub fn build_create_system_ix(
 ) -> Instruction {
     let (system_address, _) = system_pda();
 
+    let mut accounts = Vec::with_capacity(5 + usize::from(FEE_VAULT_COUNT));
+    accounts.extend_from_slice(&[
+        AccountMeta::new(fee_payer.into(), true),
+        AccountMeta::new_readonly(authority.into(), true),
+        AccountMeta::new(system_address.into(), false),
+        AccountMeta::new_readonly(system_program::ID, false),
+        AccountMeta::new_readonly(sysvar::rent::ID, false),
+    ]);
+    for vault_index in 0..FEE_VAULT_COUNT {
+        let (vault_address, _) = fee_vault_pda(vault_index);
+        accounts.push(AccountMeta::new(vault_address.into(), false));
+    }
+
     Instruction {
         program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(authority.into(), true),
-            AccountMeta::new(system_address.into(), false),
-            AccountMeta::new_readonly(system_program::ID, false),
-            AccountMeta::new_readonly(sysvar::rent::ID, false),
-        ],
+        accounts,
         data: CreateSystem {
             committee_size: config.committee_size,
             spool_groups: config.spool_groups,
@@ -83,6 +103,7 @@ pub fn build_create_system_ix(
             max_epoch_duration: config.max_epoch_duration,
             profile: config.profile.into(),
             trust_model: config.trust_model.into(),
+            close_grace_slots: config.close_grace_slots,
         }.to_bytes(),
     }
 }
@@ -200,6 +221,9 @@ pub fn build_start_network_ix(
             epoch_duration: config.epoch_duration,
             challenge_cadence: config.challenge_cadence,
             subsidy_amount: config.subsidy_amount,
+            block_size: config.block_size,
+            upload_window: config.upload_window,
+            block_fee: config.block_fee,
         }.to_bytes(),
     }
 }

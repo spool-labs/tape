@@ -11,6 +11,7 @@ pub enum RouteError {
     BlacklistedObject,
     NotInCommittee,
     InvalidSignature,
+    UploadWindowExpired,
     Internal(String),
     /// The request body failed to read, answered as the `Bytes` extractor would
     Body(BytesRejection),
@@ -29,6 +30,9 @@ impl IntoResponse for RouteError {
             Self::NotInCommittee => (StatusCode::FORBIDDEN, "not in committee").into_response(),
             Self::InvalidSignature => {
                 (StatusCode::UNAUTHORIZED, "invalid signature").into_response()
+            }
+            Self::UploadWindowExpired => {
+                (StatusCode::GONE, "upload window expired").into_response()
             }
             Self::Internal(message) => {
                 tracing::error!("http internal error: {message}");

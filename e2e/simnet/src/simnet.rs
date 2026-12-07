@@ -5,6 +5,7 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use tape_core::encoding::ErasureCode;
 use tape_core::thresholds::TrustModel;
+use tape_core::types::coin::{Coin, SOL};
 use tokio::task::JoinHandle;
 
 use crate::chain::ChainFixture;
@@ -57,6 +58,26 @@ impl SimnetBuilder {
     /// Whether nodes run challenge rounds, off by default.
     pub fn challenge(mut self, enabled: bool) -> Self {
         self.config.challenge.enabled = enabled;
+        self
+    }
+
+    pub fn block_size(mut self, block_size: u64) -> Self {
+        self.config.block_size = block_size;
+        self
+    }
+
+    pub fn upload_window(mut self, upload_window: u64) -> Self {
+        self.config.upload_window = upload_window;
+        self
+    }
+
+    pub fn block_fee(mut self, block_fee: Coin<SOL>) -> Self {
+        self.config.block_fee = block_fee;
+        self
+    }
+
+    pub fn close_grace_slots(mut self, close_grace_slots: u64) -> Self {
+        self.config.close_grace_slots = close_grace_slots;
         self
     }
 

@@ -14,8 +14,6 @@ pub const OBSERVE_BOARD_PATH: &str = tape_observe_api::BOARD_PATH;
 pub const OBSERVE_NETWORK_PATH: &str = tape_observe_api::NETWORK_PATH;
 pub const OBSERVE_STREAM_PATH: &str = tape_observe_api::STREAM_PATH;
 
-pub const VOTE_PATH: &str = "/v1/votes";
-
 pub const CHALLENGE_PATH: &str = "/v1/challenges";
 pub const CHALLENGE_BOARD_PATH: &str = "/v1/challenges/board";
 
@@ -32,11 +30,9 @@ pub const READER_SHARES_LIST_PATH: &str = "/v1/readers/{reader_id}/shares";
 
 pub const TRACK_PATH: &str = "/v1/tracks/{track_id}";
 pub const TRACK_DATA_PATH: &str = "/v1/tracks/{track_id}/data";
-pub const TRACK_INCONSISTENCY_PATH: &str = "/v1/tracks/{track_id}/inconsistency";
 pub const TRACK_NAME_PATH: &str = "/v1/tracks/{track_id}/name";
 pub const TRACK_PROOF_PATH: &str = "/v1/tracks/{track_id}/proof";
 pub const TRACK_REPAIR_PATH: &str = "/v1/tracks/{track_id}/repair";
-pub const TRACK_SIGN_PATH: &str = "/v1/tracks/{track_id}/sign";
 pub const TRACK_SLICE_PATH: &str = "/v1/tracks/{track_id}/slices/{spool_id}";
 pub const TRACK_SLICE_WINDOW_PATH: &str = "/v1/tracks/{track_id}/slices/{spool_id}/window/{offset}/{len}";
 pub const TRACK_SLICE_STATUS_PATH: &str = "/v1/tracks/{track_id}/slices/{spool_id}/status";
@@ -105,16 +101,8 @@ pub fn list_shares_by_reader_url(reader_id: &str) -> String {
     format!("/v1/readers/{reader_id}/shares")
 }
 
-pub fn sign_url(track_id: &str) -> String {
-    format!("/v1/tracks/{track_id}/sign")
-}
-
 pub fn repair_url(track_id: &str) -> String {
     format!("/v1/tracks/{track_id}/repair")
-}
-
-pub fn inconsistency_url(track_id: &str) -> String {
-    format!("/v1/tracks/{track_id}/inconsistency")
 }
 
 #[cfg(test)]
@@ -136,8 +124,6 @@ mod tests {
         assert_eq!(list_shares_by_tape_url("def"), "/v1/tapes/def/shares");
         assert_eq!(list_shares_by_reader_url("ghi"), "/v1/readers/ghi/shares");
         assert_eq!(status_url("abc"), "/v1/tracks/abc/status");
-        assert_eq!(sign_url("abc"), "/v1/tracks/abc/sign");
         assert_eq!(repair_url("abc"), "/v1/tracks/abc/repair");
-        assert_eq!(inconsistency_url("abc"), "/v1/tracks/abc/inconsistency");
     }
 }

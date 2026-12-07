@@ -2,12 +2,13 @@
 
 pub mod archive;
 pub mod blacklist;
+pub mod block;
 pub mod epoch;
 pub mod error;
 pub mod node;
+pub mod permission;
 pub mod pool;
-pub mod reader_key;
-pub mod share;
+pub mod reader;
 pub mod system;
 pub mod tape;
 pub mod track;
@@ -25,6 +26,10 @@ use crate::system::{
     process_start_network,
 };
 use crate::blacklist::{process_add_to_blacklist, process_remove_from_blacklist};
+use crate::block::{
+    process_claim_block_fees,
+    process_propose_block,
+};
 use crate::epoch::{
     process_advance_epoch,
     process_commit_epoch,
@@ -36,7 +41,8 @@ use crate::node::{
     process_join_committee,
     process_register_node,
     process_set_authority,
-    process_set_bls_pubkey,
+    process_set_block_fee,
+    process_set_block_size,
     process_set_burn_fee_bps,
     process_set_challenge_cadence,
     process_set_commission_rate,
@@ -52,6 +58,12 @@ use crate::node::{
     process_set_spool_size,
     process_set_storage_price,
     process_set_subsidy_decay_bps,
+    process_set_upload_window,
+    process_set_vote_authority,
+};
+use crate::permission::{
+    process_close_permission,
+    process_create_permission,
 };
 use crate::pool::{
     process_advance_pool,
@@ -61,13 +73,9 @@ use crate::pool::{
     process_stake_with_pool,
     process_unstake_from_pool,
 };
-use crate::reader_key::{
-    process_close_reader_key,
-    process_register_reader_key,
-};
-use crate::share::{
-    process_close_share,
-    process_create_share,
+use crate::reader::{
+    process_close_reader,
+    process_register_reader,
 };
 use crate::tape::{
     process_close_tape,
@@ -81,9 +89,7 @@ use crate::tape::{
     process_set_tape_delegate,
 };
 use crate::track::{
-    process_certify_track,
     process_delete_track,
-    process_invalidate_track,
     process_track_write,
 };
 use crate::vote::{
@@ -91,10 +97,12 @@ use crate::vote::{
     process_finalize_snapshot,
     process_propose_assignment,
     process_propose_eviction,
+    process_propose_invalidation,
     process_propose_snapshot,
     process_propose_standby,
     process_vote_assignment,
     process_vote_eviction,
+    process_vote_invalidation,
     process_vote_snapshot,
     process_vote_standby,
 };
@@ -137,7 +145,7 @@ pub fn process_instruction(
         TapeInstruction::JoinCommittee => process_join_committee(accounts, data)?,
         TapeInstruction::SetAuthority => process_set_authority(accounts, data)?,
         TapeInstruction::SetName => process_set_name(accounts, data)?,
-        TapeInstruction::SetBlsPubkey => process_set_bls_pubkey(accounts, data)?,
+        TapeInstruction::SetVoteAuthority => process_set_vote_authority(accounts, data)?,
         TapeInstruction::SetNetworkAddress => process_set_network_address(accounts, data)?,
         TapeInstruction::SetNetworkTls => process_set_network_tls(accounts, data)?,
         TapeInstruction::SetCommissionRate => process_set_commission_rate(accounts, data)?,
@@ -153,6 +161,9 @@ pub fn process_instruction(
         TapeInstruction::SetMaxReservationEpochs => process_set_max_reservation_epochs(accounts, data)?,
         TapeInstruction::SetChallengeCadence => process_set_challenge_cadence(accounts, data)?,
         TapeInstruction::ClaimCommission => process_claim_commission(accounts, data)?,
+        TapeInstruction::SetBlockSize => process_set_block_size(accounts, data)?,
+        TapeInstruction::SetUploadWindow => process_set_upload_window(accounts, data)?,
+        TapeInstruction::SetBlockFee => process_set_block_fee(accounts, data)?,
         TapeInstruction::AddToBlacklist => process_add_to_blacklist(accounts, data)?,
         TapeInstruction::RemoveFromBlacklist => process_remove_from_blacklist(accounts, data)?,
 
@@ -178,8 +189,6 @@ pub fn process_instruction(
         // Track
         TapeInstruction::TrackWrite => process_track_write(accounts, data)?,
         TapeInstruction::DeleteTrack => process_delete_track(accounts, data)?,
-        TapeInstruction::CertifyTrack => process_certify_track(accounts, data)?,
-        TapeInstruction::InvalidateTrack => process_invalidate_track(accounts, data)?,
 
         // Vote
         TapeInstruction::ProposeSnapshot => process_propose_snapshot(accounts, data)?,
@@ -192,15 +201,21 @@ pub fn process_instruction(
         TapeInstruction::VoteEviction => process_vote_eviction(accounts, data)?,
         TapeInstruction::ProposeStandby => process_propose_standby(accounts, data)?,
         TapeInstruction::VoteStandby => process_vote_standby(accounts, data)?,
+        TapeInstruction::ProposeInvalidation => process_propose_invalidation(accounts, data)?,
+        TapeInstruction::VoteInvalidation => process_vote_invalidation(accounts, data)?,
 
         // Event
         TapeInstruction::Event => process_event(accounts, data)?,
 
-        // Share
-        TapeInstruction::CreateShare => process_create_share(accounts, data)?,
-        TapeInstruction::CloseShare => process_close_share(accounts, data)?,
-        TapeInstruction::RegisterReaderKey => process_register_reader_key(accounts, data)?,
-        TapeInstruction::CloseReaderKey => process_close_reader_key(accounts, data)?,
+        // Permission & Reader
+        TapeInstruction::CreatePermission => process_create_permission(accounts, data)?,
+        TapeInstruction::ClosePermission => process_close_permission(accounts, data)?,
+        TapeInstruction::RegisterReader => process_register_reader(accounts, data)?,
+        TapeInstruction::CloseReader => process_close_reader(accounts, data)?,
+
+        // Block & Fees
+        TapeInstruction::ProposeBlock => process_propose_block(accounts, data)?,
+        TapeInstruction::ClaimBlockFees => process_claim_block_fees(accounts, data)?,
     }
 
     Ok(())

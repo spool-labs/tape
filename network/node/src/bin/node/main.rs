@@ -40,10 +40,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a fresh per-node key bundle (identity, BLS, TLS) and a
+    /// Generate a fresh per-node key bundle (identity, vote, TLS) and a
     /// starter node.yaml. Used by operators and by tape-network.
     Keygen(keygen::KeygenArgs),
-    /// Propose, sign, and submit manual eviction or standby votes
+    /// Propose and submit manual eviction, standby, or invalidation votes
     Vote(vote::VoteArgs),
     /// Print the boot marker (Cargo version + git sha).
     Version,

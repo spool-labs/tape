@@ -290,7 +290,7 @@ fn readable_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
     if state.blacklists.denies(resolved.track_address, track.tape) {
         return Err(S3Error::Removed);
     }
-    if !track.is_certified() {
+    if !track.is_readable() {
         return Err(S3Error::NoSuchKey);
     }
     Ok(track)

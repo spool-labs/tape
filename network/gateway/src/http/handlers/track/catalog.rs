@@ -7,13 +7,14 @@ use axum::response::IntoResponse;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::TrackAddress;
+use tape_core::tape::TapeFlags;
 use tape_core::track::TRACK_TREE_HEIGHT;
 use tape_core::track::types::{CompressedTrack, CompressedTrackProof, KeyKind};
 use tape_core::types::TrackNumber;
 use tape_crypto::Hash;
 use tape_crypto::address::Address;
 use tape_crypto::merkle::{MerkleLeafTree, hash_leaf};
-use tape_node::features::block::pending_tracks::PendingTracks;
+use tape_node::features::ingest::pending_tracks::PendingTracks;
 use tape_protocol::Api;
 use tape_protocol::api::{
     FindTrackByNameRequest, FindTrackRequest, ListObjectsRequest, ListObjectsResponse,
@@ -111,12 +112,13 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .iter_tracks_by_tape_from(track.tape, tape.id, tape.tree_start.checked_prev(), leaf_count)
         .map_err(store_error)?;
 
+    let is_system = TapeFlags::is_system(tape.flags);
     for tape_track in merge_pending_tape_tracks(&state, Some(&tape), disk_tracks, pending_tracks) {
         let Some(index) = (tape_track.track_number.0 as usize).checked_sub(tree_start) else {
             continue;
         };
         if index < leaf_count {
-            leaves[index] = tape_track.get_hash();
+            leaves[index] = tape_track.onchain_leaf(is_system).get_hash();
         }
     }
 
@@ -126,7 +128,7 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
     binary_response(&TrackProofResponse {
         proof: CompressedTrackProof {
-            state: track,
+            state: track.onchain_leaf(is_system),
             proof,
         }
         .pack(),
@@ -213,14 +215,14 @@ fn find_track_in<Db: Store>(
         None => Vec::new(),
     };
     // An object track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
-    // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
-    // an in-progress `Prepare` (`K_next`) is never exposed before certification.
+    // Keyring tracks (`KeyKind::Share`) must be readable (Certified, or Coded+Registered while
+    // awaiting async block certification) and never Invalidated or forged Inline+Registered.
     let mut matches =
         merge_pending_tape_tracks_in(pending, tape_row.as_ref(), disk_tracks, pending_tracks)
             .into_iter()
             .filter(|track| track.key_hash == request.key_hash)
             .filter(|track| track.key_kind_enum() == Some(key_kind))
-            .filter(|track| key_kind != KeyKind::Share || track.is_certified())
+            .filter(|track| key_kind != KeyKind::Share || track.is_readable())
             .collect::<Vec<_>>();
     matches.sort_by_key(|track| track.track_number.0);
 
@@ -474,7 +476,7 @@ mod tests {
     use tape_core::track::types::{KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber};
     use tape_crypto::hash::hash;
-    use tape_node::features::store::apply::{apply_slot, DeletePolicy};
+    use tape_node::features::store::apply::{apply_slot, ApplyParams, DeletePolicy};
 
     use super::*;
 
@@ -544,7 +546,7 @@ mod tests {
                 SlotNumber(20),
                 None,
                 &events,
-                TAPENET_PROFILE,
+                ApplyParams::for_profile(TAPENET_PROFILE),
                 DeletePolicy::AtOnce,
             )
             .expect("apply write");
@@ -601,8 +603,8 @@ mod tests {
         assert_eq!(shelf.track_by_name(NAME), Some(older.state));
     }
 
-    // a lookup by name finds a confirmed write before its certify and after
-    // it, as a node does, ahead of the older final write under the name
+    // a lookup by name finds a confirmed coded write before block certification,
+    // ahead of the older final write under the name
     #[test]
     fn lookup_uncertified() {
         let shelf = Shelf::new();
@@ -610,14 +612,10 @@ mod tests {
         let mut newer = shelf.named_write(6, NAME);
         newer.state.value_kind = ValueKind::Coded as u8;
         newer.state.state = TrackState::Registered as u8;
-        let certified = CompressedTrack { state: TrackState::Certified as u8, ..newer.state };
         shelf.store_write(&older);
 
         shelf.confirm_write(&newer);
         assert_eq!(shelf.track_by_name(NAME), Some(newer.state));
-
-        shelf.pending.apply_certify(SlotNumber(31), newer.state.address());
-        assert_eq!(shelf.track_by_name(NAME), Some(certified));
     }
 
     // a lookup by name has nothing for a name no track was written under
@@ -694,7 +692,7 @@ mod tests {
             SlotNumber(21),
             None,
             &events,
-            TAPENET_PROFILE,
+            ApplyParams::for_profile(TAPENET_PROFILE),
             DeletePolicy::AtOnce,
         )
         .expect("apply invalidate");
@@ -725,24 +723,24 @@ mod tests {
         assert_eq!(shelf.name_of(&unknown), None);
     }
 
-    // find_track returns certified KeyKind::Share keyrings and ignores uncertified ones
+    // find_track returns readable KeyKind::Share keyrings and ignores unreadable ones
     #[test]
-    fn find_track_share_requires_certified() {
+    fn find_track_share_requires_readable() {
         use tape_protocol::api::ops::FindTrackVersion;
 
         let shelf = Shelf::new();
         let key_hash = tape_core::share::keyring_key_hash(hash(b"photos/"), 1);
 
-        let mut registered = shelf.named_write(1, b"");
-        registered.state.key_hash = key_hash;
-        registered.state.key_kind = KeyKind::Share as u8;
-        registered.state.value_kind = ValueKind::Coded as u8;
-        registered.state.state = TrackState::Registered as u8;
-        registered.state.flags = TrackFlags::PRIVATE as u8;
-        registered.object = None;
+        let mut forged_inline = shelf.named_write(1, b"");
+        forged_inline.state.key_hash = key_hash;
+        forged_inline.state.key_kind = KeyKind::Share as u8;
+        forged_inline.state.value_kind = ValueKind::Inline as u8;
+        forged_inline.state.state = TrackState::Registered as u8;
+        forged_inline.state.flags = TrackFlags::PRIVATE as u8;
+        forged_inline.object = None;
 
-        // Uncertified pending KeyKind::Share is invisible to both Latest and Number lookups.
-        shelf.confirm_write(&registered);
+        // Forged uncertified inline KeyKind::Share is invisible to both Latest and Number lookups.
+        shelf.confirm_write(&forged_inline);
         let latest_req = FindTrackRequest {
             key_hash,
             key_kind: KeyKind::Share as u8,
@@ -764,32 +762,31 @@ mod tests {
             None,
         );
 
-        // Once certified, find_track returns it.
-        shelf
-            .pending
-            .apply_certify(SlotNumber(31), registered.state.address());
-        let certified = CompressedTrack {
-            state: TrackState::Certified as u8,
-            ..registered.state
-        };
+        // Certified KeyKind::Share is visible.
+        let mut certified = forged_inline.clone();
+        certified.state.track_number = TrackNumber(2);
+        certified.state.state = TrackState::Certified as u8;
+        shelf.confirm_write(&certified);
         assert_eq!(
             find_track_in(&shelf.store, &shelf.pending, shelf.tape, &latest_req, KeyKind::Share)
                 .expect("find"),
-            Some(certified),
+            Some(certified.state),
         );
 
-        // A newer uncertified keyring at the same key_hash does not shadow the certified one.
-        let mut newer_uncertified = registered.clone();
-        newer_uncertified.state.track_number = TrackNumber(2);
-        shelf.confirm_write(&newer_uncertified);
+        // A newer coded+registered keyring at the same key_hash is immediately readable.
+        let mut newer_coded = certified.clone();
+        newer_coded.state.track_number = TrackNumber(3);
+        newer_coded.state.value_kind = ValueKind::Coded as u8;
+        newer_coded.state.state = TrackState::Registered as u8;
+        shelf.confirm_write(&newer_coded);
         assert_eq!(
             find_track_in(&shelf.store, &shelf.pending, shelf.tape, &latest_req, KeyKind::Share)
                 .expect("find"),
-            Some(certified),
+            Some(newer_coded.state),
         );
 
-        // By contrast, non-Share (Name) tracks still return uncertified registrations.
-        let mut uncertified_name = shelf.named_write(3, NAME);
+        // By contrast, non-Share (Name) tracks return uncertified registrations.
+        let mut uncertified_name = shelf.named_write(4, NAME);
         uncertified_name.state.value_kind = ValueKind::Coded as u8;
         uncertified_name.state.state = TrackState::Registered as u8;
         shelf.confirm_write(&uncertified_name);

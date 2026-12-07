@@ -87,8 +87,8 @@ async fn late_join_inner() {
             .await
             .expect("upload replay track");
         assert!(
-            track.is_certified(),
-            "replay track should be certified before snapshot"
+            track.is_registered(),
+            "replay track starts Registered and certifies asynchronously before snapshot"
         );
 
         while scenario

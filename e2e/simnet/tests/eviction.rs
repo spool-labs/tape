@@ -152,7 +152,7 @@ async fn eviction_inner() {
         "every node but the target should count in the target epoch"
     );
     assert_eq!(
-        epoch.holder_count, COMMITTEE_NODES as u64,
+        epoch.active_count, COMMITTEE_NODES as u64,
         "every place should stay filled after the spare backfills"
     );
     assert_eq!(

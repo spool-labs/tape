@@ -716,7 +716,7 @@ async fn assert_named_file(
     // an on-chain file share covers the file track and both chunk tracks
     let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     owner
-        .register_reader_key(&file_identity)
+        .register_reader(&file_identity)
         .await
         .expect("register file reader PQ key");
     let share_info = owner

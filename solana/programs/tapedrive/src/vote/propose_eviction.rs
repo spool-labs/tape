@@ -2,7 +2,6 @@ use core::mem::size_of;
 
 use tape_api::event::VoteProposed;
 use tape_api::program::prelude::*;
-use tape_core::cert::eviction_vote_hash;
 use tape_crypto::Address;
 
 pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
@@ -12,7 +11,7 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         system_info,
         voting_epoch_info,
         target_epoch_info,
-        vote_info,
+        proposal_info,
         system_program_info,
         event_info,
         program_info,
@@ -57,11 +56,12 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         .as_account::<Epoch>(&tapedrive::ID)?;
 
     let node_hash = eviction_vote_hash(args.node);
-    let (vote_address, bump) = eviction_vote_pda(voting_epoch_id, target_epoch_id, args.node);
-    vote_info
+    let (proposal_address, bump) =
+        eviction_proposal_pda(voting_epoch_id, target_epoch_id, args.node);
+    proposal_info
         .is_empty()?
         .is_writable()?
-        .has_address(&vote_address.into())?;
+        .has_address(&proposal_address.into())?;
 
     let total_groups = usize::try_from(voting_epoch.total_groups)
         .map_err(|_| ProgramError::InvalidInstructionData)?;
@@ -70,17 +70,17 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
     }
 
     let bitmap_len = bytes_for_members(total_groups);
-    let size = 8 + size_of::<Vote>() + bitmap_len;
+    let size = 8 + size_of::<Proposal>() + bitmap_len;
 
-    create_account_with_size::<Vote>(
-        vote_info,
+    create_account_with_size::<Proposal>(
+        proposal_info,
         system_program_info,
         fee_payer_info,
         size,
         &tapedrive::ID,
         &[
-            VOTE,
-            VOTE_EVICTION,
+            PROPOSAL,
+            PROPOSAL_EVICTION,
             &voting_epoch_id.pack(),
             &target_epoch_id.pack(),
             args.node.as_ref(),
@@ -88,20 +88,20 @@ pub fn process_propose_eviction(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         bump,
     )?;
 
-    let vote = Vote::header_mut(vote_info, &tapedrive::ID)?;
-    vote.kind = VoteKind::Eviction as u64;
-    vote.hash = node_hash;
-    vote.voting_epoch = voting_epoch_id;
-    vote.target_epoch = target_epoch_id;
-    vote.registered_by = *fee_payer_info.key;
-    vote.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
+    let proposal = Proposal::header_mut(proposal_info, &tapedrive::ID)?;
+    proposal.kind = VoteKind::Eviction as u64;
+    proposal.hash = node_hash;
+    proposal.voting_epoch = voting_epoch_id;
+    proposal.target_epoch = target_epoch_id;
+    proposal.registered_by = *fee_payer_info.key;
+    proposal.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
 
-    let (_, bitmap) = Vote::read_mut(vote_info, &tapedrive::ID)?;
+    let (_, bitmap) = Proposal::read_mut(proposal_info, &tapedrive::ID)?;
     bitmap.fill(0);
 
     VoteProposed {
         kind: VoteKind::Eviction as u64,
-        vote: vote_address,
+        vote: proposal_address,
         voting_epoch: voting_epoch_id,
         target_epoch: target_epoch_id,
         hash: node_hash,
@@ -130,7 +130,7 @@ mod tests {
         let (system_address, _) = system_pda();
         let (voting_epoch_address, _) = epoch_pda(voting_epoch_id);
         let (target_epoch_address, _) = epoch_pda(target_epoch_id);
-        let (vote_address, _) = eviction_vote_pda(voting_epoch_id, target_epoch_id, node);
+        let (proposal_address, _) = eviction_proposal_pda(voting_epoch_id, target_epoch_id, node);
 
         let system = System {
             current_epoch: voting_epoch_id,
@@ -155,11 +155,11 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             pda(voting_epoch_address, voting_epoch.pack(), tapedrive::ID),
             pda(target_epoch_address, target_epoch.pack(), tapedrive::ID),
-            empty(vote_address),
+            empty(proposal_address),
             system_program(),
         ];
 
-        let vote = Vote {
+        let proposal = Proposal {
             kind: VoteKind::Eviction as u64,
             hash: node_hash,
             voting_epoch: voting_epoch_id,
@@ -174,9 +174,9 @@ mod tests {
             &accounts,
             &[
                 Check::success(),
-                Check::account(&Pubkey::from(vote_address))
+                Check::account(&Pubkey::from(proposal_address))
                     .owner(&tapedrive::ID)
-                    .data(vote.pack_with(&vec![0u8; bitmap_len]).as_ref())
+                    .data(proposal.pack_with(&vec![0u8; bitmap_len]).as_ref())
                     .build(),
             ],
         );

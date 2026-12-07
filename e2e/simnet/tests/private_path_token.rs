@@ -163,7 +163,7 @@ async fn private_path_token_inner() {
 
     let folder_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     owner
-        .register_reader_key(&folder_identity)
+        .register_reader(&folder_identity)
         .await
         .expect("register folder reader PQ key");
     let folder_share = owner
@@ -216,7 +216,7 @@ async fn private_path_token_inner() {
 
     let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     owner
-        .register_reader_key(&file_identity)
+        .register_reader(&file_identity)
         .await
         .expect("register file reader PQ key");
     let file_share = owner

@@ -167,7 +167,7 @@ async fn evict_and_join_inner(order: Order) {
         "the standby should hold a seat and one spool in epoch 3"
     );
     let turned = scenario.read_epoch().await.expect("read epoch 3");
-    assert_eq!(turned.holder_count, GROUP_SIZE as u64, "every spool should have an owner");
+    assert_eq!(turned.active_count, GROUP_SIZE as u64, "every spool should have an owner");
     scenario
         .wait_nodes_active(&[STANDBY_NODE], ACTIVE_TIMEOUT)
         .await

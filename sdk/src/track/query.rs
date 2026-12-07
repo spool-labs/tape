@@ -106,25 +106,11 @@ pub(crate) async fn queryable_peers<Blockchain: Rpc, Cluster: Api>(
     Ok(peers)
 }
 
-/// Race one request per peer, yielding results in completion order. The
-/// caller returns on the first useful response; dropping the stream cancels
-/// the rest.
-pub(crate) fn race_peers<PeerFuture>(
-    peers: Vec<Address>,
-    call: impl Fn(Address) -> PeerFuture,
-) -> FuturesUnordered<PeerFuture>
-where
-    PeerFuture: std::future::Future,
-{
-    peers.into_iter().map(call).collect()
-}
-
 /// Ask peers in a widening ladder rather than all at once.
 ///
-/// The old behaviour sent one request per peer, so every metadata lookup
-/// asked every node that holds a spool and rediscovered the dead ones. Here
-/// the best few peers are asked first and the circle widens only while nobody
-/// has answered, which keeps the latency of a race without its cost.
+/// The best few peers are asked first and the circle widens only while nobody
+/// has answered, keeping the latency of a race without querying every spool
+/// holder on each metadata lookup.
 ///
 /// Outcomes feed reputation, so the ordering improves as the client runs.
 pub(crate) async fn query_ladder<Blockchain, Cluster, PeerFuture, AcceptFuture, T>(
@@ -284,7 +270,7 @@ pub async fn query_find_track<Blockchain: Rpc, Cluster: Api>(
                 let valid = res.track.tape == *tape
                     && res.track.key_hash == key_hash
                     && res.track.key_kind_enum() == Some(KeyKind::Share)
-                    && res.track.is_certified();
+                    && res.track.is_readable();
                 return Ok(valid.then_some(res));
             }
             Ok(Some(res))

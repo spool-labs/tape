@@ -144,7 +144,10 @@ async fn inner() {
         .expect("upload blob");
 
     assert!(track.is_coded(), "uploaded track should be a blob track");
-    assert!(track.is_certified(), "uploaded blob track should be certified");
+    assert!(
+        track.is_registered(),
+        "uploaded blob track starts Registered before block certification"
+    );
 
     let before = group_owners(&scenario, track.group).await;
     wait_current_owner_slices(&scenario, &track_address, track.group, recovery_timeout)

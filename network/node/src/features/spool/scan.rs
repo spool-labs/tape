@@ -62,9 +62,9 @@ pub fn scan_next_page<Db: Store>(
     Ok(true)
 }
 
-/// The certify hook: when we own the spool and lack the track's track_data
-/// or our slice, an upload missing track added at `now`, when the track was
-/// certified. A missing track the scan already added stays as it is.
+/// Upload-repair hook: when we own the spool and lack the track's `track_data`
+/// or our slice, enqueue a `TrackOrigin::Upload` missing-track entry at `now`.
+/// A missing track the scan already added stays as it is.
 pub fn add_uploaded_track<Db: Store>(
     store: &TapeStore<Db>,
     spool: SpoolIndex,
@@ -198,20 +198,20 @@ mod tests {
         address
     }
 
-    /// A store owning group 0's spools at position 0, with four tracks
+    /// A store owning group 0's spools at position 0, with four pre-existing tracks
     fn owning_store() -> (TapeStore<MemoryStore>, Vec<Address>) {
         let store = test_store();
         put_tape(&store, SEED, EpochNumber(100), TrackNumber(0));
-        let scanning = SpoolState::new_scanning();
-        let near = VirtualGroup(0).spool_at(0);
-        let states = [(near, scanning), (FAR.spool_at(0), scanning)];
-        store.put_spool_states(&states).expect("states");
         let tracks = vec![
             write(&store, 0, VirtualGroup(0), true),
             write(&store, 1, VirtualGroup(0), false),
             write(&store, 2, VirtualGroup(0), true),
             write(&store, 3, FAR, true),
         ];
+        let scanning = SpoolState::new_scanning();
+        let near = VirtualGroup(0).spool_at(0);
+        let states = [(near, scanning), (FAR.spool_at(0), scanning)];
+        store.put_spool_states(&states).expect("states");
         (store, tracks)
     }
 
@@ -281,7 +281,7 @@ mod tests {
         assert!(is_ready(&store));
     }
 
-    // the certify hook adds an upload missing track on a spool we own that
+    // the upload-repair hook adds an upload missing track on a spool we own that
     // lacks the slice, and leaves a lost spool, a held slice and an earlier
     // missing track alone
     #[test]

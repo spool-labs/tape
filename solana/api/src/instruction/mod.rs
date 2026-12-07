@@ -2,12 +2,13 @@ use tape_solana::*;
 
 mod system;
 mod blacklist;
+mod block;
 mod epoch;
 mod exchange;
 mod node;
+mod permission;
 mod pool;
-mod reader_key;
-mod share;
+mod reader;
 mod stake;
 mod tape;
 mod token;
@@ -16,12 +17,13 @@ mod vote;
 
 pub use system::*;
 pub use blacklist::*;
+pub use block::*;
 pub use epoch::*;
 pub use exchange::*;
 pub use node::*;
+pub use permission::*;
 pub use pool::*;
-pub use reader_key::*;
-pub use share::*;
+pub use reader::*;
 pub use stake::*;
 pub use tape::*;
 pub use token::*;
@@ -84,7 +86,7 @@ pub enum TapeInstruction {
     JoinCommittee,
     SetAuthority,
     SetName,
-    SetBlsPubkey,
+    SetVoteAuthority,
     SetNetworkAddress,
     SetNetworkTls,
     SetCommissionRate,
@@ -100,6 +102,9 @@ pub enum TapeInstruction {
     SetMaxReservationEpochs,
     SetChallengeCadence,
     ClaimCommission,
+    SetBlockSize,
+    SetUploadWindow,
+    SetBlockFee,
 
     // Blacklist
     AddToBlacklist,
@@ -127,8 +132,6 @@ pub enum TapeInstruction {
     // Track
     TrackWrite = 0xB0,
     DeleteTrack,
-    CertifyTrack,
-    InvalidateTrack,
 
     // Vote
     ProposeSnapshot = 0xC0,
@@ -141,15 +144,21 @@ pub enum TapeInstruction {
     VoteEviction,
     ProposeStandby,
     VoteStandby,
+    ProposeInvalidation,
+    VoteInvalidation,
 
     // Event
     Event = 0xD0,
 
-    // Share
-    CreateShare = 0xE0,
-    CloseShare,
-    RegisterReaderKey = 0xE2,
-    CloseReaderKey = 0xE3,
+    // Permission & Reader
+    CreatePermission = 0xE0,
+    ClosePermission,
+    RegisterReader = 0xE2,
+    CloseReader = 0xE3,
+
+    // Block & Fees
+    ProposeBlock = 0xF0,
+    ClaimBlockFees,
 }
 
 
@@ -191,7 +200,7 @@ tape_solana::instruction!(TapeInstruction, JoinCommittee);
 tape_solana::instruction!(TapeInstruction, ClaimCommission);
 tape_solana::instruction!(TapeInstruction, SetAuthority);
 tape_solana::instruction!(TapeInstruction, SetName);
-tape_solana::instruction!(TapeInstruction, SetBlsPubkey);
+tape_solana::instruction!(TapeInstruction, SetVoteAuthority);
 tape_solana::instruction!(TapeInstruction, SetNetworkAddress);
 tape_solana::instruction!(TapeInstruction, SetNetworkTls);
 tape_solana::instruction!(TapeInstruction, SetCommissionRate);
@@ -206,6 +215,9 @@ tape_solana::instruction!(TapeInstruction, SetEpochDuration);
 tape_solana::instruction!(TapeInstruction, SetSpoolSize);
 tape_solana::instruction!(TapeInstruction, SetMaxReservationEpochs);
 tape_solana::instruction!(TapeInstruction, SetChallengeCadence);
+tape_solana::instruction!(TapeInstruction, SetBlockSize);
+tape_solana::instruction!(TapeInstruction, SetUploadWindow);
+tape_solana::instruction!(TapeInstruction, SetBlockFee);
 
 tape_solana::instruction!(TapeInstruction, AddToBlacklist);
 tape_solana::instruction!(TapeInstruction, RemoveFromBlacklist);
@@ -220,13 +232,11 @@ tape_solana::instruction!(TapeInstruction, RewindTape);
 tape_solana::instruction!(TapeInstruction, RenewTape);
 tape_solana::instruction!(TapeInstruction, RotateTapeKey);
 
-tape_solana::instruction!(TapeInstruction, CreateShare);
-tape_solana::instruction!(TapeInstruction, CloseShare);
+tape_solana::instruction!(TapeInstruction, CreatePermission);
+tape_solana::instruction!(TapeInstruction, ClosePermission);
 
 tape_solana::instruction!(TapeInstruction, TrackWrite);
 tape_solana::instruction!(TapeInstruction, DeleteTrack);
-tape_solana::instruction!(TapeInstruction, CertifyTrack);
-tape_solana::instruction!(TapeInstruction, InvalidateTrack);
 
 tape_solana::instruction!(TapeInstruction, ProposeSnapshot);
 tape_solana::instruction!(TapeInstruction, VoteSnapshot);
@@ -238,3 +248,5 @@ tape_solana::instruction!(TapeInstruction, ProposeEviction);
 tape_solana::instruction!(TapeInstruction, VoteEviction);
 tape_solana::instruction!(TapeInstruction, ProposeStandby);
 tape_solana::instruction!(TapeInstruction, VoteStandby);
+tape_solana::instruction!(TapeInstruction, ProposeInvalidation);
+tape_solana::instruction!(TapeInstruction, VoteInvalidation);

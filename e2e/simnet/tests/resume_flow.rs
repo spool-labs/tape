@@ -1,6 +1,6 @@
 // Failure-injection matrix for write resume, which a client asks for through
 // its write options. Each case leaves a tape in a distinct interrupted state via
-// the staged SDK API (reserve / write_coded / upload / certify), or via a stream
+// the staged SDK API (reserve / write_coded / upload), or via a stream
 // write whose source ends early, then calls the
 // one-call `write_named` on a resuming client and asserts it converges to a
 // single certified, readable track without re-spending capacity or duplicating
@@ -134,7 +134,11 @@ async fn resume_flow_inner() {
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
             .expect("A resume completes the write");
-        assert!(track.is_coded() && track.is_certified(), "A: coded+certified");
+        assert!(track.is_coded() && track.is_registered(), "A: coded+registered");
+        scenario
+            .wait_for_certified_track(&track.address(), active_timeout)
+            .await
+            .expect("A: certified via block");
         assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "A: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
@@ -152,13 +156,17 @@ async fn resume_flow_inner() {
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
             .expect("B resume finishes registered track");
-        assert!(track.is_certified(), "B: certified after resume");
+        assert!(track.is_registered() || track.is_certified(), "B: registered/certified after resume");
+        scenario
+            .wait_for_certified_track(&track.address(), active_timeout)
+            .await
+            .expect("B: certified via block");
         assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "B: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
 
-    // Case C: interrupted after register and slice upload, before certify.
-    // Resume re-uploads (idempotent) and certifies.
+    // Case C: interrupted after register and slice upload while still Registered.
+    // Resume re-uploads (idempotent) and block certification completes asynchronously.
     {
         let key = TapeKey::generate();
         sdk.reserve(&key, capacity, EPOCHS).await.expect("C reserve");
@@ -172,7 +180,11 @@ async fn resume_flow_inner() {
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
             .expect("C resume certifies uploaded track");
-        assert!(track.is_certified(), "C: certified after resume");
+        assert!(track.is_registered() || track.is_certified(), "C: registered/certified after resume");
+        scenario
+            .wait_for_certified_track(&track.address(), active_timeout)
+            .await
+            .expect("C: certified via block");
         assert_eq!(read_track(&sdk, &track.address(), active_timeout).await, data, "C: data roundtrips");
         wait_track_count(&sdk, &key.address(), 1, active_timeout).await;
     }
@@ -185,7 +197,7 @@ async fn resume_flow_inner() {
             .await
             .expect("store reserve");
         let size = StorageUnits::from_bytes(data.len() as u64);
-        let (written, receipts) = sdk
+        let written = sdk
             .store_named_object(
                 &key,
                 OBJECT_NAME,
@@ -198,10 +210,10 @@ async fn resume_flow_inner() {
         assert!(written.is_coded(), "store: coded");
         assert!(!written.is_certified(), "store: certification pending");
 
-        let track = sdk
-            .certify_with_receipts(&key, &written, &receipts)
+        let track = scenario
+            .wait_for_certified_track(&written.address(), active_timeout)
             .await
-            .expect("certify stored object");
+            .expect("store: certified via block");
         assert!(track.is_certified(), "store: certified");
         assert_eq!(
             read_track(&sdk, &track.address(), active_timeout).await,
@@ -250,7 +262,10 @@ async fn resume_flow_inner() {
         assert_ne!(again.track_number, first.track_number, "D2: a second track");
         assert_ne!(again.address(), first.address(), "D2: its own address");
         assert_eq!(again.content_address(), first.content_address(), "D2: one content");
-        assert!(again.is_certified(), "D2: second track certified");
+        scenario
+            .wait_for_certified_track(&again.address(), active_timeout)
+            .await
+            .expect("D2: second track certified");
         wait_track_count(&sdk, &key.address(), 2, active_timeout).await;
         assert_eq!(read_track(&sdk, &first.address(), active_timeout).await, data, "D2: first copy reads");
         assert_eq!(read_track(&sdk, &again.address(), active_timeout).await, data, "D2: second copy reads");
@@ -698,9 +713,8 @@ async fn wait_track_count<B: Rpc, C: Api>(
     }
 }
 
-/// Read a coded track, retrying until its slices are servable. Certify returns
-/// once quorum has signed, but a fresh read can briefly race slice indexing and
-/// epoch-boundary spool migration, so poll rather than read once.
+/// Read a coded track, retrying until its slices are servable (a fresh read can
+/// briefly race slice indexing or epoch-boundary spool migration).
 async fn read_track<B: Rpc, C: Api>(
     sdk: &Tapedrive<B, C>,
     address: &Address,

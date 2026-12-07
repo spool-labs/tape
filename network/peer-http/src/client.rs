@@ -25,9 +25,6 @@ use crate::body::{
 };
 use crate::watch::{Watch, current_slice_watch, paced_body, silence};
 
-/// Per-request timeout for vote calls.
-const VOTE_TIMEOUT: Duration = Duration::from_secs(3);
-
 /// Per-request timeout for a challenge round's proofs.
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -320,16 +317,7 @@ impl Api for HttpApi {
         };
         self.record_rx(node, "put_slice", bytes.len() as u64);
 
-        let receipt: BlsSignResponse = wincode::deserialize(&bytes)
-            .map_err(|e| ApiError::Serialization(e.to_string()))?;
-
-        Ok(PutSliceRes {
-            receipt: CertifyRes {
-                signature: receipt.signature,
-                node: receipt.node,
-                epoch: receipt.epoch,
-            },
-        })
+        Ok(PutSliceRes)
     }
 
     async fn get_slice(&self, node: Address, req: &GetSliceReq) -> Result<GetSliceRes, ApiError> {
@@ -865,62 +853,6 @@ impl Api for HttpApi {
         })
     }
 
-    async fn certify(&self, node: Address, req: &CertifyReq) -> Result<CertifyRes, ApiError> {
-        let (client, base) = self.resolve(node)?;
-        let track_id = req.track.to_string();
-        let url = format!("{base}{}", sign_url(&track_id));
-
-        let start = Instant::now();
-        let resp = stamp_request_id(client.get(&url))
-            .send()
-            .await
-            .map_err(map_reqwest)?;
-
-        self.record(node, "certify", &resp, start, 0);
-        let resp = check_status(resp).await?;
-        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
-        self.record_rx(node, "certify", bytes.len() as u64);
-        let wire: BlsSignResponse =
-            wincode::deserialize(&bytes)
-            .map_err(|e| ApiError::Serialization(e.to_string()))?;
-
-        Ok(CertifyRes {
-            signature: wire.signature,
-            node: wire.node,
-            epoch: wire.epoch,
-        })
-    }
-
-    async fn vote(&self, node: Address, req: &VoteReq) -> Result<VoteRes, ApiError> {
-        let (client, base) = self.resolve(node)?;
-        let url = format!("{base}{VOTE_PATH}");
-        let wire_req = VoteRequest {
-            signer: req.signer,
-            candidate: req.candidate,
-            group: req.group,
-            signature: req.signature,
-        };
-        let body = wincode::serialize(&wire_req)
-            .map_err(|e| ApiError::Serialization(e.to_string()))?;
-
-        let bytes_sent = body.len() as u64;
-        let start = Instant::now();
-        let resp = stamp_request_id(
-            client
-                .post(&url)
-                .timeout(VOTE_TIMEOUT)
-                .header("content-type", BINARY_CONTENT)
-                .body(body),
-        )
-        .send()
-        .await
-        .map_err(map_reqwest)?;
-
-        self.record(node, "vote", &resp, start, bytes_sent);
-        check_status(resp).await?;
-        Ok(VoteRes)
-    }
-
     async fn challenge(&self, node: Address, req: &ChallengeReq) -> Result<ChallengeRes, ApiError> {
         let (client, base) = self.resolve(node)?;
         let url = format!("{base}{CHALLENGE_PATH}");
@@ -948,48 +880,6 @@ impl Api for HttpApi {
         self.record(node, "challenge", &resp, start, bytes_sent);
         check_status(resp).await?;
         Ok(ChallengeRes)
-    }
-
-    async fn invalidate(
-        &self,
-        node: Address,
-        req: &InvalidateReq,
-    ) -> Result<InvalidateRes, ApiError> {
-        let (client, base) = self.resolve(node)?;
-        let track_id = req.track.to_string();
-        let url = format!("{base}{}", inconsistency_url(&track_id));
-        let wire_req = InconsistencyRequest {
-            proof: req.proof.clone(),
-        };
-        let body =
-            wincode::serialize(&wire_req)
-            .map_err(|e| ApiError::Serialization(e.to_string()))?;
-
-        let bytes_sent = body.len() as u64;
-        let start = Instant::now();
-        let resp = stamp_request_id(
-            client
-                .post(&url)
-                .header("content-type", BINARY_CONTENT)
-                .body(body),
-        )
-        .send()
-        .await
-        .map_err(map_reqwest)?;
-
-        self.record(node, "invalidate", &resp, start, bytes_sent);
-        let resp = check_status(resp).await?;
-        let bytes = read_body(resp, SMALL_ANSWER_LIMIT).await?;
-        self.record_rx(node, "invalidate", bytes.len() as u64);
-        let wire: BlsInconsistencyResponse =
-            wincode::deserialize(&bytes)
-            .map_err(|e| ApiError::Serialization(e.to_string()))?;
-
-        Ok(InvalidateRes {
-            signature: wire.signature,
-            node: wire.node,
-            epoch: wire.epoch,
-        })
     }
 
     async fn get_health(
@@ -1031,17 +921,13 @@ mod tests {
     use axum_server::tls_rustls::RustlsConfig;
     use tape_peer_manager::PeerNode;
     use tape_peer_tls::{build_server_config, install_default_provider};
+    use tape_api::program::prelude::Zeroable;
     use rand::thread_rng;
-    use tape_core::bls::{BlsPrivateKey, BlsPubkey};
-    use tape_core::spooler::{GroupIndex, VirtualGroup};
-    use tape_core::system::VoteKind;
+    use tape_core::spooler::VirtualGroup;
     use tape_core::system::NodePreferences;
     use tape_core::track::types::{KeyKind, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{
-        BasisPoints, ContentType, EpochDuration, EpochNumber, SpoolIndex, StorageUnits, TapeNumber,
-        TrackNumber,
-    };
+    use tape_core::types::{ContentType, SpoolIndex, StorageUnits, TapeNumber, TrackNumber};
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair as EdKeypair;
     use tape_crypto::Hash;
@@ -1054,25 +940,13 @@ mod tests {
     }
 
     fn test_preferences() -> NodePreferences {
-        NodePreferences {
-            network_capacity: StorageUnits::zero(),
-            storage_price: TAPE(0),
-            committee_size: 0,
-            spool_groups: 0,
-            burn_fee_bps: BasisPoints(0),
-            subsidy_decay_bps: BasisPoints(0),
-            epoch_duration: EpochDuration(0),
-            access_threshold: TAPE(0),
-            spool_size: StorageUnits::zero(),
-            max_reservation_epochs: 0,
-            challenge_cadence: 0,
-        }
+        NodePreferences::zeroed()
     }
 
     fn make_peer(node: Address, port: u16, tls_pubkey: NetworkTlsPubkey) -> PeerNode {
         PeerNode {
             node,
-            bls_pubkey: BlsPubkey::new_unique(),
+            vote_authority: Address::default(),
             tls_pubkey,
             network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], port),
             preferences: test_preferences(),
@@ -1083,15 +957,6 @@ mod tests {
 
     fn pubkey_of(kp: &EdKeypair) -> NetworkTlsPubkey {
         NetworkTlsPubkey::new(kp.pubkey().to_bytes())
-    }
-
-    fn candidate(kind: VoteKind) -> VoteCandidate {
-        VoteCandidate {
-            kind,
-            voting_epoch: EpochNumber(11),
-            target_epoch: EpochNumber(10),
-            hash: Hash::from([0xAB; 32]),
-        }
     }
 
     async fn serve_tls(
@@ -1157,101 +1022,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vote_snapshot_roundtrip_over_tls() {
+    async fn put_slice_410_maps_to_upload_window_expired() {
         install_default_provider();
         let mut rng = thread_rng();
         let tls = EdKeypair::new(&mut rng);
         let tls_pubkey = pubkey_of(&tls);
         let target = address(7);
-        let signer = address(9);
 
-        let request = VoteRequest {
-            signer,
-            candidate: candidate(VoteKind::Snapshot),
-            group: GroupIndex(4),
-            signature: BlsPrivateKey::from_random()
-                .sign(b"snapshot")
-                .unwrap(),
-        };
-        let api_request = VoteReq {
-            signer: request.signer,
-            candidate: request.candidate,
-            group: request.group,
-            signature: request.signature,
-        };
-
-        let expected_request = Arc::new(request.clone());
-        let router = Router::new().route(
-            VOTE_PATH,
-            post({
-                let expected_request = Arc::clone(&expected_request);
-                move |body: Bytes| {
-                    let expected_request = Arc::clone(&expected_request);
-                    async move {
-                        let decoded: VoteRequest = wincode::deserialize(&body).unwrap();
-                        assert_eq!(decoded, *expected_request);
-                        StatusCode::OK
-                    }
-                }
-            }),
-        );
-
+        let router = Router::new().fallback(|_: Bytes| async move { StatusCode::GONE });
         let (addr, _handle) = serve_tls(tls, router).await;
 
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
         let api = HttpApi::with_default_timeouts(peer_manager);
 
-        api.vote(target, &api_request).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn vote_assignment_roundtrip_over_tls() {
-        install_default_provider();
-        let mut rng = thread_rng();
-        let tls = EdKeypair::new(&mut rng);
-        let tls_pubkey = pubkey_of(&tls);
-        let target = address(7);
-        let signer = address(9);
-
-        let request = VoteRequest {
-            signer,
-            candidate: candidate(VoteKind::Assignment),
-            group: GroupIndex(8),
-            signature: BlsPrivateKey::from_random()
-                .sign(b"assignment")
-                .unwrap(),
-        };
-        let api_request = VoteReq {
-            signer: request.signer,
-            candidate: request.candidate,
-            group: request.group,
-            signature: request.signature,
-        };
-
-        let expected_request = Arc::new(request.clone());
-        let router = Router::new().route(
-            VOTE_PATH,
-            post({
-                let expected_request = Arc::clone(&expected_request);
-                move |body: Bytes| {
-                    let expected_request = Arc::clone(&expected_request);
-                    async move {
-                        let decoded: VoteRequest = wincode::deserialize(&body).unwrap();
-                        assert_eq!(decoded, *expected_request);
-                        StatusCode::OK
-                    }
-                }
-            }),
-        );
-
-        let (addr, _handle) = serve_tls(tls, router).await;
-
-        let peer_manager = Arc::new(PeerManager::new());
-        peer_manager.add_peer(make_peer(target, addr.port(), tls_pubkey));
-        let api = HttpApi::with_default_timeouts(peer_manager);
-
-        api.vote(target, &api_request).await.unwrap();
+        let err = api
+            .put_slice(
+                target,
+                &PutSliceReq {
+                    track: address(9),
+                    spool: SpoolIndex(0),
+                    body: Bytes::from(vec![1u8; 32]),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::UploadWindowExpired));
     }
 
     #[tokio::test]
@@ -1262,13 +1058,12 @@ mod tests {
         let new_tls = EdKeypair::new(&mut rng);
 
         let router = Router::new().route(
-            VOTE_PATH,
+            CHALLENGE_PATH,
             post(|_: Bytes| async move { StatusCode::OK }),
         );
 
         let (addr, _handle) = serve_tls(original_tls, router).await;
         let target = address(7);
-        let signer = address(9);
 
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(make_peer(
@@ -1279,13 +1074,7 @@ mod tests {
         let api = HttpApi::with_default_timeouts(peer_manager.clone());
 
         // Snapshot the client with a wrong pin — request should fail.
-        let request = VoteReq {
-            signer,
-            candidate: candidate(VoteKind::Snapshot),
-            group: GroupIndex(4),
-            signature: BlsPrivateKey::from_random().sign(b"x").unwrap(),
-        };
-        assert!(api.vote(target, &request).await.is_err());
+        assert!(api.get_health(target, &GetHealthReq).await.is_err());
 
         // Rotate the peer's tls_pubkey to an also-wrong key; cache must
         // reflect the rotation (still mismatched, but the cached entry is
@@ -1297,7 +1086,7 @@ mod tests {
         assert_eq!(cached.tls_pubkey, pubkey_of(&new_tls));
     }
 
-    /// Answer every slice push with a receipt and record the client port it came from
+    /// Answer every slice push with 200 OK and record the client port it came from
     async fn serve_receipts(tls_keypair: EdKeypair) -> (SocketAddr, Arc<std::sync::Mutex<HashSet<u16>>>) {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std_listener.set_nonblocking(true).unwrap();
@@ -1306,20 +1095,13 @@ mod tests {
             build_server_config(&tls_keypair, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]).expect("cfg");
         let rustls = RustlsConfig::from_config(server_config);
         let ports = Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let receipt = wincode::serialize(&BlsSignResponse {
-            signature: BlsPrivateKey::from_random().sign(b"receipt").unwrap(),
-            node: address(7),
-            epoch: EpochNumber(1),
-        })
-        .unwrap();
         let router = Router::new().fallback({
             let ports = ports.clone();
             move |ConnectInfo(peer): ConnectInfo<SocketAddr>, _: Bytes| {
                 let ports = ports.clone();
-                let receipt = receipt.clone();
                 async move {
                     ports.lock().unwrap().insert(peer.port());
-                    receipt
+                    vec![0x5Au8; 64]
                 }
             }
         });

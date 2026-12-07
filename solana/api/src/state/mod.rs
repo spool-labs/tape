@@ -1,10 +1,12 @@
 mod archive;
 mod epoch;
 mod exchange;
+mod fee;
 mod group;
 mod node;
-mod reader_key;
-mod share;
+mod permission;
+mod proposal;
+mod reader;
 mod stake;
 mod system;
 mod tape;
@@ -14,10 +16,12 @@ mod vote;
 pub use archive::*;
 pub use epoch::*;
 pub use exchange::*;
+pub use fee::*;
 pub use group::*;
 pub use node::*;
-pub use reader_key::*;
-pub use share::*;
+pub use permission::*;
+pub use proposal::*;
+pub use reader::*;
 pub use stake::*;
 pub use system::*;
 pub use tape::*;
@@ -39,7 +43,9 @@ pub enum AccountType {
     System,
     Tape,
     Treasury,
-    Vote,
-    Share,
-    ReaderKey,
+    Proposal,
+    Permission,
+    Reader,
+    Vote = 13,
+    FeeVault = 14,
 }

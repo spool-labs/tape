@@ -198,7 +198,16 @@ async fn immutable_tracks_inner() {
     // coded, inline, one stream chunk and the stream's manifest
     let vault_tracks = wait_tracks(&owner, &vault_tape, 4).await;
     for track in &vault_tracks {
-        assert!(track.is_private() && track.is_immutable() && track.is_certified(), "{track:?}");
+        assert!(track.is_private() && track.is_immutable(), "{track:?}");
+        if track.is_inline() {
+            assert!(track.is_certified(), "{track:?}");
+        } else {
+            let certified = scenario
+                .wait_for_certified_track(&track.address(), Duration::from_secs(60))
+                .await
+                .expect("coded vault track should certify via block");
+            assert!(certified.is_certified(), "{certified:?}");
+        }
     }
 
     for track in [vault_page, vault_line, vault_book.manifest] {
@@ -258,8 +267,12 @@ async fn immutable_tracks_inner() {
         .write_named(&vault, "vault/late.bin", ContentType::Unknown, &late, EPOCHS)
         .await
         .expect("resume the registered write");
-    assert!(finished.is_certified());
+    assert!(finished.is_registered() || finished.is_certified());
     assert_eq!(finished.address(), registered.address());
+    scenario
+        .wait_for_certified_track(&finished.address(), Duration::from_secs(60))
+        .await
+        .expect("resumed immutable track should certify via block");
     wait_tracks(&owner, &vault_tape, 5).await;
     assert_eq!(read_private(&reader, &vault_key, "vault/late.bin").await, late);
 

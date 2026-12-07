@@ -234,7 +234,7 @@ async fn main() -> Result<(), Failure> {
 /// reads it
 async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
     let keypair = config.load_node_keypair()?;
-    let bls_keypair = config.load_bls_keypair()?;
+    let vote_keypair = config.load_vote_keypair()?;
     let tls_keypair = Arc::new(config.load_or_generate_tls_keypair()?);
     let rpc_config = RpcConfig {
         endpoints: config.solana.rpc.clone(),
@@ -255,7 +255,7 @@ async fn build_probe(config: &NodeConfig) -> Result<Arc<Probe>, Failure> {
     let context = NodeContextBuilder::new(
         config.clone(),
         keypair,
-        bls_keypair,
+        vote_keypair,
         tls_keypair,
         store,
         rpc,

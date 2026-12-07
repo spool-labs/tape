@@ -144,7 +144,7 @@ async fn write(harness: &SimnetHarness, payload: &[u8]) -> (Address, CompressedT
         .await
         .expect("write a coded track");
     assert!(written.is_coded(), "the payload must take the coded path");
-    assert!(written.is_certified(), "the write should certify");
+    assert!(written.is_registered(), "coded write starts Registered");
     assert_eq!(track, written.address());
 
     (track, written)

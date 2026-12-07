@@ -81,6 +81,7 @@ pub(crate) async fn check_status(resp: reqwest::Response) -> Result<reqwest::Res
     }
     match status.as_u16() {
         404 => Err(ApiError::NotFound),
+        410 => Err(ApiError::UploadWindowExpired),
         429 => Err(rate_limited_error(&resp)),
         403 => {
             let body = read_error_text(resp).await;

@@ -8,7 +8,7 @@ use reqwest::StatusCode;
 use tape_core::types::BasisPoints;
 use tape_crypto::ed25519::Keypair as EdKeypair;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
-use tape_protocol::api::VOTE_PATH;
+use tape_protocol::api::SYNC_SLICES_PATH;
 
 const NODE_COUNT: usize = TAPENET_GROUP_SIZE;
 
@@ -98,17 +98,17 @@ async fn peer_only_routes_reject_non_peers_inner() {
         "anonymous client should reach public /v1/stats"
     );
 
-    let vote = anon
-        .post(format!("{base}{VOTE_PATH}"))
+    let sync = anon
+        .post(format!("{base}{SYNC_SLICES_PATH}"))
         .body(Vec::<u8>::new())
         .send()
         .await
-        .expect("anon vote");
+        .expect("anon sync");
 
     assert_eq!(
-        vote.status(),
+        sync.status(),
         StatusCode::FORBIDDEN,
-        "anonymous client must be rejected from peer-only {VOTE_PATH}"
+        "anonymous client must be rejected from peer-only {SYNC_SLICES_PATH}"
     );
 
     // Impostor: valid Ed25519 client cert, but key is not on-chain
@@ -120,15 +120,15 @@ async fn peer_only_routes_reject_non_peers_inner() {
         builder.build().expect("impostor build")
     };
 
-    let impostor_vote = impostor
-        .post(format!("{base}{VOTE_PATH}"))
+    let impostor_sync = impostor
+        .post(format!("{base}{SYNC_SLICES_PATH}"))
         .body(Vec::<u8>::new())
         .send()
         .await
-        .expect("impostor vote");
+        .expect("impostor sync");
 
     assert_eq!(
-        impostor_vote.status(),
+        impostor_sync.status(),
         StatusCode::FORBIDDEN,
         "client with unregistered TLS key must be rejected from peer-only routes"
     );
@@ -165,16 +165,16 @@ async fn peer_only_routes_reject_non_peers_inner() {
         "registered committee peer should reach public /v1/stats"
     );
 
-    let peer_vote = peer
-        .post(format!("{base}{VOTE_PATH}"))
+    let peer_sync = peer
+        .post(format!("{base}{SYNC_SLICES_PATH}"))
         .body(Vec::<u8>::new())
         .send()
         .await
-        .expect("peer vote");
+        .expect("peer sync");
     assert_eq!(
-        peer_vote.status(),
+        peer_sync.status(),
         StatusCode::BAD_REQUEST,
-        "registered committee peer should pass auth and fail only on malformed vote body"
+        "registered committee peer should pass auth and fail only on malformed sync body"
     );
 
     harness.stop_all().await.expect("stop runtimes");

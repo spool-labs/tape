@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
 use tape_crypto::prelude::{Address, Keypair};
-use tape_protocol::api::{with_read_auth, CertifyRes, GetTrackDataReq, ReadAuth};
+use tape_protocol::api::{with_read_auth, GetTrackDataReq, ReadAuth};
 use tape_protocol::Api;
 use tape_retry::{Backoff, RetryConfig, Retryable};
 use tape_rpc::{Rpc, RpcError};
@@ -17,13 +17,12 @@ use tape_rpc::{Rpc, RpcError};
 use crate::error::{TapedriveError, UploadError};
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
-use crate::progress::Step;
 use crate::tapedrive::Tapedrive;
 use crate::track::plan::UploadPlan;
 use crate::track::{bootstrap_network_state, params_of};
 use crate::transfer::uploader::{DistributedUploader, SliceWithProof, UploadProgress};
 
-/// Poll cadence for visibility and certification waits.
+/// Poll cadence for visibility and listing waits.
 pub(crate) const POLL_INTERVAL_MS: u64 = 400;
 
 /// How long to wait for a track to become visible before giving up.
@@ -35,7 +34,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
-) -> Result<Vec<CertifyRes>, TapedriveError> {
+) -> Result<(), TapedriveError> {
     // Retries push only spools that are still missing.
     let mut progress = UploadProgress::default();
     let mut backoff = Backoff::new(write_retry_config());
@@ -50,10 +49,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
         )
         .await
         {
-            Ok(receipts) => {
-                client.report(Step::Certifying { track: written.address() });
-                return Ok(receipts);
-            }
+            Ok(()) => return Ok(()),
             Err(err) if should_retry_upload(&err) => {
                 ensure_on_tape(client, written).await?;
                 warn!(error = %err, track = %written.address(), "upload attempt failed; retrying");
@@ -79,10 +75,10 @@ pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
     plan: &UploadPlan,
     operation: Operation,
     progress: &mut UploadProgress,
-) -> Result<Vec<CertifyRes>, TapedriveError> {
+) -> Result<(), TapedriveError> {
     let eager = upload_once(client, written, plan.slices.clone(), operation, progress).await;
     match eager {
-        Ok(receipts) => return Ok(receipts),
+        Ok(()) => return Ok(()),
         Err(err) if should_retry_upload(&err) => {
             debug!(error = %err, "eager upload failed; waiting for track visibility");
         }
@@ -100,8 +96,8 @@ pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
 }
 
 /// End a write whose track is no longer on its tape. The tape was closed,
-/// rewound or renewed after the track was registered, so no retry can store or
-/// certify it. The retry loops ask after a failed attempt.
+/// rewound or renewed after the track was registered, so no retry can store
+/// it. The retry loops ask after a failed attempt.
 ///
 /// Only the chain's answer counts. A failed read of the tape leaves the
 /// caller to its retry.
@@ -137,7 +133,7 @@ async fn upload_once<Blockchain: Rpc, Cluster: Api>(
     slices: Vec<SliceWithProof>,
     operation: Operation,
     progress: &mut UploadProgress,
-) -> Result<Vec<CertifyRes>, TapedriveError> {
+) -> Result<(), TapedriveError> {
     let bytes = slices.iter().map(|slice| slice.data().len() as u64).sum();
     let chunks = slices.len() as u64;
 
@@ -381,5 +377,16 @@ mod tests {
         let auth = seen_auth.lock().unwrap().expect("ReadAuth stamped");
         assert_eq!(auth.signer, cassette.pubkey().address());
         assert!(auth.verify(cassette.address(), unix_now()).is_ok());
+    }
+
+    // an expired upload window is never retried
+    #[test]
+    fn upload_window_expired_is_not_retried() {
+        assert!(!should_retry_upload(&TapedriveError::Upload(
+            UploadError::UploadWindowExpired,
+        )));
+        assert!(!should_retry_upload(&TapedriveError::Upload(
+            UploadError::Peer(tape_protocol::ApiError::UploadWindowExpired),
+        )));
     }
 }

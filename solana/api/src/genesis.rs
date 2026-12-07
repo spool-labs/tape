@@ -1,8 +1,12 @@
+use tape_core::block::{
+    DEFAULT_BLOCK_FEE, DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
+    LOCALNET_CLOSE_GRACE_SLOTS, SIMNET_CLOSE_GRACE_SLOTS,
+};
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::system::NodePreferences;
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
 use tape_core::types::{BasisPoints, EpochDuration, StorageUnits};
-use tape_core::types::coin::{Coin, TAPE};
+use tape_core::types::coin::{Coin, SOL, TAPE};
 
 use crate::program::token::ONE_TAPE;
 use crate::program::tapedrive::{
@@ -27,6 +31,10 @@ pub struct GenesisConfig {
     pub subsidy_amount: Coin<TAPE>,
     pub max_reservation_epochs: u64,
     pub challenge_cadence: u64,
+    pub block_size: u64,
+    pub upload_window: u64,
+    pub block_fee: Coin<SOL>,
+    pub close_grace_slots: u64,
 }
 
 impl GenesisConfig {
@@ -83,11 +91,17 @@ const MAINNET: GenesisConfig = GenesisConfig {
     subsidy_amount: TAPE(0),
     max_reservation_epochs: 520,                   // 10 years
     challenge_cadence: 5,                          // 5 slots
+    block_size: DEFAULT_BLOCK_SIZE,
+    upload_window: DEFAULT_UPLOAD_WINDOW,
+    block_fee: DEFAULT_BLOCK_FEE,
+    close_grace_slots: DEFAULT_CLOSE_GRACE_SLOTS,
 };
 
 const DEVNET: GenesisConfig = GenesisConfig {
     epoch_duration: EpochDuration(3_600),          // 1 hour
     max_reservation_epochs: 87_600,                // 10 years
+    upload_window: DEFAULT_UPLOAD_WINDOW,
+    close_grace_slots: DEFAULT_CLOSE_GRACE_SLOTS,
     ..LOCALNET
 };
 
@@ -98,6 +112,8 @@ const LOCALNET: GenesisConfig = GenesisConfig {
     spool_groups: 4,
     subsidy_amount: TAPE(50_000 * ONE_TAPE),       // 50000 TAPE
     max_reservation_epochs: 3_153_600,             // 10 years
+    upload_window: 60,
+    close_grace_slots: LOCALNET_CLOSE_GRACE_SLOTS,
     ..MAINNET
 };
 
@@ -106,6 +122,8 @@ const SIMNET: GenesisConfig = GenesisConfig {
     max_epoch_duration: EpochDuration(200),        // 200 seconds
     epoch_duration: EpochDuration(20),             // 20 seconds
     max_reservation_epochs: 15_768_000,            // 10 years
+    upload_window: 8,
+    close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
     ..MAINNET
 };
 
@@ -123,6 +141,9 @@ impl From<&GenesisConfig> for NodePreferences {
             spool_size: StorageUnits::zero(),
             max_reservation_epochs: config.max_reservation_epochs,
             challenge_cadence: config.challenge_cadence,
+            block_size: config.block_size,
+            upload_window: config.upload_window,
+            block_fee: config.block_fee,
         }
     }
 }

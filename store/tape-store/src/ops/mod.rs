@@ -22,6 +22,7 @@
 
 mod audit_log;
 mod auth_state;
+mod block;
 mod credential;
 mod event_log;
 mod ledger;
@@ -42,11 +43,11 @@ mod tape;
 mod track;
 mod track_data;
 mod track_scan;
-mod vote;
 
 // Re-export operation traits
 pub use audit_log::AuditOps;
 pub use auth_state::AuthStateOps;
+pub use block::BlockOps;
 pub use credential::CredentialOps;
 pub use event_log::EventLogOps;
 pub use ledger::{LedgerOps, ReserveOutcome, ReserveRequest};
@@ -66,4 +67,3 @@ pub use tape::TapeOps;
 pub use track::{TrackOps, tape_numbers_at, tape_track_numbers};
 pub use track_data::TrackDataOps;
 pub use track_scan::{ScannedTrack, TapeTrackScan};
-pub use vote::VoteOps;

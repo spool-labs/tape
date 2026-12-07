@@ -222,9 +222,27 @@ impl<R: Rpc> RpcClient<R> {
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
-        self.send_capped(
+        self.simulate_then_send_with_signers_and_compute_unit_limit(
             payer,
             &[],
+            compute_unit_limit,
+            instructions,
+        )
+        .await
+    }
+
+    /// `simulate_then_send_with_compute_unit_limit` with additional signers
+    /// (such as a node's hot `vote_authority` alongside its fee payer).
+    pub async fn simulate_then_send_with_signers_and_compute_unit_limit(
+        &self,
+        payer: &dyn TapeSigner,
+        signers: &[&dyn TapeSigner],
+        compute_unit_limit: u32,
+        instructions: Vec<Instruction>,
+    ) -> Result<Txid, RpcError> {
+        self.send_capped(
+            payer,
+            signers,
             compute_unit_limit,
             instructions,
             SubmitOptions {

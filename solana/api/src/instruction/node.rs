@@ -5,13 +5,12 @@ use crate::program::tapedrive::*;
 use crate::consts::NAME_LENGTH;
 use crate::utils::to_name;
 use crate::utils::ata;
-use tape_core::bls::{BlsPubkey, BlsSignature};
 use tape_core::types::{GroupIndex, SpoolIndex};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::{BasisPoints, EpochDuration, EpochNumber, StorageUnits};
-use tape_core::types::coin::{Coin, TAPE};
+use tape_core::types::coin::{Coin, SOL, TAPE};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -21,8 +20,7 @@ pub struct RegisterNode {
     pub commission_rate: BasisPoints,
     pub network_address: NetworkAddress,
     pub network_tls: NetworkTlsPubkey,
-    pub bls_pubkey: BlsPubkey,
-    pub bls_pop: BlsSignature,
+    pub vote_authority: Address,
     pub preferences: NodePreferences,
 }
 
@@ -54,9 +52,8 @@ pub struct SetNetworkTls {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct SetBlsPubkey {
-    pub bls_pubkey: BlsPubkey,
-    pub bls_pop: BlsSignature,
+pub struct SetVoteAuthority {
+    pub vote_authority: Address,
 }
 
 #[repr(C)]
@@ -121,6 +118,24 @@ pub struct SetChallengeCadence {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SetBlockSize {
+    pub block_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SetUploadWindow {
+    pub upload_window: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SetBlockFee {
+    pub block_fee: Coin<SOL>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SetCommissionRate {
     pub commission_rate: BasisPoints,
 }
@@ -142,6 +157,7 @@ pub struct SetSpoolGroups {
 pub struct ClaimCommission {}
 
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_register_node_ix(
     fee_payer: Address,
     authority: Address,
@@ -150,8 +166,7 @@ pub fn build_register_node_ix(
     commission_rate: BasisPoints,
     network_address: NetworkAddress,
     network_tls: NetworkTlsPubkey,
-    bls_pubkey: BlsPubkey,
-    bls_pop: BlsSignature,
+    vote_authority: Address,
     preferences: NodePreferences,
 ) -> Instruction {
 
@@ -184,8 +199,7 @@ pub fn build_register_node_ix(
             commission_rate,
             network_address,
             network_tls,
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             preferences,
         }.to_bytes(),
     }
@@ -271,12 +285,11 @@ pub fn build_set_authority_ix(
     }
 }
 
-pub fn build_set_bls_pubkey_ix(
+pub fn build_set_vote_authority_ix(
     fee_payer: Address,
     authority: Address,
     node_address: Address,
-    bls_pubkey: BlsPubkey,
-    bls_pop: BlsSignature,
+    vote_authority: Address,
 ) -> Instruction {
     Instruction {
         program_id: tapedrive::ID,
@@ -285,10 +298,7 @@ pub fn build_set_bls_pubkey_ix(
             AccountMeta::new_readonly(authority.into(), true),
             AccountMeta::new(node_address.into(), false),
         ],
-        data: SetBlsPubkey {
-            bls_pubkey,
-            bls_pop,
-        }.to_bytes(),
+        data: SetVoteAuthority { vote_authority }.to_bytes(),
     }
 }
 
@@ -495,6 +505,66 @@ pub fn build_set_challenge_cadence_ix(
     }
 }
 
+pub fn build_set_block_size_ix(
+    fee_payer: Address,
+    authority: Address,
+    node_address: Address,
+    block_size: u64,
+) -> Instruction {
+    let (system_address, _) = system_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(authority.into(), true),
+            AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
+        ],
+        data: SetBlockSize { block_size }.to_bytes(),
+    }
+}
+
+pub fn build_set_upload_window_ix(
+    fee_payer: Address,
+    authority: Address,
+    node_address: Address,
+    upload_window: u64,
+) -> Instruction {
+    let (system_address, _) = system_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(authority.into(), true),
+            AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
+        ],
+        data: SetUploadWindow { upload_window }.to_bytes(),
+    }
+}
+
+pub fn build_set_block_fee_ix(
+    fee_payer: Address,
+    authority: Address,
+    node_address: Address,
+    block_fee: Coin<SOL>,
+) -> Instruction {
+    let (system_address, _) = system_pda();
+
+    Instruction {
+        program_id: tapedrive::ID,
+        accounts: vec![
+            AccountMeta::new(fee_payer.into(), true),
+            AccountMeta::new_readonly(authority.into(), true),
+            AccountMeta::new(node_address.into(), false),
+            AccountMeta::new_readonly(system_address.into(), false),
+        ],
+        data: SetBlockFee { block_fee }.to_bytes(),
+    }
+}
+
 pub fn build_set_storage_price_ix(
     fee_payer: Address,
     authority: Address,
@@ -668,8 +738,7 @@ mod tests {
             BasisPoints(100),
             network_address,
             NetworkTlsPubkey::new_unique(),
-            BlsPubkey::zeroed(),
-            BlsSignature::zeroed(),
+            Address::new_unique(),
             NodePreferences::zeroed(),
         );
 

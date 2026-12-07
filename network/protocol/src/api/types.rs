@@ -2,15 +2,11 @@
 
 use core::mem::size_of;
 
-use tape_core::{
-    bls::BlsSignature,
-    erasure::SLICE_TREE_HEIGHT,
-    spooler::GroupIndex,
-};
+use tape_core::erasure::SLICE_TREE_HEIGHT;
 pub use tape_core::system::VoteCandidate;
 use tape_core::prelude::{BlobData, EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
 use tape_core::track::types::{KeyKind, PackedTrack, PackedTrackProof};
-use tape_core::types::{ContentType, RoundNumber, SlotNumber, SpoolBitmap, StorageUnits};
+use tape_core::types::{ContentType, RoundNumber, SlotNumber, StorageUnits};
 use bytes::Bytes;
 use tape_crypto::prelude::{Address, Hash};
 use wincode::containers::{Pod, Vec as WincodeVec};
@@ -39,45 +35,6 @@ pub const SLICE_BODY_LIMIT: usize = size_of::<u64>()
     + (SLICE_TREE_HEIGHT * Hash::LEN);
 
 type SliceBytes = WincodeVec<Pod<u8>, BincodeLen<SLICE_BYTES_LIMIT>>;
-
-/// Response from the signature endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct BlsSignResponse {
-    pub signature: BlsSignature,
-    pub node: Address,
-    pub epoch: EpochNumber,
-}
-
-/// Body for a pushed off-chain BLS vote.
-#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct VoteRequest {
-    pub signer: Address,
-    pub candidate: VoteCandidate,
-    pub group: GroupIndex,
-    pub signature: BlsSignature,
-}
-
-/// Request for inconsistency attestation.
-#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct InconsistencyRequest {
-    pub proof: InconsistencyProof,
-}
-
-/// Committee proof data for inconsistency reporting.
-#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct InconsistencyProof {
-    pub spool_bitmap: SpoolBitmap,
-    pub signature: BlsSignature,
-    pub observed_root: Hash,
-}
-
-/// Response from the inconsistency attestation endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct BlsInconsistencyResponse {
-    pub signature: BlsSignature,
-    pub node: Address,
-    pub epoch: EpochNumber,
-}
 
 /// Request for sub-chunk extraction (bandwidth-optimal repair).
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
@@ -525,10 +482,8 @@ pub enum ChallengeOutcome {
 mod tests {
     use super::*;
     use tape_core::erasure::{MAX_GROUP_SIZE, SUB_TREE_HEIGHT};
-    use tape_core::system::VoteKind;
     use tape_core::track::blob::BlobEncoding;
     use tape_core::types::{StorageUnits, StripeCount};
-    use tape_crypto::bls12254::min_sig::G1CompressedPoint;
 
     fn encoded_slice(len: usize) -> (SlicePayload, Bytes) {
         let data: Vec<u8> = (0..len).map(|byte| (byte % 251) as u8).collect();
@@ -680,36 +635,6 @@ mod tests {
         assert_eq!(bytes.len(), SLICE_BODY_LIMIT);
     }
 
-    #[test]
-    fn sign_response() {
-        let resp = BlsSignResponse {
-            signature: BlsSignature(G1CompressedPoint([0xAA; 32])),
-            node: address(42),
-            epoch: EpochNumber(100),
-        };
-        let bytes = wincode::serialize(&resp).unwrap();
-        let decoded: BlsSignResponse = wincode::deserialize(&bytes).unwrap();
-        assert_eq!(resp, decoded);
-    }
-
-    #[test]
-    fn vote_request_roundtrip() {
-        let req = VoteRequest {
-            signer: address(7),
-            candidate: VoteCandidate {
-                kind: VoteKind::Snapshot,
-                voting_epoch: EpochNumber(11),
-                target_epoch: EpochNumber(10),
-                hash: Hash::from([0x11; 32]),
-            },
-            group: GroupIndex(4),
-            signature: BlsSignature(G1CompressedPoint([0xAB; 32])),
-        };
-        let bytes = wincode::serialize(&req).unwrap();
-        let decoded: VoteRequest = wincode::deserialize(&bytes).unwrap();
-        assert_eq!(req, decoded);
-    }
-
     // a coded leaf and an inline payload both survive the wire
     #[test]
     fn challenge_request_roundtrip() {
@@ -736,29 +661,6 @@ mod tests {
         let bytes = wincode::serialize(&req).unwrap();
         let decoded: ChallengeRequest = wincode::deserialize(&bytes).unwrap();
         assert_eq!(req, decoded);
-    }
-
-    #[test]
-    fn inconsistency() {
-        let req = InconsistencyRequest {
-            proof: InconsistencyProof {
-                spool_bitmap: SpoolBitmap::from_indices(&[0, 3, 7, 19]),
-                signature: BlsSignature(G1CompressedPoint([0xAA; 32])),
-                observed_root: Hash::from([0xBB; 32]),
-            },
-        };
-        let bytes = wincode::serialize(&req).unwrap();
-        let decoded: InconsistencyRequest = wincode::deserialize(&bytes).unwrap();
-        assert_eq!(req, decoded);
-
-        let resp = BlsInconsistencyResponse {
-            signature: BlsSignature(G1CompressedPoint([0xCC; 32])),
-            node: address(1),
-            epoch: EpochNumber(50),
-        };
-        let bytes = wincode::serialize(&resp).unwrap();
-        let decoded: BlsInconsistencyResponse = wincode::deserialize(&bytes).unwrap();
-        assert_eq!(resp, decoded);
     }
 
     #[test]

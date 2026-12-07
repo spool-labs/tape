@@ -82,7 +82,10 @@ async fn group_increase_inner() {
         .upload(harness.admin(), &data, BLOB_EPOCHS)
         .await
         .expect("upload blob");
-    assert!(track.is_certified(), "uploaded blob track should be certified");
+    assert!(
+        track.is_registered(),
+        "uploaded blob track starts Registered before block certification"
+    );
     assert_eq!(
         scenario.read_system().await.expect("read system").current_epoch.0,
         1,

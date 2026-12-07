@@ -1,23 +1,31 @@
+use tape_api::state::Epoch;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::{blacklist_pda, history_pda, TrackAddress, SYSTEM_ADDRESS};
+use tape_core::block::{
+    DEFAULT_BLOCK_FEE, DEFAULT_BLOCK_SIZE, DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_UPLOAD_WINDOW,
+    MAX_GROUP_BLOCK_TRACKS,
+};
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
 use tape_core::snapshot::replay::{ReplayTrack, ReplayableEvent};
+use tape_core::spooler::{GroupFold, GroupIndex};
+use tape_core::system::NodePreferences;
 use tape_core::tape::{
     blacklist_tape_number, history_tape_number, snapshot_tape_number, tape_index, tape_namespace,
     TapeFlags, TapeNamespace,
 };
+use tape_core::thresholds::{NetworkParams, Thresholds, TrustModel};
 use tape_core::track::data::BlobData;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_store::ops::{
-    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps, ShareOps, TapeOps, TrackDataOps,
-    TrackOps,
+    track_has_left, BlockOps, ObjectInfoOps, ObjectListOps, ObjectMetadataOps, RemovalOps,
+    ShareOps, TapeOps, TrackDataOps, TrackOps,
 };
 use tape_store::types::{
-    CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, ShareKey, ShareRecord,
-    SystemObjectKind, TapeInfo,
+    BlockBitmapRecord, BlockCut, CountedTrack, EpochBlockMeta, ObjectInfo, ObjectListEntry,
+    ObjectMetadata, ShareKey, ShareRecord, SystemObjectKind, TapeInfo, TrackHeightEntry,
 };
 use tape_store::TapeStore;
 use tracing::{error, warn};
@@ -41,18 +49,79 @@ pub enum DeletePolicy {
     NextEpoch,
 }
 
-/// Apply a slot's events. `profile` is the network's, which sizes a track's
-/// slices and says how many spools its group holds.
+/// Deterministic network parameters needed when applying replayable events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApplyParams {
+    pub profile: ErasureCode,
+    pub quorum: u64,
+    pub close_grace_slots: u64,
+}
+
+impl ApplyParams {
+    pub fn from_network(params: &NetworkParams, close_grace_slots: u64) -> Self {
+        Self {
+            profile: params.profile,
+            quorum: params.thresholds.certify,
+            close_grace_slots,
+        }
+    }
+
+    pub fn for_profile(profile: ErasureCode) -> Self {
+        let quorum = Thresholds::try_new(
+            TrustModel::Permissionless,
+            u64::from(profile.n()),
+            u64::from(profile.k()),
+        )
+        .map(|t| t.certify)
+        .unwrap_or_else(|_| u64::from(profile.k()));
+        Self {
+            profile,
+            quorum,
+            close_grace_slots: DEFAULT_CLOSE_GRACE_SLOTS,
+        }
+    }
+}
+
+/// Seed deterministic `EpochBlockMeta` from an on-chain `Epoch` account,
+/// preserving any already-recorded close/seal metadata.
+pub fn seed_epoch_block_meta<Db: Store>(
+    store: &TapeStore<Db>,
+    epoch: &Epoch,
+    closed_at_slot: Option<SlotNumber>,
+) -> Result<(), NodeError> {
+    if epoch.id.is_zero() {
+        return Ok(());
+    }
+    let existing = store.get_epoch_block_meta(epoch.id).map_err(store_error)?;
+    let meta = EpochBlockMeta {
+        start_slot: epoch.start_slot,
+        total_groups: epoch.total_groups.max(1),
+        block_size: effective_block_size(epoch.preferences.block_size),
+        upload_window: effective_upload_window(epoch.preferences.upload_window),
+        block_fee: epoch.preferences.block_fee,
+        closed_at_slot: existing
+            .and_then(|m| m.closed_at_slot)
+            .or(closed_at_slot),
+        sealed_next_block_number: existing.and_then(|m| m.sealed_next_block_number),
+        sealed_next_track_height: existing.and_then(|m| m.sealed_next_track_height),
+    };
+    store
+        .put_epoch_block_meta(epoch.id, meta)
+        .map_err(store_error)
+}
+
+/// Apply a slot's events. `params` carries the network's erasure profile,
+/// certification quorum, and epoch close-out grace window.
 pub fn apply_slot<Db: Store>(
     store: &TapeStore<Db>,
     slot: SlotNumber,
     block_time: Option<i64>,
     events: &[ReplayableEvent],
-    profile: ErasureCode,
+    params: ApplyParams,
     deletes: DeletePolicy,
 ) -> Result<(), NodeError> {
     for event in events {
-        apply_event(store, slot, block_time, event, profile, deletes)?;
+        apply_event(store, slot, block_time, event, params, deletes)?;
     }
 
     Ok(())
@@ -63,15 +132,35 @@ pub fn apply_event<Db: Store>(
     slot: SlotNumber,
     block_time: Option<i64>,
     event: &ReplayableEvent,
-    profile: ErasureCode,
+    params: ApplyParams,
     deletes: DeletePolicy,
 ) -> Result<(), NodeError> {
+    let profile = params.profile;
     match event {
         ReplayableEvent::Track(replay) => {
-            put_track_object(store, replay, slot, block_time)?;
+            put_track_object(store, replay, slot, block_time, profile)?;
         }
-        ReplayableEvent::CertifyTrack { track, epoch } => {
-            set_certified(store, *track, *epoch, profile)?;
+        ReplayableEvent::BlockProposed {
+            epoch,
+            group,
+            block_number,
+            spool_index,
+            node,
+            bit_count,
+            bitmap,
+        } => {
+            apply_block_proposed(
+                store,
+                slot,
+                *epoch,
+                *group,
+                *block_number,
+                *spool_index,
+                *node,
+                *bit_count,
+                bitmap,
+                params,
+            )?;
         }
         ReplayableEvent::DeleteTrack { track, epoch } => match deletes {
             DeletePolicy::AtOnce => {
@@ -155,7 +244,7 @@ pub fn apply_event<Db: Store>(
         ReplayableEvent::SetTapeDelegate { tape, delegate } => {
             update_tape(store, *tape, "set delegate", |info| info.delegate = *delegate)?;
         }
-        ReplayableEvent::ShareCreated(share) => {
+        ReplayableEvent::PermissionCreated(share) => {
             store
                 .put_share(
                     ShareKey::new(share.tape, share.reader, share.key_hash),
@@ -169,7 +258,7 @@ pub fn apply_event<Db: Store>(
                 )
                 .map_err(store_error)?;
         }
-        ReplayableEvent::ShareClosed(share) => {
+        ReplayableEvent::PermissionClosed(share) => {
             store
                 .delete_share(ShareKey::new(share.tape, share.reader, share.key_hash))
                 .map_err(store_error)?;
@@ -247,12 +336,25 @@ pub fn apply_event<Db: Store>(
                 )
                 .map_err(store_error)?;
         }
-        ReplayableEvent::AdvanceEpoch { .. }
-        | ReplayableEvent::SyncSpool { .. }
+        ReplayableEvent::AdvanceEpoch {
+            old_epoch,
+            new_epoch,
+            preferences,
+            ..
+        } => {
+            apply_advance_epoch(store, slot, *old_epoch, *new_epoch, *preferences)?;
+        }
+        ReplayableEvent::AssignmentFinalized {
+            epoch,
+            total_groups,
+            ..
+        } => {
+            record_assigned_groups(store, *epoch, *total_groups)?;
+        }
+        ReplayableEvent::SyncSpool { .. }
         | ReplayableEvent::JoinCommittee { .. }
         | ReplayableEvent::NodeEvicted { .. }
         | ReplayableEvent::StandbyVoted { .. }
-        | ReplayableEvent::AssignmentFinalized { .. }
         | ReplayableEvent::StakeDeposited { .. }
         | ReplayableEvent::StakeUnlockRequested { .. }
         | ReplayableEvent::StakeWithdrawn { .. }
@@ -380,21 +482,25 @@ fn put_track_object<Db: Store>(
     replay: &ReplayTrack,
     slot: SlotNumber,
     block_time: Option<i64>,
+    profile: ErasureCode,
 ) -> Result<(), NodeError> {
     validate_replay_track(replay)?;
 
     let track = replay.state.address();
-
-    store.put_track(track, replay.state)
-        .map_err(store_error)?;
-
     // We need to advance the track cursor so that merkle proofs for this tape don't break due to
-    // using the wrong index when tracks are deleted.
+    // using the wrong index when tracks are deleted (and on idempotent replays after ReserveTape).
     advance_track_cursor(
         store,
         replay.state.tape,
         replay.state.track_number
     )?;
+
+    if store.get_track(track).map_err(store_error)?.is_some() {
+        return Ok(());
+    }
+
+    store.put_track(track, replay.state)
+        .map_err(store_error)?;
 
     if let Some(blob) = replay.blob {
         store
@@ -449,6 +555,343 @@ fn put_track_object<Db: Store>(
 
     if !is_system {
         put_named_object_entry(store, replay, track, block_time, slot)?;
+    }
+
+    if !is_system && replay.state.is_coded() {
+        append_coded_track_height(store, track, replay, slot)?;
+        queue_uploaded_track(store, track, &replay.state, profile)?;
+    }
+
+    Ok(())
+}
+
+fn effective_block_size(raw: u64) -> u64 {
+    if raw == 0 {
+        DEFAULT_BLOCK_SIZE
+    } else {
+        raw
+    }
+}
+
+fn effective_upload_window(raw: u64) -> u64 {
+    if raw == 0 {
+        DEFAULT_UPLOAD_WINDOW
+    } else {
+        raw
+    }
+}
+
+fn effective_epoch_meta<Db: Store>(
+    store: &TapeStore<Db>,
+    epoch: EpochNumber,
+) -> Result<EpochBlockMeta, NodeError> {
+    if let Some(meta) = store.get_epoch_block_meta(epoch).map_err(store_error)? {
+        return Ok(EpochBlockMeta {
+            total_groups: meta.total_groups.max(1),
+            block_size: effective_block_size(meta.block_size),
+            upload_window: effective_upload_window(meta.upload_window),
+            ..meta
+        });
+    }
+    Ok(EpochBlockMeta {
+        start_slot: SlotNumber(0),
+        total_groups: 1,
+        block_size: DEFAULT_BLOCK_SIZE,
+        upload_window: DEFAULT_UPLOAD_WINDOW,
+        block_fee: DEFAULT_BLOCK_FEE,
+        closed_at_slot: None,
+        sealed_next_block_number: None,
+        sealed_next_track_height: None,
+    })
+}
+
+fn record_assigned_groups<Db: Store>(
+    store: &TapeStore<Db>,
+    epoch: EpochNumber,
+    total_groups: u64,
+) -> Result<(), NodeError> {
+    if epoch.is_zero() || total_groups == 0 {
+        return Ok(());
+    }
+    let mut meta = effective_epoch_meta(store, epoch)?;
+    meta.total_groups = total_groups;
+    store
+        .put_epoch_block_meta(epoch, meta)
+        .map_err(store_error)
+}
+
+fn append_coded_track_height<Db: Store>(
+    store: &TapeStore<Db>,
+    track: Address,
+    replay: &ReplayTrack,
+    slot: SlotNumber,
+) -> Result<(), NodeError> {
+    let meta = effective_epoch_meta(store, replay.epoch)?;
+    let fold = GroupFold::new(meta.total_groups).ok_or_else(|| {
+        NodeError::Store(format!("invalid total_groups {}", meta.total_groups))
+    })?;
+    let live_group = fold.live_group(replay.state.group);
+
+    let mut cursor = store.get_block_cursor().map_err(store_error)?;
+    let height = cursor.next_track_height;
+    store
+        .put_track_height(
+            height,
+            TrackHeightEntry {
+                track,
+                group: live_group,
+                write_slot: slot,
+                epoch: replay.epoch,
+            },
+        )
+        .map_err(store_error)?;
+    cursor.next_track_height = cursor
+        .next_track_height
+        .checked_add(1)
+        .ok_or_else(|| NodeError::Store("track height overflow".into()))?;
+
+    let open_count = cursor
+        .next_track_height
+        .saturating_sub(cursor.open_block_start_height);
+    let target = meta.block_size.saturating_mul(meta.total_groups).max(1);
+
+    let mut should_cut = open_count >= target;
+    if !should_cut && open_count >= MAX_GROUP_BLOCK_TRACKS as u64 {
+        let open_entries = store
+            .iter_track_heights_in_range(cursor.open_block_start_height, cursor.next_track_height)
+            .map_err(store_error)?;
+        let group_count = open_entries
+            .iter()
+            .filter(|(_, entry)| entry.group == live_group)
+            .count();
+        if group_count >= MAX_GROUP_BLOCK_TRACKS {
+            should_cut = true;
+        }
+    }
+
+    if should_cut {
+        let cut = BlockCut {
+            epoch: replay.epoch,
+            start_height: cursor.open_block_start_height,
+            end_height: cursor.next_track_height,
+            freeze_slot: SlotNumber(slot.0.saturating_add(meta.upload_window)),
+        };
+        store
+            .put_block_cut(cursor.next_block_number, cut)
+            .map_err(store_error)?;
+        cursor.next_block_number = cursor
+            .next_block_number
+            .checked_add(1)
+            .ok_or_else(|| NodeError::Store("block number overflow".into()))?;
+        cursor.open_block_start_height = cursor.next_track_height;
+    }
+
+    store.put_block_cursor(cursor).map_err(store_error)
+}
+
+/// Clamp open freeze slots and cut the final partial block for `old_epoch` at `close_slot`.
+///
+/// Idempotent: calling twice at the same or later slot performs no duplicate cuts.
+pub fn seal_epoch_blocks<Db: Store>(
+    store: &TapeStore<Db>,
+    old_epoch: EpochNumber,
+    close_slot: SlotNumber,
+) -> Result<(), NodeError> {
+    if !old_epoch.is_zero() {
+        let cuts = store
+            .iter_blocks_for_epoch(old_epoch)
+            .map_err(store_error)?;
+        for (block_number, mut cut) in cuts {
+            if cut.freeze_slot > close_slot {
+                cut.freeze_slot = close_slot;
+                store
+                    .put_block_cut(block_number, cut)
+                    .map_err(store_error)?;
+            }
+        }
+    }
+
+    let mut cursor = store.get_block_cursor().map_err(store_error)?;
+    if !old_epoch.is_zero() && cursor.next_track_height > cursor.open_block_start_height {
+        let cut = BlockCut {
+            epoch: old_epoch,
+            start_height: cursor.open_block_start_height,
+            end_height: cursor.next_track_height,
+            freeze_slot: close_slot,
+        };
+        store
+            .put_block_cut(cursor.next_block_number, cut)
+            .map_err(store_error)?;
+        cursor.next_block_number = cursor
+            .next_block_number
+            .checked_add(1)
+            .ok_or_else(|| NodeError::Store("block number overflow".into()))?;
+        cursor.open_block_start_height = cursor.next_track_height;
+        store.put_block_cursor(cursor).map_err(store_error)?;
+    }
+
+    if !old_epoch.is_zero() {
+        let mut old_meta = effective_epoch_meta(store, old_epoch)?;
+        old_meta.closed_at_slot = Some(
+            old_meta
+                .closed_at_slot
+                .map_or(close_slot, |existing| existing.min(close_slot)),
+        );
+        old_meta
+            .sealed_next_block_number
+            .get_or_insert(cursor.next_block_number);
+        old_meta
+            .sealed_next_track_height
+            .get_or_insert(cursor.next_track_height);
+        store
+            .put_epoch_block_meta(old_epoch, old_meta)
+            .map_err(store_error)?;
+    }
+
+    Ok(())
+}
+
+fn apply_advance_epoch<Db: Store>(
+    store: &TapeStore<Db>,
+    slot: SlotNumber,
+    old_epoch: EpochNumber,
+    new_epoch: EpochNumber,
+    preferences: NodePreferences,
+) -> Result<(), NodeError> {
+    seal_epoch_blocks(store, old_epoch, slot)?;
+
+    if !new_epoch.is_zero() {
+        let existing = store
+            .get_epoch_block_meta(new_epoch)
+            .map_err(store_error)?;
+        let total_groups = existing
+            .map(|m| m.total_groups)
+            .filter(|&g| g > 0)
+            .unwrap_or_else(|| preferences.spool_groups.max(1));
+        let new_meta = EpochBlockMeta {
+            start_slot: slot,
+            total_groups,
+            block_size: effective_block_size(preferences.block_size),
+            upload_window: effective_upload_window(preferences.upload_window),
+            block_fee: preferences.block_fee,
+            closed_at_slot: existing.and_then(|m| m.closed_at_slot),
+            sealed_next_block_number: existing.and_then(|m| m.sealed_next_block_number),
+            sealed_next_track_height: existing.and_then(|m| m.sealed_next_track_height),
+        };
+        store
+            .put_epoch_block_meta(new_epoch, new_meta)
+            .map_err(store_error)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_block_proposed<Db: Store>(
+    store: &TapeStore<Db>,
+    slot: SlotNumber,
+    epoch: EpochNumber,
+    group: GroupIndex,
+    block_number: u64,
+    spool_index: u64,
+    node: Address,
+    bit_count: u32,
+    bitmap: &[u8],
+    params: ApplyParams,
+) -> Result<(), NodeError> {
+    let Ok(spool_u8) = u8::try_from(spool_index) else {
+        return Ok(());
+    };
+    if usize::from(spool_u8) >= usize::from(params.profile.n()) {
+        return Ok(());
+    }
+
+    let Some(cut) = store.get_block_cut(block_number).map_err(store_error)? else {
+        return Ok(());
+    };
+    if cut.epoch != epoch || slot < cut.freeze_slot {
+        return Ok(());
+    }
+
+    if let Some(meta) = store.get_epoch_block_meta(epoch).map_err(store_error)? {
+        if let Some(closed_slot) = meta.closed_at_slot {
+            if slot.0 > closed_slot.0.saturating_add(params.close_grace_slots) {
+                return Ok(());
+            }
+        }
+    }
+
+    if store
+        .has_block_bitmap(block_number, group, spool_u8)
+        .map_err(store_error)?
+    {
+        return Ok(());
+    }
+
+    let expected_bits = bit_count as usize;
+    if expected_bits == 0 || expected_bits > MAX_GROUP_BLOCK_TRACKS {
+        return Ok(());
+    }
+    let expected_bytes = expected_bits.div_ceil(8);
+    if bitmap.len() != expected_bytes {
+        return Ok(());
+    }
+    let rem_bits = expected_bits % 8;
+    if rem_bits != 0 {
+        let valid_mask = (1u8 << rem_bits) - 1;
+        if (bitmap[expected_bytes - 1] & !valid_mask) != 0 {
+            return Ok(());
+        }
+    }
+
+    let range_entries = store
+        .iter_track_heights_in_range(cut.start_height, cut.end_height)
+        .map_err(store_error)?;
+    let group_entries: Vec<TrackHeightEntry> = range_entries
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .filter(|entry| entry.group == group)
+        .collect();
+    if group_entries.len() != expected_bits {
+        return Ok(());
+    }
+
+    store
+        .put_block_bitmap(
+            block_number,
+            group,
+            spool_u8,
+            BlockBitmapRecord {
+                node,
+                bitmap: bitmap.to_vec(),
+            },
+        )
+        .map_err(store_error)?;
+
+    let recorded = store
+        .iter_block_bitmaps(block_number, group)
+        .map_err(store_error)?;
+    if (recorded.len() as u64) < params.quorum {
+        return Ok(());
+    }
+
+    for (idx, entry) in group_entries.iter().enumerate() {
+        let byte_idx = idx / 8;
+        let mask = 1u8 << (idx % 8);
+        if (bitmap[byte_idx] & mask) == 0 {
+            continue;
+        }
+        let ones = recorded
+            .iter()
+            .filter(|(_, rec)| {
+                rec.bitmap
+                    .get(byte_idx)
+                    .is_some_and(|byte| (byte & mask) != 0)
+            })
+            .count() as u64;
+        if ones >= params.quorum {
+            set_certified(store, entry.track, epoch, params.profile)?;
+        }
     }
 
     Ok(())
@@ -578,64 +1021,87 @@ fn set_certified<Db: Store>(
     epoch: EpochNumber,
     profile: ErasureCode,
 ) -> Result<(), NodeError> {
-    // Both records or neither: object info stamped against a track never stored
-    // leaves the pair disagreeing with nothing to repair it
+    // Clean no-op if missing, already certified, invalidated, deleted, or left its tape.
     let Some(mut track_info) = store.get_track(track).map_err(store_error)? else {
         return Ok(());
     };
-    track_info.state = TrackState::Certified as u8;
-    store.put_track(track, track_info).map_err(store_error)?;
+    if track_info.state != TrackState::Registered as u8 {
+        return Ok(());
+    }
+
+    let tape = store.get_tape(track_info.tape).map_err(store_error)?;
+    if track_has_left(tape.as_ref(), &track_info) {
+        return Ok(());
+    }
 
     let Some(info) = store.get_object_info(track).map_err(store_error)? else {
         return Ok(());
     };
 
-    if let ObjectInfo::Valid {
-        track_address,
-        registered_epoch,
-        slot,
-        ..
-    } = info {
-        store
-            .put_object_info(
-                track,
-                ObjectInfo::Valid {
-                    track_address,
-                    registered_epoch,
-                    certified_epoch: Some(epoch),
-                    slot,
-                },
-            )
-            .map_err(store_error)?;
+    match info {
+        ObjectInfo::Valid {
+            track_address,
+            registered_epoch,
+            certified_epoch: None,
+            slot,
+        } => {
+            track_info.state = TrackState::Certified as u8;
+            store.put_track(track, track_info).map_err(store_error)?;
+            store
+                .put_object_info(
+                    track,
+                    ObjectInfo::Valid {
+                        track_address,
+                        registered_epoch,
+                        certified_epoch: Some(epoch),
+                        slot,
+                    },
+                )
+                .map_err(store_error)?;
 
-        certify_hook(store, track, &track_info, profile)?;
-    } else if let ObjectInfo::System {
-        kind,
-        track_address,
-        registered_epoch,
-        slot,
-        ..
-    } = info {
-        store
-            .put_object_info(
-                track,
-                ObjectInfo::System {
-                    kind,
-                    track_address,
-                    registered_epoch,
-                    certified_epoch: Some(epoch),
-                    slot,
-                },
-            )
-            .map_err(store_error)?;
+            queue_uploaded_track(store, track, &track_info, profile)?;
+        }
+        ObjectInfo::System {
+            kind,
+            track_address,
+            registered_epoch,
+            certified_epoch: None,
+            slot,
+        } => {
+            track_info.state = TrackState::Certified as u8;
+            store.put_track(track, track_info).map_err(store_error)?;
+            store
+                .put_object_info(
+                    track,
+                    ObjectInfo::System {
+                        kind,
+                        track_address,
+                        registered_epoch,
+                        certified_epoch: Some(epoch),
+                        slot,
+                    },
+                )
+                .map_err(store_error)?;
+        }
+        ObjectInfo::Valid {
+            certified_epoch: Some(_),
+            ..
+        }
+        | ObjectInfo::System {
+            certified_epoch: Some(_),
+            ..
+        }
+        | ObjectInfo::Deleted { .. }
+        | ObjectInfo::Invalid { .. }
+        | ObjectInfo::Blacklisted => {}
     }
 
     Ok(())
 }
 
-/// The certify hook: on every spool of the track's group this node owns, an
-/// upload missing track for what it lacks, added at the certify
-fn certify_hook<Db: Store>(
+/// Queue an upload missing-track entry for every spool of the track's group
+/// this node owns and does not yet hold the slice for.
+fn queue_uploaded_track<Db: Store>(
     store: &TapeStore<Db>,
     track: Address,
     info: &CompressedTrack,
@@ -789,7 +1255,7 @@ mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::snapshot::replay::{
-        ReplayShare, ReplayShareKey, ReplayTrack, ReplayTrackObject, ReplayableEvent,
+        ReplayPermission, ReplayPermissionKey, ReplayTrack, ReplayTrackObject, ReplayableEvent,
     };
     use bytemuck::Zeroable;
     use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
@@ -820,7 +1286,11 @@ mod tests {
 
     use crate::core::error::NodeError;
 
-    use super::{apply_slot, DeletePolicy};
+    use super::{apply_slot, set_certified, ApplyParams, DeletePolicy};
+    use tape_core::system::NodePreferences;
+    use tape_core::types::coin::SOL;
+    use tape_store::ops::BlockOps;
+    use tape_store::types::{BlockCut, EpochBlockMeta};
 
     /// Spools in a tapenet group.
     const WIDTH: usize = TAPENET_PROFILE.n() as usize;
@@ -858,7 +1328,14 @@ mod tests {
         block_time: Option<i64>,
         events: &[ReplayableEvent],
     ) -> Result<(), NodeError> {
-        apply_slot(store, slot, block_time, events, TAPENET_PROFILE, DeletePolicy::NextEpoch)
+        apply_slot(
+            store,
+            slot,
+            block_time,
+            events,
+            ApplyParams::for_profile(TAPENET_PROFILE),
+            DeletePolicy::NextEpoch,
+        )
     }
 
     /// Copy every row into a fresh store, the way a restart finds what it left behind
@@ -957,13 +1434,6 @@ mod tests {
         }
     }
 
-    fn certify(track: Address) -> ReplayableEvent {
-        ReplayableEvent::CertifyTrack {
-            track,
-            epoch: EpochNumber(4),
-        }
-    }
-
     fn stage_certify(
         store: &TapeStore<MemoryStore>,
         track: Address,
@@ -971,6 +1441,22 @@ mod tests {
         group: VirtualGroup,
         slot: SlotNumber,
     ) {
+        store
+            .put_tape(
+                tape,
+                TapeInfo {
+                    id: TapeNumber(1),
+                    flags: TapeFlags::NONE,
+                    end_epoch: EpochNumber(100),
+                    next_track_number: TrackNumber(1),
+                    tree_start: TrackNumber(0),
+                    authority: Address::default(),
+                    delegate: Address::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
+                },
+            )
+            .expect("put tape");
         store
             .put_track(track, track_info(tape, TrackNumber(0), group))
             .expect("put track");
@@ -995,7 +1481,7 @@ mod tests {
             track_number,
             key_kind: KeyKind::Value as u8,
             value_kind: ValueKind::Coded as u8,
-            state: TrackState::Certified as u8,
+            state: TrackState::Registered as u8,
             flags: TrackFlags::NONE as u8,
             reserved: [0; 4],
             size: StorageUnits::from_bytes(1024),
@@ -1028,13 +1514,10 @@ mod tests {
                 scheduled: TAPE(0),
             },
             track_event,
-            ReplayableEvent::CertifyTrack {
-                track,
-                epoch: EpochNumber(8),
-            },
         ];
 
         apply(&store, slot, None, &events).unwrap();
+        set_certified(&store, track, EpochNumber(8), TAPENET_PROFILE).unwrap();
 
         assert_eq!(
             store.get_tape(tape).unwrap(),
@@ -1268,14 +1751,9 @@ mod tests {
         let written = make_blob_track(tape, TrackNumber(2), EpochNumber(6));
         let track = track_address(&written);
 
-        apply(&store, SlotNumber(40), None, &[written]).unwrap();
-        apply(
-            &store,
-            SlotNumber(41),
-            None,
-            &[ReplayableEvent::CertifyTrack { track, epoch: EpochNumber(7) }],
-        )
-        .unwrap();
+        apply(&store, SlotNumber(40), None, &[reserve(tape, TAPE_NUMBER, LIVE_UNTIL), written])
+            .unwrap();
+        set_certified(&store, track, EpochNumber(7), TAPENET_PROFILE).unwrap();
         apply(&store, SlotNumber(60), None, &[delete(track)]).unwrap();
 
         assert_eq!(
@@ -1340,7 +1818,7 @@ mod tests {
             SlotNumber(41),
             None,
             &[delete(track)],
-            TAPENET_PROFILE,
+            ApplyParams::for_profile(TAPENET_PROFILE),
             DeletePolicy::AtOnce,
         )
         .unwrap();
@@ -1506,17 +1984,13 @@ mod tests {
     /// A coded track written in epoch 6 and certified in epoch 7, which the
     /// round of epoch 8 counts
     fn counted_track(store: &TapeStore<MemoryStore>) -> Address {
-        let written = make_blob_track(Address::new_unique(), TrackNumber(2), EpochNumber(6));
+        let tape = Address::new_unique();
+        let written = make_blob_track(tape, TrackNumber(2), EpochNumber(6));
         let track = track_address(&written);
 
-        apply(store, SlotNumber(40), None, &[written]).unwrap();
-        apply(
-            store,
-            SlotNumber(41),
-            None,
-            &[ReplayableEvent::CertifyTrack { track, epoch: EpochNumber(7) }],
-        )
-        .unwrap();
+        apply(store, SlotNumber(40), None, &[reserve(tape, TAPE_NUMBER, LIVE_UNTIL), written])
+            .unwrap();
+        set_certified(store, track, EpochNumber(7), TAPENET_PROFILE).unwrap();
 
         track
     }
@@ -1611,7 +2085,7 @@ mod tests {
             SlotNumber(60),
             None,
             &[invalidate(track)],
-            TAPENET_PROFILE,
+            ApplyParams::for_profile(TAPENET_PROFILE),
             DeletePolicy::AtOnce,
         )
         .unwrap();
@@ -1713,7 +2187,7 @@ mod tests {
         own(&store, spool_id, SpoolState::new_scanning());
         stage_certify(&store, track, tape, group, slot);
 
-        apply(&store, slot, None, &[certify(track)]).expect("apply slot");
+        set_certified(&store, track, EpochNumber(4), TAPENET_PROFILE).expect("certify");
 
         let entry = entry_of(&store, spool_id, track).expect("an entry");
         assert_eq!(entry.origin, TrackOrigin::Upload);
@@ -1737,7 +2211,7 @@ mod tests {
         let handover = MissingTrack::new_handover(spool_id, track, WallTime(1));
         store.put_missing_track(&handover).expect("put entry");
 
-        apply(&store, slot, None, &[certify(track)]).expect("apply slot");
+        set_certified(&store, track, EpochNumber(4), TAPENET_PROFILE).expect("certify");
 
         let page = store.get_missing_tracks(live_spool(0), fold(), None, 10).expect("page");
         assert_eq!(page, vec![handover]);
@@ -1756,7 +2230,7 @@ mod tests {
         own(&store, spool_id, SpoolState::new_scanning());
         stage_certify(&store, track, tape, group, slot);
 
-        apply(&store, slot, None, &[certify(track)]).expect("apply slot");
+        set_certified(&store, track, EpochNumber(4), TAPENET_PROFILE).expect("certify");
 
         let restarted = reopen(&store);
         assert!(restarted.has_missing_track(spool_id, track).expect("has entry"));
@@ -1781,7 +2255,7 @@ mod tests {
             .put_slice(spool_id, track, vec![0xAB; 64])
             .expect("put slice");
 
-        apply(&store, slot, None, &[certify(track)]).expect("apply slot");
+        set_certified(&store, track, EpochNumber(4), TAPENET_PROFILE).expect("certify");
 
         assert!(!store.has_missing_track(spool_id, track).expect("has entry"));
     }
@@ -1799,7 +2273,7 @@ mod tests {
 
         stage_certify(&store, track, tape, group, slot);
 
-        apply(&store, slot, None, &[certify(track)]).expect("apply slot");
+        set_certified(&store, track, EpochNumber(4), TAPENET_PROFILE).expect("certify");
 
         for slice in 0..WIDTH {
             let spool = group.spool_at(slice);
@@ -1909,8 +2383,15 @@ mod tests {
 
         let close = |tape| ReplayableEvent::CloseTape { tape, id: TAPE_NUMBER, epoch: EPOCH };
         apply(&store, SlotNumber(2), None, &[close(expired)]).expect("apply slot");
-        apply_slot(&store, SlotNumber(2), None, &[close(live)], TAPENET_PROFILE, DeletePolicy::AtOnce)
-            .expect("apply slot");
+        apply_slot(
+            &store,
+            SlotNumber(2),
+            None,
+            &[close(live)],
+            ApplyParams::for_profile(TAPENET_PROFILE),
+            DeletePolicy::AtOnce,
+        )
+        .expect("apply slot");
 
         for tape in [expired, live] {
             assert!(store.get_tape(tape).expect("get tape").is_none());
@@ -2042,7 +2523,7 @@ mod tests {
         assert_eq!(removal(&store, tape, EPOCH), None);
     }
 
-    // ShareCreated, ShareClosed, and TapeKeyRotated persist in ShareCol and TapeCol;
+    // PermissionCreated, PermissionClosed, and TapeKeyRotated persist in ShareCol and TapeCol;
     // CloseTape, RewindTape, and RenewTape leave ShareCol untouched for lazy GC.
     #[test]
     fn share_and_key_rotation_events() {
@@ -2060,7 +2541,7 @@ mod tests {
             SlotNumber(2),
             None,
             &[
-                ReplayableEvent::ShareCreated(ReplayShare {
+                ReplayableEvent::PermissionCreated(ReplayPermission {
                     tape,
                     tape_number: TAPE_NUMBER,
                     tape_rewind_count: 0,
@@ -2093,12 +2574,12 @@ mod tests {
         let record = store.get_share(share_key).unwrap().expect("row stays for GC");
         assert!(!record.is_active(&row, expiry - 1));
 
-        // Explicit ShareClosed removes the row from ShareCol and ShareByReaderCol.
+        // Explicit PermissionClosed removes the row from ShareCol and ShareByReaderCol.
         apply(
             &store,
             SlotNumber(4),
             None,
-            &[ReplayableEvent::ShareClosed(ReplayShareKey {
+            &[ReplayableEvent::PermissionClosed(ReplayPermissionKey {
                 tape,
                 reader,
                 key_hash,
@@ -2130,5 +2611,602 @@ mod tests {
         assert!(store.get_tape(unknown).expect("get tape").is_none());
         assert_eq!(removal(&store, tape, EPOCH), None);
         assert_eq!(removal(&store, unknown, EPOCH), None);
+    }
+
+    fn make_coded_in_group(
+        tape: Address,
+        track_number: TrackNumber,
+        epoch: EpochNumber,
+        group: VirtualGroup,
+    ) -> ReplayableEvent {
+        let mut ev = make_blob_track(tape, track_number, epoch);
+        if let ReplayableEvent::Track(ref mut replay) = ev {
+            replay.state.group = group;
+        }
+        ev
+    }
+
+    fn seed_epoch_meta(
+        store: &TapeStore<MemoryStore>,
+        epoch: EpochNumber,
+        start_slot: SlotNumber,
+        total_groups: u64,
+        block_size: u64,
+        upload_window: u64,
+    ) {
+        store
+            .put_epoch_block_meta(
+                epoch,
+                EpochBlockMeta {
+                    start_slot,
+                    total_groups,
+                    block_size,
+                    upload_window,
+                    block_fee: SOL(1_000),
+                    closed_at_slot: None,
+                    sealed_next_block_number: None,
+                    sealed_next_track_height: None,
+                },
+            )
+            .expect("put epoch block meta");
+    }
+
+    fn advance_epoch_event(
+        old_epoch: EpochNumber,
+        new_epoch: EpochNumber,
+        spool_groups: u64,
+        block_size: u64,
+        upload_window: u64,
+    ) -> ReplayableEvent {
+        ReplayableEvent::AdvanceEpoch {
+            old_epoch,
+            new_epoch,
+            timestamp: 0,
+            total_stake: TAPE(0),
+            committee_count: 20,
+            preferences: NodePreferences {
+                spool_groups,
+                block_size,
+                upload_window,
+                block_fee: SOL(1_000),
+                ..NodePreferences::zeroed()
+            },
+            subsidy: TAPE(0),
+            nonce: Hash::default(),
+        }
+    }
+
+    // 1. Global track_height & block_number across epoch turns + group expansion/contraction (1 -> 2 -> 1)
+    #[test]
+    fn block_heights_across_epochs() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        apply(&store, SlotNumber(1), None, &[reserve(tape, TAPE_NUMBER, EpochNumber(10))]).unwrap();
+
+        // Epoch 1: 1 group, block_size = 2, upload_window = 10
+        seed_epoch_meta(&store, EpochNumber(1), SlotNumber(1), 1, 2, 10);
+
+        // Write 3 coded tracks in Epoch 1: block 0 cuts at [0, 2), track 2 stays open.
+        let t0 = make_coded_in_group(tape, TrackNumber(0), EpochNumber(1), VirtualGroup(0));
+        let t1 = make_coded_in_group(tape, TrackNumber(1), EpochNumber(1), VirtualGroup(5));
+        let t2 = make_coded_in_group(tape, TrackNumber(2), EpochNumber(1), VirtualGroup(3));
+        apply(&store, SlotNumber(10), None, &[t0, t1]).unwrap();
+        apply(&store, SlotNumber(12), None, &[t2]).unwrap();
+
+        assert_eq!(
+            store.get_block_cut(0).unwrap(),
+            Some(BlockCut {
+                epoch: EpochNumber(1),
+                start_height: 0,
+                end_height: 2,
+                freeze_slot: SlotNumber(20),
+            })
+        );
+        assert_eq!(store.get_block_cut(1).unwrap(), None);
+        // Under total_groups = 1, every virtual group folds to GroupIndex(0).
+        assert_eq!(store.get_track_height(0).unwrap().unwrap().group, GroupIndex(0));
+        assert_eq!(store.get_track_height(1).unwrap().unwrap().group, GroupIndex(0));
+        assert_eq!(store.get_track_height(2).unwrap().unwrap().group, GroupIndex(0));
+
+        // Expand 1 -> 2 groups in Epoch 2 at slot 15 (clamps block 0 freeze_slot 20 -> 15 and cuts partial block 1 [2, 3)).
+        apply(
+            &store,
+            SlotNumber(15),
+            None,
+            &[advance_epoch_event(EpochNumber(1), EpochNumber(2), 2, 2, 10)],
+        )
+        .unwrap();
+        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(15));
+        assert_eq!(
+            store.get_block_cut(1).unwrap(),
+            Some(BlockCut {
+                epoch: EpochNumber(1),
+                start_height: 2,
+                end_height: 3,
+                freeze_slot: SlotNumber(15),
+            })
+        );
+
+        // Epoch 2: 2 groups, block_size = 2 -> target = 4 tracks.
+        // VirtualGroup(0) -> GroupIndex(0), VirtualGroup(1) -> GroupIndex(1),
+        // VirtualGroup(2) -> GroupIndex(0), VirtualGroup(3) -> GroupIndex(1).
+        let e2_tracks: Vec<_> = (0..4u64)
+            .map(|i| {
+                make_coded_in_group(
+                    tape,
+                    TrackNumber(3 + i),
+                    EpochNumber(2),
+                    VirtualGroup(i),
+                )
+            })
+            .collect();
+        apply(&store, SlotNumber(30), None, &e2_tracks).unwrap();
+
+        assert_eq!(
+            store.get_block_cut(2).unwrap(),
+            Some(BlockCut {
+                epoch: EpochNumber(2),
+                start_height: 3,
+                end_height: 7,
+                freeze_slot: SlotNumber(40),
+            })
+        );
+        assert_eq!(store.get_track_height(3).unwrap().unwrap().group, GroupIndex(0));
+        assert_eq!(store.get_track_height(4).unwrap().unwrap().group, GroupIndex(1));
+        assert_eq!(store.get_track_height(5).unwrap().unwrap().group, GroupIndex(0));
+        assert_eq!(store.get_track_height(6).unwrap().unwrap().group, GroupIndex(1));
+
+        // Contract 2 -> 1 group in Epoch 3 at slot 50.
+        apply(
+            &store,
+            SlotNumber(50),
+            None,
+            &[advance_epoch_event(EpochNumber(2), EpochNumber(3), 1, 1, 5)],
+        )
+        .unwrap();
+        // No open tracks from epoch 2, so next_block_number remains 3.
+        assert_eq!(store.get_block_cursor().unwrap().next_block_number, 3);
+        assert_eq!(store.get_block_cursor().unwrap().next_track_height, 7);
+
+        let e3_track = make_coded_in_group(tape, TrackNumber(7), EpochNumber(3), VirtualGroup(1));
+        apply(&store, SlotNumber(55), None, &[e3_track]).unwrap();
+
+        assert_eq!(store.get_track_height(7).unwrap().unwrap().group, GroupIndex(0));
+        assert_eq!(
+            store.get_block_cut(3).unwrap(),
+            Some(BlockCut {
+                epoch: EpochNumber(3),
+                start_height: 7,
+                end_height: 8,
+                freeze_slot: SlotNumber(60),
+            })
+        );
+    }
+
+    // 2. Deleted track mid-block preserves bit positions and is a clean no-op when tallied
+    #[test]
+    fn deleted_track_in_block() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let epoch = EpochNumber(2);
+        apply(&store, SlotNumber(1), None, &[reserve(tape, TAPE_NUMBER, EpochNumber(10))]).unwrap();
+        seed_epoch_meta(&store, epoch, SlotNumber(1), 1, 3, 5);
+
+        let t0 = make_coded_in_group(tape, TrackNumber(0), epoch, VirtualGroup(0));
+        let t1 = make_coded_in_group(tape, TrackNumber(1), epoch, VirtualGroup(0));
+        let t2 = make_coded_in_group(tape, TrackNumber(2), epoch, VirtualGroup(0));
+        let a0 = track_address(&t0);
+        let a1 = track_address(&t1);
+        let a2 = track_address(&t2);
+
+        // Write 3 tracks -> cuts block 0 [0, 3) with freeze_slot = 15.
+        apply(&store, SlotNumber(10), None, &[t0, t1, t2]).unwrap();
+        // Delete track 1 (bit index 1) before block 0 freezes.
+        apply(&store, SlotNumber(12), None, &[ReplayableEvent::DeleteTrack { track: a1, epoch }])
+            .unwrap();
+        assert!(store.get_track(a1).unwrap().is_none());
+
+        // 14 spools submit bitmap 0b111 (3 bits — deleted track keeps bit index 1!).
+        for spool in 0..14u64 {
+            apply(
+                &store,
+                SlotNumber(15),
+                None,
+                &[ReplayableEvent::BlockProposed {
+                    epoch,
+                    group: GroupIndex(0),
+                    block_number: 0,
+                    spool_index: spool,
+                    node: Address::new([spool as u8 + 1; 32]),
+                    bit_count: 3,
+                    bitmap: vec![0b0000_0111],
+                }],
+            )
+            .unwrap();
+        }
+
+        // Tracks 0 and 2 certified; deleted track 1 remained absent (clean no-op).
+        assert!(store.get_track(a0).unwrap().unwrap().is_certified());
+        assert!(store.get_track(a1).unwrap().is_none());
+        assert!(store.get_track(a2).unwrap().unwrap().is_certified());
+    }
+
+    // 3. Duplicate, early, late, wrong-epoch, and malformed BlockProposed are ignored with zero DB writes
+    #[test]
+    fn invalid_block_ignored() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let epoch = EpochNumber(1);
+        let params = ApplyParams {
+            profile: TAPENET_PROFILE,
+            quorum: 14,
+            close_grace_slots: 10,
+        };
+        apply_slot(
+            &store,
+            SlotNumber(1),
+            None,
+            &[reserve(tape, TAPE_NUMBER, EpochNumber(10))],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        seed_epoch_meta(&store, epoch, SlotNumber(1), 1, 2, 10);
+
+        let t0 = make_coded_in_group(tape, TrackNumber(0), epoch, VirtualGroup(0));
+        let t1 = make_coded_in_group(tape, TrackNumber(1), epoch, VirtualGroup(0));
+        apply_slot(&store, SlotNumber(20), None, &[t0, t1], params, DeletePolicy::NextEpoch)
+            .unwrap();
+        // Block 0: [0, 2), freeze_slot = 30.
+
+        // Early submission (slot 29 < 30) -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(29),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::new([1; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+
+        // Missing block_number (block 99) -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 99,
+                spool_index: 0,
+                node: Address::new([1; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(99, GroupIndex(0), 0).unwrap());
+
+        // Wrong epoch -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch: EpochNumber(2),
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::new([1; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+
+        // Wrong bit_count (3 != 2) -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::new([1; 32]),
+                bit_count: 3,
+                bitmap: vec![0b111],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+
+        // Non-zero trailing unused bits (bit 2 set when bit_count = 2) -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::new([1; 32]),
+                bit_count: 2,
+                bitmap: vec![0b0000_0111],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+
+        // Spool out of range (>= 20) -> ignored
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 20,
+                node: Address::new([1; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(store.iter_block_bitmaps(0, GroupIndex(0)).unwrap().is_empty());
+
+        // Valid submission for spool 0 lands.
+        let first_node = Address::new([1; 32]);
+        apply_slot(
+            &store,
+            SlotNumber(30),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: first_node,
+                bit_count: 2,
+                bitmap: vec![0b01],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(store.has_block_bitmap(0, GroupIndex(0), 0).unwrap());
+
+        // Duplicate submission for spool 0 with different bitmap/node is ignored without overwriting.
+        apply_slot(
+            &store,
+            SlotNumber(31),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::new([99; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        let bitmaps = store.iter_block_bitmaps(0, GroupIndex(0)).unwrap();
+        assert_eq!(bitmaps.len(), 1);
+        assert_eq!(bitmaps[0].1.node, first_node);
+        assert_eq!(bitmaps[0].1.bitmap, vec![0b01]);
+
+        // AdvanceEpoch closes epoch 1 at slot 40; close_grace_slots = 10 -> grace ends at slot 50.
+        apply_slot(
+            &store,
+            SlotNumber(40),
+            None,
+            &[advance_epoch_event(EpochNumber(1), EpochNumber(2), 1, 2, 10)],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+
+        // Submission at slot 50 (exact grace end) succeeds.
+        apply_slot(
+            &store,
+            SlotNumber(50),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 1,
+                node: Address::new([2; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(store.has_block_bitmap(0, GroupIndex(0), 1).unwrap());
+
+        // Submission at slot 51 (past close_grace_slots) -> ignored with zero DB writes.
+        apply_slot(
+            &store,
+            SlotNumber(51),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 2,
+                node: Address::new([3; 32]),
+                bit_count: 2,
+                bitmap: vec![0b11],
+            }],
+            params,
+            DeletePolicy::NextEpoch,
+        )
+        .unwrap();
+        assert!(!store.has_block_bitmap(0, GroupIndex(0), 2).unwrap());
+    }
+
+    // 4. 6 Byzantine + 6 Honest = 12 < 14 does NOT certify; reaching 14 ones DOES certify
+    #[test]
+    fn block_quorum_tally() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let epoch = EpochNumber(1);
+        apply(&store, SlotNumber(1), None, &[reserve(tape, TAPE_NUMBER, EpochNumber(10))]).unwrap();
+        seed_epoch_meta(&store, epoch, SlotNumber(1), 1, 1, 5);
+
+        let t0 = make_coded_in_group(tape, TrackNumber(0), epoch, VirtualGroup(0));
+        let a0 = track_address(&t0);
+        apply(&store, SlotNumber(10), None, &[t0]).unwrap();
+
+        // 12 spools vote 1 (e.g. 6 Byzantine + 6 Honest = 12 < 14), 8 vote 0? No, submit 12 ones + 6 zeros first.
+        for spool in 0..12u64 {
+            apply(
+                &store,
+                SlotNumber(15),
+                None,
+                &[ReplayableEvent::BlockProposed {
+                    epoch,
+                    group: GroupIndex(0),
+                    block_number: 0,
+                    spool_index: spool,
+                    node: Address::new([spool as u8 + 1; 32]),
+                    bit_count: 1,
+                    bitmap: vec![0b1],
+                }],
+            )
+            .unwrap();
+        }
+        // Submit 6 zeros (18 total bitmaps, still only 12 ones!).
+        for spool in 12..18u64 {
+            apply(
+                &store,
+                SlotNumber(15),
+                None,
+                &[ReplayableEvent::BlockProposed {
+                    epoch,
+                    group: GroupIndex(0),
+                    block_number: 0,
+                    spool_index: spool,
+                    node: Address::new([spool as u8 + 1; 32]),
+                    bit_count: 1,
+                    bitmap: vec![0b0],
+                }],
+            )
+            .unwrap();
+        }
+        assert!(!store.get_track(a0).unwrap().unwrap().is_certified());
+
+        // 13th one (spool 18) -> still < 14.
+        apply(
+            &store,
+            SlotNumber(15),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 18,
+                node: Address::new([19; 32]),
+                bit_count: 1,
+                bitmap: vec![0b1],
+            }],
+        )
+        .unwrap();
+        assert!(!store.get_track(a0).unwrap().unwrap().is_certified());
+
+        // 14th one (spool 19) -> reaches quorum = 14 and certifies!
+        apply(
+            &store,
+            SlotNumber(15),
+            None,
+            &[ReplayableEvent::BlockProposed {
+                epoch,
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 19,
+                node: Address::new([20; 32]),
+                bit_count: 1,
+                bitmap: vec![0b1],
+            }],
+        )
+        .unwrap();
+        assert!(store.get_track(a0).unwrap().unwrap().is_certified());
+    }
+
+    // 5. AdvanceEpoch clamps freeze_slot of already-cut blocks & cuts final partial block immediately
+    #[test]
+    fn advance_epoch_block_cut() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let epoch = EpochNumber(1);
+        apply(&store, SlotNumber(1), None, &[reserve(tape, TAPE_NUMBER, EpochNumber(10))]).unwrap();
+        seed_epoch_meta(&store, epoch, SlotNumber(1), 1, 2, 600);
+
+        // Block 0 cuts at slot 100 -> freeze_slot = 700.
+        let t0 = make_coded_in_group(tape, TrackNumber(0), epoch, VirtualGroup(0));
+        let t1 = make_coded_in_group(tape, TrackNumber(1), epoch, VirtualGroup(0));
+        apply(&store, SlotNumber(100), None, &[t0, t1]).unwrap();
+        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(700));
+
+        // Track 2 written at slot 110 stays open (1 < block_size 2).
+        let t2 = make_coded_in_group(tape, TrackNumber(2), epoch, VirtualGroup(0));
+        apply(&store, SlotNumber(110), None, &[t2]).unwrap();
+        assert!(store.get_block_cut(1).unwrap().is_none());
+
+        // AdvanceEpoch fires at slot 120:
+        // - Block 0 freeze_slot clamped from 700 -> 120
+        // - Partial block 1 [2, 3) cut immediately with freeze_slot = 120
+        apply(
+            &store,
+            SlotNumber(120),
+            None,
+            &[advance_epoch_event(EpochNumber(1), EpochNumber(2), 1, 2, 600)],
+        )
+        .unwrap();
+
+        assert_eq!(store.get_block_cut(0).unwrap().unwrap().freeze_slot, SlotNumber(120));
+        assert_eq!(
+            store.get_block_cut(1).unwrap(),
+            Some(BlockCut {
+                epoch: EpochNumber(1),
+                start_height: 2,
+                end_height: 3,
+                freeze_slot: SlotNumber(120),
+            })
+        );
+        let old_meta = store.get_epoch_block_meta(EpochNumber(1)).unwrap().unwrap();
+        assert_eq!(old_meta.closed_at_slot, Some(SlotNumber(120)));
+        assert_eq!(old_meta.sealed_next_block_number, Some(2));
+        assert_eq!(old_meta.sealed_next_track_height, Some(3));
     }
 }

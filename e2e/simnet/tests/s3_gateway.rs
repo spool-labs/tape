@@ -343,7 +343,7 @@ async fn read_write_inner() {
     // ----- READ surface (anonymous / unsigned) -----------------------------
 
     // Wait until the 64 KiB object is fully readable through the gateway's S3
-    // surface (the gateway ingested the object-list entry + track-certify event).
+    // surface (the gateway ingested the track registration and object-list entry).
     wait_s3_head_ok(&s3_base, &bucket_label, OBJECT_KEY, Duration::from_secs(180)).await;
     eprintln!("s3_gateway: object readable via S3 HEAD");
 
@@ -1852,8 +1852,8 @@ async fn assert_resumed_manifest(harness: &SimnetHarness, name: &str, is_coded: 
         .await
         .expect("reserve stream tape");
 
-    // The store boundary leaves a coded manifest pending so resume must certify it.
-    let (stored, _) = sdk.store_named_stream(
+    // The store boundary leaves a coded manifest registered until async blocks certify it.
+    let stored = sdk.store_named_stream(
         &tape_key, name, ContentType::TextPlain, size, data.as_slice(),
     ).await.expect("store stream before final certification");
     assert_eq!(stored.is_coded(), is_coded);

@@ -154,6 +154,34 @@ impl CompressedTrack {
         TrackFlags::is_immutable(u64::from(self.flags))
     }
 
+    /// Return the leaf representation committed to the on-chain `Tape.tracks`
+    /// Merkle tree.
+    ///
+    /// Non-system coded tracks are inserted on-chain as `TrackState::Registered`
+    /// by `TrackWrite`, and asynchronous block certification transitions them to
+    /// `TrackState::Certified` without mutating the on-chain `Tape` account.
+    /// Mapping `Certified -> Registered` for non-system coded tracks reproduces
+    /// the exact leaf hashed into `Tape.tracks`.
+    #[inline(always)]
+    pub fn onchain_leaf(mut self, is_system: bool) -> Self {
+        if !is_system && self.is_coded() && self.is_certified() {
+            self.state = TrackState::Registered as u8;
+        }
+        self
+    }
+
+    /// Whether this track is readable/visible to clients and gateways.
+    ///
+    /// Inline tracks are certified immediately on `TrackWrite`. Coded tracks
+    /// start `TrackState::Registered` (readable immediately once slices land)
+    /// and transition to `TrackState::Certified` via asynchronous block
+    /// certification. Invalidated tracks and uncertified inline tracks are
+    /// never readable.
+    #[inline(always)]
+    pub fn is_readable(&self) -> bool {
+        self.is_certified() || (self.is_coded() && self.is_registered())
+    }
+
     #[inline(always)]
     pub fn get_hash(&self) -> Hash {
         hashv(&[
@@ -471,7 +499,7 @@ mod tests {
         assert!(private.is_private());
     }
 
-    // a certify signs the leaf hash, so two tracks with the same content differ in it
+    // track_number is committed by the leaf hash, so two tracks with the same content differ in it
     #[test]
     fn number_in_hash() {
         let track = public_track();
@@ -574,5 +602,40 @@ mod tests {
         let restored = CompressedTrack::unpack(track.pack());
 
         assert_eq!(track, restored);
+    }
+
+    #[test]
+    fn onchain_leaf_and_readability() {
+        let registered_coded = public_track();
+        assert!(registered_coded.is_readable());
+        assert_eq!(registered_coded.onchain_leaf(false), registered_coded);
+
+        let certified_coded = CompressedTrack {
+            state: TrackState::Certified as u8,
+            ..registered_coded
+        };
+        assert!(certified_coded.is_readable());
+        assert_eq!(certified_coded.onchain_leaf(false), registered_coded);
+        assert_eq!(certified_coded.onchain_leaf(true), certified_coded);
+
+        let invalidated_coded = CompressedTrack {
+            state: TrackState::Invalidated as u8,
+            ..registered_coded
+        };
+        assert!(!invalidated_coded.is_readable());
+        assert_eq!(invalidated_coded.onchain_leaf(false), invalidated_coded);
+
+        let registered_inline = CompressedTrack {
+            value_kind: ValueKind::Inline as u8,
+            ..registered_coded
+        };
+        assert!(!registered_inline.is_readable());
+
+        let certified_inline = CompressedTrack {
+            state: TrackState::Certified as u8,
+            ..registered_inline
+        };
+        assert!(certified_inline.is_readable());
+        assert_eq!(certified_inline.onchain_leaf(false), certified_inline);
     }
 }

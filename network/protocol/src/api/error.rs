@@ -41,6 +41,9 @@ pub enum ApiError {
     #[error("stale track proof")]
     StaleTrackProof,
 
+    #[error("upload window expired")]
+    UploadWindowExpired,
+
     #[error("peer error: {0}")]
     Other(String),
 }
@@ -57,6 +60,7 @@ impl Retryable for ApiError {
             | Self::NotResponsible
             | Self::BlacklistedObject
             | Self::NotInCommittee
+            | Self::UploadWindowExpired
             | Self::NodeUnresolved(_)
             | Self::Serialization(_)
             | Self::Other(_) => false,
@@ -69,7 +73,7 @@ impl Retryable for ApiError {
 pub fn get_call_outcome(error: &ApiError, elapsed: Duration) -> PeerOutcome {
     let bytes = StorageUnits(0);
     match error {
-        ApiError::NotFound | ApiError::NotResponsible => {
+        ApiError::NotFound | ApiError::NotResponsible | ApiError::UploadWindowExpired => {
             PeerOutcome::Worked { bytes, elapsed }
         }
         ApiError::ConnectionFailed(_) | ApiError::NodeUnresolved(_) => {
@@ -123,5 +127,13 @@ mod tests {
     #[test]
     fn blacklisted_object_is_not_retryable() {
         assert!(!ApiError::BlacklistedObject.is_retryable());
+    }
+
+    #[test]
+    fn upload_window_expired_is_non_retryable_and_worked() {
+        let elapsed = Duration::from_secs(1);
+        let worked = PeerOutcome::Worked { bytes: StorageUnits(0), elapsed };
+        assert!(!ApiError::UploadWindowExpired.is_retryable());
+        assert_eq!(get_call_outcome(&ApiError::UploadWindowExpired, elapsed), worked);
     }
 }

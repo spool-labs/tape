@@ -187,7 +187,7 @@ async fn advance() {
     assert_eq!(state.system.committee_size, settings.committee_size);
     assert_eq!(state.current.epoch.preferences, settings);
     assert_eq!(state.current.holder_count() as u64, GROUP_SIZE);
-    assert_eq!(state.current.epoch.holder_count, GROUP_SIZE);
+    assert_eq!(state.current.epoch.active_count, GROUP_SIZE);
     let previous = state.previous.as_ref().expect("previous bundle");
     assert_eq!(previous.groups(), seeded.current.groups());
     assert!(state.next_joined.is_empty());

@@ -2,14 +2,15 @@ use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::RpcClient;
 use tape_api::consts::NAME_LENGTH;
 use tape_api::instruction::build_register_node_ix;
-use tape_core::bls::{BlsPubkey, BlsSignature};
 use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::BasisPoints;
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
+use tape_crypto::Address;
 use tape_crypto::ed25519::Keypair;
 use tape_crypto::tx::Txid;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_register_node<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
     keypair: &Keypair,
@@ -18,8 +19,7 @@ pub async fn submit_register_node<Blockchain: Rpc>(
     commission: BasisPoints,
     network_address: NetworkAddress,
     network_tls: NetworkTlsPubkey,
-    bls_pubkey: BlsPubkey,
-    bls_pop: BlsSignature,
+    vote_authority: Address,
     preferences: NodePreferences,
 ) -> Result<Txid, RpcError> {
     let authority = keypair.address();
@@ -32,8 +32,7 @@ pub async fn submit_register_node<Blockchain: Rpc>(
         commission,
         network_address,
         network_tls,
-        bls_pubkey,
-        bls_pop,
+        vote_authority,
         preferences,
     );
 
@@ -45,7 +44,6 @@ mod tests {
     use tape_rpc_client::RpcClient;
     use tape_api::genesis::GenesisConfig;
     use tape_api::utils::to_name;
-    use tape_core::bls::BlsPrivateKey;
     use tape_core::system::{NodeKind, NodePreferences};
     use tape_core::types::BasisPoints;
     use tape_core::types::network::NetworkAddress;
@@ -73,9 +71,8 @@ mod tests {
             .airdrop(&authority, 10_000_000_000)
             .expect("airdrop");
 
-        let bls = BlsPrivateKey::from_random();
-        let bls_pubkey = bls.public_key().expect("bls pubkey");
-        let bls_pop = bls.proof_of_possession().expect("bls pop");
+        let vote_keypair = Keypair::new(&mut rng);
+        let vote_authority = vote_keypair.address();
         let name = to_name("test-register");
         let commission = BasisPoints(500);
         let address = NetworkAddress::new_ipv4([10, 0, 0, 1], 443);
@@ -92,8 +89,7 @@ mod tests {
             commission,
             address,
             network_tls,
-            bls_pubkey,
-            bls_pop,
+            vote_authority,
             preferences,
         )
         .await
@@ -101,7 +97,7 @@ mod tests {
 
         let node = rpc.get_node(&keypair.address()).await.expect("get node");
         assert_eq!(node.kind(), Some(NodeKind::Gateway));
-        assert_eq!(node.metadata.bls_pubkey, bls_pubkey);
+        assert_eq!(node.metadata.vote_authority, vote_authority);
         assert_eq!(node.metadata.network_address, address);
         assert_eq!(node.metadata.network_tls, network_tls);
         assert_eq!(node.pool.commission_rate, commission);

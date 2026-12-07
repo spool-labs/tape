@@ -136,7 +136,7 @@ async fn committee_increase_inner() {
         "every node should hold a seat for epoch 2"
     );
     assert_eq!(
-        capped.holder_count, TAPENET_GROUP_SIZE as u64,
+        capped.active_count, TAPENET_GROUP_SIZE as u64,
         "the nodes with spools should stay within the cap"
     );
     for &node in &genesis_committee {
@@ -201,7 +201,7 @@ async fn committee_increase_inner() {
         "every node should hold a seat for epoch 3"
     );
     assert_eq!(
-        cut.holder_count, TAPENET_GROUP_SIZE as u64,
+        cut.active_count, TAPENET_GROUP_SIZE as u64,
         "the nodes with spools should stay within the cap across ten groups"
     );
     for &node in &genesis_committee {
@@ -253,7 +253,7 @@ async fn committee_increase_inner() {
     );
     let wide = scenario.read_epoch().await.expect("read epoch 4");
     assert_eq!(
-        wide.holder_count, NODE_COUNT as u64,
+        wide.active_count, NODE_COUNT as u64,
         "every node should hold a spool under the wider cap"
     );
     for &node in &late_nodes {

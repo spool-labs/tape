@@ -3,14 +3,13 @@ use std::sync::Arc;
 
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::encoding::ErasureCode;
 use tape_core::snapshot::replay::ReplayableEvent;
 use tape_crypto::address::Address;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
 use tape_node::core::types::ChannelName;
 use tape_node::features::replay::types::ReplayBatch;
-use tape_node::features::store::apply::DeletePolicy;
+use tape_node::features::store::apply::{ApplyParams, DeletePolicy};
 use tape_node::features::store::manager::{
     maintenance_ticker, persist_batch_with, settle_maintenance, tick_maintenance,
     MaintenancePass, RawTrackPolicy,
@@ -87,8 +86,9 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> GatewayStoreManager<Db,
                         };
                     };
 
-                    let profile = self.context.params().profile;
-                    persist_batch(self.context.store.as_ref(), &batch, profile)?;
+                    let close_grace = self.context.state().system.effective_close_grace_slots();
+                    let params = ApplyParams::from_network(self.context.params(), close_grace);
+                    persist_batch(self.context.store.as_ref(), &batch, params)?;
                     if let Some(epoch) = batch.advanced_epoch {
                         self.context.store_epoch.reach(epoch);
                     }
@@ -162,9 +162,9 @@ fn store_error(error: impl Display) -> NodeError {
 pub fn persist_batch<Db: Store>(
     store: &TapeStore<Db>,
     batch: &ReplayBatch,
-    profile: ErasureCode,
+    params: ApplyParams,
 ) -> Result<(), NodeError> {
-    persist_batch_with(store, batch, RawTrackPolicy::All, DeletePolicy::AtOnce, profile)
+    persist_batch_with(store, batch, RawTrackPolicy::All, DeletePolicy::AtOnce, params)
 }
 
 #[cfg(test)]
@@ -180,7 +180,7 @@ mod tests {
     use tape_store::ops::{MetaOps, TrackDataOps};
     use tape_store::TapeStore;
 
-    use super::persist_batch;
+    use super::{persist_batch, ApplyParams};
 
     fn test_store() -> TapeStore<MemoryStore> {
         TapeStore::new(MemoryStore::new())
@@ -212,7 +212,8 @@ mod tests {
             advanced_epoch: None,
         };
 
-        persist_batch(&store, &batch, TAPENET_PROFILE).expect("persist batch");
+        persist_batch(&store, &batch, ApplyParams::for_profile(TAPENET_PROFILE))
+            .expect("persist batch");
 
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(42)));
         assert_eq!(

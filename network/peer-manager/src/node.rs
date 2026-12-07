@@ -1,5 +1,4 @@
 use bytemuck::Zeroable;
-use tape_core::bls::BlsPubkey;
 use tape_core::system::NodePreferences;
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
@@ -10,7 +9,7 @@ use tape_protocol::Holder;
 #[derive(Clone, Debug)]
 pub struct PeerNode {
     pub node: Address,
-    pub bls_pubkey: BlsPubkey,
+    pub vote_authority: Address,
     pub tls_pubkey: NetworkTlsPubkey,
     pub network_address: NetworkAddress,
     pub preferences: NodePreferences,
@@ -24,7 +23,7 @@ impl PeerNode {
     pub fn from_holder(holder: &Holder) -> Self {
         Self {
             node: holder.node,
-            bls_pubkey: holder.bls_pubkey,
+            vote_authority: holder.vote_authority,
             tls_pubkey: holder.network_tls,
             network_address: holder.network_address,
             preferences: NodePreferences::zeroed(),

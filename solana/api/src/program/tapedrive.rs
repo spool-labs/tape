@@ -6,6 +6,9 @@ use tape_core::{
     types::{coin::TAPE, BasisPoints, EpochNumber, StorageUnits},
 };
 use tape_crypto::{Address, Hash};
+pub use tape_core::block::{
+    DEFAULT_BLOCK_FEE, MAX_BLOCK_FEE
+};
 
 use super::token::MINT_ADDRESS;
 
@@ -30,27 +33,30 @@ pub const SPL_TOKEN_PROGRAM_ID: [u8; 32] =
 pub const ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID: [u8; 32] =
     unsafe { *(&spl_associated_token_account::ID as *const Pubkey as *const [u8; 32]) };
 
-pub const SYSTEM:             &[u8] = b"system";
-pub const ARCHIVE:            &[u8] = b"archive";
-pub const SUBSIDY:            &[u8] = b"subsidy";
-pub const EPOCH:              &[u8] = b"epoch";
-pub const GROUP:              &[u8] = b"group";
-pub const NODE:               &[u8] = b"node";
-pub const BLACKLIST:          &[u8] = b"blacklist";
-pub const HISTORY:            &[u8] = b"history";
-pub const CASSETTE:           &[u8] = b"cassette";
-pub const TRACK:              &[u8] = b"track";
-pub const STAKE:              &[u8] = b"stake";
-pub const STAKE_AUTHORITY:    &[u8] = b"stake_authority";
-pub const VOTE:               &[u8] = b"vote";
-pub const VOTE_SNAPSHOT:      &[u8] = b"snapshot";
-pub const VOTE_ASSIGNMENT:    &[u8] = b"assignment";
-pub const VOTE_EVICTION:      &[u8] = b"eviction";
-pub const VOTE_STANDBY:       &[u8] = b"standby";
-pub const SNAPSHOT_TAPE:      &[u8] = b"snapshot_tape";
-pub const EVENT:              &[u8] = b"event";
-pub const SHARE:              &[u8] = b"share";
-pub const READER_KEY:         &[u8] = b"reader_key";
+pub const SYSTEM:               &[u8] = b"system";
+pub const ARCHIVE:              &[u8] = b"archive";
+pub const SUBSIDY:              &[u8] = b"subsidy";
+pub const EPOCH:                &[u8] = b"epoch";
+pub const GROUP:                &[u8] = b"group";
+pub const NODE:                 &[u8] = b"node";
+pub const BLACKLIST:            &[u8] = b"blacklist";
+pub const HISTORY:              &[u8] = b"history";
+pub const CASSETTE:             &[u8] = b"cassette";
+pub const TRACK:                &[u8] = b"track";
+pub const STAKE:                &[u8] = b"stake";
+pub const STAKE_AUTHORITY:      &[u8] = b"stake_authority";
+pub const PROPOSAL:             &[u8] = b"proposal";
+pub const PROPOSAL_SNAPSHOT:    &[u8] = b"snapshot";
+pub const PROPOSAL_ASSIGNMENT:  &[u8] = b"assignment";
+pub const PROPOSAL_EVICTION:    &[u8] = b"eviction";
+pub const PROPOSAL_STANDBY:     &[u8] = b"standby";
+pub const PROPOSAL_INVALIDATE:  &[u8] = b"invalidate";
+pub const VOTE:                 &[u8] = b"vote";
+pub const FEE_VAULT:            &[u8] = b"fee_vault";
+pub const SNAPSHOT_TAPE:        &[u8] = b"snapshot_tape";
+pub const EVENT:                &[u8] = b"event";
+pub const PERMISSION:           &[u8] = b"permission";
+pub const READER:               &[u8] = b"reader";
 
 pub const SYSTEM_ADDRESS: Address =
     Address::new(ed25519::derive_program_address(&[SYSTEM], &PROGRAM_ID).0);
@@ -293,36 +299,51 @@ pub fn event_pda() -> (Address, u8) {
 }
 
 #[inline(always)]
-pub fn snapshot_vote_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
-    Address::find_program_address(&[VOTE, VOTE_SNAPSHOT, &voting.pack(), &target.pack(), hash.as_ref()], id())
+pub fn snapshot_proposal_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
+    Address::find_program_address(&[PROPOSAL, PROPOSAL_SNAPSHOT, &voting.pack(), &target.pack(), hash.as_ref()], id())
 }
 
 #[inline(always)]
-pub fn assignment_vote_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
-    Address::find_program_address(&[VOTE, VOTE_ASSIGNMENT, &voting.pack(), &target.pack(), hash.as_ref()], id())
+pub fn assignment_proposal_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
+    Address::find_program_address(&[PROPOSAL, PROPOSAL_ASSIGNMENT, &voting.pack(), &target.pack(), hash.as_ref()], id())
 }
 
 #[inline(always)]
-pub fn eviction_vote_pda(voting: EpochNumber, target: EpochNumber, node: Address) -> (Address, u8) {
-    Address::find_program_address(&[VOTE, VOTE_EVICTION, &voting.pack(), &target.pack(), node.as_ref()], id())
+pub fn eviction_proposal_pda(voting: EpochNumber, target: EpochNumber, node: Address) -> (Address, u8) {
+    Address::find_program_address(&[PROPOSAL, PROPOSAL_EVICTION, &voting.pack(), &target.pack(), node.as_ref()], id())
 }
 
 #[inline(always)]
-pub fn standby_vote_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
-    Address::find_program_address(&[VOTE, VOTE_STANDBY, &voting.pack(), &target.pack(), hash.as_ref()], id())
+pub fn standby_proposal_pda(voting: EpochNumber, target: EpochNumber, hash: Hash) -> (Address, u8) {
+    Address::find_program_address(&[PROPOSAL, PROPOSAL_STANDBY, &voting.pack(), &target.pack(), hash.as_ref()], id())
 }
 
 #[inline(always)]
-pub fn share_pda(tape: Address, reader: Address, key_hash: Hash) -> (Address, u8) {
+pub fn invalidation_proposal_pda(voting: EpochNumber, hash: Hash) -> (Address, u8) {
+    Address::find_program_address(&[PROPOSAL, PROPOSAL_INVALIDATE, &voting.pack(), hash.as_ref()], id())
+}
+
+#[inline(always)]
+pub fn vote_pda(proposal: Address, group: GroupIndex) -> (Address, u8) {
+    Address::find_program_address(&[VOTE, proposal.as_ref(), &group.pack()], id())
+}
+
+#[inline(always)]
+pub fn fee_vault_pda(vault_index: u8) -> (Address, u8) {
+    Address::find_program_address(&[FEE_VAULT, &[vault_index]], id())
+}
+
+#[inline(always)]
+pub fn permission_pda(tape: Address, reader: Address, key_hash: Hash) -> (Address, u8) {
     Address::find_program_address(
-        &[SHARE, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
+        &[PERMISSION, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
         id(),
     )
 }
 
 #[inline(always)]
-pub fn reader_key_pda(reader: Address) -> (Address, u8) {
-    Address::find_program_address(&[READER_KEY, reader.as_ref()], id())
+pub fn reader_pda(reader: Address) -> (Address, u8) {
+    Address::find_program_address(&[READER, reader.as_ref()], id())
 }
 
 #[cfg(test)]
@@ -453,33 +474,33 @@ mod tests {
     }
 
     #[test]
-    fn share_pda_distinct_per_seed() {
+    fn permission_pda_distinct_per_seed() {
         let tape = Address::new([1u8; 32]);
         let reader = Address::new([2u8; 32]);
         let key_hash = Hash([3u8; 32]);
 
-        let (pda, bump) = share_pda(tape, reader, key_hash);
+        let (pda, bump) = permission_pda(tape, reader, key_hash);
         let (recomputed, recomputed_bump) = Pubkey::find_program_address(
-            &[SHARE, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
+            &[PERMISSION, tape.as_ref(), reader.as_ref(), key_hash.as_ref()],
             &id(),
         );
         assert_eq!(pda, Address::from(recomputed));
         assert_eq!(bump, recomputed_bump);
 
-        assert_ne!(pda, share_pda(Address::new([9u8; 32]), reader, key_hash).0);
-        assert_ne!(pda, share_pda(tape, Address::new([9u8; 32]), key_hash).0);
-        assert_ne!(pda, share_pda(tape, reader, Hash([9u8; 32])).0);
+        assert_ne!(pda, permission_pda(Address::new([9u8; 32]), reader, key_hash).0);
+        assert_ne!(pda, permission_pda(tape, Address::new([9u8; 32]), key_hash).0);
+        assert_ne!(pda, permission_pda(tape, reader, Hash([9u8; 32])).0);
     }
 
     #[test]
-    fn reader_key_pda_distinct_per_reader() {
+    fn reader_pda_distinct_per_reader() {
         let reader = Address::new([2u8; 32]);
-        let (pda, bump) = reader_key_pda(reader);
+        let (pda, bump) = reader_pda(reader);
         let (recomputed, recomputed_bump) =
-            Pubkey::find_program_address(&[READER_KEY, reader.as_ref()], &id());
+            Pubkey::find_program_address(&[READER, reader.as_ref()], &id());
         assert_eq!(pda, Address::from(recomputed));
         assert_eq!(bump, recomputed_bump);
 
-        assert_ne!(pda, reader_key_pda(Address::new([9u8; 32])).0);
+        assert_ne!(pda, reader_pda(Address::new([9u8; 32])).0);
     }
 }

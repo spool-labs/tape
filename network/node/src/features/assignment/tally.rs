@@ -8,8 +8,9 @@
 //! float ops and no local clock.
 
 use tape_core::bft::is_supermajority;
+use tape_core::block::{MAX_BLOCK_FEE, MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
 use tape_core::system::NodePreferences;
-use tape_core::types::{BasisPoints, EpochDuration, SpoolCount, StorageUnits, TAPE};
+use tape_core::types::{BasisPoints, EpochDuration, SpoolCount, StorageUnits, SOL, TAPE};
 use tape_protocol::ProtocolState;
 
 /// One node's preferences and the weight they count with.
@@ -73,6 +74,9 @@ pub fn tally_preferences(
     let mut spool_sizes: Vec<ValueAndWeight> = Vec::new();
     let mut max_reservation_epochs: Vec<ValueAndWeight> = Vec::new();
     let mut challenge_cadences: Vec<ValueAndWeight> = Vec::new();
+    let mut block_sizes: Vec<ValueAndWeight> = Vec::new();
+    let mut upload_windows: Vec<ValueAndWeight> = Vec::new();
+    let mut block_fees: Vec<ValueAndWeight> = Vec::new();
 
     for vote in votes {
         let preferences = vote.preferences;
@@ -89,6 +93,9 @@ pub fn tally_preferences(
         spool_sizes.push((preferences.spool_size.0, weight));
         max_reservation_epochs.push((preferences.max_reservation_epochs, weight));
         challenge_cadences.push((preferences.challenge_cadence, weight));
+        block_sizes.push((preferences.block_size, weight));
+        upload_windows.push((preferences.upload_window, weight));
+        block_fees.push((preferences.block_fee.0, weight));
 
         total_weight = total_weight.saturating_add(weight);
     }
@@ -141,7 +148,39 @@ pub fn tally_preferences(
         // The longest interval two thirds of the weight voted at or above.
         challenge_cadence: quorum_above(&challenge_cadences, total_weight)
             .max(bounds.challenge_cadence),
+        // Weighted medians for async block certification parameters, bounded by protocol caps.
+        block_size: weighted_median(&block_sizes, total_weight)
+            .min(MAX_BLOCK_SIZE)
+            .max(bounds.block_size),
+        upload_window: weighted_median(&upload_windows, total_weight)
+            .min(MAX_UPLOAD_WINDOW)
+            .max(bounds.upload_window),
+        block_fee: SOL(
+            weighted_median(&block_fees, total_weight)
+                .min(MAX_BLOCK_FEE.0)
+                .max(bounds.block_fee.0),
+        ),
     })
+}
+
+/// Weighted median: sort ascending by value and return the first value whose
+/// cumulative weight exceeds `total / 2`. Deterministic, integer-only, and
+/// independent of input order.
+fn weighted_median(pairs: &[ValueAndWeight], total: u64) -> u64 {
+    debug_assert!(total > 0);
+
+    let mut items: Vec<(u64, u64)> = pairs.to_vec();
+    items.sort_by_key(|&(value, _)| value);
+
+    let half = total / 2;
+    let mut sum: u64 = 0;
+    for (value, weight) in items {
+        sum = sum.saturating_add(weight);
+        if sum > half {
+            return value;
+        }
+    }
+    0
 }
 
 /// A type alias for a (value, weight) pair.
@@ -591,6 +630,9 @@ mod tests {
                 spool_size: StorageUnits(row[8]),
                 max_reservation_epochs: row[9],
                 challenge_cadence: row[10],
+                block_size: 1,
+                upload_window: 1,
+                block_fee: SOL(0),
             }
         }
 
@@ -788,6 +830,83 @@ mod tests {
             let votes = build_many(0x7365_6174_73, 3_000, 1_025);
 
             assert_eq!(tally(&votes), build_settings(MANY_UNEVEN));
+        }
+
+        #[test]
+        fn block_preferences_weighted_medians_and_bounds() {
+            let bounds = NodePreferences {
+                spool_groups: 1,
+                block_size: 1,
+                upload_window: 1,
+                block_fee: SOL(0),
+                ..NodePreferences::zeroed()
+            };
+            let current = NodePreferences {
+                spool_groups: 1,
+                ..NodePreferences::zeroed()
+            };
+            let votes = vec![
+                PreferenceVote {
+                    preferences: NodePreferences {
+                        block_size: 50,
+                        upload_window: 100,
+                        block_fee: SOL(500),
+                        ..NodePreferences::zeroed()
+                    },
+                    weight: SpoolCount(2),
+                },
+                PreferenceVote {
+                    preferences: NodePreferences {
+                        block_size: 200,
+                        upload_window: 600,
+                        block_fee: SOL(1_000),
+                        ..NodePreferences::zeroed()
+                    },
+                    weight: SpoolCount(3),
+                },
+                PreferenceVote {
+                    preferences: NodePreferences {
+                        block_size: 9_999,
+                        upload_window: 9_999,
+                        block_fee: SOL(9_999_999),
+                        ..NodePreferences::zeroed()
+                    },
+                    weight: SpoolCount(2),
+                },
+            ];
+            let res = tally_preferences(&votes, current, bounds).expect("tally");
+            assert_eq!(res.block_size, 200);
+            assert_eq!(res.upload_window, 600);
+            assert_eq!(res.block_fee, SOL(1_000));
+
+            // Order independence.
+            let mut rev = votes.clone();
+            rev.reverse();
+            assert_eq!(tally_preferences(&rev, current, bounds).expect("rev"), res);
+
+            // Clamping to ceiling and floor.
+            let over = vec![PreferenceVote {
+                preferences: NodePreferences {
+                    block_size: MAX_BLOCK_SIZE + 50,
+                    upload_window: MAX_UPLOAD_WINDOW + 50,
+                    block_fee: SOL(MAX_BLOCK_FEE.0 + 50),
+                    ..NodePreferences::zeroed()
+                },
+                weight: SpoolCount(1),
+            }];
+            let clamped_hi = tally_preferences(&over, current, bounds).expect("hi");
+            assert_eq!(clamped_hi.block_size, MAX_BLOCK_SIZE);
+            assert_eq!(clamped_hi.upload_window, MAX_UPLOAD_WINDOW);
+            assert_eq!(clamped_hi.block_fee, MAX_BLOCK_FEE);
+
+            let under = vec![PreferenceVote {
+                preferences: NodePreferences::zeroed(),
+                weight: SpoolCount(1),
+            }];
+            let clamped_lo = tally_preferences(&under, current, bounds).expect("lo");
+            assert_eq!(clamped_lo.block_size, 1);
+            assert_eq!(clamped_lo.upload_window, 1);
+            assert_eq!(clamped_lo.block_fee, SOL(0));
         }
     }
 }

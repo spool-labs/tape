@@ -6,21 +6,21 @@
 //! spawning. Events within a slot apply in their recorded order; slots apply
 //! in the order the log was built (which mirrors block processing order).
 
-use tape_core::encoding::ErasureCode;
 use tape_core::snapshot::replay::SnapshotLog;
 use tape_store_api::Store;
 use tape_store::TapeStore;
 
 use crate::core::error::NodeError;
 use crate::features::replay::engine::ReplayEngine;
+use crate::features::store::apply::ApplyParams;
 
 /// Replay every event in the snapshot log in (slot-then-position) order.
 pub fn apply_snapshot_log<Db: Store>(
     store: &TapeStore<Db>,
     log: &SnapshotLog,
-    profile: ErasureCode,
+    params: ApplyParams,
 ) -> Result<(), NodeError> {
-    ReplayEngine::new(store, log.epoch, profile)
+    ReplayEngine::new(store, log.epoch, params)
         .apply_snapshot_log(log)
 }
 
@@ -56,7 +56,12 @@ mod tests {
     use tape_store::types::{ObjectInfo, TapeInfo};
     use tape_store::TapeStore;
 
+    use super::ApplyParams;
     use crate::core::error::NodeError;
+    use tape_core::spooler::GroupIndex;
+    use tape_core::types::coin::SOL;
+    use tape_store::ops::BlockOps;
+    use tape_store::types::EpochBlockMeta;
 
     fn test_store() -> TapeStore<MemoryStore> {
         TapeStore::new(MemoryStore::new())
@@ -67,7 +72,7 @@ mod tests {
         store: &TapeStore<MemoryStore>,
         log: &SnapshotLog,
     ) -> Result<(), NodeError> {
-        super::apply_snapshot_log(store, log, TAPENET_PROFILE)
+        super::apply_snapshot_log(store, log, ApplyParams::for_profile(TAPENET_PROFILE))
     }
 
     fn blob() -> BlobEncoding {
@@ -213,6 +218,8 @@ mod tests {
             epoch,
             start_slot: start,
             end_slot: end,
+            next_block_number: 0,
+            next_track_height: 0,
             entries,
         }
     }
@@ -313,6 +320,37 @@ mod tests {
         let track_a = track_address(&written_a);
         let track_b = track_address(&written_b);
 
+        // Seed epoch 7 with block_size = 1, upload_window = 1 so track_a cuts block 0
+        // at slot 100 (freeze_slot = 101) and certifies via 14 BlockProposed events at slot 101.
+        store
+            .put_epoch_block_meta(
+                EpochNumber(7),
+                EpochBlockMeta {
+                    start_slot: SlotNumber(100),
+                    total_groups: 1,
+                    block_size: 1,
+                    upload_window: 1,
+                    block_fee: SOL(1_000),
+                    closed_at_slot: None,
+                    sealed_next_block_number: None,
+                    sealed_next_track_height: None,
+                },
+            )
+            .unwrap();
+
+        let mut slot_101_records = vec![record(written_b)];
+        for spool in 0..14u64 {
+            slot_101_records.push(record(ReplayableEvent::BlockProposed {
+                epoch: EpochNumber(7),
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: spool,
+                node: Address::new([spool as u8 + 1; 32]),
+                bit_count: 1,
+                bitmap: vec![0b1],
+            }));
+        }
+
         let log = log_with_entries(
             EpochNumber(7),
             SlotNumber(100),
@@ -324,7 +362,7 @@ mod tests {
                     records: vec![
                         record(ReplayableEvent::ReserveTape {
                             tape,
-                            id: TapeNumber(2),
+                            id: TapeNumber(1),
                             flags: 0,
                             authority: Address::new_unique(),
                             capacity: StorageUnits::mb(10),
@@ -340,13 +378,7 @@ mod tests {
                 SnapshotEntry {
                     slot: SlotNumber(101),
                     block_time: Some(1_700_000_050),
-                    records: vec![
-                        record(written_b),
-                        record(ReplayableEvent::CertifyTrack {
-                            track: track_a,
-                            epoch: EpochNumber(8),
-                        }),
-                    ],
+                    records: slot_101_records,
                 },
             ],
         );
@@ -361,7 +393,7 @@ mod tests {
             TrackNumber(2)
         );
 
-        // CertifyTrack was applied at slot 101 — track_a state flipped.
+        // 14 BlockProposed bitmaps at slot 101 certified track_a.
         let info_a = store.get_track(track_a).unwrap().unwrap();
         assert_eq!(info_a.state, TrackState::Certified as u8);
     }
@@ -373,33 +405,66 @@ mod tests {
         let written = track_event(tape, TrackNumber(5), EpochNumber(4));
         let track = track_address(&written);
 
+        store
+            .put_epoch_block_meta(
+                EpochNumber(4),
+                EpochBlockMeta {
+                    start_slot: SlotNumber(50),
+                    total_groups: 1,
+                    block_size: 1,
+                    upload_window: 1,
+                    block_fee: SOL(1_000),
+                    closed_at_slot: None,
+                    sealed_next_block_number: None,
+                    sealed_next_track_height: None,
+                },
+            )
+            .unwrap();
+
+        let propose_records: Vec<_> = (0..14u64)
+            .map(|spool| {
+                record(ReplayableEvent::BlockProposed {
+                    epoch: EpochNumber(4),
+                    group: GroupIndex(0),
+                    block_number: 0,
+                    spool_index: spool,
+                    node: Address::new([spool as u8 + 1; 32]),
+                    bit_count: 1,
+                    bitmap: vec![0b1],
+                })
+            })
+            .collect();
+
         let log = log_with_entries(
             EpochNumber(4),
             SlotNumber(50),
-            SlotNumber(50),
-            vec![SnapshotEntry {
-                slot: SlotNumber(50),
-                block_time: Some(1_700_000_000),
-                records: vec![
-                    record(ReplayableEvent::ReserveTape {
-                        tape,
-                        id: TapeNumber(3),
-                        flags: 0,
-                        authority: Address::new_unique(),
-                        capacity: StorageUnits::mb(10),
-                        active_epoch: EpochNumber(4),
-                        expiry_epoch: EpochNumber(9),
-                        cost: TAPE(0),
-                        burned: TAPE(0),
-                        scheduled: TAPE(0),
-                    }),
-                    record(written),
-                    record(ReplayableEvent::CertifyTrack {
-                        track,
-                        epoch: EpochNumber(5),
-                    }),
-                ],
-            }],
+            SlotNumber(51),
+            vec![
+                SnapshotEntry {
+                    slot: SlotNumber(50),
+                    block_time: Some(1_700_000_000),
+                    records: vec![
+                        record(ReplayableEvent::ReserveTape {
+                            tape,
+                            id: TapeNumber(1),
+                            flags: 0,
+                            authority: Address::new_unique(),
+                            capacity: StorageUnits::mb(10),
+                            active_epoch: EpochNumber(4),
+                            expiry_epoch: EpochNumber(9),
+                            cost: TAPE(0),
+                            burned: TAPE(0),
+                            scheduled: TAPE(0),
+                        }),
+                        record(written),
+                    ],
+                },
+                SnapshotEntry {
+                    slot: SlotNumber(51),
+                    block_time: Some(1_700_000_001),
+                    records: propose_records,
+                },
+            ],
         );
 
         apply_snapshot_log(&store, &log).unwrap();

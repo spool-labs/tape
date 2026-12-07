@@ -10,7 +10,7 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         system_info,
         voting_epoch_info,
         target_epoch_info,
-        vote_info,
+        proposal_info,
         system_program_info,
         event_info,
         program_info,
@@ -58,11 +58,12 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         return Err(TapeError::UnexpectedState.into());
     }
 
-    let (vote_address, bump) = assignment_vote_pda(voting_epoch_id, target_epoch_id, args.hash);
-    vote_info
+    let (proposal_address, bump) =
+        assignment_proposal_pda(voting_epoch_id, target_epoch_id, args.hash);
+    proposal_info
         .is_empty()?
         .is_writable()?
-        .has_address(&vote_address.into())?;
+        .has_address(&proposal_address.into())?;
 
     let total_groups = usize::try_from(voting_epoch.total_groups)
         .map_err(|_| ProgramError::InvalidInstructionData)?;
@@ -71,17 +72,17 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
     }
 
     let bitmap_len = bytes_for_members(total_groups);
-    let size = 8 + size_of::<Vote>() + bitmap_len;
+    let size = 8 + size_of::<Proposal>() + bitmap_len;
 
-    create_account_with_size::<Vote>(
-        vote_info,
+    create_account_with_size::<Proposal>(
+        proposal_info,
         system_program_info,
         fee_payer_info,
         size,
         &tapedrive::ID,
         &[
-            VOTE,
-            VOTE_ASSIGNMENT,
+            PROPOSAL,
+            PROPOSAL_ASSIGNMENT,
             &voting_epoch_id.pack(),
             &target_epoch_id.pack(),
             args.hash.as_ref(),
@@ -89,20 +90,20 @@ pub fn process_propose_assignment(accounts: &[AccountInfo<'_>], data: &[u8]) -> 
         bump,
     )?;
 
-    let vote = Vote::header_mut(vote_info, &tapedrive::ID)?;
-    vote.kind = VoteKind::Assignment as u64;
-    vote.hash = args.hash;
-    vote.voting_epoch = voting_epoch_id;
-    vote.target_epoch = target_epoch_id;
-    vote.registered_by = *fee_payer_info.key;
-    vote.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
+    let proposal = Proposal::header_mut(proposal_info, &tapedrive::ID)?;
+    proposal.kind = VoteKind::Assignment as u64;
+    proposal.hash = args.hash;
+    proposal.voting_epoch = voting_epoch_id;
+    proposal.target_epoch = target_epoch_id;
+    proposal.registered_by = *fee_payer_info.key;
+    proposal.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
 
-    let (_, bitmap) = Vote::read_mut(vote_info, &tapedrive::ID)?;
+    let (_, bitmap) = Proposal::read_mut(proposal_info, &tapedrive::ID)?;
     bitmap.fill(0);
 
     VoteProposed {
         kind: VoteKind::Assignment as u64,
-        vote: vote_address,
+        vote: proposal_address,
         voting_epoch: voting_epoch_id,
         target_epoch: target_epoch_id,
         hash: args.hash,
@@ -126,8 +127,8 @@ mod tests {
         let target_epoch_id = EpochNumber(13);
         let hash = Hash::new_unique();
 
-        let (vote_address, _) =
-            assignment_vote_pda(voting_epoch_id, target_epoch_id, hash);
+        let (proposal_address, _) =
+            assignment_proposal_pda(voting_epoch_id, target_epoch_id, hash);
 
         let system = System {
             current_epoch: voting_epoch_id,
@@ -158,7 +159,7 @@ mod tests {
             pda(system_pda().0, system.pack(), tapedrive::ID),
             pda(epoch_pda(voting_epoch_id).0, voting_epoch.pack(), tapedrive::ID),
             pda(epoch_pda(target_epoch_id).0, target_epoch.pack(), tapedrive::ID),
-            empty(vote_address),
+            empty(proposal_address),
             system_program(),
         ];
 
@@ -181,8 +182,8 @@ mod tests {
         let (system_address, _) = system_pda();
         let (voting_epoch_address, _) = epoch_pda(voting_epoch_id);
         let (target_epoch_address, _) = epoch_pda(target_epoch_id);
-        let (vote_address, _) =
-            assignment_vote_pda(voting_epoch_id, target_epoch_id, hash);
+        let (proposal_address, _) =
+            assignment_proposal_pda(voting_epoch_id, target_epoch_id, hash);
 
         let system = System {
             current_epoch: voting_epoch_id,
@@ -212,11 +213,11 @@ mod tests {
             pda(system_address, system.pack(), tapedrive::ID),
             pda(voting_epoch_address, voting_epoch.pack(), tapedrive::ID),
             pda(target_epoch_address, target_epoch.pack(), tapedrive::ID),
-            empty(vote_address),
+            empty(proposal_address),
             system_program(),
         ];
 
-        let vote = Vote {
+        let proposal = Proposal {
             kind: VoteKind::Assignment as u64,
             hash,
             voting_epoch: voting_epoch_id,
@@ -231,9 +232,9 @@ mod tests {
             &accounts,
             &[
                 Check::success(),
-                Check::account(&Pubkey::from(vote_address))
+                Check::account(&Pubkey::from(proposal_address))
                     .owner(&tapedrive::ID)
-                    .data(vote.pack_with(&vec![0u8; bitmap_len]).as_ref())
+                    .data(proposal.pack_with(&vec![0u8; bitmap_len]).as_ref())
                     .build(),
             ],
         );

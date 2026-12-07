@@ -16,12 +16,12 @@ use tape_crypto::hash::hash;
 use tape_crypto::merkle::root_from_leaf_hashes;
 use tape_crypto::{Address, Hash};
 use tape_slicer::{num_stripes, ErasureCoder, SliceMetadata, Slicer};
-use tape_store::ops::{ObjectInfoOps, SliceOps, TapeOps, TrackDataOps};
+use tape_store::ops::{ObjectInfoOps, SliceOps, TapeOps, TrackDataOps, TrackOps};
 use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
 use tape_store::TapeStore;
 use tape_store_memory::MemoryStore;
 
-use crate::features::store::apply::{apply_event, DeletePolicy};
+use crate::features::store::apply::{apply_event, ApplyParams, DeletePolicy};
 
 /// The chain's current epoch in these tests
 pub const EPOCH: EpochNumber = EpochNumber(10);
@@ -66,7 +66,15 @@ pub fn test_store() -> TapeStore<MemoryStore> {
 
 /// Apply one chain event the way a storage node's ingest does
 pub fn apply(store: &TapeStore<MemoryStore>, event: ReplayableEvent) {
-    apply_event(store, SLOT, None, &event, PROFILE, DeletePolicy::NextEpoch).expect("event applies");
+    apply_event(
+        store,
+        SLOT,
+        None,
+        &event,
+        ApplyParams::for_profile(PROFILE),
+        DeletePolicy::NextEpoch,
+    )
+    .expect("event applies");
 }
 
 pub fn tape_at(seed: u8) -> Address {
@@ -251,8 +259,20 @@ pub fn every_case(store: &TapeStore<MemoryStore>) -> Vec<Case> {
     cases.push(named("registered only", false, registered));
 
     put_tape(store, 5, LIVE_UNTIL, TrackNumber(0));
-    let late = write_inline(store, 5, 0, VirtualGroup(1), TrackState::Registered, PREVIOUS);
-    apply(store, ReplayableEvent::CertifyTrack { track: late.address, epoch: EPOCH });
+    let mut late = write_inline(store, 5, 0, VirtualGroup(1), TrackState::Registered, PREVIOUS);
+    late.track.state = TrackState::Certified as u8;
+    store.put_track(late.address, late.track).expect("certify late track");
+    store
+        .put_object_info(
+            late.address,
+            ObjectInfo::Valid {
+                track_address: late.address,
+                registered_epoch: PREVIOUS,
+                certified_epoch: Some(EPOCH),
+                slot: SLOT,
+            },
+        )
+        .expect("certify late object info");
     cases.push(named("certified this epoch", false, late));
 
     put_tape(store, 6, LIVE_UNTIL, TrackNumber(0));

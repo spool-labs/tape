@@ -11,12 +11,10 @@ pub enum TapeError {
     UnexpectedState = 0x10,
 
     // Crypto
-    #[error("bad bls proof")]
-    BadBlsProof = 0x11,
     #[error("bad signature")]
     BadSignature = 0x12,
     #[error("invalid reader key")]
-    InvalidReaderKey = 0x13,
+    InvalidReader = 0x13,
 
     // Archive
     #[error("no capacity")]
@@ -47,6 +45,8 @@ pub enum TapeError {
     BadEpochId = 0x33,
     #[error("epoch changed")]
     EpochChanged = 0x34,
+    #[error("too late")]
+    TooLate = 0x35,
     // Committee
     #[error("no quorum")]
     NoQuorum = 0x40,
@@ -120,6 +120,14 @@ pub enum TapeError {
     AlreadySigned = 0x75,
     #[error("track immutable")]
     TrackImmutable = 0x76,
+
+    // Block & Fees
+    #[error("already claimed")]
+    AlreadyClaimed = 0x77,
+    #[error("insufficient vault funds")]
+    InsufficientVaultFunds = 0x79,
+    #[error("duplicate vault")]
+    DuplicateVault = 0x7A,
 }
 
 impl From<TapeError> for solana_program::program_error::ProgramError {
@@ -152,6 +160,7 @@ impl TapeError {
                 | Self::AlreadyJoined
                 | Self::AlreadyInvalidated
                 | Self::AlreadyCertified
+                | Self::AlreadyClaimed
                 | Self::UnexpectedState
         )
     }
@@ -178,9 +187,8 @@ impl TapeError {
     pub fn user_message(&self) -> &'static str {
         match self {
             Self::UnexpectedState => "The account is in an unexpected state",
-            Self::BadBlsProof => "Invalid BLS signature provided",
             Self::BadSignature => "Invalid signature",
-            Self::InvalidReaderKey => "Invalid reader encryption key",
+            Self::InvalidReader => "Invalid reader encryption key",
             Self::NoCapacity => "No storage capacity available",
             Self::NoSpace => "Insufficient space on tape",
             Self::TapeExpired => "Tape has expired",
@@ -194,6 +202,7 @@ impl TapeError {
             Self::BadSchedule => "Invalid schedule",
             Self::BadEpochId => "Invalid epoch ID",
             Self::EpochChanged => "Epoch advanced during operation",
+            Self::TooLate => "Close-out grace window has elapsed",
             Self::NoQuorum => "Quorum not reached",
             Self::NoSigners => "No signers provided",
             Self::BadMember => "Invalid committee member",
@@ -227,6 +236,9 @@ impl TapeError {
             Self::AlreadyCertified => "Track already certified",
             Self::AlreadySigned => "Snapshot group has already signed",
             Self::TrackImmutable => "Track is immutable and can't be deleted",
+            Self::AlreadyClaimed => "Block fees for this epoch were already claimed",
+            Self::InsufficientVaultFunds => "Fee vaults lack enough SOL to cover payout",
+            Self::DuplicateVault => "Duplicate fee vault passed to claim instruction",
         }
     }
 }

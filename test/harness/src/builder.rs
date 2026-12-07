@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use tape_api::program::tapedrive;
+use tape_core::block::SIMNET_CLOSE_GRACE_SLOTS;
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::system::EpochPhase;
 use tape_core::thresholds::TrustModel;
@@ -91,6 +92,7 @@ impl ChainHarness {
 pub struct ChainHarnessBuilder {
     profile: ErasureCode,
     trust_model: TrustModel,
+    close_grace_slots: u64,
     node_count: usize,
     epoch: EpochNumber,
     phase: EpochPhase,
@@ -115,6 +117,7 @@ impl Default for ChainHarnessBuilder {
         Self {
             profile: TAPENET_PROFILE,
             trust_model: TrustModel::Permissionless,
+            close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
             node_count: DEFAULT_NODES,
             epoch: DEFAULT_EPOCH,
             phase: EpochPhase::Active,
@@ -359,6 +362,7 @@ impl ChainHarnessBuilder {
         Ok(HarnessSpec {
             profile: self.profile,
             trust_model: self.trust_model,
+            close_grace_slots: self.close_grace_slots,
             epoch: self.epoch,
             phase: self.phase,
             last_epoch: self.last_epoch.unwrap_or_else(default_last_epoch),
@@ -381,9 +385,15 @@ fn seed_fixture(fixture: &ChainFixture, seeded: &SeededWorld) -> Result<()> {
         fixture
             .airdrop(&node.authority, DEFAULT_AIRDROP_LAMPORTS)
             .with_context(|| format!("airdrop {}", node.authority))?;
+        fixture
+            .airdrop(&node.vote_authority, DEFAULT_AIRDROP_LAMPORTS)
+            .with_context(|| format!("airdrop vote authority {}", node.vote_authority))?;
     }
 
     fixture.seed_account(&seeded.system.address, &tapedrive::ID, &seeded.system.data)?;
+    for account in &seeded.fee_vaults {
+        fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
+    }
     for account in &seeded.epochs {
         fixture.seed_account(&account.address, &tapedrive::ID, &account.data)?;
     }
@@ -594,11 +604,11 @@ mod tests {
         assert_eq!(outsider.seats, Node::zeroed().seats);
 
         assert_eq!(state.current.epoch.joined_count, 20);
-        assert_eq!(state.current.epoch.holder_count, 20);
+        assert_eq!(state.current.epoch.active_count, 20);
         assert_eq!(state.current.epoch.joined_stake, TAPE(20 * spec.nodes[0].stake.as_u64()));
         let next_epoch = state.next_epoch.expect("next epoch");
         assert_eq!(next_epoch.joined_count, 22);
-        assert_eq!(next_epoch.holder_count, 0);
+        assert_eq!(next_epoch.active_count, 0);
         assert!(!next_epoch.has_assignment_hash());
         assert_eq!(next_epoch.preferences, NodePreferences::zeroed());
     }
@@ -642,7 +652,7 @@ mod tests {
         let bounds = state.system.get_preference_bounds().expect("bounds");
 
         assert!(next_epoch.has_assignment_hash());
-        assert_eq!(next_epoch.holder_count, 20);
+        assert_eq!(next_epoch.active_count, 20);
         assert_eq!(next_epoch.preferences.committee_size, 20);
         assert_eq!(next_epoch.preferences.storage_price, spec.nodes[0].storage_price);
         assert!(next_epoch.preferences.is_within(&bounds));

@@ -120,7 +120,7 @@ async fn missed_join_inner() {
         "every node but the absent one should count in epoch 3"
     );
     assert_eq!(
-        epoch.holder_count, HOLDERS as u64,
+        epoch.active_count, HOLDERS as u64,
         "the spare should fill the absent node's place"
     );
     assert_eq!(

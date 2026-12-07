@@ -45,9 +45,6 @@ pub trait Api: Send + Sync + 'static {
     async fn sync_slices(&self, node: Address, req: &SyncSlicesReq) -> Result<SyncSlicesRes, ApiError>;
     async fn sync_track_data(&self, node: Address, req: &SyncTrackDataReq) -> Result<SyncTrackDataRes, ApiError>;
     async fn repair(&self, node: Address, req: &RepairReq) -> Result<RepairRes, ApiError>;
-    async fn certify(&self, node: Address, req: &CertifyReq) -> Result<CertifyRes, ApiError>;
-    async fn invalidate(&self, node: Address, req: &InvalidateReq) -> Result<InvalidateRes, ApiError>;
-    async fn vote(&self, node: Address, req: &VoteReq) -> Result<VoteRes, ApiError>;
     async fn challenge(&self, node: Address, req: &ChallengeReq) -> Result<ChallengeRes, ApiError>;
     async fn get_health(&self, node: Address, req: &GetHealthReq) -> Result<GetHealthRes, ApiError>;
 

@@ -67,7 +67,7 @@ async fn eviction_inner(profile: ErasureCode) {
         "the other nodes fill the active set"
     );
     assert_eq!(
-        epoch.holder_count, group_size as u64,
+        epoch.active_count, group_size as u64,
         "the other nodes hold every spool"
     );
     assert!(
@@ -177,7 +177,7 @@ async fn write(harness: &SimnetHarness, payload: &[u8]) -> (Address, CompressedT
         .await
         .expect("write a coded track");
     assert!(written.is_coded(), "the payload must take the coded path");
-    assert!(written.is_certified(), "the write should certify");
+    assert!(written.is_registered(), "coded write starts Registered");
     assert_eq!(track, written.address());
 
     (track, written)

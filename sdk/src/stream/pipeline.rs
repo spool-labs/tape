@@ -1,20 +1,17 @@
-//! Runs the chunk writes as stages: encode, register, resolve, store, collect and certify
+//! Runs the chunk writes as stages: encode, register, resolve and store
 
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::stream::{FuturesOrdered, Stream, StreamExt};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use tape_api::program::tapedrive::TrackAddress;
-use tape_api::state::Tape;
 use tape_core::prelude::{CompressedTrack, ErasureCode};
 use tape_core::track::data::{KeyInput, KeyInputSlice};
-use tape_core::track::mirror::ArchiveMirror;
-use tape_core::types::{StorageUnits, TrackNumber};
+use tape_core::types::{StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::hash::Hash;
 use tape_protocol::Api;
-use tape_protocol::api::CertifyRes;
 use tape_rpc::Rpc;
 
 use crate::error::TapedriveError;
@@ -22,17 +19,14 @@ use crate::keys::operator::TapeOperator;
 use crate::metrics::Operation;
 use crate::progress::{Step, UnitKind};
 use crate::tapedrive::Tapedrive;
-use crate::track::certify::{collect_certification, confirm_certifies};
 use crate::track::plan::{encode_blob, UploadPlan};
 use crate::track::register::{register_coded_processed, resolve_sent_coded};
 use crate::track::resume::{finish_coded_track, TapeContents};
-use crate::track::upload::upload_with_retry;
+use crate::track::upload::{ensure_on_tape, upload_with_retry};
 
-use super::certify::{certify_track_run, TrackCertification};
 use super::error::stream_error;
 use super::layout::chunk_entry;
 use super::manifest::ChunkEntry;
-use super::mirror::{append_to_mirror, reseed_mirror};
 use super::pace::{Slot, Slots, coded_chunk_bytes, guard_memory, hold_slices, pace};
 use super::write::chunk_sizes;
 
@@ -48,25 +42,17 @@ const MAX_ENCODE_WORKERS: usize = 4;
 /// themselves only pay a processed-level wait each.
 const RESOLVE_CONCURRENCY: usize = 3;
 
-/// Stored chunks whose signatures are collected ahead of the serial certify
-/// submits. Collections hold no slice data, so lookahead is cheap.
-const COLLECT_LOOKAHEAD: usize = 2;
-
-/// Stored chunks certified in one run, between two stretches of registers
-const CERTIFY_SEGMENT: usize = 8;
-
 /// Run chunk writes as a pipeline: register chunks one at a time at processed
-/// level, resolve their track numbers concurrently in track order, keep up to
-/// the configured store depth of slice uploads in flight, and certify stored
-/// chunks strictly in track order behind the uploads. A local mirror of the tape's
-/// track tree supplies certify proofs without per-chunk refetches. Stage
-/// errors cancel the whole pipeline; incomplete tracks are left for the
-/// recovery worker. Every chunk track carries `file_key_hash`, the `key_hash`
-/// of the stream's file track.
+/// level, resolve their track numbers concurrently in track order, and keep up
+/// to the configured store depth of slice uploads in flight. Stage errors
+/// cancel the whole pipeline; incomplete tracks are left for the recovery
+/// worker. Every chunk track carries `file_key_hash`, the `key_hash` of the
+/// stream's file track.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn pipeline_chunks<Blockchain, Cluster, Chunks>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
-    tape: &Tape,
+    tape_id: TapeNumber,
     size: StorageUnits,
     chunk_count: TrackNumber,
     profile: ErasureCode,
@@ -80,12 +66,6 @@ where
     Chunks: Stream<Item = Result<Vec<u8>, TapedriveError>>,
 {
     report_plan(client, size, profile)?;
-
-    // The mirror seeds from the pre-stream track tree; the resolve stage
-    // appends every registered track and the certify stage proves against
-    // and updates the same tree, so both share it behind a mutex.
-    let mirror = Mutex::new(ArchiveMirror::new(&tape.tracks));
-    let mirror = &mirror;
 
     let workers = std::thread::available_parallelism()
         .map(|cores| cores.get())
@@ -103,14 +83,6 @@ where
     let (encoded_sender, mut encoded_receiver) = mpsc::channel(ENCODE_AHEAD);
     let (sent_sender, mut sent_receiver) = mpsc::channel(1);
     let (registered_sender, mut registered_receiver) = mpsc::channel(1);
-    let (stored_sender, mut stored_receiver) = mpsc::channel(chunk_count.as_usize().max(1));
-
-    // Registers and certifies rewrite the same track tree, so a certify
-    // proof built while a register is still in flight is guaranteed stale.
-    // Each register leases the tree until it is mirrored, and a certify run
-    // takes the tree whole: it waits for the leases out and holds new
-    // registers back until its run is sent.
-    let tree = Arc::new(RwLock::new(()));
 
     let encode_stage = encode_chunks(
         chunk_sources,
@@ -129,32 +101,36 @@ where
 
     // Registers wait only for processed, which keeps track numbers in stream order.
     // On a resume, a segment the tape already holds is finished in place.
-    let register_tree = tree.clone();
     let register_stage = async move {
         let mut resumed = Vec::new();
         while let Some((chunk_index, plan)) = encoded_receiver.recv().await {
             if let Some(existing) = held_segment(client, tape_key, contents, file_key_hash, &plan)? {
-                let finished = finish_held_segment(
-                    client, tape_key, mirror, &register_tree, existing, &plan, chunk_index,
+                let finished = finish_coded_track(
+                    client,
+                    tape_key,
+                    existing,
+                    &plan,
+                    Operation::WriteStream,
+                    chunk_index,
                 )
                 .await?;
                 let entry = chunk_entry(chunk_index, chunk_count, size, profile, finished.address());
-                resumed.push(entry.map_err(stream_error)?);
+                resumed.push((finished, entry.map_err(stream_error)?));
                 continue;
             }
 
-            let lease = register_tree.clone().read_owned().await;
             client.report(Step::Registering { unit: chunk_index });
             let sent = register_coded_processed(
                 client,
                 tape_key,
+                Some(tape_id),
                 KeyInput::Chunk(file_key_hash),
                 plan,
                 Operation::WriteStream,
                 client.write_options.flags,
             )
             .await?;
-            if sent_sender.send((chunk_index, sent, lease)).await.is_err() {
+            if sent_sender.send((chunk_index, sent)).await.is_err() {
                 return Ok(resumed);
             }
         }
@@ -162,8 +138,8 @@ where
     };
 
     // Resolving fetches each register's track-written event at confirmed
-    // level; FuturesOrdered overlaps those waits but emits chunks in track
-    // order, which the mirror appends require.
+    // level; FuturesOrdered overlaps those waits while emitting chunks in track
+    // order.
     let resolve_stage = async move {
         let mut in_flight = FuturesOrdered::new();
         let mut is_registering = true;
@@ -175,10 +151,10 @@ where
                     if is_registering && in_flight.len() < RESOLVE_CONCURRENCY =>
                 {
                     match sent {
-                        Some((chunk_index, sent, lease)) => in_flight.push_back(async move {
+                        Some((chunk_index, sent)) => in_flight.push_back(async move {
                             resolve_sent_coded(client, sent)
                                 .await
-                                .map(|resolved| (chunk_index, resolved, lease))
+                                .map(|resolved| (chunk_index, resolved))
                         }),
                         None => is_registering = false,
                     }
@@ -187,9 +163,7 @@ where
                 // completes; a cancelled poll leaves every resolve in place.
                 resolved = in_flight.next(), if !in_flight.is_empty() => {
                     let Some(resolved) = resolved else { continue };
-                    let (chunk_index, (written, plan), lease) = resolved?;
-                    append_to_mirror(client, tape_key, mirror, &written).await?;
-                    drop(lease);
+                    let (chunk_index, (written, plan)) = resolved?;
                     let address = written.address();
                     client.report(Step::Storing { unit: chunk_index, track: address });
                     let entry = chunk_entry(chunk_index, chunk_count, size, profile, address);
@@ -213,6 +187,7 @@ where
         let mut is_pacing = pinned.is_none();
         let mut in_flight = FuturesOrdered::new();
         let mut is_registering = true;
+        let mut stored_entries = Vec::with_capacity(chunk_count.as_usize());
         while is_registering || !in_flight.is_empty() {
             let width = *window.borrow_and_update();
             tokio::select! {
@@ -234,75 +209,11 @@ where
                 // completes; a cancelled poll leaves every upload in place.
                 stored = in_flight.next(), if !in_flight.is_empty() => {
                     let Some(stored) = stored else { continue };
-                    if stored_sender.send(stored?).await.is_err() {
-                        break;
-                    }
+                    stored_entries.push(stored?);
                 }
             }
         }
-        Ok::<_, TapedriveError>(())
-    };
-
-    // Signatures sign the track's leaf hash, so collection for the next chunk
-    // can run while the previous chunk's certify transaction confirms.
-    let (collected_sender, mut collected_receiver) = mpsc::channel(COLLECT_LOOKAHEAD);
-    let collect_stage = async move {
-        while let Some(pending) = stored_receiver.recv().await {
-            let collected =
-                collect_certification(
-                    client,
-                    &pending.written,
-                    Operation::WriteStream,
-                    &pending.receipts,
-                )
-                .await?;
-            if collected_sender.send((pending, collected)).await.is_err() {
-                break;
-            }
-        }
-        Ok::<_, TapedriveError>(())
-    };
-
-    // Each certify mutates the tape's track tree, so a proof is only valid
-    // against the root left by the previous certify; proofs come from the
-    // shared mirror. Do not parallelize the submits.
-    // A long stream certifies as it goes: every segment of stored chunks
-    // goes out as one run while registers wait, so no chunk sits uncertified
-    // for the whole upload and a broken stream keeps what it certified.
-    let certify_stage = async move {
-        let mut pending_chunks = Vec::with_capacity(chunk_count.as_usize());
-        let mut processed = Vec::new();
-        let mut segment = Vec::with_capacity(CERTIFY_SEGMENT);
-        let mut is_collecting = true;
-        while is_collecting || !segment.is_empty() {
-            match collected_receiver.recv().await {
-                Some((pending, collected)) => {
-                    let pending: PendingChunk = pending;
-                    segment.push(TrackCertification {
-                        written: pending.written,
-                        collected,
-                        receipts: pending.receipts.clone(),
-                    });
-                    pending_chunks.push(pending);
-                    if segment.len() < CERTIFY_SEGMENT {
-                        continue;
-                    }
-                }
-                None => is_collecting = false,
-            }
-            if segment.is_empty() {
-                continue;
-            }
-            let _whole_tree = tree.write().await;
-            let run = std::mem::take(&mut segment);
-            let signatures =
-                certify_track_run(client, tape_key, mirror, run, Operation::WriteStream).await?;
-            processed.extend(signatures);
-        }
-
-        // Readers poll peers, so the write ends at confirmation without waiting on peer lag.
-        confirm_certifies(client, &processed, Operation::WriteStream).await?;
-        Ok::<_, TapedriveError>(pending_chunks)
+        Ok::<_, TapedriveError>(stored_entries)
     };
 
     // The pace reads the link while the store stage runs and stops with it.
@@ -317,18 +228,22 @@ where
         Ok::<_, TapedriveError>(())
     };
 
-    let ((), (), resumed, (), (), (), pending_chunks) = tokio::try_join!(
+    let ((), (), resumed, (), mut stored) = tokio::try_join!(
         pace_stage,
         encode_stage,
         register_stage,
         resolve_stage,
-        store_stage,
-        collect_stage,
-        certify_stage
+        store_stage
     )?;
 
-    let mut entries: Vec<ChunkEntry> = pending_chunks.into_iter().map(|pending| pending.entry).collect();
-    entries.extend(resumed);
+    stored.extend(resumed);
+    // Ensure no chunk left the tape (via rewind/renew/close) while the stream was in flight
+    // before the caller writes a manifest referencing these chunk tracks.
+    if let Some((earliest, _)) = stored.iter().min_by_key(|(track, _)| track.track_number) {
+        ensure_on_tape(client, earliest).await?;
+    }
+
+    let mut entries: Vec<ChunkEntry> = stored.into_iter().map(|(_, entry)| entry).collect();
     entries.sort_by_key(|entry| entry.offset);
     Ok(entries)
 }
@@ -338,13 +253,6 @@ struct RegisteredChunk {
     entry: ChunkEntry,
     written: CompressedTrack,
     plan: UploadPlan,
-}
-
-// Chunks are internal fragments addressed by track number, never by name.
-struct PendingChunk {
-    pub entry: ChunkEntry,
-    pub written: CompressedTrack,
-    pub receipts: Vec<CertifyRes>,
 }
 
 /// Tell the client's progress, when it has one, the chunks a stream is about to write
@@ -427,44 +335,20 @@ fn held_segment<Blockchain: Rpc, Cluster: Api>(
     contents.find_coded(tape_key.address(), chunk, plan, client.write_options.flags)
 }
 
-/// Finish a segment the tape already holds, holding the tree while an uncertified one certifies
-async fn finish_held_segment<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    mirror: &Mutex<ArchiveMirror>,
-    tree: &RwLock<()>,
-    existing: CompressedTrack,
-    plan: &UploadPlan,
-    chunk_index: usize,
-) -> Result<CompressedTrack, TapedriveError> {
-    if existing.is_certified() {
-        return finish_coded_track(client, tape_key, existing, plan, Operation::WriteStream, chunk_index).await;
-    }
-
-    // The certify moves the root along a path the mirror never saw, so the mirror starts over from chain.
-    let _whole_tree = tree.write().await;
-    let finished = finish_coded_track(client, tape_key, existing, plan, Operation::WriteStream, chunk_index).await?;
-    *mirror.lock().await = reseed_mirror(client, tape_key).await?;
-    Ok(finished)
-}
-
 /// Upload a registered chunk's slices, dropping them once stored.
 async fn store_chunk<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     operator: &impl TapeOperator,
     registered: RegisteredChunk,
-) -> Result<PendingChunk, TapedriveError> {
+) -> Result<(CompressedTrack, ChunkEntry), TapedriveError> {
     let RegisteredChunk { entry, written, plan } = registered;
-    let receipts =
-        upload_with_retry(client, operator, &written, &plan, Operation::WriteStream).await?;
+    upload_with_retry(client, operator, &written, &plan, Operation::WriteStream).await?;
+    ensure_on_tape(client, &written).await?;
 
     // A straggler push keeps its slice, and the chunk's slot, until it ends
     drop(plan);
-    Ok(PendingChunk {
-        entry,
-        written,
-        receipts,
-    })
+    client.report(Step::Done { track: written.address() });
+    Ok((written, entry))
 }
 
 #[cfg(test)]

@@ -488,7 +488,13 @@ async fn assert_resumed_upload(
         chunks[0].track_number, landed[0].track_number,
         "the resume should finish the chunk that landed"
     );
-    assert!(chunks[0].is_certified() && chunks[1].is_certified(), "both chunks should be certified");
+    for chunk in &chunks {
+        use tape_api::program::tapedrive::TrackAddress;
+        scenario
+            .wait_for_certified_track(&chunk.address(), VISIBILITY_TIMEOUT)
+            .await
+            .expect("resumed private chunk should certify via block");
+    }
     assert_eq!(
         list_tracks(owner, &tape).await.len(),
         before + 3,

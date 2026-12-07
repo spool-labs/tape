@@ -7,10 +7,10 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::snapshot_tape_pda;
 use tape_blocks::ParsedInstruction;
 use tape_core::system::{EpochPhase, VoteKind};
-use tape_core::types::{EpochNumber, TrackNumber};
+use tape_core::types::{EpochNumber, SlotNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_protocol::{Api, ProtocolState, ReaderScores};
-use tape_store::ops::{EventLogOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps, VoteOps};
+use tape_store::ops::{EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -20,17 +20,14 @@ use crate::context::NodeContext;
 use crate::core::chain_tx::spawn_guarded;
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::bootstrap::fetch::{fetch_and_decode_epoch, persist_snapshot_metadata};
 use crate::features::snapshot::build::{
     build_snapshot, persist_snapshot_candidate, SnapshotCandidate,
 };
-use crate::features::snapshot::fanout::fanout_snapshot_votes;
 use crate::features::snapshot::submit::{
     submit_ready_snapshot_votes, submit_snapshot_finalization, submit_snapshot_proposal,
 };
-use crate::features::snapshot::vote::create_snapshot_votes;
-use crate::features::vote::all_vote_groups_signed;
 
 const SNAPSHOT_HEARTBEAT: Duration = Duration::from_secs(5);
 
@@ -102,14 +99,16 @@ where
                     self.on_advance_epoch(event.old_epoch, event.new_epoch).await?;
                 }
 
-                ParsedInstruction::VoteSnapshot { event, .. } => {
-
+                ParsedInstruction::VoteSnapshot {
+                    snapshot_hash,
+                    event,
+                    ..
+                } => {
                     if event.kind != VoteKind::Snapshot as u64 {
                         continue;
                     }
 
-                    if all_vote_groups_signed(event) {
-
+                    if event.total_groups > 0 && event.signed_groups == event.total_groups {
                         let state = self.context.state();
                         let state = if state.epoch() >= event.voting_epoch {
                             state
@@ -120,7 +119,6 @@ where
                                 .await?
                         };
 
-
                         if !validate_block_state(
                             state.as_ref(),
                             event.voting_epoch,
@@ -129,7 +127,7 @@ where
                             continue;
                         }
 
-                        self.on_snapshot_canonical(state, event.target_epoch, event.hash)
+                        self.on_snapshot_canonical(state, event.target_epoch, *snapshot_hash)
                             .await?;
                     }
                 }
@@ -191,10 +189,6 @@ where
             .store
             .delete_snapshot_epochs_except(old)
             .map_err(|e| NodeError::Store(format!("delete_snapshot_epochs_except: {e}")))?;
-        self.context
-            .store
-            .delete_vote_epochs_except(new)
-            .map_err(|e| NodeError::Store(format!("delete_vote_epochs_except: {e}")))?;
 
         if let Ok(mut seen) = self.proposed.lock() {
             seen.retain(|&(epoch, _)| epoch >= new);
@@ -213,10 +207,10 @@ where
             return Ok(());
         };
 
-        if candidate.hash != hash {
+        if candidate.snapshot_hash != hash {
             warn!(
                 epoch = epoch.0,
-                local_hash = %candidate.hash,
+                local_hash = %candidate.snapshot_hash,
                 canonical_hash = %hash,
                 "snapshot: local candidate does not match canonical hash"
             );
@@ -243,13 +237,13 @@ where
         let mut materialized = false;
 
         if let Some(candidate) = self.build_candidate(state, epoch).await? {
-            if candidate.hash == hash {
+            if candidate.snapshot_hash == hash {
                 persist_snapshot_candidate(self.context.as_ref(), &candidate)?;
                 materialized = true;
             } else {
                 warn!(
                     epoch = epoch.0,
-                    local_hash = %candidate.hash,
+                    local_hash = %candidate.snapshot_hash,
                     finalized_hash = %hash,
                     "snapshot: finalized hash does not match local candidate"
                 );
@@ -274,10 +268,6 @@ where
             .store
             .delete_snapshot_epoch(epoch)
             .map_err(|e| NodeError::Store(format!("delete_snapshot_epoch: {e}")))?;
-        self.context
-            .store
-            .delete_vote_epoch(epoch.next())
-            .map_err(|e| NodeError::Store(format!("delete_vote_epoch: {e}")))?;
 
         debug!(epoch = epoch.0, "snapshot: finalized local cleanup complete");
         Ok(())
@@ -320,6 +310,31 @@ where
         };
 
         if previous.epoch.id != snapshot_epoch {
+            return Ok(());
+        }
+
+        // Wait until the previous-epoch block close-out grace window has elapsed
+        // so all close-out BlockProposed events have been applied and journaled.
+        let close_grace = state.system.effective_close_grace_slots();
+        let grace_end = state
+            .current
+            .epoch
+            .start_slot
+            .0
+            .saturating_add(close_grace);
+        let curr_slot = self
+            .context
+            .store
+            .get_sync_cursor()
+            .map_err(|e| NodeError::Store(format!("get_sync_cursor: {e}")))?
+            .unwrap_or(SlotNumber(0));
+        if curr_slot.0 <= grace_end {
+            debug!(
+                epoch = snapshot_epoch.0,
+                curr_slot = curr_slot.0,
+                grace_end,
+                "snapshot: waiting for close-out grace window to pass"
+            );
             return Ok(());
         }
 
@@ -417,9 +432,8 @@ where
 
 }
 
-// Drive one snapshot vote round to completion: propose, sign local votes, fan
-// them out to peers, then submit the aggregated group votes. Every member runs
-// this at once, so it runs detached and each submit simulates before it sends.
+// Drive one snapshot vote round to completion: propose the proposal account and
+// submit this node's snapshot vote for each owned spool.
 async fn run_vote_round<Db, Cluster, Blockchain>(
     ctx: Arc<NodeContext<Db, Cluster, Blockchain>>,
     state: Arc<ProtocolState>,
@@ -433,8 +447,6 @@ where
     Blockchain: Rpc + 'static,
 {
     submit_snapshot_proposal(&ctx, &candidate, &cancel, &proposed).await?;
-    create_snapshot_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
-    fanout_snapshot_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
     submit_ready_snapshot_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
 
     Ok(())
@@ -490,7 +502,7 @@ fn validate_block_state(
 mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{SpoolSynced, VoteProposed};
-    use tape_api::program::tapedrive::snapshot_vote_pda;
+    use tape_api::program::tapedrive::snapshot_proposal_pda;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
     use tape_core::types::SlotNumber;
     use tape_crypto::tx::Txid;
@@ -522,14 +534,29 @@ mod tests {
         let record = ReplayRecord {
             tx_id: Txid::default(),
             actor: None,
-            event: ReplayableEvent::CertifyTrack {
-                track: Address::from([3u8; 32]),
+            event: ReplayableEvent::BlockProposed {
                 epoch: target,
+                group: tape_core::spooler::GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: Address::from([3u8; 32]),
+                bit_count: 1,
+                bitmap: vec![0b1],
             },
         };
         ctx.store
             .journal_slot(SlotNumber(9), None, &[(target, &record)])
             .expect("journal slot");
+        let grace_end = ctx
+            .state()
+            .current
+            .epoch
+            .start_slot
+            .0
+            .saturating_add(ctx.state().system.effective_close_grace_slots());
+        ctx.store
+            .set_sync_cursor(SlotNumber(grace_end + 1), None)
+            .expect("advance sync cursor past close grace");
 
         let candidate = build_snapshot(&ctx, ctx.state(), target, &cancel)
             .await
@@ -541,7 +568,7 @@ mod tests {
 
         let junk = Hash::new_unique();
         let block = ParsedBlock {
-            slot: SlotNumber(10),
+            slot: SlotNumber(grace_end + 1),
             blockhash: Hash::default(),
             previous_blockhash: Hash::default(),
             block_time: None,
@@ -574,7 +601,7 @@ mod tests {
         let round = manager.vote_round.take().expect("a vote round started");
         round.await.expect("vote round joins");
 
-        let (vote, _) = snapshot_vote_pda(EPOCH, target, candidate.hash);
+        let (vote, _) = snapshot_proposal_pda(EPOCH, target, candidate.vote_hash);
         assert!(
             ctx.rpc.rpc().get_account(&vote).await.is_ok(),
             "the node's own hash has no vote account"

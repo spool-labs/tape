@@ -7,13 +7,11 @@ use tape_rpc::Rpc;
 use tape_api::state::Tape;
 use tape_core::prelude::{CompressedTrack, ErasureCode};
 use tape_core::track::types::TrackFlags;
-use tape_core::types::ContentType;
-use tape_core::types::{StorageUnits, TrackNumber};
+use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
 use tape_crypto::hash::{hash, Hash};
 use tape_digest::content_digest::ContentDigest;
 use tape_privacy::errors::PrivacyError;
 use tape_protocol::Api;
-use tape_protocol::api::CertifyRes;
 
 use crate::error::{restore_object_error, TapedriveError};
 use crate::keys::operator::TapeOperator;
@@ -37,11 +35,10 @@ use super::receipt::StreamReceipt;
 const MAX_TRACKS: TrackNumber = TrackNumber(MAX_TRACKS_PER_TAPE);
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
-    /// Store a named byte stream and return before final manifest certification.
+    /// Store a named byte stream and return its manifest track.
     ///
-    /// The returned manifest and receipts can be passed to
-    /// [`Self::certify_with_receipts`]. Data chunks have already been certified;
-    /// only the stream's final manifest may remain to certify.
+    /// Data chunks and the final manifest track are registered on-chain and
+    /// uploaded to a quorum of storage nodes before this returns.
     pub async fn store_named_stream<Reader: AsyncRead + Unpin>(
         &self,
         tape_key: &TapeKey,
@@ -49,16 +46,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         size: StorageUnits,
         reader: Reader,
-    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<CompressedTrack, TapedriveError> {
         self.store_named_stream_as(tape_key, name, content_type, size, reader)
             .await
     }
 
     /// Store a named byte stream as its owner or an authorized delegate.
     ///
-    /// Data chunks are certified before this returns. The final manifest has
-    /// landed on storage peers but may still require certification through
-    /// [`Self::certify_with_receipts_as`].
+    /// Data chunks and the final manifest track are registered on-chain and
+    /// uploaded to a quorum of storage nodes before this returns.
     pub async fn store_named_stream_as<Reader: AsyncRead + Unpin>(
         &self,
         operator: &impl TapeOperator,
@@ -66,14 +62,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         content_type: ContentType,
         size: StorageUnits,
         reader: Reader,
-    ) -> Result<(CompressedTrack, Vec<CertifyRes>), TapedriveError> {
+    ) -> Result<CompressedTrack, TapedriveError> {
         let timer = self
             .timer(Operation::WriteStream, Phase::Total)
             .bytes(size.to_bytes());
         let result =
             store_reader(self, operator, name.as_ref(), content_type, size, None, reader).await;
         timer.finish_result(&result);
-        result.map(|manifest| (manifest.written, manifest.receipts))
+        result.map(|manifest| manifest.written)
     }
 }
 
@@ -107,7 +103,7 @@ pub async fn write_bytes<Blockchain: Rpc, Cluster: Api>(
     .await?;
     stored.encrypted_by.check_landed(&manifest.written)?;
 
-    complete_stream(client, tape_key, &manifest).await
+    Ok(complete_stream(&manifest))
 }
 
 /// Write bytes from an async reader as a multi-track stream.
@@ -171,7 +167,7 @@ where
 {
     let manifest =
         store_reader(client, tape_key, name, content_type, size, digest, reader).await?;
-    complete_stream(client, tape_key, &manifest).await
+    Ok(complete_stream(&manifest))
 }
 
 /// Store a stream from a reader as it goes on the tape, and check what landed
@@ -258,19 +254,36 @@ async fn store_bytes<Blockchain: Rpc, Cluster: Api>(
     validate_stream_size(size).map_err(stream_error)?;
     let profile = stream_profile(client).await?;
 
-    let (tape, chunk_count, contents) =
+    let (tape_id, chunk_count, contents) =
         start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources = stream::iter(
         data.chunks(full_chunk_size(profile).as_usize())
             .map(|chunk| Ok::<_, TapedriveError>(chunk.to_vec())),
     );
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), file_key_hash, chunk_sources,
+        client,
+        tape_key,
+        tape_id,
+        size,
+        chunk_count,
+        profile,
+        contents.as_ref(),
+        file_key_hash,
+        chunk_sources,
     )
     .await?;
 
     finish_manifest(
-        client, tape_key, contents.as_ref(), name, content_type, file_key_hash, size, profile, entries,
+        client,
+        tape_key,
+        tape_id,
+        contents.as_ref(),
+        name,
+        content_type,
+        file_key_hash,
+        size,
+        profile,
+        entries,
     )
     .await
 }
@@ -287,7 +300,7 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
     validate_stream_size(size).map_err(stream_error)?;
     let profile = stream_profile(client).await?;
 
-    let (tape, chunk_count, contents) =
+    let (tape_id, chunk_count, contents) =
         start_write(client, tape_key, file_key_hash, size, profile).await?;
     let chunk_sources =
         stream::unfold((&mut reader, 0usize), move |(reader, chunk_index)| async move {
@@ -298,13 +311,30 @@ async fn store_stream<Blockchain: Rpc, Cluster: Api, Reader: AsyncRead + Unpin>(
             Some((result, (reader, chunk_index + 1)))
         });
     let entries = pipeline_chunks(
-        client, tape_key, &tape, size, chunk_count, profile, contents.as_ref(), file_key_hash, chunk_sources,
+        client,
+        tape_key,
+        tape_id,
+        size,
+        chunk_count,
+        profile,
+        contents.as_ref(),
+        file_key_hash,
+        chunk_sources,
     )
     .await?;
 
     verify_stream_drained(&mut reader).await?;
     finish_manifest(
-        client, tape_key, contents.as_ref(), name, content_type, file_key_hash, size, profile, entries,
+        client,
+        tape_key,
+        tape_id,
+        contents.as_ref(),
+        name,
+        content_type,
+        file_key_hash,
+        size,
+        profile,
+        entries,
     )
     .await
 }
@@ -316,28 +346,25 @@ async fn stream_profile<Blockchain: Rpc, Cluster: Api>(
     Ok(network_params(client, Some(Operation::WriteStream)).await?.profile)
 }
 
-/// The tape and segment count for a write, plus one listing of the tape on a resume, which skips the capacity preflight
+/// The tape id and segment count for a write, plus one listing of the tape on a resume, which skips the capacity preflight
 async fn start_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
     file_key_hash: Hash,
     size: StorageUnits,
     profile: ErasureCode,
-) -> Result<(Tape, TrackNumber, Option<TapeContents>), TapedriveError> {
+) -> Result<(TapeNumber, TrackNumber, Option<TapeContents>), TapedriveError> {
     if !client.write_options.resume {
         let (tape, chunk_count) =
             prepare_write(client, tape_key, file_key_hash, size, profile).await?;
-        return Ok((tape, chunk_count, None));
+        return Ok((tape.id, chunk_count, None));
     }
     let chunk_count = chunk_count_for_size(size, profile).map_err(stream_error)?;
     let contents = TapeContents::load(client, tape_key.address()).await?;
-    let tape = client.get_tape(&tape_key.address()).await?;
-    Ok((tape, chunk_count, Some(contents)))
+    Ok((contents.tape_number(), chunk_count, Some(contents)))
 }
 
-/// Validate the write upfront, returning the fetched tape and the chunk
-/// count. The tape carries the pre-stream track tree the pipeline seeds its
-/// mirror from, so the pipeline does not refetch it.
+/// Validate the write upfront, returning the fetched tape and the chunk count.
 async fn prepare_write<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,

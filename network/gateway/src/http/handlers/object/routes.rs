@@ -48,8 +48,8 @@ pub async fn get_object<
     let track_addr = parse_address(&track_id, "track id")?;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
     ensure_readable(&state, track_addr, track.tape)?;
-    if !track.is_certified() {
-        return Err(RouteError::BadRequest("track is not certified".into()));
+    if !track.is_readable() {
+        return Err(RouteError::BadRequest("track is not readable".into()));
     }
 
     let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;
@@ -116,7 +116,7 @@ pub async fn get_bucket_object<
     let track_addr = resolved.track_address;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
     ensure_readable(&state, track_addr, track.tape)?;
-    if !track.is_certified() {
+    if !track.is_readable() {
         return Err(RouteError::NotFound);
     }
 
@@ -253,8 +253,8 @@ pub async fn get_track_bytes<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let track_addr = parse_address(&track_id, "track id")?;
     let track = track_with_pending(&state, track_addr)?.ok_or(RouteError::NotFound)?;
     ensure_readable(&state, track_addr, track.tape)?;
-    if !track.is_certified() {
-        return Err(RouteError::BadRequest("track is not certified".into()));
+    if !track.is_readable() {
+        return Err(RouteError::BadRequest("track is not readable".into()));
     }
 
     let auth = authorize_signed_read(&state, &headers, track_addr, &track, None)?;

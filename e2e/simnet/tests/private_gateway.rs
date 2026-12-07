@@ -140,7 +140,7 @@ async fn private_gateway_inner() {
             .expect("private write");
 
         owner
-            .register_reader_key(&reader)
+            .register_reader(&reader)
             .await
             .expect("register reader PQ key");
         owner

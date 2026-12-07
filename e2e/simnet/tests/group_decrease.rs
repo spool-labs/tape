@@ -189,7 +189,7 @@ async fn inner() {
         .upload(harness.admin(), &fresh, BLOB_EPOCHS)
         .await
         .expect("upload after the shrink");
-    assert!(fresh_track.is_certified());
+    assert!(fresh_track.is_registered());
     let read = scenario
         .download(harness.admin(), &fresh_address)
         .await
@@ -252,7 +252,10 @@ async fn upload_both(harness: &SimnetHarness) -> (Blob, Blob) {
             .await
             .expect("upload blob");
         assert!(track.is_coded(), "uploaded track should be a blob track");
-        assert!(track.is_certified(), "uploaded blob track should be certified");
+        assert!(
+            track.is_registered(),
+            "uploaded blob track starts Registered before block certification"
+        );
 
         let blob = Blob { address, track, data };
         match live_at(GROWN_GROUPS, blob.track.group).0 < SHRUNK_GROUPS {

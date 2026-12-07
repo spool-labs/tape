@@ -16,11 +16,10 @@ use tape_store_api::{DiskVolume, Store};
 #[cfg(feature = "rocks")]
 use tape_store_rocks::SplitStore;
 use tape_api::program::tapedrive::node_pda;
-use tape_core::bls::{BlsPrivateKey, BlsPubkey, BlsSignature};
-use tape_core::prelude::{EpochNumber, EpochPhase, NetworkParams, NodeId, NodeStatus, SpoolIndex};
+use tape_core::prelude::{EpochPhase, NetworkParams, NodeId, NodeStatus, SpoolIndex};
 use tape_core::types::coin::SOL;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_crypto::prelude::{Address, BLSError, Hash, Keypair, Signature};
+use tape_crypto::prelude::{Address, Keypair, Signature};
 use tape_crypto::ed25519::Pubkey;
 use tape_protocol::{Api, ProtocolState};
 use tape_store::{TapeStore, ops::MetaOps};
@@ -32,9 +31,8 @@ use crate::core::ingest::{IngestBus, IngestState};
 use crate::core::metrics::NodeMetrics;
 use crate::core::state::StateBus;
 use crate::core::store_epoch::StoreEpoch;
-use crate::core::write_signatures::WriteSignatures;
 use crate::features::blacklist::BlacklistCache;
-use crate::features::block::pending_tracks::PendingTracks;
+use crate::features::ingest::pending_tracks::PendingTracks;
 use crate::features::challenge::handle::ChallengeHandle;
 use crate::features::http::admission::AdmissionLimiter;
 
@@ -69,8 +67,7 @@ pub struct NodeContext<Db: Store, Cluster: Api, Blockchain: Rpc> {
     // life, so it sits outside the swappable protocol state.
     params: NetworkParams,
     keypair: Arc<Keypair>,
-    bls_keypair: Arc<BlsPrivateKey>,
-    write_signatures: WriteSignatures,
+    vote_keypair: Arc<Keypair>,
     tls_keypair: Arc<Keypair>,
     reclaim_pending: AtomicBool,
     fee_payer_balance: AtomicU64,
@@ -105,21 +102,12 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         self.keypair.sign(message)
     }
 
-    pub fn bls_pubkey(&self) -> Result<BlsPubkey, BLSError> {
-        self.bls_keypair.public_key()
+    pub fn vote_keypair(&self) -> &Keypair {
+        self.vote_keypair.as_ref()
     }
 
-    pub fn bls_sign(&self, message: &[u8]) -> Result<BlsSignature, BLSError> {
-        self.bls_keypair.sign(message)
-    }
-
-    /// Sign a track write once per epoch, however many of its slices this node stores
-    pub fn sign_track_write(
-        &self,
-        epoch: EpochNumber,
-        track_hash: Hash,
-    ) -> Result<BlsSignature, BLSError> {
-        self.write_signatures.sign(&self.bls_keypair, epoch, track_hash)
+    pub fn vote_authority(&self) -> Address {
+        self.vote_keypair.address()
     }
 
     pub fn tls_keypair(&self) -> &Keypair {
@@ -277,7 +265,7 @@ pub async fn fetch_network_params<Blockchain: Rpc>(
 pub struct NodeContextBuilder<Db: Store, Cluster: Api, Blockchain: Rpc> {
     config: NodeConfig,
     keypair: Keypair,
-    bls_keypair: BlsPrivateKey,
+    vote_keypair: Keypair,
     tls_keypair: Arc<Keypair>,
     store: TapeStore<Db>,
     rpc: RpcClient<Blockchain>,
@@ -290,7 +278,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
     pub fn new(
         config: NodeConfig,
         keypair: Keypair,
-        bls_keypair: BlsPrivateKey,
+        vote_keypair: Keypair,
         tls_keypair: Arc<Keypair>,
         store: TapeStore<Db>,
         rpc: RpcClient<Blockchain>,
@@ -300,7 +288,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
         Self {
             config,
             keypair,
-            bls_keypair,
+            vote_keypair,
             tls_keypair,
             store,
             rpc,
@@ -351,8 +339,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             params,
             config: Arc::new(self.config),
             keypair: Arc::new(self.keypair),
-            bls_keypair: Arc::new(self.bls_keypair),
-            write_signatures: WriteSignatures::new(),
+            vote_keypair: Arc::new(self.vote_keypair),
             tls_keypair: self.tls_keypair,
             store: Arc::new(self.store),
             rpc: Arc::new(self.rpc),
@@ -427,7 +414,7 @@ mod tests {
         let ctx = NodeContextBuilder::new(
             test_config(),
             clone_keypair(node.keypair()),
-            *node.bls_keypair(),
+            clone_keypair(node.vote_keypair()),
             tls,
             store,
             rpc,
@@ -543,7 +530,7 @@ mod tests {
     fn test_config() -> NodeConfig {
         let mut config = NodeConfig::default();
         config.node.node_keypair = PathBuf::from("/dev/null");
-        config.node.bls_keypair = PathBuf::from("/dev/null");
+        config.node.vote_keypair = PathBuf::from("/dev/null");
         config.solana.rpc = vec!["http://localhost:8899".into()];
         config.solana.start_slot = Some(SlotNumber(0));
         config.store.path = PathBuf::from("/tmp");

@@ -29,14 +29,11 @@ use crate::core::error::NodeError;
 use crate::core::peer_call::call_peer;
 use crate::core::types::ChannelName;
 use crate::features::assignment::build::{AssignmentCandidate, build_assignment};
-use crate::features::assignment::fanout::fanout_assignment_votes;
 use crate::features::assignment::submit::{
     submit_assignment_finalization, submit_assignment_proposal, submit_ready_assignment_votes,
 };
-use crate::features::assignment::vote::create_assignment_votes;
 use crate::features::blacklist::decode_blacklist_entry;
-use crate::features::block::ingestor::ParsedBlock;
-use crate::features::vote::all_vote_groups_signed;
+use crate::features::ingest::ingestor::ParsedBlock;
 
 const ASSIGNMENT_HEARTBEAT: Duration = Duration::from_secs(5);
 const BLACKLIST_BATCH: usize = 256;
@@ -146,7 +143,7 @@ where
                         continue;
                     }
 
-                    if all_vote_groups_signed(event) {
+                    if event.signed_groups == event.total_groups {
 
                         let state = self.context.state();
                         let state = if state.epoch() >= event.voting_epoch {
@@ -439,9 +436,9 @@ where
 
 }
 
-// Drive one assignment vote round to completion: propose, sign local votes, fan
-// them out to peers, then submit the aggregated group votes. Every member runs
-// this at once, so it runs detached and each submit simulates before it sends.
+// Drive one assignment vote round: propose and cast member votes
+// for every group this node belongs to. Every member runs this concurrently, so
+// it runs detached and each submit simulates before it sends.
 async fn run_vote_round<Db, Cluster, Blockchain>(
     ctx: Arc<NodeContext<Db, Cluster, Blockchain>>,
     state: Arc<ProtocolState>,
@@ -455,8 +452,6 @@ where
     Blockchain: Rpc + 'static,
 {
     submit_assignment_proposal(&ctx, &candidate, &cancel, &proposed).await?;
-    create_assignment_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
-    fanout_assignment_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
     submit_ready_assignment_votes(&ctx, state.as_ref(), &candidate, &cancel).await?;
 
     Ok(())
@@ -513,7 +508,7 @@ fn store_error(label: &'static str) -> impl FnOnce(tape_store::error::TapeStoreE
 mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{EpochCommitted, NodeJoinedCommittee, VoteProposed};
-    use tape_api::program::tapedrive::assignment_vote_pda;
+    use tape_api::program::tapedrive::assignment_proposal_pda;
     use tape_core::types::SlotNumber;
 
     use super::*;
@@ -754,7 +749,7 @@ mod tests {
         let round = manager.vote_round.take().expect("a vote round started");
         round.await.expect("vote round joins");
 
-        let (vote, _) = assignment_vote_pda(epoch, epoch.next(), candidate.hash);
+        let (vote, _) = assignment_proposal_pda(epoch, epoch.next(), candidate.hash);
         assert!(
             ctx.rpc.rpc().get_account(&vote).await.is_ok(),
             "the node's own hash has no vote account"

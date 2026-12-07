@@ -166,7 +166,7 @@ impl PeerManager {
             }
             directory.insert(PeerNode {
                 node: address,
-                bls_pubkey: node.metadata.bls_pubkey,
+                vote_authority: node.metadata.vote_authority,
                 tls_pubkey: node.metadata.network_tls,
                 network_address: node.metadata.network_address,
                 preferences: node.preferences,
@@ -248,7 +248,6 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use tape_api::state::{Epoch, Group};
-    use tape_core::bls::BlsPubkey;
     use tape_core::erasure::MAX_GROUP_SIZE;
     use tape_core::spooler::GroupIndex;
     use tape_core::system::Spool;
@@ -302,7 +301,7 @@ mod tests {
     fn make_peer(node: Address, port: u16) -> PeerNode {
         PeerNode {
             node,
-            bls_pubkey: BlsPubkey::zeroed(),
+            vote_authority: Address::default(),
             tls_pubkey: NetworkTlsPubkey::new_unique(),
             network_address: NetworkAddress::new_ipv4([127, 0, 0, 1], port),
             preferences: Zeroable::zeroed(),

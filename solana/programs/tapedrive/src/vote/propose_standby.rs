@@ -1,20 +1,19 @@
-//! Open a Vote account for a standby node on one live spool
+//! Open a Proposal account for a standby node on one live spool
 
 use core::mem::size_of;
 
 use tape_api::event::VoteProposed;
 use tape_api::program::prelude::*;
-use tape_core::cert::standby_vote_hash;
 use tape_crypto::Address;
 
-/// Create the Vote account for one (standby, spool) pair in the current epoch
+/// Create the Proposal account for one (standby, spool) pair in the current epoch
 pub fn process_propose_standby(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
     let args = ProposeStandby::try_from_bytes(data)?;
     let [
         fee_payer_info,
         system_info,
         voting_epoch_info,
-        vote_info,
+        proposal_info,
         system_program_info,
         event_info,
         program_info,
@@ -70,24 +69,25 @@ pub fn process_propose_standby(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
     }
 
     let vote_hash = standby_vote_hash(args.standby, args.spool);
-    let (vote_address, bump) = standby_vote_pda(voting_epoch_id, target_epoch_id, vote_hash);
-    vote_info
+    let (proposal_address, bump) =
+        standby_proposal_pda(voting_epoch_id, target_epoch_id, vote_hash);
+    proposal_info
         .is_empty()?
         .is_writable()?
-        .has_address(&vote_address.into())?;
+        .has_address(&proposal_address.into())?;
 
     let bitmap_len = bytes_for_members(total_groups);
-    let size = 8 + size_of::<Vote>() + bitmap_len;
+    let size = 8 + size_of::<Proposal>() + bitmap_len;
 
-    create_account_with_size::<Vote>(
-        vote_info,
+    create_account_with_size::<Proposal>(
+        proposal_info,
         system_program_info,
         fee_payer_info,
         size,
         &tapedrive::ID,
         &[
-            VOTE,
-            VOTE_STANDBY,
+            PROPOSAL,
+            PROPOSAL_STANDBY,
             &voting_epoch_id.pack(),
             &target_epoch_id.pack(),
             vote_hash.as_ref(),
@@ -95,20 +95,20 @@ pub fn process_propose_standby(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         bump,
     )?;
 
-    let vote = Vote::header_mut(vote_info, &tapedrive::ID)?;
-    vote.kind = VoteKind::Standby as u64;
-    vote.hash = vote_hash;
-    vote.voting_epoch = voting_epoch_id;
-    vote.target_epoch = target_epoch_id;
-    vote.registered_by = *fee_payer_info.key;
-    vote.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
+    let proposal = Proposal::header_mut(proposal_info, &tapedrive::ID)?;
+    proposal.kind = VoteKind::Standby as u64;
+    proposal.hash = vote_hash;
+    proposal.voting_epoch = voting_epoch_id;
+    proposal.target_epoch = target_epoch_id;
+    proposal.registered_by = *fee_payer_info.key;
+    proposal.bitmap = Tail::new(bitmap_len as u64, bitmap_len as u64);
 
-    let (_, bitmap) = Vote::read_mut(vote_info, &tapedrive::ID)?;
+    let (_, bitmap) = Proposal::read_mut(proposal_info, &tapedrive::ID)?;
     bitmap.fill(0);
 
     VoteProposed {
         kind: VoteKind::Standby as u64,
-        vote: vote_address,
+        vote: proposal_address,
         voting_epoch: voting_epoch_id,
         target_epoch: target_epoch_id,
         hash: vote_hash,
@@ -157,8 +157,8 @@ mod tests {
             standby_vote_hash(self.standby, self.spool)
         }
 
-        fn vote_address(&self) -> Address {
-            standby_vote_pda(
+        fn proposal_address(&self) -> Address {
+            standby_proposal_pda(
                 self.voting_epoch,
                 self.voting_epoch.next(),
                 self.vote_hash(),
@@ -196,7 +196,7 @@ mod tests {
                     voting_epoch.pack(),
                     tapedrive::ID,
                 ),
-                empty(self.vote_address()),
+                empty(self.proposal_address()),
                 system_program(),
             ];
 
@@ -206,13 +206,13 @@ mod tests {
         }
     }
 
-    // proposing a standby creates its Vote account and emits VoteProposed
+    // proposing a standby creates its Proposal account and emits VoteProposed
     #[test]
     fn propose_standby() {
         let fixture = Fixture::new();
         let bitmap_len = bytes_for_members(fixture.total_groups as usize);
-        let vote_address = fixture.vote_address();
-        let vote = Vote {
+        let proposal_address = fixture.proposal_address();
+        let proposal = Proposal {
             kind: VoteKind::Standby as u64,
             hash: fixture.vote_hash(),
             voting_epoch: VOTING_EPOCH,
@@ -223,9 +223,9 @@ mod tests {
 
         let env = fixture.run(&[
             Check::success(),
-            Check::account(&Pubkey::from(vote_address))
+            Check::account(&Pubkey::from(proposal_address))
                 .owner(&tapedrive::ID)
-                .data(vote.pack_with(&vec![0u8; bitmap_len]).as_ref())
+                .data(proposal.pack_with(&vec![0u8; bitmap_len]).as_ref())
                 .build(),
         ]);
 
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         let proposed = VoteProposed::try_from_bytes(&events[0]).expect("VoteProposed bytes");
         assert_eq!(proposed.kind, VoteKind::Standby as u64);
-        assert_eq!(proposed.vote, vote_address);
+        assert_eq!(proposed.vote, proposal_address);
         assert_eq!(proposed.voting_epoch, VOTING_EPOCH);
         assert_eq!(proposed.target_epoch, TARGET_EPOCH);
         assert_eq!(proposed.hash, fixture.vote_hash());
@@ -288,7 +288,7 @@ mod tests {
         fixture.run(&[Check::err(TapeError::UnexpectedState.into())]);
     }
 
-    // one standby proposed for two spools creates two distinct Vote accounts
+    // one standby proposed for two spools creates two distinct Proposal accounts
     #[test]
     fn two_spools() {
         let first = Fixture::new();
@@ -296,7 +296,7 @@ mod tests {
         second.standby = first.standby;
         second.spool = GroupIndex(3).spool_at(1);
 
-        assert_ne!(first.vote_address(), second.vote_address());
+        assert_ne!(first.proposal_address(), second.proposal_address());
 
         first.run(&[Check::success()]);
         second.run(&[Check::success()]);

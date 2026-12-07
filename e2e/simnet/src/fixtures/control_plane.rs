@@ -2,23 +2,25 @@ use anyhow::{Context, Result};
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use tape_api::compute::{
-    MAX_COMPUTE_UNIT_LIMIT, PROPOSE_STANDBY_CU, VOTE_EVICTION_CU, VOTE_STANDBY_CU,
+    MAX_COMPUTE_UNIT_LIMIT, PROPOSE_INVALIDATION_CU, PROPOSE_STANDBY_CU, VOTE_EVICTION_CU,
+    VOTE_INVALIDATION_CU, VOTE_STANDBY_CU,
 };
 use tape_api::helpers::{build_authority_with_tokens_ix, build_close_ata_ix};
 use tape_api::instruction::{
     build_add_to_blacklist_ix, build_advance_pool_ix, build_join_committee_ix,
-    build_propose_eviction_ix, build_propose_standby_ix, build_set_access_threshold_ix,
-    build_set_committee_size_ix, build_set_spool_groups_ix, build_stake_with_pool_ix,
-    build_vote_eviction_ix, build_vote_standby_ix,
+    build_propose_eviction_ix, build_propose_invalidation_ix, build_propose_standby_ix,
+    build_set_access_threshold_ix, build_set_block_fee_ix, build_set_block_size_ix,
+    build_set_committee_size_ix, build_set_spool_groups_ix, build_set_upload_window_ix,
+    build_stake_with_pool_ix, build_vote_eviction_ix, build_vote_invalidation_ix,
+    build_vote_standby_ix,
 };
 use tape_api::program::tapedrive::{node_pda, stake_pda};
 use tape_core::bft::is_supermajority;
-use tape_core::bls::BlsSignature;
-use tape_core::cert::{NodeEvictMessage, StandbyVoteMessage};
 use tape_core::spooler::GroupIndex;
 use tape_core::system::{BlacklistEntry, NodeStatus};
-use tape_core::types::coin::TAPE;
-use tape_core::types::{EpochNumber, SpoolBitmap, SpoolIndex};
+use tape_core::track::types::CompressedTrackProof;
+use tape_core::types::coin::{Coin, SOL, TAPE};
+use tape_core::types::{EpochNumber, SpoolIndex};
 use tape_crypto::Address;
 use tracing::trace;
 
@@ -200,58 +202,67 @@ impl SimnetScenario<'_> {
         Ok(())
     }
 
-    /// Sign and submit one group's eviction vote against the node, the way
-    /// operators would by hand: each holder of the group signs with its own
-    /// key, and anyone submits the aggregate. No node takes part.
+    /// Submit one group's eviction votes against the node, each signed directly
+    /// by a group holder's `vote_keypair`, until the eviction threshold is met.
     pub async fn vote_eviction(&self, node_index: usize, group: GroupIndex) -> Result<()> {
         let payer = self.harness.admin();
         let system = self.read_system().await?;
         let voting_epoch = system.current_epoch;
-        let voting = self.read_epoch_at(voting_epoch).await?;
+        let threshold = system
+            .thresholds()
+            .map_err(|e| anyhow::anyhow!("system thresholds: {e:?}"))?
+            .evict as usize;
         let holders = self.read_group(voting_epoch, group).await?;
         let target: Address = self.node_address(node_index).into();
-        let message = NodeEvictMessage::new(voting.id, voting.nonce, target).to_bytes();
+        let width = usize::from(self.harness.config().profile.n());
 
-        let mut indices = Vec::new();
-        let mut partials = Vec::new();
-        for (position, spool) in holders.spools.iter().enumerate() {
-            let signer = self
+        let mut submitted = 0usize;
+        for (position, spool) in holders.spools[..width].iter().enumerate() {
+            if submitted >= threshold {
+                break;
+            }
+            let Some((_, node)) = self
                 .harness
                 .nodes()
                 .iter()
                 .enumerate()
-                .find(|(index, _)| Address::from(self.node_address(*index)) == spool.node);
-            if let Some((_, node)) = signer {
-                let signature = node
-                    .bls_keypair()
-                    .sign(&message)
-                    .map_err(|error| anyhow::anyhow!("sign eviction vote: {error:?}"))?;
-                indices.push(position);
-                partials.push(signature);
-            }
+                .find(|(index, _)| Address::from(self.node_address(*index)) == spool.node)
+            else {
+                continue;
+            };
+
+            let ix = build_vote_eviction_ix(
+                payer.pubkey().into(),
+                node.vote_authority().into(),
+                voting_epoch,
+                target,
+                group,
+                position as u64,
+            );
+            self.harness
+                .chain()
+                .send_capped_with_signers_and_advance(
+                    payer,
+                    VOTE_EVICTION_CU,
+                    vec![ix],
+                    &[node.vote_keypair()],
+                    self.harness.config().slot_advance_per_tx,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "vote eviction of node {node_index} in group {} by spool {position}",
+                        group.0
+                    )
+                })?;
+            submitted += 1;
         }
-        let aggregate = BlsSignature::aggregate(&partials)
-            .map_err(|error| anyhow::anyhow!("aggregate eviction votes: {error:?}"))?;
 
-        let ix = build_vote_eviction_ix(
-            payer.pubkey().into(),
-            voting_epoch,
-            target,
-            group,
-            SpoolBitmap::from_indices(&indices),
-            aggregate,
+        anyhow::ensure!(
+            submitted >= threshold,
+            "not enough group {} signers for eviction vote: submitted {submitted}, need {threshold}",
+            group.0
         );
-
-        self.harness
-            .chain()
-            .send_capped_and_advance(
-                payer,
-                VOTE_EVICTION_CU,
-                vec![ix],
-                self.harness.config().slot_advance_per_tx,
-            )
-            .await
-            .with_context(|| format!("vote eviction of node {node_index} in group {}", group.0))?;
 
         Ok(())
     }
@@ -307,10 +318,8 @@ impl SimnetScenario<'_> {
         Ok(())
     }
 
-    /// Sign and submit one group's standby vote for a node on a live spool
-    ///
-    /// Each holder of the group signs with its own BLS key, and the aggregate
-    /// is submitted on chain just as operators do by hand.
+    /// Submit one group's standby votes for a node on a live spool, each signed
+    /// directly by a group holder's `vote_keypair`, until the standby threshold is met.
     pub async fn vote_standby(
         &self,
         standby_index: usize,
@@ -320,55 +329,145 @@ impl SimnetScenario<'_> {
         let payer = self.harness.admin();
         let system = self.read_system().await?;
         let voting_epoch = system.current_epoch;
-        let voting = self.read_epoch_at(voting_epoch).await?;
+        let threshold = system
+            .thresholds()
+            .map_err(|e| anyhow::anyhow!("system thresholds: {e:?}"))?
+            .evict as usize;
         let holders = self.read_group(voting_epoch, group).await?;
         let standby: Address = self.node_address(standby_index).into();
-        let message = StandbyVoteMessage::new(voting.id, voting.nonce, standby, spool).to_bytes();
-
         let width = usize::from(self.harness.config().profile.n());
-        let mut indices = Vec::new();
-        let mut partials = Vec::new();
-        for (position, slot) in holders.spools[..width].iter().enumerate() {
-            for (index, node) in self.harness.nodes().iter().enumerate() {
-                if Address::from(self.node_address(index)) == slot.node {
-                    let signature = node
-                        .bls_keypair()
-                        .sign(&message)
-                        .map_err(|error| anyhow::anyhow!("sign standby vote: {error:?}"))?;
-                    indices.push(position);
-                    partials.push(signature);
-                    break;
-                }
-            }
-        }
-        let aggregate = BlsSignature::aggregate(&partials)
-            .map_err(|error| anyhow::anyhow!("aggregate standby votes: {error:?}"))?;
 
-        let ix = build_vote_standby_ix(
-            payer.pubkey().into(),
-            voting_epoch,
-            standby,
-            spool,
-            group,
-            SpoolBitmap::from_indices(&indices),
-            aggregate,
+        let mut submitted = 0usize;
+        for (position, slot) in holders.spools[..width].iter().enumerate() {
+            if submitted >= threshold {
+                break;
+            }
+            let Some((_, node)) = self
+                .harness
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(index, _)| Address::from(self.node_address(*index)) == slot.node)
+            else {
+                continue;
+            };
+
+            let ix = build_vote_standby_ix(
+                payer.pubkey().into(),
+                node.vote_authority().into(),
+                voting_epoch,
+                standby,
+                spool,
+                group,
+                position as u64,
+            );
+            self.harness
+                .chain()
+                .send_capped_with_signers_and_advance(
+                    payer,
+                    VOTE_STANDBY_CU,
+                    vec![ix],
+                    &[node.vote_keypair()],
+                    self.harness.config().slot_advance_per_tx,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "vote standby node {standby_index} for {spool} in group {} by spool {position}",
+                        group.0
+                    )
+                })?;
+            submitted += 1;
+        }
+
+        anyhow::ensure!(
+            submitted >= threshold,
+            "not enough group {} signers for standby vote: submitted {submitted}, need {threshold}",
+            group.0
         );
 
+        Ok(())
+    }
+
+    /// Propose a track invalidation and submit direct `VoteInvalidation` txs from
+    /// the track's live group until the invalidation threshold is crossed.
+    pub async fn vote_invalidation(&self, proof: &CompressedTrackProof) -> Result<()> {
+        let payer = self.harness.admin();
+        let system = self.read_system().await?;
+        let voting_epoch = system.current_epoch;
+        let threshold = system
+            .thresholds()
+            .map_err(|e| anyhow::anyhow!("system thresholds: {e:?}"))?
+            .invalidate as usize;
+        let live_group = system
+            .live_group(proof.state.group)
+            .map_err(|_| anyhow::anyhow!("no spool group is live"))?;
+        let holders = self.read_group(voting_epoch, live_group).await?;
+        let width = usize::from(self.harness.config().profile.n());
+
+        let propose_ix = build_propose_invalidation_ix(
+            payer.pubkey().into(),
+            voting_epoch,
+            proof.state.get_hash(),
+        );
         self.harness
             .chain()
             .send_capped_and_advance(
                 payer,
-                VOTE_STANDBY_CU,
-                vec![ix],
+                PROPOSE_INVALIDATION_CU,
+                vec![propose_ix],
                 self.harness.config().slot_advance_per_tx,
             )
             .await
-            .with_context(|| {
-                format!(
-                    "vote standby node {standby_index} for {spool} in group {}",
-                    group.0
+            .context("propose_invalidation")?;
+
+        let mut submitted = 0usize;
+        for (position, slot) in holders.spools[..width].iter().enumerate() {
+            if submitted >= threshold {
+                break;
+            }
+            let Some((_, node)) = self
+                .harness
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(index, _)| Address::from(self.node_address(*index)) == slot.node)
+            else {
+                continue;
+            };
+
+            let ix = build_vote_invalidation_ix(
+                payer.pubkey().into(),
+                node.vote_authority().into(),
+                voting_epoch,
+                live_group,
+                position as u64,
+                *proof,
+            );
+            self.harness
+                .chain()
+                .send_capped_with_signers_and_advance(
+                    payer,
+                    VOTE_INVALIDATION_CU,
+                    vec![ix],
+                    &[node.vote_keypair()],
+                    self.harness.config().slot_advance_per_tx,
                 )
-            })?;
+                .await
+                .with_context(|| {
+                    format!(
+                        "vote invalidation in group {} by spool {position}",
+                        live_group.0
+                    )
+                })?;
+            submitted += 1;
+        }
+
+        anyhow::ensure!(
+            submitted >= threshold,
+            "not enough group {} signers for invalidation vote: submitted {submitted}, need {threshold}",
+            live_group.0
+        );
 
         Ok(())
     }
@@ -709,6 +808,75 @@ impl SimnetScenario<'_> {
             "set_committee_size_many complete"
         );
         append_log("set committee size many done");
+        Ok(())
+    }
+
+    pub async fn set_block_size(&self, node_index: usize, block_size: u64) -> Result<()> {
+        let payer = self.harness.admin();
+        let node = &self.harness.nodes()[node_index];
+        let ix = build_set_block_size_ix(
+            payer.pubkey().into(),
+            node.authority().into(),
+            self.node_address(node_index).into(),
+            block_size,
+        );
+        self.harness
+            .chain()
+            .send_capped_with_signers_and_advance(
+                payer,
+                Self::CU_MED,
+                vec![ix],
+                &[node.keypair()],
+                self.harness.config().slot_advance_per_tx,
+            )
+            .await
+            .with_context(|| format!("set block_size for node {node_index}"))?;
+        Ok(())
+    }
+
+    pub async fn set_upload_window(&self, node_index: usize, upload_window: u64) -> Result<()> {
+        let payer = self.harness.admin();
+        let node = &self.harness.nodes()[node_index];
+        let ix = build_set_upload_window_ix(
+            payer.pubkey().into(),
+            node.authority().into(),
+            self.node_address(node_index).into(),
+            upload_window,
+        );
+        self.harness
+            .chain()
+            .send_capped_with_signers_and_advance(
+                payer,
+                Self::CU_MED,
+                vec![ix],
+                &[node.keypair()],
+                self.harness.config().slot_advance_per_tx,
+            )
+            .await
+            .with_context(|| format!("set upload_window for node {node_index}"))?;
+        Ok(())
+    }
+
+    pub async fn set_block_fee(&self, node_index: usize, block_fee: Coin<SOL>) -> Result<()> {
+        let payer = self.harness.admin();
+        let node = &self.harness.nodes()[node_index];
+        let ix = build_set_block_fee_ix(
+            payer.pubkey().into(),
+            node.authority().into(),
+            self.node_address(node_index).into(),
+            block_fee,
+        );
+        self.harness
+            .chain()
+            .send_capped_with_signers_and_advance(
+                payer,
+                Self::CU_MED,
+                vec![ix],
+                &[node.keypair()],
+                self.harness.config().slot_advance_per_tx,
+            )
+            .await
+            .with_context(|| format!("set block_fee for node {node_index}"))?;
         Ok(())
     }
 }

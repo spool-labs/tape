@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
 use crate::core::types::ChannelName;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::state::handlers::ProtocolStateHandlers;
 
 pub struct StateManager<Db: Store, Cluster: Api, Blockchain: Rpc> {

@@ -132,42 +132,61 @@ pub fn trusted_system(profile: ErasureCode) -> System {
     }
 }
 
-/// Build a full group of spools with fresh BLS keys, returning the private
-/// keys alongside the group so tests can sign group vote messages.
-pub fn make_group(epoch: EpochNumber, group_id: GroupIndex) -> (Vec<BlsPrivateKey>, Group) {
+/// Build a full group of spools with fresh vote authorities, returning the
+/// vote authority pubkeys alongside the group so tests can sign member votes
+/// and block proposals.
+pub fn make_group(epoch: EpochNumber, group_id: GroupIndex) -> (Vec<Pubkey>, Group) {
     make_group_of(epoch, group_id, TAPENET_PROFILE)
 }
 
-/// Build a group whose first n spools have fresh BLS keys, leaving the rest
-/// zeroed as a network on that profile does.
+/// Build a group whose first n spools have fresh vote authorities, leaving the
+/// rest zeroed as a network on that profile does.
 pub fn make_group_of(
     epoch: EpochNumber,
     group_id: GroupIndex,
     profile: ErasureCode,
-) -> (Vec<BlsPrivateKey>, Group) {
+) -> (Vec<Pubkey>, Group) {
     let width = usize::from(profile.n());
     let mut group = Group::zeroed();
     group.epoch = epoch;
     group.id = group_id;
     group.size = StorageUnits::mb(50);
 
-    let mut sks = Vec::with_capacity(width);
+    let mut vote_authorities = Vec::with_capacity(width);
     for i in 0..width {
-        let sk = BlsPrivateKey::from_random();
-        let pk = sk.public_key().expect("pubkey");
+        let vote_auth = Pubkey::new_unique();
         let mut bytes = [0u8; 32];
         bytes[0] = (i as u8) + 1;
         let addr = Address::new(bytes);
 
         group.spools[i] = Spool {
             node: addr,
-            bls_pubkey: pk,
+            vote_authority: vote_auth.into(),
             ..Spool::zeroed()
         };
-        sks.push(sk);
+        vote_authorities.push(vote_auth);
     }
 
-    (sks, group)
+    (vote_authorities, group)
+}
+
+/// Construct a pre-initialized `FeeVault` account holding `extra_lamports`
+/// above its rent-exempt minimum.
+pub fn fee_vault(vault_index: u8, extra_lamports: u64) -> (Pubkey, Account) {
+    let (address, _) = fee_vault_pda(vault_index);
+    let data = FeeVault { vault_index: u64::from(vault_index) }.pack();
+    let lamports = rent(data.len()) + extra_lamports;
+
+    (
+        Pubkey::from(address),
+        Account {
+            lamports,
+            data,
+            owner: program::tapedrive::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
 }
 
 pub fn ata_address(owner: &Pubkey) -> Pubkey {
@@ -496,6 +515,10 @@ impl TestEnv {
 
     pub fn slot(&self) -> u64 {
         self.mollusk.sysvars.clock.slot
+    }
+
+    pub fn set_slot(&mut self, slot: u64) {
+        self.mollusk.sysvars.clock.slot = slot;
     }
 }
 

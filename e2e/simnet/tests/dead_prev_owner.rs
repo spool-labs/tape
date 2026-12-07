@@ -107,7 +107,7 @@ async fn inner() {
     // The bumped nodes joined too, and the cap left them with no spools.
     let turned_epoch = scenario.read_epoch_at(turned).await.expect("read turned epoch");
     assert_eq!(
-        turned_epoch.holder_count, TAPENET_GROUP_SIZE as u64,
+        turned_epoch.active_count, TAPENET_GROUP_SIZE as u64,
         "the cap should hold the nodes with spools at the genesis size"
     );
     for &node in &BUMPED {
@@ -215,7 +215,7 @@ async fn write_tracks(harness: &SimnetHarness) -> (Vec<Written>, Written) {
             .await
             .expect("write coded track");
         assert!(track.is_coded(), "the payload must take the coded path");
-        assert!(track.is_certified(), "the coded track should certify");
+        assert!(track.is_registered(), "coded track starts Registered");
         coded.push((track, data));
     }
 

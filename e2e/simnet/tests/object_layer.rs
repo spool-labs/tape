@@ -5,7 +5,6 @@ use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::metrics::{InMemory, Operation, Phase};
 use tape_sdk::object::{ListObjectsQuery, ObjectBatchItem};
 use tape_sdk::progress::{Progress, Step, UnitKind};
 
@@ -99,11 +98,9 @@ async fn object_layer_round_trip_inner() {
         .expect("advance to epoch 2");
     assert_eq!(epoch, 2, "expected epoch 2");
 
-    let metrics = Arc::new(InMemory::new());
     let progress = Arc::new(Recorder::default());
     let sdk = scenario
         .sdk(harness.admin())
-        .with_metrics(metrics.clone())
         .with_progress(progress.clone());
     let bucket = TapeKey::generate();
     let name = "photos/cat.jpg";
@@ -134,8 +131,8 @@ async fn object_layer_round_trip_inner() {
     assert!(listed.is_empty(), "object list should be empty after delete");
 
     // A mixed inline/coded batch retains caller order, certifies every coded
-    // track, and leaves all objects independently readable. The entry point
-    // is deliberately last, matching the site publication contract.
+    // track asynchronously via blocks, and leaves all objects immediately readable.
+    // The entry point is deliberately last, matching the site publication contract.
     let script = b"console.log('batch');".to_vec();
     let stylesheet = vec![b'x'; 4 * 1024];
     let index = b"<html><script src=\"app.js\"></script></html>".to_vec();
@@ -160,10 +157,10 @@ async fn object_layer_round_trip_inner() {
         },
     ];
     progress.take();
-    let stored = sdk
-        .store_objects_batch(&bucket, batch)
+    let receipts = sdk
+        .put_objects_batch(&bucket, batch)
         .await
-        .expect("store ordered object batch");
+        .expect("put ordered object batch");
     let steps = progress.take();
     assert!(
         matches!(steps.first(), Some(Step::Planned { kind: UnitKind::Track, sizes }) if sizes.len() == 3),
@@ -171,8 +168,7 @@ async fn object_layer_round_trip_inner() {
     );
     let (registered, done) = registered_and_done(&steps);
     assert_eq!(registered, [0, 1, 2], "registers should be reported in caller order");
-    assert_eq!(done, 2, "an inline object should be done once its register lands");
-    let receipts = stored.receipts;
+    assert_eq!(done, 3, "every object in the batch should be done once uploaded");
     assert_eq!(
         receipts
             .iter()
@@ -181,42 +177,7 @@ async fn object_layer_round_trip_inner() {
         vec!["app.js", "style.css", "index.html"],
         "batch receipts must retain caller order"
     );
-    let stylesheet_track = sdk
-        .get_track(&receipts[1].address)
-        .await
-        .expect("fetch stored coded stylesheet");
-    assert!(
-        !stylesheet_track.is_certified(),
-        "coded batch object should remain pending at the optimistic boundary"
-    );
-    metrics.clear();
-    sdk.certify_objects_batch(&bucket, stored.certification)
-        .await
-        .expect("certify stored object batch");
-    let (_, done) = registered_and_done(&progress.take());
-    assert_eq!(done, 1, "the coded object should be done once its certify lands");
-    // The store half's mirror carries into certification, so the one coded
-    // object certifies without ever asking a peer for a proof.
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifySubmit),
-        1,
-        "the coded batch object should certify exactly once"
-    );
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifyProof),
-        0,
-        "batch certification should prove tracks against the carried mirror"
-    );
-    let stylesheet_track = wait_for_certified_track(
-        &sdk,
-        &receipts[1].address,
-        Duration::from_secs(10),
-    )
-    .await;
-    assert!(
-        stylesheet_track.is_certified(),
-        "coded batch object should certify through its certification handle"
-    );
+    // Objects are readable immediately (even before async block certification).
     assert_eq!(
         sdk.get_object(&bucket.address(), "app.js")
             .await
@@ -236,9 +197,19 @@ async fn object_layer_round_trip_inner() {
         index
     );
 
-    // Certifying one retained batch must not stale a later handle.
+    let cert_timeout = Duration::from_secs(60);
+    let stylesheet_track = scenario
+        .wait_for_certified_track(&receipts[1].address, cert_timeout)
+        .await
+        .expect("coded batch stylesheet should certify via block");
+    assert!(
+        stylesheet_track.is_certified(),
+        "coded batch object should certify asynchronously via block"
+    );
+
+    // Sequential coded batches on the same bucket both certify cleanly.
     let earlier = sdk
-        .store_objects_batch(
+        .put_objects_batch(
             &bucket,
             vec![ObjectBatchItem {
                 name: "earlier.css".into(),
@@ -248,9 +219,9 @@ async fn object_layer_round_trip_inner() {
             }],
         )
         .await
-        .expect("store earlier deferred batch");
+        .expect("put earlier batch");
     let later = sdk
-        .store_objects_batch(
+        .put_objects_batch(
             &bucket,
             vec![ObjectBatchItem {
                 name: "later.css".into(),
@@ -260,32 +231,17 @@ async fn object_layer_round_trip_inner() {
             }],
         )
         .await
-        .expect("store later deferred batch");
-    let later_track = later.receipts[0].address;
+        .expect("put later batch");
 
-    sdk.certify_objects_batch(&bucket, earlier.certification)
-        .await
-        .expect("certify earlier deferred batch");
-    metrics.clear();
-    sdk.certify_objects_batch(&bucket, later.certification)
-        .await
-        .expect("certify batch after root-only conflict");
-    assert!(
-        batch_phase_count(&metrics, Phase::CertifyProof) > 0,
-        "root-only conflict should fall back to a fresh peer proof"
-    );
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifySubmit),
-        batch_phase_count(&metrics, Phase::CertifyProof),
-        "a submit without a proof fetch is the doomed submit on the stale mirror"
-    );
-    let later_track = wait_for_certified_track(&sdk, &later_track, Duration::from_secs(10)).await;
-    assert!(
-        later_track.is_certified(),
-        "batch should certify after another handle changes the tape root"
-    );
+    for receipt in earlier.iter().chain(&later) {
+        let track = scenario
+            .wait_for_certified_track(&receipt.address, cert_timeout)
+            .await
+            .expect("sequential batch track should certify");
+        assert!(track.is_certified(), "{} should certify", receipt.name);
+    }
 
-    // Repository tracks certified after a deferred site batch must not stale it.
+    // Repository tracks interleaved with a site batch all certify cleanly.
     let mut repo_tracks = Vec::new();
     for byte in [b'p', b'q'] {
         let pack = vec![byte; 4 * 1024];
@@ -306,14 +262,13 @@ async fn object_layer_round_trip_inner() {
         .write_named_coded(&bucket, "refs.idx", ContentType::Unknown, &refs)
         .await
         .expect("write repository index");
-    let refs_receipts = sdk
-        .upload(&refs_written, &refs_plan)
+    sdk.upload(&refs_written, &refs_plan)
         .await
         .expect("upload repository index");
-    repo_tracks.push((refs_written, refs_receipts));
+    repo_tracks.push(refs_written);
 
-    let site = sdk
-        .store_objects_batch(
+    let site_receipts = sdk
+        .put_objects_batch(
             &bucket,
             vec![
                 ObjectBatchItem {
@@ -331,40 +286,24 @@ async fn object_layer_round_trip_inner() {
             ],
         )
         .await
-        .expect("store site batch");
-    let mut site_tracks = Vec::new();
-    for receipt in &site.receipts {
-        site_tracks.push(receipt.address);
-    }
+        .expect("put site batch");
 
-    for (written, receipts) in &repo_tracks {
-        sdk.certify_with_receipts(&bucket, written, receipts)
+    for receipt in &site_receipts {
+        let site_track = scenario
+            .wait_for_certified_track(&receipt.address, cert_timeout)
             .await
-            .expect("certify repository track");
+            .expect("site object should certify behind repository tracks");
+        assert!(site_track.is_certified());
+    }
+    for repo in &repo_tracks {
+        use tape_api::program::tapedrive::TrackAddress;
+        let track = scenario
+            .wait_for_certified_track(&repo.address(), cert_timeout)
+            .await
+            .expect("repository track should certify");
+        assert!(track.is_certified());
     }
 
-    metrics.clear();
-    sdk.certify_objects_batch(&bucket, site.certification)
-        .await
-        .expect("certify site batch behind repository tracks");
-    assert!(
-        batch_phase_count(&metrics, Phase::CertifyProof) > 0,
-        "repository certifications should force fresh peer proofs"
-    );
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifySubmit),
-        batch_phase_count(&metrics, Phase::CertifyProof),
-        "a submit without a proof fetch is the doomed submit on the stale mirror"
-    );
-    for address in &site_tracks {
-        let site_track = wait_for_certified_track(&sdk, address, Duration::from_secs(10)).await;
-        assert!(
-            site_track.is_certified(),
-            "site object should certify behind the repository tracks"
-        );
-    }
-
-    metrics.clear();
     let fully_put = sdk
         .put_objects_batch(
             &bucket,
@@ -376,36 +315,21 @@ async fn object_layer_round_trip_inner() {
             }],
         )
         .await
-        .expect("put fully verified object batch");
-    let complete_track = wait_for_certified_track(
-        &sdk,
-        &fully_put[0].address,
-        Duration::from_secs(10),
-    )
-    .await;
-    assert!(
-        complete_track.is_certified(),
-        "put_objects_batch should retain its fully verified contract"
-    );
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifySubmit),
-        1,
-        "the fully verified batch should certify exactly once"
-    );
-    assert_eq!(
-        batch_phase_count(&metrics, Phase::CertifyProof),
-        0,
-        "put_objects_batch should prove its track against its own mirror"
-    );
+        .expect("put single coded object batch");
+    let complete_track = scenario
+        .wait_for_certified_track(&fully_put[0].address, cert_timeout)
+        .await
+        .expect("put_objects_batch track should certify");
+    assert!(complete_track.is_certified());
 
-    // Two batches writing one bucket at once interleave their registers, which
-    // costs each handle its mirror and must not fail either write.
+    // Two batches writing one bucket concurrently interleave their registers
+    // cleanly and every object certifies and round-trips.
     let left_first = vec![b'm'; 4 * 1024];
     let left_second = vec![b'n'; 4 * 1024];
     let right_first = vec![b'o'; 4 * 1024];
     let right_second = vec![b'q'; 4 * 1024];
     let (left, right) = tokio::join!(
-        sdk.store_objects_batch(
+        sdk.put_objects_batch(
             &bucket,
             vec![
                 ObjectBatchItem {
@@ -422,7 +346,7 @@ async fn object_layer_round_trip_inner() {
                 },
             ],
         ),
-        sdk.store_objects_batch(
+        sdk.put_objects_batch(
             &bucket,
             vec![
                 ObjectBatchItem {
@@ -440,25 +364,17 @@ async fn object_layer_round_trip_inner() {
             ],
         ),
     );
-    let left = left.expect("store left concurrent batch");
-    let right = right.expect("store right concurrent batch");
+    let left = left.expect("put left concurrent batch");
+    let right = right.expect("put right concurrent batch");
 
-    let (left_certified, right_certified) = tokio::join!(
-        sdk.certify_objects_batch(&bucket, left.certification),
-        sdk.certify_objects_batch(&bucket, right.certification),
-    );
-    left_certified.expect("certify left concurrent batch");
-    right_certified.expect("certify right concurrent batch");
-
-    let mut concurrent_receipts = left.receipts;
-    concurrent_receipts.extend(right.receipts);
+    let mut concurrent_receipts = left;
+    concurrent_receipts.extend(right);
     for receipt in &concurrent_receipts {
-        let track =
-            wait_for_certified_track(&sdk, &receipt.address, Duration::from_secs(10)).await;
-        assert!(
-            track.is_certified(),
-            "object written under a concurrent batch should certify"
-        );
+        let track = scenario
+            .wait_for_certified_track(&receipt.address, cert_timeout)
+            .await
+            .expect("object written under a concurrent batch should certify");
+        assert!(track.is_certified());
     }
 
     let concurrent_objects = [
@@ -476,31 +392,6 @@ async fn object_layer_round_trip_inner() {
     }
 
     harness.stop_all().await.expect("stop runtimes");
-}
-
-fn batch_phase_count(metrics: &InMemory, phase: Phase) -> u64 {
-    let mut count = 0;
-    for (key, summary) in metrics.snapshot() {
-        if key.operation == Operation::WriteBatch && key.phase == phase {
-            count += summary.count;
-        }
-    }
-    count
-}
-
-async fn wait_for_certified_track(
-    sdk: &tape_sdk::tapedrive::Tapedrive<rpc_litesvm::LiteSvmRpc, tape_peer_http::HybridApi>,
-    track: &tape_crypto::Address,
-    timeout: Duration,
-) -> tape_core::prelude::CompressedTrack {
-    let start = Instant::now();
-    loop {
-        let current = sdk.get_track(track).await.expect("fetch batch track");
-        if current.is_certified() || start.elapsed() >= timeout {
-            return current;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 async fn wait_for_objects(

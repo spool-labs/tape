@@ -7,7 +7,6 @@ use wincode::len::BincodeLen;
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
-use crate::bls::BlsPubkey;
 #[cfg(feature = "wincode")]
 use crate::snapshot::error::SnapshotError;
 use crate::spooler::GroupIndex;
@@ -24,7 +23,7 @@ use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
 
 /// Wire-format version for the framed snapshot binary.
-pub const SNAPSHOT_VERSION: u8 = 4;
+pub const SNAPSHOT_VERSION: u8 = 5;
 
 #[cfg(feature = "wincode")]
 const SNAPSHOT_FRAME_LIMIT: usize = 4 * 1024 * 1024;
@@ -42,10 +41,15 @@ pub enum ReplayableEvent {
     /// Track was written.
     Track(ReplayTrack),
 
-    /// Track was certified.
-    CertifyTrack {
-        track: Address,
+    /// Group member submitted a certification bitmap for a frozen block.
+    BlockProposed {
         epoch: EpochNumber,
+        group: GroupIndex,
+        block_number: u64,
+        spool_index: u64,
+        node: Address,
+        bit_count: u32,
+        bitmap: Vec<u8>,
     },
 
     /// Track was deleted.
@@ -123,7 +127,7 @@ pub enum ReplayableEvent {
     JoinCommittee {
         node: Address,
         stake: Coin<TAPE>,
-        key: BlsPubkey,
+        vote_authority: Address,
         preferences: NodePreferences,
         activation_epoch: EpochNumber,
     },
@@ -241,11 +245,11 @@ pub enum ReplayableEvent {
         epoch: EpochNumber,
     },
 
-    /// On-chain share grant was created or updated.
-    ShareCreated(ReplayShare),
+    /// On-chain permission grant was created or updated.
+    PermissionCreated(ReplayPermission),
 
-    /// On-chain share grant was closed.
-    ShareClosed(ReplayShareKey),
+    /// On-chain permission grant was closed.
+    PermissionClosed(ReplayPermissionKey),
 
     /// Tape's encryption index was incremented.
     TapeKeyRotated {
@@ -254,10 +258,10 @@ pub enum ReplayableEvent {
     },
 }
 
-/// Replayable on-chain share grant payload for `ReplayableEvent::ShareCreated`.
+/// Replayable on-chain permission grant payload for `ReplayableEvent::PermissionCreated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
-pub struct ReplayShare {
+pub struct ReplayPermission {
     pub tape: Address,
     pub tape_number: TapeNumber,
     pub tape_rewind_count: u64,
@@ -268,10 +272,10 @@ pub struct ReplayShare {
     pub expiry: i64,
 }
 
-/// Replayable share PDA key for `ReplayableEvent::ShareClosed`.
+/// Replayable permission PDA key for `ReplayableEvent::PermissionClosed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
-pub struct ReplayShareKey {
+pub struct ReplayPermissionKey {
     pub tape: Address,
     pub reader: Address,
     pub key_hash: Hash,
@@ -329,7 +333,7 @@ pub struct SnapshotEntry {
 
 /// Complete event log for one epoch, suitable for serialization
 /// and erasure coding across spool groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
 pub struct SnapshotLog {
     /// Epoch this snapshot covers.
@@ -338,12 +342,16 @@ pub struct SnapshotLog {
     pub start_slot: SlotNumber,
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
+    /// Next global block number after this epoch seals.
+    pub next_block_number: u64,
+    /// Next global coded track height after this epoch seals.
+    pub next_track_height: u64,
     /// Ordered entries (one per slot that had events).
     pub entries: Vec<SnapshotEntry>,
 }
 
 /// Fixed-size header for the snapshot framed binary format
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
 pub struct SnapshotHeader {
     /// Wire-format version; must equal [`SNAPSHOT_VERSION`] on read.
@@ -354,6 +362,10 @@ pub struct SnapshotHeader {
     pub start_slot: SlotNumber,
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
+    /// Next global block number after this epoch seals.
+    pub next_block_number: u64,
+    /// Next global coded track height after this epoch seals.
+    pub next_track_height: u64,
     /// Number of [`SnapshotEntryFrame`]s following the header.
     pub entry_count: u64,
 }
@@ -382,6 +394,8 @@ impl SnapshotLog {
             epoch: self.epoch,
             start_slot: self.start_slot,
             end_slot: self.end_slot,
+            next_block_number: self.next_block_number,
+            next_track_height: self.next_track_height,
             entry_count: self.entries.len() as u64,
         };
 
@@ -423,6 +437,8 @@ impl SnapshotLog {
             epoch: header.epoch,
             start_slot: header.start_slot,
             end_slot: header.end_slot,
+            next_block_number: header.next_block_number,
+            next_track_height: header.next_track_height,
             entries,
         })
     }
@@ -504,9 +520,14 @@ mod tests {
     fn test_replayable_event_variants() {
         let events = vec![
             ReplayableEvent::Track(raw_replay_track()),
-            ReplayableEvent::CertifyTrack {
-                track: Address::from([2u8; 32]),
+            ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(10),
+                group: GroupIndex(0),
+                block_number: 1,
+                spool_index: 2,
+                node: Address::from([2u8; 32]),
+                bit_count: 3,
+                bitmap: vec![0b0000_0111],
             },
             ReplayableEvent::DeleteTrack {
                 track: Address::from([3u8; 32]),
@@ -557,7 +578,7 @@ mod tests {
             ReplayableEvent::JoinCommittee {
                 node: Address::from([11u8; 32]),
                 stake: TAPE(0),
-                key: BlsPubkey::zeroed(),
+                vote_authority: Address::from([12u8; 32]),
                 preferences: NodePreferences::zeroed(),
                 activation_epoch: EpochNumber(0),
             },
@@ -571,6 +592,8 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
+            next_block_number: 5,
+            next_track_height: 500,
             entries: vec![
                 SnapshotEntry {
                     slot: SlotNumber(100),
@@ -594,9 +617,14 @@ mod tests {
                             epoch: EpochNumber(42),
                             ..raw_replay_track()
                         })),
-                        record(ReplayableEvent::CertifyTrack {
-                            track: Address::from([1u8; 32]),
+                        record(ReplayableEvent::BlockProposed {
                             epoch: EpochNumber(42),
+                            group: GroupIndex(0),
+                            block_number: 4,
+                            spool_index: 0,
+                            node: Address::from([1u8; 32]),
+                            bit_count: 1,
+                            bitmap: vec![0b0000_0001],
                         }),
                     ],
                 },
@@ -615,6 +643,8 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
+            next_block_number: 3,
+            next_track_height: 250,
             entries: vec![SnapshotEntry {
                 slot: SlotNumber(150),
                 block_time: Some(1_700_000_050),
@@ -658,14 +688,19 @@ mod tests {
         let events = vec![
             ReplayableEvent::Track(raw_replay_track()),
             ReplayableEvent::Track(blob_replay_track()),
-            ReplayableEvent::CertifyTrack {
-                track: Address::from([2u8; 32]),
+            ReplayableEvent::BlockProposed {
                 epoch: EpochNumber(10),
+                group: GroupIndex(1),
+                block_number: 2,
+                spool_index: 3,
+                node: Address::from([2u8; 32]),
+                bit_count: 8,
+                bitmap: vec![0xFF],
             },
             ReplayableEvent::JoinCommittee {
                 node: Address::from([3u8; 32]),
                 stake: TAPE(0),
-                key: BlsPubkey::zeroed(),
+                vote_authority: Address::from([4u8; 32]),
                 preferences: NodePreferences::zeroed(),
                 activation_epoch: EpochNumber(0),
             },
@@ -695,6 +730,8 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
+            next_block_number: 7,
+            next_track_height: 700,
             entries: vec![
                 SnapshotEntry {
                     slot: SlotNumber(100),
@@ -715,9 +752,14 @@ mod tests {
                     block_time: Some(1_700_000_050),
                     records: vec![
                         record(ReplayableEvent::Track(blob_replay_track())),
-                        record(ReplayableEvent::CertifyTrack {
-                            track: Address::from([1u8; 32]),
+                        record(ReplayableEvent::BlockProposed {
                             epoch: EpochNumber(42),
+                            group: GroupIndex(0),
+                            block_number: 6,
+                            spool_index: 0,
+                            node: Address::from([1u8; 32]),
+                            bit_count: 1,
+                            bitmap: vec![0b0000_0001],
                         }),
                         record(ReplayableEvent::SyncSpool {
                             node: Address::from([0xCD; 32]),
@@ -744,6 +786,8 @@ mod tests {
             epoch: EpochNumber(5),
             start_slot: SlotNumber(0),
             end_slot: SlotNumber(0),
+            next_block_number: 0,
+            next_track_height: 0,
             entries: vec![],
         };
 
@@ -782,7 +826,7 @@ mod tests {
                 tree_start: TrackNumber(5),
                 rewind_count: 1,
             },
-            ReplayableEvent::ShareCreated(ReplayShare {
+            ReplayableEvent::PermissionCreated(ReplayPermission {
                 tape: Address::from([0x21; 32]),
                 tape_number: TapeNumber(3),
                 tape_rewind_count: 2,
@@ -792,7 +836,7 @@ mod tests {
                 rent_payer: Address::from([0x25; 32]),
                 expiry: 1_900_000_000,
             }),
-            ReplayableEvent::ShareClosed(ReplayShareKey {
+            ReplayableEvent::PermissionClosed(ReplayPermissionKey {
                 tape: Address::from([0x21; 32]),
                 reader: Address::from([0x22; 32]),
                 key_hash: Hash::from([0x23; 32]),

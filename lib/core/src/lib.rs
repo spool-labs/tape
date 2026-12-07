@@ -1,8 +1,7 @@
 #![allow(unexpected_cfgs)]
 
 pub mod bft;
-pub mod bls;
-pub mod cert;
+pub mod block;
 pub mod encoding;
 pub mod erasure;
 pub mod share;

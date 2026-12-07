@@ -272,7 +272,10 @@ async fn write_tracks_per_group(
             .await
             .expect("write coded track");
         assert!(track.is_coded(), "track should be coded");
-        assert!(track.is_certified(), "coded track should certify");
+        assert!(
+            track.is_registered() || track.is_certified(),
+            "coded track should be registered or certified"
+        );
 
         let slot = fold.live_group(track.group).as_usize();
         if coded_by_group[slot].is_none() {

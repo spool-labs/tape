@@ -177,13 +177,21 @@ mod tests {
     fn accounts(fee_payer: Pubkey, signer: Pubkey, tape: Tape) -> Vec<(Pubkey, Account)> {
         let (tape_address, _) = tape_pda(tape.authority);
         let (system_address, _) = system_pda();
+        let epoch = Epoch {
+            id: CURRENT_EPOCH,
+            ..Epoch::zeroed()
+        };
+        let vault_index = (tape.id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
 
         vec![
             sol(fee_payer, 1_000_000_000),
             sol(signer, 0),
             pda(tape_address, tape.pack(), tapedrive::ID),
             pda(system_address, system().pack(), tapedrive::ID),
+            pda(epoch_pda(CURRENT_EPOCH).0, epoch.pack(), tapedrive::ID),
+            fee_vault(vault_index, 0),
             slot_hashes_account(),
+            system_program(),
         ]
     }
 
@@ -286,11 +294,13 @@ mod tests {
         }
     }
 
-    fn write_ix(fee_payer: Pubkey, authority: Pubkey, tape_address: Address) -> Instruction {
+    fn write_ix(fee_payer: Pubkey, authority: Pubkey, tape_address: Address, tape_id: TapeNumber) -> Instruction {
         build_track_write_ix(
             fee_payer.into(),
             authority.into(),
             tape_address,
+            tape_id,
+            CURRENT_EPOCH,
             BlobInfo {
                 key_input: KeyInput::Name(TrackObjectInfo {
                     name: NAME.to_vec(),
@@ -369,7 +379,7 @@ mod tests {
                     ],
                 ),
                 (
-                    &write_ix(fee_payer, authority, tape_address),
+                    &write_ix(fee_payer, authority, tape_address, tape.id),
                     &[
                         Check::success(),
                         Check::account(&tape_key).data(written.pack().as_ref()).build(),
@@ -442,7 +452,7 @@ mod tests {
         env.process_chain(
             &[
                 (&rewind, &[Check::success()]),
-                (&write_ix(fee_payer, authority, tape_address), &[Check::success()]),
+                (&write_ix(fee_payer, authority, tape_address, tape.id), &[Check::success()]),
                 (
                     &rewind,
                     &[

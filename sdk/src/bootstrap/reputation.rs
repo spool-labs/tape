@@ -41,6 +41,7 @@ pub fn counts_against_peer(error: &ApiError) -> bool {
         | ApiError::NotResponsible
         | ApiError::BlacklistedObject
         | ApiError::NotInCommittee
+        | ApiError::UploadWindowExpired
         | ApiError::RateLimited { .. } => false,
         ApiError::NodeUnresolved(_)
         | ApiError::ConnectionFailed(_)

@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::features::block::ingestor::ParsedBlock;
+use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::challenge::challenger::Challenger;
 use crate::features::challenge::handle::Arrival;
 use crate::features::challenge::round::Batch;

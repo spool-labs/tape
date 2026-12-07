@@ -394,7 +394,10 @@ async fn upload_public_per_group(harness: &SimnetHarness) -> Vec<WrittenTrack> {
             .await
             .expect("write public coded track");
         assert!(track.is_coded(), "track should be coded");
-        assert!(track.is_certified(), "track should certify");
+        assert!(
+            track.is_registered() || track.is_certified(),
+            "coded track should be registered or certified"
+        );
 
         let slot = fold.live_group(track.group).as_usize();
         if by_group[slot].is_none() {
@@ -442,7 +445,10 @@ async fn upload_private_per_group(harness: &SimnetHarness) -> Vec<CompressedTrac
             .await
             .expect("write private coded track");
         assert!(track.is_private() && track.is_coded(), "track should be private and coded");
-        assert!(track.is_certified(), "private track should certify");
+        assert!(
+            track.is_registered() || track.is_certified(),
+            "private coded track should be registered or certified"
+        );
 
         let slot = fold.live_group(track.group).as_usize();
         if by_group[slot].is_none() {

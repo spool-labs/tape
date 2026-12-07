@@ -210,6 +210,7 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .iter_tracks_by_tape_from(track.tape, tape.id, tape.tree_start.checked_prev(), leaf_count)
         .map_err(store_error)?;
 
+    let is_system = TapeFlags::is_system(tape.flags);
     for tape_track in merge_pending_tape_tracks(
         &state,
         Some(&tape),
@@ -220,7 +221,7 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
             continue;
         };
         if index < leaf_count {
-            leaves[index] = tape_track.get_hash();
+            leaves[index] = tape_track.onchain_leaf(is_system).get_hash();
         }
     }
 
@@ -229,7 +230,11 @@ pub async fn get_track_proof<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .map_err(|_| RouteError::Internal("invalid track proof".into()))?;
 
     let body = wincode::serialize(&TrackProofResponse {
-        proof: CompressedTrackProof { state: track, proof }.pack(),
+        proof: CompressedTrackProof {
+            state: track.onchain_leaf(is_system),
+            proof,
+        }
+        .pack(),
     })
     .map_err(|error| RouteError::Internal(format!("serialize track proof response: {error}")))?;
 
@@ -353,14 +358,14 @@ pub async fn find_track<Db: Store, Cluster: Api, Blockchain: Rpc>(
         None => Vec::new(),
     };
     // An object track and its chunk tracks hold one `key_hash`, and `key_kind` tells them apart.
-    // Keyring tracks (`KeyKind::Share`) must be certified before `find_track` returns them so
-    // an in-progress `Prepare` (`K_next`) is never exposed before certification.
+    // Keyring tracks (`KeyKind::Share`) must be readable (Certified, or Coded+Registered while
+    // awaiting async block certification) and never Invalidated or forged Inline+Registered.
     let mut matches =
         merge_pending_tape_tracks(&state, tape_row.as_ref(), disk_tracks, pending_tracks)?
         .into_iter()
         .filter(|track| track.key_hash == request.key_hash)
         .filter(|track| track.key_kind_enum() == Some(key_kind))
-        .filter(|track| key_kind != KeyKind::Share || track.is_certified())
+        .filter(|track| key_kind != KeyKind::Share || track.is_readable())
         .collect::<Vec<_>>();
 
     matches.sort_by_key(|track| track.track_number.0);
@@ -664,7 +669,7 @@ mod tests {
 
     use super::*;
     use crate::features::http::auth::StakedPeer;
-    use crate::features::store::apply::{apply_slot, DeletePolicy};
+    use crate::features::store::apply::{apply_slot, ApplyParams, DeletePolicy};
     use crate::harness::{NodeHarness, TestContext};
 
     const NAME: &[u8] = b"photos/a.jpg";
@@ -722,7 +727,7 @@ mod tests {
         preferences.access_threshold = TAPE(1);
         ctx.peer_manager.add_peer(PeerNode {
             node: ctx.node_address(),
-            bls_pubkey: Zeroable::zeroed(),
+            vote_authority: Zeroable::zeroed(),
             tls_pubkey: Zeroable::zeroed(),
             network_address: Zeroable::zeroed(),
             name: Zeroable::zeroed(),
@@ -963,7 +968,10 @@ mod tests {
         let response: TrackProofResponse = wincode::deserialize(&body).expect("decode");
         let proof = CompressedTrackProof::unpack(response.proof);
 
-        let mut leaves: Vec<Hash> = tracks.iter().map(|track| track.get_hash()).collect();
+        let mut leaves: Vec<Hash> = tracks
+            .iter()
+            .map(|track| track.onchain_leaf(false).get_hash())
+            .collect();
         leaves[1] = hash_leaf(&[]);
         let expected: [Hash; TRACK_TREE_HEIGHT] = MerkleLeafTree::new(&leaves, TRACK_TREE_HEIGHT)
             .and_then(|tree| tree.proof_at_n::<{ TRACK_TREE_HEIGHT }>(0))
@@ -1002,7 +1010,7 @@ mod tests {
         let mut archive = TrackArchive::zeroed();
         archive.next_number = tracks[start].track_number;
         for track in &in_tree {
-            archive.append(track).expect("append");
+            archive.append(&track.onchain_leaf(false)).expect("append");
         }
 
         for track in &in_tree {
@@ -1245,7 +1253,7 @@ mod tests {
 
         let mut archive = TrackArchive::zeroed();
         archive.next_number = written.track_number;
-        archive.append(&written).expect("append");
+        archive.append(&written.onchain_leaf(false)).expect("append");
         archive.verify(&proof).expect("the rewound tree accepts the proof");
 
         let old = call_get_track_proof(&ctx, tracks[4].address(), None).await;
@@ -1298,7 +1306,7 @@ mod tests {
         let proof = CompressedTrackProof::unpack(response.proof);
 
         let mut archive = TrackArchive::zeroed();
-        archive.append(&track).expect("append");
+        archive.append(&track.onchain_leaf(false)).expect("append");
         archive.verify(&proof).expect("the new tape's tree accepts the proof");
     }
 
@@ -1400,7 +1408,7 @@ mod tests {
             SlotNumber(20),
             None,
             events,
-            ctx.params().profile,
+            ApplyParams::for_profile(ctx.params().profile),
             DeletePolicy::NextEpoch,
         )
         .expect("apply events");
@@ -1464,8 +1472,7 @@ mod tests {
     }
 
     // a lookup by name finds a track that is confirmed and not yet final,
-    // before its certify and after it, and the newer write under the name
-    // wins over the final one
+    // and the newer write under the name wins over the final one
     #[tokio::test]
     async fn lookup_pending() {
         let ctx = test_context().await;
@@ -1474,19 +1481,14 @@ mod tests {
         let mut newer = named_write(tape, 6, NAME);
         newer.state.value_kind = ValueKind::Coded as u8;
         newer.state.state = TrackState::Registered as u8;
-        let certified = CompressedTrack { state: TrackState::Certified as u8, ..newer.state };
 
         confirm_write(&ctx, &newer);
         assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("uncertified"), newer.state);
 
-        ctx.pending.apply_certify(SlotNumber(31), newer.state.address());
-        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("certified"), certified);
-
         store_write(&ctx, &older);
-        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("newer write"), certified);
+        assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("newer write"), newer.state);
 
         ctx.pending.drop_slot(SlotNumber(30));
-        ctx.pending.drop_slot(SlotNumber(31));
         assert_eq!(track_by_name(&ctx, tape, NAME).await.expect("final write"), older.state);
     }
 
@@ -1657,21 +1659,21 @@ mod tests {
         let (tape, tracks) = seed_tape(&ctx);
         let keyring_hash = Hash::from([0x77; 32]);
 
-        // Uncertified KeyKind::Share in store alone -> NotFound.
+        // Unreadable KeyKind::Share (invalidated) in store alone -> NotFound.
         let uncertified_only_hash = Hash::from([0x88; 32]);
         let uncertified_only = CompressedTrack {
             track_number: TrackNumber(5),
             key_hash: uncertified_only_hash,
             key_kind: KeyKind::Share as u8,
-            state: TrackState::Registered as u8,
+            state: TrackState::Invalidated as u8,
             flags: TrackFlags::PRIVATE as u8,
             ..tracks[0]
         };
         ctx.store
             .put_track(uncertified_only.address(), uncertified_only)
-            .expect("put uncertified share");
+            .expect("put invalidated share");
 
-        // Certified v0 + newer uncertified replacement at the same keyring_hash.
+        // Certified v0 + newer forged inline-uncertified replacement at the same keyring_hash.
         let certified_share = CompressedTrack {
             track_number: TrackNumber(6),
             key_hash: keyring_hash,
@@ -1688,6 +1690,7 @@ mod tests {
             track_number: TrackNumber(7),
             key_hash: keyring_hash,
             key_kind: KeyKind::Share as u8,
+            value_kind: ValueKind::Inline as u8,
             state: TrackState::Registered as u8,
             flags: TrackFlags::PRIVATE as u8,
             ..tracks[0]
@@ -1743,9 +1746,13 @@ mod tests {
             TrackNumber(6)
         );
 
-        // Once pending track (7) certifies, Latest returns track (7).
-        ctx.pending
-            .apply_certify(SlotNumber(21), pending_uncertified.address());
+        // Once track (7) is finalized and certified in the store, Latest returns track (7).
+        let mut certified = pending_uncertified;
+        certified.state = TrackState::Certified as u8;
+        ctx.pending.drop_slot(SlotNumber(20));
+        ctx.store
+            .put_track(certified.address(), certified)
+            .expect("store certified");
         assert_eq!(
             call_find(keyring_hash, FindTrackVersion::Latest)
                 .await

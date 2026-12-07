@@ -1,8 +1,10 @@
 use std::time::Duration;
 use solana_pubkey::Pubkey;
 use tape_api::genesis::GenesisConfig;
+use tape_core::block::{DEFAULT_BLOCK_FEE, SIMNET_CLOSE_GRACE_SLOTS};
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
+use tape_core::types::coin::{Coin, SOL};
 use tape_node::config::challenge::ChallengeConfig;
 
 use crate::force_challenge;
@@ -62,6 +64,14 @@ pub struct SimnetConfig {
     pub seed_accounts: Vec<SeededAccount>,
     /// Challenge rounds, shared by every node unless a node is set otherwise.
     pub challenge: ChallengeConfig,
+    /// Target coded tracks per group in a certification block.
+    pub block_size: u64,
+    /// Upload window in slots before a cut block freezes.
+    pub upload_window: u64,
+    /// SOL fee per coded non-system track collected into `FeeVault`.
+    pub block_fee: Coin<SOL>,
+    /// Close-out grace slots after `AdvanceEpoch` for previous-epoch blocks.
+    pub close_grace_slots: u64,
 }
 
 impl SimnetConfig {
@@ -75,6 +85,10 @@ impl SimnetConfig {
             profile,
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
+            block_size: self.block_size,
+            upload_window: self.upload_window,
+            block_fee: self.block_fee,
+            close_grace_slots: self.close_grace_slots,
             ..GenesisConfig::simnet()
         })
     }
@@ -92,6 +106,10 @@ impl Default for SimnetConfig {
             file_log: false,
             seed_accounts: Vec::new(),
             challenge: ChallengeConfig { enabled: force_challenge() },
+            block_size: 1,
+            upload_window: 6,
+            block_fee: DEFAULT_BLOCK_FEE,
+            close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
         }
     }
 }

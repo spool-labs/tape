@@ -13,12 +13,13 @@ use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use tape_rpc::Rpc;
+use tape_rpc::{Rpc, RpcError};
+use tape_rpc_client::RpcClient;
 use tape_store_api::Store;
 use tape_core::types::coin::SOL;
+use tape_crypto::Address;
 use tape_observe_api::LOW_BALANCE_LAMPORTS;
 use tape_protocol::Api;
-use tape_sdk::balance::sol_balance_of;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
@@ -84,5 +85,16 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> BalanceMonitor<Db, Cluster, Block
                 }
             }
         }
+    }
+}
+
+async fn sol_balance_of<Blockchain: Rpc>(
+    rpc: &RpcClient<Blockchain>,
+    address: &Address,
+) -> Result<SOL, RpcError> {
+    match rpc.rpc().get_account(address).await {
+        Ok(account) => Ok(SOL(account.lamports)),
+        Err(RpcError::AccountNotFound(_)) => Ok(SOL(0)),
+        Err(error) => Err(error),
     }
 }

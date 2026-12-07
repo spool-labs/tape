@@ -17,8 +17,11 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         fee_payer_info,
         authority_info,
         system_info,
+        epoch_info,
         tape_info,
+        fee_vault_info,
         slot_hashes_info,
+        system_program_info,
         event_info,
         program_info,
     ] = accounts else {
@@ -32,6 +35,8 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
     authority_info
         .is_signer()?;
 
+    system_program_info
+        .is_program(&system_program::ID)?;
     event_info
         .is_event()?;
     program_info
@@ -40,6 +45,10 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
     let system = system_info
         .is_system()?
         .as_account::<System>(&tapedrive::ID)?;
+
+    let epoch = epoch_info
+        .is_epoch(system.current_epoch)?
+        .as_account::<Epoch>(&tapedrive::ID)?;
 
     // A coded blob commits to one leaf per slice, so the root covers the
     // network's n leaves and every leaf past them has to be zero.
@@ -61,6 +70,11 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
     let tape_address = verified_tape_address(tape_info, tape)?;
     authorize_tape_operator(tape, (*authority_info.key).into())?;
 
+    let vault_index = (tape.id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
+    fee_vault_info
+        .is_writable()?
+        .is_fee_vault(vault_index)?;
+
     if key_hash == Hash::default() {
         return Err(ProgramError::InvalidInstructionData);
     }
@@ -69,6 +83,13 @@ pub fn process_track_write(accounts: &[AccountInfo<'_>], data: &[u8]) -> Program
         let effective_flags = flags | TapeFlags::track_flags(tape.flags);
         if !TrackFlags::is_private(effective_flags) {
             return Err(ProgramError::InvalidInstructionData);
+        }
+    }
+
+    if meta.value_kind == ValueKind::Coded {
+        let fee = epoch.preferences.block_fee.0;
+        if fee > 0 {
+            fee_vault_info.collect(fee, fee_payer_info)?;
         }
     }
 
@@ -442,29 +463,45 @@ mod tests {
 
         let (system_address, _) = system_pda();
         let (tape_address, _) = tape_pda(authority.into());
+        let curr_epoch = EpochNumber(0);
+        let tape = empty_tape(authority, delegate, tape_flags);
+        let vault_index = (tape.id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
 
         let instruction = build_track_write_ix(
             fee_payer.into(),
             delegate.into(),
             tape_address,
+            tape.id,
+            curr_epoch,
             blob,
             flags,
         )
         .expect("valid blob write instruction");
 
         let system = System {
-            current_epoch: EpochNumber(0),
+            current_epoch: curr_epoch,
             ..base
         };
-        let tape = empty_tape(authority, delegate, tape_flags);
+        let block_fee = DEFAULT_BLOCK_FEE;
+        let epoch = Epoch {
+            id: curr_epoch,
+            preferences: NodePreferences {
+                block_fee,
+                ..NodePreferences::zeroed()
+            },
+            ..Epoch::zeroed()
+        };
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(delegate, 0),
 
             pda(system_address, system.pack(), tapedrive::ID),
+            pda(epoch_pda(curr_epoch).0, epoch.pack(), tapedrive::ID),
             pda(tape_address, tape.pack(), tapedrive::ID),
+            fee_vault(vault_index, 0),
             slot_hashes_account(),
+            system_program(),
         ];
 
         let mut expected_tree = MerkleTree::<TRACK_TREE_HEIGHT>::new();
@@ -498,11 +535,17 @@ mod tests {
             return;
         }
 
+        let expected_fee = if value_kind == ValueKind::Coded { block_fee.0 } else { 0 };
+        let expected_vault_lamports = rent(FeeVault::get_size()) + expected_fee;
+
         env.process_instruction(
             &instruction,
             &accounts,
             &[
                 Check::success(),
+                Check::account(&Pubkey::from(fee_vault_pda(vault_index).0))
+                    .lamports(expected_vault_lamports)
+                    .build(),
                 Check::account(&Pubkey::from(tape_address)).data(
                     Tape {
                         used: storage_units,
@@ -530,11 +573,16 @@ mod tests {
 
         let (system_address, _) = system_pda();
         let (tape_address, _) = tape_pda(authority.into());
+        let curr_epoch = EpochNumber(0);
+        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+        let vault_index = (tape.id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
 
         let mut instruction = build_track_write_ix(
             fee_payer.into(),
             delegate.into(),
             tape_address,
+            tape.id,
+            curr_epoch,
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(PAYLOAD.to_vec()),
@@ -548,15 +596,21 @@ mod tests {
         instruction.data.extend_from_slice(trailer);
 
         let system = fifty_groups(permissionless_system());
-        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+        let epoch = Epoch {
+            id: curr_epoch,
+            ..Epoch::zeroed()
+        };
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(delegate, 0),
 
             pda(system_address, system.pack(), tapedrive::ID),
+            pda(epoch_pda(curr_epoch).0, epoch.pack(), tapedrive::ID),
             pda(tape_address, tape.pack(), tapedrive::ID),
+            fee_vault(vault_index, 0),
             slot_hashes_account(),
+            system_program(),
         ];
 
         let env = test_env();
@@ -581,11 +635,16 @@ mod tests {
 
         let (system_address, _) = system_pda();
         let (tape_address, _) = tape_pda(authority.into());
+        let curr_epoch = EpochNumber(0);
+        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+        let vault_index = (tape.id.0 % u64::from(FEE_VAULT_COUNT)) as u8;
 
         let instruction = build_track_write_ix(
             fee_payer.into(),
             delegate.into(),
             tape_address,
+            tape.id,
+            curr_epoch,
             BlobInfo {
                 key_input: KeyInput::Value(None),
                 data: BlobData::Inline(PAYLOAD.to_vec()),
@@ -595,15 +654,21 @@ mod tests {
         .expect("valid blob write instruction");
 
         let system = fifty_groups(permissionless_system());
-        let tape = empty_tape(authority, delegate, TapeFlags::NONE);
+        let epoch = Epoch {
+            id: curr_epoch,
+            ..Epoch::zeroed()
+        };
 
         let accounts = vec![
             sol(fee_payer, 1_000_000_000),
             sol(delegate, 0),
 
             pda(system_address, system.pack(), tapedrive::ID),
+            pda(epoch_pda(curr_epoch).0, epoch.pack(), tapedrive::ID),
             pda(tape_address, tape.pack(), tapedrive::ID),
+            fee_vault(vault_index, 0),
             slot_hashes_account(),
+            system_program(),
         ];
 
         let env = test_env();

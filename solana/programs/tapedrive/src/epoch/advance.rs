@@ -229,6 +229,9 @@ mod tests {
             spool_size: StorageUnits::zero(),
             max_reservation_epochs: 520,
             challenge_cadence: TEST_CHALLENGE_CADENCE,
+            block_size: DEFAULT_BLOCK_SIZE,
+            upload_window: DEFAULT_UPLOAD_WINDOW,
+            block_fee: DEFAULT_BLOCK_FEE,
         }
     }
 
@@ -242,7 +245,7 @@ mod tests {
             assignment_hash: Hash::from([0x88; 32]),
             joined_count,
             joined_stake: JOINED_STAKE,
-            holder_count: joined_count.min(COMMITTEE_SIZE),
+            active_count: joined_count.min(COMMITTEE_SIZE),
             preferences: prefs,
             ..Epoch::zeroed()
         }

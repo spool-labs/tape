@@ -4,28 +4,29 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use rand::RngCore;
-use tape_rpc_solana::RpcConfig;
-use tape_api::compute::INVALIDATE_TRACK_CU;
-use tape_api::instruction::build_invalidate_track_ix;
+use solana_keypair::Keypair;
+use solana_signer::Signer as _;
+use tape_api::compute::{PROPOSE_INVALIDATION_CU, VOTE_INVALIDATION_CU};
+use tape_api::instruction::{build_propose_invalidation_ix, build_vote_invalidation_ix};
 use tape_api::program::tapedrive::TrackAddress;
-use tape_core::bls::{BlsPrivateKey, BlsPubkey, BlsSignature};
-use tape_core::cert::track::TrackInvalidateMessage;
-use tape_core::track::types::CompressedTrackProof;
-use tape_core::types::{SpoolBitmap, StorageUnits};
+use tape_core::track::types::{CompressedTrack, CompressedTrackProof};
+use tape_core::types::StorageUnits;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
-use tape_sdk::keys::helpers::{load_bls_keypair, load_solana_keypair};
+use tape_rpc::Rpc;
+use tape_rpc_solana::RpcConfig;
+use tape_sdk::keys::helpers::load_solana_keypair;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
 
 const DEFAULT_BLOB_SIZE_BYTES: usize = 1 << 20;
 const DEFAULT_UPLOAD_EPOCHS: u64 = 4;
-const PROOF_TIMEOUT: Duration = Duration::from_secs(120);
+const PROOF_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Parser, Debug)]
 #[command(
     name = "invalidate-track",
-    about = "Write a track, invalidate it with the localnet node BLS keys, and verify the refund"
+    about = "Write a track, invalidate it with the localnet node vote keys, and verify the refund"
 )]
 struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:8899")]
@@ -56,12 +57,12 @@ async fn main() -> Result<()> {
         ..Default::default()
     })
     .context("create rpc client")?;
-    let admin = CryptoKeypair::from_solana_keypair(&admin)
-        .context("convert admin keypair")?;
+    let admin =
+        CryptoKeypair::from_solana_keypair(&admin).context("convert admin keypair")?;
     let sdk = Tapedrive::new(rpc, admin);
 
-    let node_keys = load_node_keys(&cli.data_dir)?;
-    println!("loaded {} node bls keys", node_keys.len());
+    let vote_keys = load_vote_keys(&cli.data_dir)?;
+    println!("loaded {} node vote keys", vote_keys.len());
 
     let tape_key = TapeKey::generate();
     let tape_address = tape_key.address();
@@ -81,12 +82,22 @@ async fn main() -> Result<()> {
         .write_track(&tape_key, &blob)
         .await
         .context("write track")?;
-    ensure!(track.is_certified(), "track should certify");
-
     let track_address = track.address();
-    println!("track {track_address} certified in group {}", track.group.0);
+    println!(
+        "track {track_address} uploaded in group {}, waiting for block certification",
+        track.group.0
+    );
 
-    let proof = wait_track_proof(&sdk, &track_address, |_| true).await?;
+    wait_track(&sdk, &track_address, |track| track.is_certified()).await?;
+    println!("track {track_address} certified");
+
+    // `get_track_proof` returns the on-chain `Tape.tracks` leaf (`onchain_leaf`),
+    // which stays `Registered` for non-system coded tracks even after off-chain
+    // block certification marks the track `Certified`.
+    let proof = wait_track_proof(&sdk, &track_address, |proof| {
+        proof.state.is_registered() || proof.state.is_certified()
+    })
+    .await?;
 
     let tape_before = sdk.get_tape(&tape_address).await.context("tape before")?;
     ensure!(
@@ -101,7 +112,11 @@ async fn main() -> Result<()> {
     let profile = system
         .code()
         .map_err(|_| anyhow::anyhow!("System holds no valid encoding profile"))?;
-    // The members of the live group that carries the track sign for it.
+    let threshold = system
+        .thresholds()
+        .map_err(|error| anyhow::anyhow!("System thresholds: {error:?}"))?
+        .invalidate as usize;
+    // The members of the live group that carries the track vote for it.
     let live_group = system
         .live_group(proof.state.group)
         .map_err(|_| anyhow::anyhow!("no spool group is live"))?;
@@ -111,59 +126,62 @@ async fn main() -> Result<()> {
         .await
         .context("get group")?;
 
-    let message = TrackInvalidateMessage::new(epoch, proof.state.get_hash()).to_bytes();
+    let payer = sdk.payer().context("payer")?;
+    let propose_ix = build_propose_invalidation_ix(
+        payer.pubkey().into(),
+        epoch,
+        proof.state.get_hash(),
+    );
+    sdk.rpc()
+        .send_instructions_with_compute_unit_limit(
+            payer,
+            PROPOSE_INVALIDATION_CU,
+            vec![propose_ix],
+        )
+        .await
+        .context("submit propose_invalidation")?;
 
-    // Derive each node pubkey once; matching per spool is then byte equality.
-    let mut signer_keys: Vec<(BlsPubkey, &BlsPrivateKey)> = Vec::with_capacity(node_keys.len());
-    for secret in &node_keys {
-        let pubkey = secret
-            .public_key()
-            .map_err(|error| anyhow::anyhow!("derive bls pubkey: {error:?}"))?;
-        signer_keys.push((pubkey, secret));
-    }
-
-    let mut indices = Vec::new();
-    let mut partials = Vec::new();
-    for (spool_index, spool) in group.spools.iter().enumerate() {
-        let Some((_, secret)) = signer_keys
+    let width = usize::from(profile.n());
+    let mut submitted = 0usize;
+    for (spool_index, spool) in group.spools[..width].iter().enumerate() {
+        if submitted >= threshold {
+            break;
+        }
+        let Some(vote_key) = vote_keys
             .iter()
-            .find(|(pubkey, _)| *pubkey == spool.bls_pubkey)
+            .find(|key| Address::from(key.pubkey()) == spool.vote_authority)
         else {
             continue;
         };
 
-        partials.push(
-            secret
-                .sign(message)
-                .map_err(|error| anyhow::anyhow!("sign invalidate: {error:?}"))?,
+        let vote_signer =
+            CryptoKeypair::from_solana_keypair(vote_key).context("convert vote keypair")?;
+        let vote_ix = build_vote_invalidation_ix(
+            payer.pubkey().into(),
+            spool.vote_authority,
+            epoch,
+            live_group,
+            spool_index as u64,
+            proof,
         );
-        indices.push(spool_index);
+        sdk.rpc()
+            .send_instructions_with_signers_and_compute_unit_limit(
+                payer,
+                VOTE_INVALIDATION_CU,
+                vec![vote_ix],
+                &[&vote_signer],
+                sdk.rpc().rpc().commitment(),
+                true,
+            )
+            .await
+            .with_context(|| format!("submit vote_invalidation for spool {spool_index}"))?;
+        submitted += 1;
     }
     ensure!(
-        indices.len() == usize::from(profile.n()),
-        "expected every group spool key locally, found {}",
-        indices.len()
+        submitted >= threshold,
+        "expected at least {threshold} group vote keys locally, submitted {submitted}"
     );
-
-    let bitmap = SpoolBitmap::from_indices(&indices);
-    let signature = BlsSignature::aggregate(&partials)
-        .map_err(|error| anyhow::anyhow!("aggregate: {error:?}"))?;
-
-    let payer = sdk.payer().context("payer")?;
-    let ix = build_invalidate_track_ix(
-        payer.pubkey().into(),
-        proof,
-        epoch,
-        live_group,
-        bitmap,
-        signature,
-    );
-
-    println!("submitting invalidate with {} signers", indices.len());
-    sdk.rpc()
-        .send_instructions_with_compute_unit_limit(payer, INVALIDATE_TRACK_CU, vec![ix])
-        .await
-        .context("submit invalidate")?;
+    println!("submitted {submitted} direct VoteInvalidation txs");
 
     let tape_after = sdk.get_tape(&tape_address).await.context("tape after")?;
     ensure!(
@@ -187,7 +205,7 @@ async fn main() -> Result<()> {
         .write_track(&tape_key, &second)
         .await
         .context("write track after invalidate")?;
-    ensure!(track_b.is_certified(), "second track should certify");
+    wait_track(&sdk, &track_b.address(), |track| track.is_certified()).await?;
 
     let tape_final = sdk.get_tape(&tape_address).await.context("tape final")?;
     ensure!(
@@ -198,6 +216,29 @@ async fn main() -> Result<()> {
 
     println!("invalidate flow ok");
     Ok(())
+}
+
+async fn wait_track<Blockchain, Cluster>(
+    sdk: &Tapedrive<Blockchain, Cluster>,
+    track: &Address,
+    accept: impl Fn(&CompressedTrack) -> bool,
+) -> Result<CompressedTrack>
+where
+    Blockchain: tape_rpc::Rpc,
+    Cluster: tape_protocol::Api,
+{
+    let start = Instant::now();
+    loop {
+        if let Ok(found) = sdk.get_track(track).await {
+            if accept(&found) {
+                return Ok(found);
+            }
+        }
+        if start.elapsed() >= PROOF_TIMEOUT {
+            bail!("timed out waiting for track {track}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn wait_track_proof<Blockchain, Cluster>(
@@ -223,17 +264,17 @@ where
     }
 }
 
-fn load_node_keys(data_dir: &PathBuf) -> Result<Vec<BlsPrivateKey>> {
+fn load_vote_keys(data_dir: &PathBuf) -> Result<Vec<Keypair>> {
     let mut keys = Vec::new();
     for id in 0.. {
-        let path = data_dir.join(format!("node-{id}")).join("bls.key");
+        let path = data_dir.join(format!("node-{id}")).join("vote.key");
         if !path.exists() {
             break;
         }
-        let key = load_bls_keypair(&path)
-            .with_context(|| format!("load bls key: {}", path.display()))?;
+        let key = load_solana_keypair(&path)
+            .with_context(|| format!("load vote key: {}", path.display()))?;
         keys.push(key);
     }
-    ensure!(!keys.is_empty(), "no node keys under {}", data_dir.display());
+    ensure!(!keys.is_empty(), "no node vote keys under {}", data_dir.display());
     Ok(keys)
 }

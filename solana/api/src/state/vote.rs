@@ -1,44 +1,35 @@
+use tape_core::spooler::GroupIndex;
+use tape_core::types::SpoolBitmap;
+use tape_crypto::address::Address;
 use tape_solana::*;
-use tape_core::system::VoteKind;
-use tape_core::types::{EpochNumber, Tail};
-use tape_crypto::Hash;
+
 use super::AccountType;
-use crate::dynamic::DynamicState;
 
+/// Per-group vote tracker for a parent proposal PDA.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct Vote {
-    /// The kind of vote
-    pub kind: u64,
+    /// Parent `Proposal` PDA address.
+    pub proposal: Address,
 
-    /// Hash being voted on
-    pub hash: Hash,
+    /// Group index within the voting epoch.
+    pub group: GroupIndex,
 
-    /// Epoch we're are voting in.
-    pub voting_epoch: EpochNumber,
-
-    /// Epoch whose state is updated when the vote lands.
-    pub target_epoch: EpochNumber,
-
-    /// Who registered the vote.
-    pub registered_by: Pubkey,
-
-    /// A bitmap of votes cast.
-    pub bitmap: Tail<u8>,
+    /// Bitmap of group-local spool indices that have voted.
+    pub members: SpoolBitmap,
 }
 
 tape_solana::state!(AccountType, Vote);
 
-impl Vote {
-    #[inline]
-    pub fn kind(&self) -> Option<VoteKind> {
-        VoteKind::try_from(self.kind).ok()
+#[cfg(test)]
+mod tests {
+    use core::mem::{align_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn vote_layout() {
+        assert_eq!(size_of::<Vote>(), 48);
+        assert_eq!(align_of::<Vote>(), 8);
     }
-}
-
-impl DynamicState for Vote {
-    type Entry = u8;
-
-    fn tail(&self) -> &Tail<u8> { &self.bitmap }
-    fn tail_mut(&mut self) -> &mut Tail<u8> { &mut self.bitmap }
 }

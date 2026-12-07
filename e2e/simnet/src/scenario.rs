@@ -189,19 +189,14 @@ impl<'a> SimnetScenario<'a> {
             .chain()
             .airdrop(&node.authority(), 10_000_000_000)
             .with_context(|| format!("airdrop node {}", node.id()))?;
+        self.harness
+            .chain()
+            .airdrop(&node.vote_authority(), 10_000_000_000)
+            .with_context(|| format!("airdrop node {} vote authority", node.id()))?;
 
         let name = node_name(node.id());
         let network_address: NetworkAddress = node.network_address();
         let network_tls = node.tls_pubkey();
-
-        let bls_pubkey = node
-            .bls_keypair()
-            .public_key()
-            .map_err(|e| anyhow::anyhow!("bls public_key: {e:?}"))?;
-        let bls_pop = node
-            .bls_keypair()
-            .proof_of_possession()
-            .map_err(|e| anyhow::anyhow!("bls pop: {e:?}"))?;
 
         let ix = build_register_node_ix(
             node.authority().into(),
@@ -211,8 +206,7 @@ impl<'a> SimnetScenario<'a> {
             commission,
             network_address,
             network_tls,
-            bls_pubkey,
-            bls_pop,
+            node.vote_authority().into(),
             NodePreferences::from(&self.genesis()?),
         );
 
@@ -234,16 +228,12 @@ impl<'a> SimnetScenario<'a> {
             .chain()
             .airdrop(&gateway.authority(), 10_000_000_000)
             .with_context(|| format!("airdrop gateway {}", gateway.id()))?;
+        self.harness
+            .chain()
+            .airdrop(&gateway.vote_authority(), 10_000_000_000)
+            .with_context(|| format!("airdrop gateway {} vote authority", gateway.id()))?;
 
         let name = gateway_name(gateway.id());
-        let bls_pubkey = gateway
-            .bls_keypair()
-            .public_key()
-            .map_err(|e| anyhow::anyhow!("gateway bls public_key: {e:?}"))?;
-        let bls_pop = gateway
-            .bls_keypair()
-            .proof_of_possession()
-            .map_err(|e| anyhow::anyhow!("gateway bls pop: {e:?}"))?;
 
         let ix = build_register_node_ix(
             gateway.authority().into(),
@@ -253,8 +243,7 @@ impl<'a> SimnetScenario<'a> {
             commission,
             gateway.network_address(),
             gateway.tls_pubkey(),
-            bls_pubkey,
-            bls_pop,
+            gateway.vote_authority().into(),
             NodePreferences::from(&self.genesis()?),
         );
 

@@ -60,9 +60,7 @@ pub enum Step {
     Retried { track: Address, slice: SpoolIndex },
     /// A slice's push has run out of attempts
     Failed { track: Address, slice: SpoolIndex },
-    /// Enough of a track's slices are held, and its certification is on its way
-    Certifying { track: Address },
-    /// A track is certified, or read back whole
+    /// A track is stored on a quorum of nodes, or read back whole
     Done { track: Address },
 }
 

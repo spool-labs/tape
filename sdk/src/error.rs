@@ -12,7 +12,6 @@ use tape_protocol::ApiError;
 use thiserror::Error;
 use tape_rpc::RpcError;
 
-use crate::transfer::certify::CertificationError;
 use tape_peer_manager::PeerManagerError;
 
 /// Errors that can occur during client operations.
@@ -55,6 +54,9 @@ pub enum UploadError {
     #[error("epoch changed during upload: {not_responsible} slices rejected")]
     EpochChanged { not_responsible: usize },
 
+    #[error("upload window expired; register a new track to upload again")]
+    UploadWindowExpired,
+
     #[error("network state holds no valid encoding profile and trust model")]
     NoNetworkParams,
 }
@@ -95,9 +97,6 @@ pub enum TapedriveError {
 
     #[error("download failed: {0}")]
     Download(#[from] ClientError),
-
-    #[error("certification failed: {0}")]
-    Certification(#[from] CertificationError),
 
     #[error("network error: {0}")]
     Network(#[from] PeerManagerError),
@@ -142,7 +141,7 @@ pub enum TapedriveError {
     Privacy(#[from] PrivacyError),
 
     #[error("reader {0} has not registered a post-quantum encryption key on-chain")]
-    ReaderKeyNotRegistered(Address),
+    ReaderNotRegistered(Address),
 }
 
 /// Rate limiting gets its own variant so callers can back off without string matching.

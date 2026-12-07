@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use tape_rpc::Rpc;
 use tape_store_api::Store;
-use tape_core::cert::{
-    AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT, hash_assignment_group_payload,
-    hash_assignment_vote,
-};
 use tape_core::encoding::ErasureCode;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::system::{BlacklistEntry, NodePreferences};
+use tape_core::system::{
+    AssignmentGroupPayload, ASSIGNMENT_TREE_HEIGHT, BlacklistEntry, NodePreferences,
+    hash_assignment_group_payload, hash_assignment_vote,
+};
 use tape_core::types::{EpochNumber, SpoolCount, StorageUnits};
 use tape_crypto::merkle::MerkleLeafTree;
 use tape_crypto::{Address, Hash};
@@ -474,18 +473,17 @@ mod tests {
     use tape_core::track::data::BlobData;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{EpochDuration, SlotNumber, SpoolBitmap, TapeNumber, TrackNumber};
+    use tape_core::types::{EpochDuration, SlotNumber, TapeNumber, TrackNumber};
     use tape_protocol::{EpochBundle, Joined};
     use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
     use tape_store::types::{ObjectInfo, TapeInfo};
 
     use super::*;
-    use crate::features::store::apply::{apply_event, DeletePolicy};
+    use crate::features::store::apply::{apply_event, ApplyParams, DeletePolicy};
     use tape_api::instruction::{build_vote_assignment_ix, VoteAssignment};
     use tape_api::state::{Epoch, Group, System};
-    use tape_core::bls::BlsSignature;
-    use tape_core::cert::verify_assignment_group_payload;
     use tape_core::encoding::{RSParams, TAPENET_PROFILE};
+    use tape_core::system::verify_assignment_group_payload;
     use tape_core::thresholds::TrustModel;
     use tape_spooler::migrate_sainte_lague;
 
@@ -887,11 +885,11 @@ mod tests {
 
         let ix = build_vote_assignment_ix(
             Address::new_unique(),
+            Address::new_unique(),
             candidate.voting_epoch,
             candidate.hash,
             GroupIndex(0),
-            SpoolBitmap::from_indices(&[0]),
-            BlsSignature::zeroed(),
+            0,
             candidate.root,
             candidate.settings,
         );
@@ -998,7 +996,7 @@ mod tests {
             SlotNumber(100),
             None,
             &ReplayableEvent::DeleteTrack { track: deleted, epoch: EpochNumber(10) },
-            NARROW,
+            ApplyParams::for_profile(NARROW),
             DeletePolicy::NextEpoch,
         )
         .expect("delete applied");
@@ -1027,7 +1025,7 @@ mod tests {
             SlotNumber(100),
             None,
             &ReplayableEvent::DeleteTrack { track: deleted, epoch: EpochNumber(9) },
-            NARROW,
+            ApplyParams::for_profile(NARROW),
             DeletePolicy::NextEpoch,
         )
         .expect("delete applied");
@@ -1060,7 +1058,14 @@ mod tests {
             ReplayableEvent::DeleteTrack { track: invalidated, epoch: EpochNumber(10) },
         ];
         for event in events {
-            apply_event(&store, SlotNumber(100), None, &event, NARROW, DeletePolicy::NextEpoch)
+            apply_event(
+                &store,
+                SlotNumber(100),
+                None,
+                &event,
+                ApplyParams::for_profile(NARROW),
+                DeletePolicy::NextEpoch,
+            )
                 .expect("event applied");
 
             let after = build_assignment_blocking(&store, &state, NARROW)
@@ -1088,7 +1093,7 @@ mod tests {
             SlotNumber(100),
             None,
             &ReplayableEvent::InvalidateTrack { track: invalidated, epoch: EpochNumber(9) },
-            NARROW,
+            ApplyParams::for_profile(NARROW),
             DeletePolicy::NextEpoch,
         )
         .expect("invalidate applied");
@@ -1135,7 +1140,14 @@ mod tests {
                 .expect("a candidate");
 
             let removal = removal(tape, EpochNumber(10));
-            apply_event(&store, SlotNumber(100), None, &removal, NARROW, DeletePolicy::NextEpoch)
+            apply_event(
+                &store,
+                SlotNumber(100),
+                None,
+                &removal,
+                ApplyParams::for_profile(NARROW),
+                DeletePolicy::NextEpoch,
+            )
                 .expect("removal applied");
 
             let after = build_assignment_blocking(&store, &state, NARROW)
@@ -1161,7 +1173,14 @@ mod tests {
             let state = with_next_epoch(state, &holders, 2);
 
             let removal = removal(tape, EpochNumber(9));
-            apply_event(&store, SlotNumber(100), None, &removal, NARROW, DeletePolicy::NextEpoch)
+            apply_event(
+                &store,
+                SlotNumber(100),
+                None,
+                &removal,
+                ApplyParams::for_profile(NARROW),
+                DeletePolicy::NextEpoch,
+            )
                 .expect("removal applied");
 
             let candidate = build_assignment_blocking(&store, &state, NARROW)

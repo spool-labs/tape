@@ -57,8 +57,8 @@ where
                 return false;
             }
         };
-        let is_certified = serving.as_ref().is_some_and(CompressedTrack::is_certified);
-        is_certified && is_same_privacy(serving.as_ref(), tape_row.as_ref(), flags)
+        let is_readable = serving.as_ref().is_some_and(CompressedTrack::is_readable);
+        is_readable && is_same_privacy(serving.as_ref(), tape_row.as_ref(), flags)
     }
 }
 

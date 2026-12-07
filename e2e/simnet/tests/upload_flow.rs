@@ -123,8 +123,8 @@ async fn upload_flow_inner() {
         .expect("write blob track");
     assert!(blob_track.is_coded(), "blob write should create a blob track");
     assert!(
-        blob_track.is_certified(),
-        "blob track should be certified"
+        blob_track.is_registered(),
+        "coded blob track starts Registered before block certification"
     );
     assert_eq!(blob_track.tape, tape_address, "blob track tape mismatch");
     assert!(
@@ -151,7 +151,10 @@ async fn upload_flow_inner() {
         .await
         .expect("write track from a reused plan");
     assert!(plan_track.is_coded(), "plan write should create a coded track");
-    assert!(plan_track.is_certified(), "plan track should be certified");
+    assert!(
+        plan_track.is_registered(),
+        "coded plan track starts Registered before block certification"
+    );
     assert_eq!(plan_track.tape, tape_address, "plan track tape mismatch");
 
     let receipt = sdk
@@ -230,13 +233,18 @@ async fn upload_flow_inner() {
     );
 
     for track in tracks.iter().filter(|track| track.is_coded()) {
-        assert!(track.is_certified(), "blob track should be certified");
         assert!(
             track.group.0 < VIRTUAL_GROUP_COUNT,
             "blob track stamped outside the virtual groups"
         );
 
         let track_address = track.address();
+        let certified = scenario
+            .wait_for_certified_track(&track_address, epoch_timeout)
+            .await
+            .expect("coded track should certify via block");
+        assert!(certified.is_certified(), "blob track should be certified");
+
         let deadline = Instant::now() + Duration::from_secs(180);
         let slice_count = loop {
             let count = scenario

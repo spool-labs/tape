@@ -89,6 +89,9 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         spool_size: StorageUnits::zero(),
         max_reservation_epochs: archive.max_reservation_epochs,
         challenge_cadence,
+        block_size: args.block_size,
+        upload_window: args.upload_window,
+        block_fee: args.block_fee,
     };
 
     if !genesis_preferences.is_within(&system.get_preference_bounds()?) {
@@ -194,7 +197,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 
         group.spools[i] = Spool::new(
             node_address,
-            node.metadata.bls_pubkey,
+            node.metadata.vote_authority,
             node.metadata.network_address,
             node.metadata.network_tls,
         );
@@ -221,7 +224,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 
     epoch.total_groups = 1;
     epoch.total_assigned = StorageUnits::zero();
-    epoch.holder_count = epoch.joined_count;
+    epoch.active_count = epoch.joined_count;
     epoch.preferences = genesis_preferences;
 
     let clock = Clock::get()?;
@@ -395,7 +398,7 @@ mod tests {
             let expected_epoch = Epoch {
                 total_groups: 1,
                 total_assigned: StorageUnits::zero(),
-                holder_count: width as u64,
+                active_count: width as u64,
                 preferences: NodePreferences::from(&self.config),
                 start_slot: SlotNumber(env.slot()),
                 start_time: env.now(),
@@ -429,7 +432,7 @@ mod tests {
                 let mut node = self.nodes[position];
                 expected_group.spools[position] = Spool::new(
                     self.addresses[position],
-                    node.metadata.bls_pubkey,
+                    node.metadata.vote_authority,
                     node.metadata.network_address,
                     node.metadata.network_tls,
                 );
@@ -466,10 +469,10 @@ mod tests {
 
     // a node with its own keys and address, staged into epoch 1 at `stake`
     fn staged_node(position: usize, stake: Coin<TAPE>) -> Node {
-        let bls_pubkey = BlsPrivateKey::from_random().public_key().expect("bls pk");
+        let vote_authority: Address = Pubkey::new_unique().into();
         let mut node = Node {
             metadata: NodeMetadata {
-                bls_pubkey,
+                vote_authority,
                 network_address: NetworkAddress::new_ipv4([10, 0, 0, position as u8 + 1], 9_000),
                 network_tls: NetworkTlsPubkey::new_unique(),
                 ..NodeMetadata::zeroed()

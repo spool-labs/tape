@@ -113,7 +113,7 @@ mod tests {
 
     use crate::config::store::GcConfig;
     use crate::features::assignment::size::{group_weights, GroupWeights};
-    use crate::features::block::pending_tracks::PendingTracks;
+    use crate::features::ingest::pending_tracks::PendingTracks;
     use crate::features::challenge::fixture::{
         apply, every_case, fill, put_tape, rewind, tape_at, tape_number, test_store, write_inline,
         Case, EPOCH, PROFILE, VIRTUAL_GROUPS,

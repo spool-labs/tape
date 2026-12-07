@@ -115,7 +115,7 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HybridApi> {
     }
 
     /// Route reads, catalog queries, proofs, and share listings through a
-    /// gateway while continuing to send writes (`put_slice`, `certify`) directly
+    /// gateway while continuing to send slice uploads (`put_slice`) directly
     /// to storage nodes.
     pub fn with_gateway(mut self, url: impl Into<String>) -> Result<Self, TapedriveError> {
         self.api = Arc::new(self.api.with_gateway_url(url)?);
@@ -135,7 +135,7 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, HybridApi> {
 /// Direct `HttpApi` helpers for callers constructed via [`Tapedrive::from_parts`].
 impl<Blockchain: Rpc> Tapedrive<Blockchain, HttpApi> {
     /// Route reads, catalog queries, proofs, and share listings through a
-    /// gateway while continuing to send writes (`put_slice`, `certify`) directly
+    /// gateway while continuing to send slice uploads (`put_slice`) directly
     /// to storage nodes.
     pub fn with_gateway(
         self,
@@ -324,9 +324,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Write unnamed content-addressed data to the network in one call.
     ///
     /// Reserves the tape controlled by `tape_key` sized to fit `data`, registers
-    /// a track, uploads erasure-coded slices to storage nodes, and certifies the
-    /// track with BLS signatures. Unnamed tracks are excluded from object
-    /// listings.
+    /// a track, and uploads erasure-coded slices to storage nodes. Unnamed
+    /// tracks are excluded from object listings.
     ///
     /// The caller owns the tape key: generate and durably persist it before
     /// calling, so an interrupted write leaves the reserved tape recoverable.
@@ -400,6 +399,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 write_stored_track(
                     self,
                     tape_key,
+                    Some(tape.id),
                     &stored.name,
                     stored.content_type,
                     stored.payload.as_slice(),

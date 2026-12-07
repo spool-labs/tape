@@ -19,8 +19,9 @@ use crate::core::startup::{build_context, close_primary_store};
 use crate::core::channels::{downstream_channels, store_channel};
 use crate::core::error::NodeError;
 use crate::core::types::ServiceName;
-use crate::features::block::ingest_monitor;
-use crate::features::block::ingestor::BlockIngestor;
+use crate::features::ingest::ingest_monitor;
+use crate::features::ingest::ingestor::BlockIngestor;
+use crate::features::block::manager::BlockManager;
 use crate::features::bootstrap::{self, LiveStart};
 use crate::features::assignment::manager::AssignmentManager;
 use crate::features::challenge::manager::ChallengeManager;
@@ -253,10 +254,11 @@ where
     let (store_tx, store_rx) = store_channel();
     let mut supervisor = Supervisor::new(cancel.clone());
 
-    // Subscribed before ingest starts, so the task sees every block from the first.
+    // Subscribed before ingest starts, so the tasks see every block from the first.
     let challenge_blocks = config
         .challenge_enabled()
         .then(|| senders.feed.subscribe());
+    let block_manager_blocks = senders.feed.subscribe();
 
     #[cfg(feature = "metrics")]
     if config.metrics.enabled {
@@ -335,6 +337,16 @@ where
             ChallengeManager::new(context.clone(), blocks, arrivals, cancel.clone()).run(),
         );
     }
+
+    supervisor.spawn(
+        ServiceName::BlockManager,
+        BlockManager::new(
+            context.clone(),
+            block_manager_blocks,
+            cancel.clone(),
+        )
+        .run(),
+    );
 
     supervisor.spawn(
         ServiceName::SnapshotManager,

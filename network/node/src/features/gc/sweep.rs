@@ -21,7 +21,7 @@ use tracing::debug;
 
 use crate::config::store::GcConfig;
 use crate::core::error::NodeError;
-use crate::features::block::pending_tracks::PendingTracks;
+use crate::features::ingest::pending_tracks::PendingTracks;
 use crate::features::store::cleanup::{
     delete_tape_tracks, delete_track_local, remove_track_entries, CleanupStats,
 };
@@ -174,7 +174,7 @@ async fn sweep_uncertified_tracks<Db: Store>(
     let mut stats = GcSweepStats::default();
 
     // Local certify status is only trustworthy when our catalog is current. A
-    // node that is behind may simply not have applied the CertifyTrack event yet.
+    // node that is behind may simply not have applied the BlockProposed events yet.
     if !at_tip {
         return Ok(stats);
     }

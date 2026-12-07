@@ -163,7 +163,7 @@ async fn private_tracks_inner() {
     let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader_addr = reader_identity.pubkey().address();
     bucket_op
-        .register_reader_key(&reader_identity)
+        .register_reader(&reader_identity)
         .await
         .expect("register reader PQ key");
     let share_info = bucket_op
@@ -208,7 +208,7 @@ async fn private_tracks_inner() {
     assert!(refused.is_err(), "another name's key should decrypt nothing");
     assert!(wrong_name.is_empty(), "a refused decrypt should write no plaintext");
 
-    // direct operator mTLS reads every track on the tape without any on-chain Share PDA
+    // direct operator mTLS reads every track on the tape without any on-chain Permission PDA
     let tape_reader = operator_client(&scenario, &bucket);
     let (tiny_meta, plain_tiny) = read_private(&tape_reader, &read_key, TINY_NAME)
         .await
@@ -247,7 +247,7 @@ async fn private_tracks_inner() {
     assert!(matches!(zero_ttl, Err(TapedriveError::InvalidArgument(_))));
     let expiring_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     bucket_op
-        .register_reader_key(&expiring_identity)
+        .register_reader(&expiring_identity)
         .await
         .expect("register expiring reader PQ key");
     bucket_op

@@ -75,7 +75,7 @@ const fn tape_columns(track_data_codec: Codec) -> [ColumnSpec; ALL_COLUMN_FAMILI
     plain(42, "spool_owner_history"),
     shaped(14, "slice", SLICE_KEY_LEN, 2),
     plain(21, "event_log"),
-    plain(22, "vote_sig"),
+    // ColumnId(22) ("vote_sig") retired without reuse.
     shaped(23, "snapshot_artifact", SNAPSHOT_KEY_LEN, 0),
     plain(24, "credential"),
     plain(25, "policy_rule"),
@@ -91,6 +91,9 @@ const fn tape_columns(track_data_codec: Codec) -> [ColumnSpec; ALL_COLUMN_FAMILI
     plain(35, "removal_log"),
     plain(36, "share"),
     plain(37, "share_by_reader"),
+    plain(44, "track_height"),
+    plain(45, "block"),
+    plain(46, "block_bitmap"),
     ]
 }
 

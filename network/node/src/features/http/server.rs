@@ -186,16 +186,6 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                         admission::metered_route_admission::<Db, Cluster, Blockchain>,
                     )),
             )
-            // Open direct-write support.
-            .route(
-                api_routes::TRACK_SIGN_PATH,
-                get(handlers::track::sign::certify::<Db, Cluster, Blockchain>).layer(
-                    from_fn_with_state(
-                        state.clone(),
-                        admission::direct_write_admission::<Db, Cluster, Blockchain>,
-                    ),
-                ),
-            )
             // Staked-peer gated slice GET + self-authorizing PUT.
             .route(
                 api_routes::TRACK_SLICE_PATH,
@@ -285,26 +275,8 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                     )),
             )
             .route(
-                api_routes::VOTE_PATH,
-                post(handlers::vote::vote::<Db, Cluster, Blockchain>)
-                    .layer(peer_body_limit)
-                    .layer(from_fn_with_state(
-                        state.clone(),
-                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
-                    )),
-            )
-            .route(
                 api_routes::CHALLENGE_PATH,
                 post(handlers::challenge::challenge::<Db, Cluster, Blockchain>)
-                    .layer(peer_body_limit)
-                    .layer(from_fn_with_state(
-                        state.clone(),
-                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
-                    )),
-            )
-            .route(
-                api_routes::TRACK_INCONSISTENCY_PATH,
-                post(handlers::track::inconsistency::invalidate::<Db, Cluster, Blockchain>)
                     .layer(peer_body_limit)
                     .layer(from_fn_with_state(
                         state.clone(),

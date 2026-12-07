@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 use tape_api::state::{Epoch, Group, System};
-use tape_core::bls::BlsPubkey;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::snapshot::replay::{ReplayableEvent, SnapshotEntry};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, VIRTUAL_GROUP_COUNT};
@@ -35,8 +34,8 @@ pub struct Holder {
     /// The Node account's address
     pub node: Address,
 
-    /// The node's BLS key in the first group that lists it
-    pub bls_pubkey: BlsPubkey,
+    /// The node's vote authority in the first group that lists it
+    pub vote_authority: Address,
 
     /// The node's network address in the first group that lists it
     pub network_address: NetworkAddress,
@@ -434,7 +433,7 @@ impl ProtocolState {
                 self.apply_standby(*epoch, *standby, *spool);
             }
             ReplayableEvent::Track(_)
-            | ReplayableEvent::CertifyTrack { .. }
+            | ReplayableEvent::BlockProposed { .. }
             | ReplayableEvent::DeleteTrack { .. }
             | ReplayableEvent::InvalidateTrack { .. }
             | ReplayableEvent::AdvanceEpoch { .. }
@@ -453,8 +452,8 @@ impl ProtocolState {
             | ReplayableEvent::SetTapeDelegate { .. }
             | ReplayableEvent::RewindTape { .. }
             | ReplayableEvent::RenewTape { .. }
-            | ReplayableEvent::ShareCreated(_)
-            | ReplayableEvent::ShareClosed(_)
+            | ReplayableEvent::PermissionCreated(_)
+            | ReplayableEvent::PermissionClosed(_)
             | ReplayableEvent::TapeKeyRotated { .. } => {}
         }
     }
@@ -645,7 +644,7 @@ fn index_holders(groups: &[Group]) -> BTreeMap<Address, Holder> {
             }
             let holder = holders.entry(spool.node).or_insert(Holder {
                 node: spool.node,
-                bls_pubkey: spool.bls_pubkey,
+                vote_authority: spool.vote_authority,
                 network_address: spool.network_address,
                 network_tls: spool.network_tls,
                 spools: SpoolCount(0),
@@ -974,7 +973,7 @@ mod tests {
         let join = |node: Address, stake: u64, epoch: u64| ReplayableEvent::JoinCommittee {
             node,
             stake: TAPE(stake),
-            key: BlsPubkey::zeroed(),
+            vote_authority: Address::default(),
             preferences: NodePreferences::zeroed(),
             activation_epoch: EpochNumber(epoch),
         };
@@ -986,7 +985,15 @@ mod tests {
             join(address(9), 50, 6),
             join(address(10), 40, 6),
             join(address(11), 30, 5),
-            ReplayableEvent::CertifyTrack { track: address(1), epoch: EpochNumber(5) },
+            ReplayableEvent::BlockProposed {
+                epoch: EpochNumber(5),
+                group: GroupIndex(0),
+                block_number: 0,
+                spool_index: 0,
+                node: address(1),
+                bit_count: 1,
+                bitmap: vec![0x01],
+            },
             evict(address(9), 6),
             evict(address(10), 5),
             join(address(12), 20, 6),
@@ -1108,7 +1115,7 @@ mod tests {
             ReplayableEvent::JoinCommittee {
                 node: standby,
                 stake: TAPE(50),
-                key: BlsPubkey::zeroed(),
+                vote_authority: Address::default(),
                 preferences: NodePreferences::zeroed(),
                 activation_epoch: EpochNumber(6),
             },
@@ -1192,7 +1199,7 @@ mod tests {
             let event = ReplayableEvent::JoinCommittee {
                 node,
                 stake: TAPE(10),
-                key: BlsPubkey::zeroed(),
+                vote_authority: Address::default(),
                 preferences: NodePreferences::zeroed(),
                 activation_epoch: EpochNumber(6),
             };

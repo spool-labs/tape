@@ -12,7 +12,6 @@ use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_api::program::tapedrive::node_pda;
 use tape_api::state::Node;
 use tape_api::utils::to_name;
-use tape_core::bls::BlsPrivateKey;
 use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
@@ -285,7 +284,7 @@ fn init_metrics(config: &NodeConfig) {
 
 pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppContext, NodeError> {
     let keypair = config.load_node_keypair()?;
-    let bls_keypair = config.load_bls_keypair()?;
+    let vote_keypair = config.load_vote_keypair()?;
     let tls_keypair = config.load_or_generate_tls_keypair()?;
 
     init_metrics(config);
@@ -297,7 +296,7 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
 
     let rpc = build_rpc_client(config)?;
 
-    ensure_registered(config, kind, &rpc, &keypair, &bls_keypair, &tls_keypair).await?;
+    ensure_registered(config, kind, &rpc, &keypair, &vote_keypair, &tls_keypair).await?;
 
     let peer_manager = Arc::new(PeerManager::new());
     let tls_identity = Arc::new(tls_keypair);
@@ -307,7 +306,7 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
     NodeContextBuilder::new(
         config.clone(),
         keypair,
-        bls_keypair,
+        vote_keypair,
         tls_identity,
         store,
         rpc,
@@ -377,15 +376,13 @@ async fn reconcile_network_tls<Blockchain: Rpc>(
 fn validate_node_metadata(
     node: &Node,
     config: &NodeConfig,
-    bls_keypair: &BlsPrivateKey,
+    vote_keypair: &Keypair,
 ) -> Result<(), NodeError> {
-    let local_bls = bls_keypair
-        .public_key()
-        .map_err(|e| NodeError::Keypair(format!("bls public key: {e:?}")))?;
+    let local_vote_authority = vote_keypair.address();
 
-    if node.metadata.bls_pubkey != local_bls {
+    if node.metadata.vote_authority != local_vote_authority {
         return Err(NodeError::Config(
-            "on-chain BLS key does not match local BLS keypair".into(),
+            "on-chain vote_authority does not match local vote keypair".into(),
         ));
     }
 
@@ -406,7 +403,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
     kind: NodeKind,
     rpc: &RpcClient<Blockchain>,
     keypair: &Keypair,
-    bls_keypair: &BlsPrivateKey,
+    vote_keypair: &Keypair,
     tls_keypair: &Keypair,
 ) -> Result<(), NodeError> {
     let authority = keypair.address();
@@ -415,7 +412,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
     match rpc.get_node(&authority).await {
         Ok(node) => {
             info!(authority = %authority, "node already registered on-chain");
-            validate_node_metadata(&node, config, bls_keypair)?;
+            validate_node_metadata(&node, config, vote_keypair)?;
             reconcile_network_tls(
                 config,
                 rpc,
@@ -431,13 +428,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
     }
 
     let network_address = resolve_network_address(config)?;
-
-    let bls_pubkey = bls_keypair
-        .public_key()
-        .map_err(|e| NodeError::Keypair(format!("bls public key: {e:?}")))?;
-    let bls_pop = bls_keypair
-        .proof_of_possession()
-        .map_err(|e| NodeError::Keypair(format!("bls proof of possession: {e:?}")))?;
+    let vote_authority = vote_keypair.address();
 
     let name = to_name(&config.node.name);
     let commission = config.node.commission;
@@ -452,6 +443,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
     info!(
         name = %config.node.name,
         authority = %authority,
+        vote_authority = %vote_authority,
         network_tls = %local_tls_pubkey,
         "registering node on-chain"
     );
@@ -464,8 +456,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
         commission,
         network_address,
         local_tls_pubkey,
-        bls_pubkey,
-        bls_pop,
+        vote_authority,
         NodePreferences::from(&genesis),
     )
     .await;
@@ -480,7 +471,7 @@ pub async fn ensure_registered<Blockchain: Rpc>(
             match rpc.get_node(&authority).await {
                 Ok(node) => {
                     info!("node appeared on-chain after failed registration tx");
-                    validate_node_metadata(&node, config, bls_keypair)?;
+                    validate_node_metadata(&node, config, vote_keypair)?;
                     if node.metadata.network_tls != local_tls_pubkey {
                         warn!(
                             on_chain = %node.metadata.network_tls,
@@ -512,7 +503,6 @@ mod tests {
     use tape_rpc_client::RpcClient;
     use tape_api::genesis::GenesisConfig;
     use tape_api::utils::to_name;
-    use tape_core::bls::BlsPrivateKey;
     use tape_core::system::{NodeKind, NodePreferences};
     use tape_core::types::network::NetworkAddress;
     use tape_core::types::tls::NetworkTlsPubkey;
@@ -541,7 +531,7 @@ mod tests {
         config.genesis_preset = GenesisPreset::Simnet;
         config.node.name = "test-node".into();
         config.node.node_keypair = PathBuf::from("/dev/null");
-        config.node.bls_keypair = PathBuf::from("/dev/null");
+        config.node.vote_keypair = PathBuf::from("/dev/null");
         config.solana.rpc = vec!["http://localhost:8899".into()];
         config.solana.start_slot = Some(SlotNumber(0));
         config.store.path = PathBuf::from("/tmp");
@@ -729,7 +719,7 @@ mod tests {
     async fn register_fresh_node(
         harness: &NodeHarness,
         keypair: &Keypair,
-        bls: &BlsPrivateKey,
+        vote_keypair: &Keypair,
         address: NetworkAddress,
         tls_pubkey: NetworkTlsPubkey,
     ) {
@@ -748,8 +738,7 @@ mod tests {
             BasisPoints(0),
             address,
             tls_pubkey,
-            bls.public_key().expect("bls pubkey"),
-            bls.proof_of_possession().expect("bls pop"),
+            vote_keypair.address(),
             NodePreferences::from(&GenesisConfig::simnet()),
         )
         .await
@@ -773,20 +762,17 @@ mod tests {
             .airdrop(&authority, 10_000_000_000)
             .expect("airdrop");
 
-        let bls = BlsPrivateKey::from_random();
+        let vote = Keypair::new(&mut rng);
         let tls = Keypair::new(&mut rng);
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
 
-        ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls, &tls)
+        ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote, &tls)
             .await
             .expect("ensure_registered");
 
         let node = rpc.get_node(&keypair.address()).await.expect("get node");
-        assert_eq!(
-            node.metadata.bls_pubkey,
-            bls.public_key().expect("bls pubkey")
-        );
+        assert_eq!(node.metadata.vote_authority, vote.address());
         assert_eq!(node.metadata.network_tls, tls_pubkey(&tls));
     }
 
@@ -801,17 +787,17 @@ mod tests {
 
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
-        let bls = BlsPrivateKey::from_random();
+        let vote = Keypair::new(&mut rng);
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &bls, address, tls_pubkey(&tls)).await;
+        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&tls)).await;
 
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls, &tls)
+        ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote, &tls)
             .await
             .expect("ensure_registered idempotent");
     }
@@ -827,19 +813,19 @@ mod tests {
 
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
-        let bls = BlsPrivateKey::from_random();
+        let vote = Keypair::new(&mut rng);
         let old_tls = Keypair::new(&mut rng);
         let new_tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &bls, address, tls_pubkey(&old_tls)).await;
+        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&old_tls)).await;
 
         let mut config = test_config_with_address([10, 0, 0, 1], 443);
         config.https.auto_update = true;
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls, &new_tls)
+        ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote, &new_tls)
             .await
             .expect("auto-update");
 
@@ -858,19 +844,19 @@ mod tests {
 
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
-        let bls = BlsPrivateKey::from_random();
+        let vote = Keypair::new(&mut rng);
         let old_tls = Keypair::new(&mut rng);
         let new_tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &bls, address, tls_pubkey(&old_tls)).await;
+        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&old_tls)).await;
 
         let mut config = test_config_with_address([10, 0, 0, 1], 443);
         config.https.auto_update = false;
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        let err = ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls, &new_tls)
+        let err = ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote, &new_tls)
             .await
             .unwrap_err();
 
@@ -881,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_bls_mismatch() {
+    async fn rejects_vote_authority_mismatch() {
         let harness = NodeHarness::builder()
             .nodes(20)
             .epoch(EpochNumber(3))
@@ -891,23 +877,23 @@ mod tests {
 
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
-        let bls_original = BlsPrivateKey::from_random();
+        let vote_original = Keypair::new(&mut rng);
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &bls_original, address, tls_pubkey(&tls)).await;
+        register_fresh_node(&harness, &keypair, &vote_original, address, tls_pubkey(&tls)).await;
 
-        let bls_different = BlsPrivateKey::from_random();
+        let vote_different = Keypair::new(&mut rng);
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        let err = ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls_different, &tls)
+        let err = ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote_different, &tls)
             .await
             .unwrap_err();
 
         match err {
-            NodeError::Config(msg) => assert!(msg.contains("BLS key")),
+            NodeError::Config(msg) => assert!(msg.contains("vote_authority")),
             other => panic!("expected Config error, got: {other}"),
         }
     }
@@ -923,17 +909,17 @@ mod tests {
 
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
-        let bls = BlsPrivateKey::from_random();
+        let vote = Keypair::new(&mut rng);
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &bls, address, tls_pubkey(&tls)).await;
+        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&tls)).await;
 
         let config = test_config_with_address([10, 0, 0, 2], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        let err = ensure_registered(&config, NodeKind::Storage, &rpc,&keypair, &bls, &tls)
+        let err = ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote, &tls)
             .await
             .unwrap_err();
 

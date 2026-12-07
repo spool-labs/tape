@@ -13,7 +13,6 @@ use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use tape_store_reel::ReelStore;
 use tape_blacklist::subscription::Subscription;
-use tape_core::bls::BlsPrivateKey;
 use tape_gateway::admission::{AdmitAll, Admission};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
@@ -40,7 +39,7 @@ pub struct TestGateway {
     public_host: IpAddr,
     public_port: u16,
     keypair: Keypair,
-    bls_keypair: BlsPrivateKey,
+    vote_keypair: Keypair,
     tls_keypair: CryptoKeypair,
     rpc: LiteSvmRpc,
     app_config: NodeConfig,
@@ -60,7 +59,7 @@ impl TestGateway {
         let bind_addr = tls::pick_bind()?;
         let public_port = bind_addr.port();
         let keypair = Keypair::new();
-        let bls_keypair = BlsPrivateKey::from_random();
+        let vote_keypair = Keypair::new();
         let tls_keypair = {
             let mut rng = rand::thread_rng();
             CryptoKeypair::new(&mut rng)
@@ -73,7 +72,7 @@ impl TestGateway {
             public_host,
             public_port,
             keypair,
-            bls_keypair,
+            vote_keypair,
             tls_keypair,
             rpc,
             app_config,
@@ -256,8 +255,12 @@ impl TestGateway {
         &self.keypair
     }
 
-    pub fn bls_keypair(&self) -> &BlsPrivateKey {
-        &self.bls_keypair
+    pub fn vote_authority(&self) -> Pubkey {
+        self.vote_keypair.pubkey()
+    }
+
+    pub fn vote_keypair(&self) -> &Keypair {
+        &self.vote_keypair
     }
 
     pub fn tls_keypair(&self) -> &CryptoKeypair {
@@ -393,7 +396,7 @@ impl TestGateway {
         let context = NodeContextBuilder::<ReelStore, HttpApi, LiteSvmRpc>::new(
             self.app_config.clone(),
             clone_keypair(&self.keypair),
-            self.bls_keypair,
+            clone_keypair(&self.vote_keypair),
             tls_identity,
             store,
             rpc,
@@ -411,7 +414,7 @@ impl TestGateway {
 fn gateway_app_config(bind_addr: SocketAddr) -> Result<NodeConfig> {
     let mut config = NodeConfig::default();
     config.node.node_keypair = PathBuf::from("/dev/null");
-    config.node.bls_keypair = PathBuf::from("/dev/null");
+    config.node.vote_keypair = PathBuf::from("/dev/null");
     config.solana.rpc = vec!["http://127.0.0.1:8899".into()];
     config.solana.start_slot = None;
     config.http.listen = bind_addr;

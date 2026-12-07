@@ -95,10 +95,10 @@ impl Observer {
         // The previous and the current size count holders. The next size
         // counts the nodes that joined, up to the cap.
         let committee_prev_size = match self.find_epoch(system.current_epoch.prev()).await? {
-            Some(previous) => previous.holder_count,
+            Some(previous) => previous.active_count,
             None => 0,
         };
-        let committee_size = epoch.holder_count;
+        let committee_size = epoch.active_count;
         let committee_next_size = match self.find_epoch(system.current_epoch.next()).await? {
             Some(next) => next.joined_count.min(system.committee_size),
             None => 0,

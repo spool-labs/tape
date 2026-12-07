@@ -45,7 +45,6 @@ pub fn classify(error: &TapedriveError) -> Failure {
         TapedriveError::Peer(_) => Failure::Transient,
         TapedriveError::RateLimited { .. } => Failure::Transient,
         TapedriveError::Io(_) => Failure::Transient,
-        TapedriveError::Certification(_) => Failure::Transient,
         TapedriveError::Upload(_) => Failure::Transient,
         TapedriveError::Download(_) => Failure::Transient,
         TapedriveError::NotFound => Failure::Transient,
@@ -58,7 +57,7 @@ pub fn classify(error: &TapedriveError) -> Failure {
         TapedriveError::InvalidArgument(_) => Failure::Permanent,
         TapedriveError::Stream(_) => Failure::Permanent,
         TapedriveError::Privacy(_) => Failure::Permanent,
-        TapedriveError::ReaderKeyNotRegistered(_) => Failure::Permanent,
+        TapedriveError::ReaderNotRegistered(_) => Failure::Permanent,
     }
 }
 

@@ -44,7 +44,6 @@ pub fn s3_write_error(error: TapedriveError) -> S3Error {
         | TapedriveError::Rpc(_)
         | TapedriveError::Upload(_)
         | TapedriveError::Download(_)
-        | TapedriveError::Certification(_)
         | TapedriveError::Network(_)
         | TapedriveError::Peer(_)
         | TapedriveError::Encoding(_)
@@ -53,7 +52,7 @@ pub fn s3_write_error(error: TapedriveError) -> S3Error {
         | TapedriveError::TrackLeftTape
         | TapedriveError::Io(_)
         | TapedriveError::Stream(_)
-        | TapedriveError::ReaderKeyNotRegistered(_)) => S3Error::Internal(other.to_string()),
+        | TapedriveError::ReaderNotRegistered(_)) => S3Error::Internal(other.to_string()),
     }
 }
 
@@ -80,7 +79,6 @@ fn is_operator_auth_failure(error: &TapedriveError) -> bool {
         | TapedriveError::MissingPayer
         | TapedriveError::Upload(_)
         | TapedriveError::Download(_)
-        | TapedriveError::Certification(_)
         | TapedriveError::Network(_)
         | TapedriveError::Peer(_)
         | TapedriveError::Encoding(_)
@@ -94,7 +92,7 @@ fn is_operator_auth_failure(error: &TapedriveError) -> bool {
         | TapedriveError::Io(_)
         | TapedriveError::Stream(_)
         | TapedriveError::Privacy(_)
-        | TapedriveError::ReaderKeyNotRegistered(_) => false,
+        | TapedriveError::ReaderNotRegistered(_) => false,
     }
 }
 

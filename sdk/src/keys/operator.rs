@@ -9,9 +9,9 @@ use tape_privacy::keys::read_key::ReadKey;
 
 use crate::keys::tape_key::TapeKey;
 
-/// An identity authorized to operate (write/certify tracks) on a tape.
+/// An identity authorized to operate (write and delete tracks) on a tape.
 pub trait TapeOperator: Send + Sync {
-    /// Keypair that signs the write and certify instructions.
+    /// Keypair that signs track instructions for this tape.
     fn keypair(&self) -> &Keypair;
 
     /// Operator pubkey placed in the instruction's signer slot.

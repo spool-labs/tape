@@ -239,11 +239,11 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
     let reader1 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     let reader2 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     client
-        .register_reader_key(&reader1)
+        .register_reader(&reader1)
         .await
         .expect("register reader 1 PQ key");
     client
-        .register_reader_key(&reader2)
+        .register_reader(&reader2)
         .await
         .expect("register reader 2 PQ key");
 
@@ -279,7 +279,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
         .expect("reader 2 reads notes/plan.bin");
     assert_eq!(plain, payload);
 
-    // Bare client unshares reader 1 (reads K0, writes K1, commits CloseShare + RotateTapeKey).
+    // Bare client unshares reader 1 (reads K0, writes K1, commits ClosePermission + RotateTapeKey).
     client
         .unshare(&tape_key, b"notes/", reader1.pubkey().address())
         .await
@@ -447,11 +447,11 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     let carol_addr = carol_kp.pubkey().address();
 
     owner_hybrid
-        .register_reader_key(&bob_kp)
+        .register_reader(&bob_kp)
         .await
         .expect("register Bob PQ key");
     owner_hybrid
-        .register_reader_key(&carol_kp)
+        .register_reader(&carol_kp)
         .await
         .expect("register Carol PQ key");
 

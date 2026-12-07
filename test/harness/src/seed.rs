@@ -10,13 +10,13 @@ use solana_signer::Signer;
 use spl_token::state::{Account as TokenAccount, AccountState, Mint};
 use tape_api::program::{MAX_SUPPLY, TOKEN_DECIMALS};
 use tape_api::program::tapedrive::{
-    archive_pda, blacklist_pda, epoch_pda, group_pda, history_pda, node_pda,
+    archive_pda, blacklist_pda, epoch_pda, fee_vault_pda, group_pda, history_pda, node_pda,
     snapshot_tape_pda, system_pda, ARCHIVE_ADDRESS, ARCHIVE_ATA,
     SUBSIDY_ADDRESS, SUBSIDY_ATA,
 };
 use tape_api::program::token::{MINT_ADDRESS, TREASURY_ADDRESS};
-use tape_api::state::{Archive, Epoch, Group, Node, System, Tape};
-use tape_core::bls::BlsPrivateKey;
+use tape_api::state::{Archive, Epoch, FeeVault, Group, Node, System, Tape};
+use tape_core::block::FEE_VAULT_COUNT;
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::staking::StakingPool;
@@ -42,6 +42,7 @@ pub struct SeedAccount {
 pub struct SeededWorld {
     pub protocol_state: ProtocolState,
     pub system: SeedAccount,
+    pub fee_vaults: Vec<SeedAccount>,
     pub epochs: Vec<SeedAccount>,
     pub groups: Vec<SeedAccount>,
     pub archive: SeedAccount,
@@ -101,6 +102,7 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         max_epoch_duration: TEST_MAX_EPOCH_DURATION,
         profile: spec.profile.into(),
         trust_model: spec.trust_model.into(),
+        close_grace_slots: spec.close_grace_slots,
     };
 
     let current_epoch_account = Epoch {
@@ -165,7 +167,7 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
     for (index, identity) in identities.iter().enumerate() {
         let node_spec = &spec.nodes[index];
         let node_id = NodeId(index as u64);
-        let bls_pubkey = identity.bls_keypair.public_key().expect("bls public key");
+        let vote_authority = identity.vote_authority;
         let preferences = node_preferences(node_spec, committee_size, spec.next_group_count);
 
         let rate_span_start = node_spec.latest_advance_epoch.next().min(spec.epoch);
@@ -174,7 +176,7 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
             id: node_id,
             authority: identity.authority.into(),
             metadata: NodeMetadata {
-                bls_pubkey,
+                vote_authority: vote_authority.into(),
                 ..NodeMetadata::zeroed()
             },
             preferences,
@@ -210,9 +212,10 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
             index,
             node_id,
             identity.authority,
+            identity.vote_authority,
             identity.node_address,
             identity.keypair.clone(),
-            identity.bls_keypair.clone(),
+            identity.vote_keypair.clone(),
         ));
         node_accounts.push(SeedAccount {
             address: identity.node_address,
@@ -264,9 +267,19 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         epochs.push(seed(epoch_pda(candidate_epoch).0, epoch.pack()));
     }
 
+    let fee_vaults = (0..FEE_VAULT_COUNT)
+        .map(|vault_index| {
+            seed(
+                fee_vault_pda(vault_index).0,
+                FeeVault { vault_index: u64::from(vault_index) }.pack(),
+            )
+        })
+        .collect();
+
     Ok(SeededWorld {
         protocol_state,
         system: seed(system_pda().0, system.pack()),
+        fee_vaults,
         epochs,
         groups: seed_groups(prev.groups())
             .into_iter()
@@ -288,9 +301,10 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
 #[derive(Clone)]
 struct NodeIdentity {
     authority: Pubkey,
+    vote_authority: Pubkey,
     node_address: Pubkey,
     keypair: Arc<Keypair>,
-    bls_keypair: Arc<BlsPrivateKey>,
+    vote_keypair: Arc<Keypair>,
 }
 
 fn build_identities(count: usize) -> Vec<NodeIdentity> {
@@ -298,13 +312,15 @@ fn build_identities(count: usize) -> Vec<NodeIdentity> {
         .map(|_| {
             let keypair = Arc::new(Keypair::new());
             let authority = keypair.pubkey();
+            let vote_keypair = Arc::new(Keypair::new());
+            let vote_authority = vote_keypair.pubkey();
             let (node_address, _) = node_pda(authority.into());
-            let bls_keypair = Arc::new(BlsPrivateKey::from_random());
             NodeIdentity {
                 authority,
+                vote_authority,
                 node_address: node_address.into(),
                 keypair,
-                bls_keypair,
+                vote_keypair,
             }
         })
         .collect()
@@ -335,7 +351,7 @@ fn build_epoch_bundle(
         },
         groups,
     );
-    bundle.epoch.holder_count = bundle.holder_count() as u64;
+    bundle.epoch.active_count = bundle.holder_count() as u64;
     bundle
 }
 
@@ -393,7 +409,7 @@ fn groups_for_members(
                 // key, and a group entry copies its Node account.
                 group.spools[position] = Spool {
                     node: identity.node_address.into(),
-                    bls_pubkey: identity.bls_keypair.public_key().expect("bls public key"),
+                    vote_authority: identity.vote_authority.into(),
                     ..Spool::zeroed()
                 };
             }
@@ -463,6 +479,9 @@ fn node_preferences(
         spool_size: StorageUnits::zero(),
         max_reservation_epochs: spec.max_reservation_epochs,
         challenge_cadence: spec.challenge_cadence,
+        block_size: spec.block_size,
+        upload_window: spec.upload_window,
+        block_fee: spec.block_fee,
     }
 }
 
