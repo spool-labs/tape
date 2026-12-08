@@ -75,11 +75,8 @@ pub struct NodePreferences {
     /// A value longer than the epoch gives the epoch no rounds.
     pub challenge_cadence: u64,
 
-    /// The preferred target number of coded tracks per group in a certification block.
-    pub block_size: u64,
-
-    /// The preferred upload window in slots before a block freezes.
-    pub upload_window: u64,
+    /// The preferred leader turn window in Solana slots for block proposals.
+    pub leader_window_slots: u64,
 }
 
 impl NodePreferences {
@@ -111,8 +108,11 @@ impl NodePreferences {
                 floor.challenge_cadence,
                 ceiling.challenge_cadence,
             )
-            && is_between(self.block_size, floor.block_size, ceiling.block_size)
-            && is_between(self.upload_window, floor.upload_window, ceiling.upload_window)
+            && is_between(
+                self.leader_window_slots,
+                floor.leader_window_slots,
+                ceiling.leader_window_slots,
+            )
     }
 }
 
@@ -137,7 +137,7 @@ fn is_between<Value: PartialOrd>(value: Value, floor: Value, ceiling: Value) -> 
 mod tests {
     use super::*;
 
-    use crate::block::{MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
+    use crate::block::MAX_LEADER_WINDOW_SLOTS;
 
     const HIGHEST: NodePreferences = NodePreferences {
         committee_size: u64::MAX,
@@ -151,8 +151,7 @@ mod tests {
         spool_size: StorageUnits(u64::MAX),
         max_reservation_epochs: u64::MAX,
         challenge_cadence: u64::MAX,
-        block_size: MAX_BLOCK_SIZE,
-        upload_window: MAX_UPLOAD_WINDOW,
+        leader_window_slots: MAX_LEADER_WINDOW_SLOTS,
     };
 
     const LOWEST: NodePreferences = NodePreferences {
@@ -167,8 +166,7 @@ mod tests {
         spool_size: StorageUnits(0),
         max_reservation_epochs: 1,
         challenge_cadence: 1,
-        block_size: 1,
-        upload_window: 1,
+        leader_window_slots: 1,
     };
 
     const BOUNDS: PreferenceBounds = PreferenceBounds { floor: LOWEST, ceiling: HIGHEST };
@@ -191,8 +189,7 @@ mod tests {
             NodePreferences { epoch_duration: EpochDuration(3_599), ..LOWEST },
             NodePreferences { max_reservation_epochs: 0, ..LOWEST },
             NodePreferences { challenge_cadence: 0, ..LOWEST },
-            NodePreferences { block_size: 0, ..LOWEST },
-            NodePreferences { upload_window: 0, ..LOWEST },
+            NodePreferences { leader_window_slots: 0, ..LOWEST },
         ];
 
         for result in results {
@@ -208,8 +205,7 @@ mod tests {
             NodePreferences { burn_fee_bps: BasisPoints(BasisPoints::MAX + 1), ..HIGHEST },
             NodePreferences { subsidy_decay_bps: BasisPoints(501), ..HIGHEST },
             NodePreferences { epoch_duration: EpochDuration(1_209_601), ..HIGHEST },
-            NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..HIGHEST },
-            NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..HIGHEST },
+            NodePreferences { leader_window_slots: MAX_LEADER_WINDOW_SLOTS + 1, ..HIGHEST },
         ];
 
         for result in results {

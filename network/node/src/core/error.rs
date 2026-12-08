@@ -1,7 +1,7 @@
 use std::error::Error as StdError;
 
 use tape_rpc::RpcError;
-use tape_blocks::ParseError;
+use tape_replay::ParseError;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_retry::Retryable;
 use tape_snapshot::SnapshotError;

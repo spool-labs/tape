@@ -36,8 +36,7 @@ impl LocalnetConfig {
             profile,
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
-            block_size: localnet.block_size,
-            upload_window: localnet.upload_window,
+            leader_window_slots: localnet.leader_window_slots,
             close_grace_slots: LOCALNET_CLOSE_GRACE_SLOTS,
             ..localnet
         })

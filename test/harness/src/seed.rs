@@ -444,8 +444,14 @@ fn seeded_settings(
 
 // The current epoch's preferences carry the group count voted for the next one.
 fn current_preferences(spec: &HarnessSpec) -> NodePreferences {
+    let leader_window_slots = spec
+        .nodes
+        .first()
+        .map(|n| n.leader_window_slots)
+        .unwrap_or(tape_core::block::SIMNET_LEADER_WINDOW_SLOTS);
     NodePreferences {
         spool_groups: spec.next_group_count,
+        leader_window_slots,
         ..NodePreferences::zeroed()
     }
 }
@@ -467,8 +473,7 @@ fn node_preferences(
         spool_size: StorageUnits::zero(),
         max_reservation_epochs: spec.max_reservation_epochs,
         challenge_cadence: spec.challenge_cadence,
-        block_size: spec.block_size,
-        upload_window: spec.upload_window,
+        leader_window_slots: spec.leader_window_slots,
     }
 }
 

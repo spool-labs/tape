@@ -206,7 +206,7 @@ mod tests {
     use tape_core::system::NodePreferences;
     use tape_core::track::archive::TrackArchive;
     use tape_core::types::coin::TAPE;
-    use tape_core::types::{BlockNumber, SlotNumber};
+    use tape_core::types::SlotNumber;
     use tape_crypto::tx::Txid;
 
     use tape_core::encoding::{ClayParams, RSParams, RepParams, TAPENET_PROFILE};
@@ -296,8 +296,6 @@ mod tests {
             epoch,
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(150),
-            next_block_number: BlockNumber(2),
-            next_track_height: 120,
             entries,
         }
     }
@@ -331,8 +329,6 @@ mod tests {
 
         let decoded = assemble_snapshot_log(&symbols_by_segment, epoch, TEST_GROUP_COUNT).unwrap();
         assert_eq!(decoded.epoch, epoch);
-        assert_eq!(decoded.next_block_number, BlockNumber(2));
-        assert_eq!(decoded.next_track_height, 120);
         assert_eq!(decoded.entries.len(), 2);
         assert!(matches!(
             decoded.entries[0].records[0].event,

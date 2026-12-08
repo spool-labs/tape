@@ -66,7 +66,7 @@ pub struct ParsedBlock {
 ///
 /// # Example
 /// ```ignore
-/// let parsed = tape_blocks::parse(&block, profile)?;
+/// let parsed = tape_replay::parse(&block, profile)?;
 ///
 /// // Event-only usage (monitor):
 /// for event in parsed.events {
@@ -74,7 +74,7 @@ pub struct ParsedBlock {
 /// }
 ///
 /// // Merged usage (node):
-/// let merged = tape_blocks::parse_and_merge(&block, profile)?;
+/// let merged = tape_replay::parse_and_merge(&block, profile)?;
 /// ```
 pub fn parse(block: &wire::Block, profile: ErasureCode) -> Result<ParsedBlock, ParseError> {
     let mut result = ParsedBlock::default();

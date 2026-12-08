@@ -563,8 +563,7 @@ async fn assert_start_policy(harness: &SimnetHarness, expected_epoch: EpochNumbe
         spool_size: StorageUnits::zero(),
         max_reservation_epochs: archive.max_reservation_epochs,
         challenge_cadence: TEST_CHALLENGE_CADENCE,
-        block_size: harness.config().block_size,
-        upload_window: harness.config().upload_window,
+        leader_window_slots: harness.config().leader_window_slots,
     };
 
     assert_eq!(

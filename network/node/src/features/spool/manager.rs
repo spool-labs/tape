@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tape_core::erasure::leaf_position;
 use tape_core::spooler::GroupFold;
 use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
 use tape_peer::limits::PeerLimits;
@@ -27,7 +28,7 @@ use tape_protocol::{Api, ProtocolState};
 use tape_recover::attempt::{AttemptFailure, Method};
 use tape_recover::fetch::{FetchPool, FetchRes, FetchTrack};
 use tape_recover::limits::SpoolLimits;
-use tape_recover::track::MissingTrack;
+use tape_recover::track::{MissingTrack, TrackOrigin};
 use tape_rpc::Rpc;
 use tape_store::ops::SpoolOps;
 use tape_store_api::Store;
@@ -216,7 +217,23 @@ where
         let store = &self.context.store;
         let mut missing = track.missing_track;
         let failure = match outcome {
-            Ok(()) => return Ok(store.delete_missing_track(&missing)?),
+            Ok(()) => {
+                if missing.origin == TrackOrigin::Upload
+                    && track.track.is_coded()
+                    && track.track.is_registered()
+                {
+                    let state = self.context.state();
+                    self.context.blocks.record_local_slice(
+                        &state,
+                        state.epoch(),
+                        missing.track,
+                        track.track.group,
+                        leaf_position(missing.spool).as_usize(),
+                        track.track.value_hash,
+                    );
+                }
+                return Ok(store.delete_missing_track(&missing)?);
+            }
             Err(failure) => failure,
         };
         let gone_after = self.peer_scores.get_limits().gone_after;

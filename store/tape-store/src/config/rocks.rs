@@ -65,9 +65,9 @@ const TOTAL_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// - `event_log` - 20-byte EventLogKey with 8-byte epoch prefix (BlockBased)
 ///
 /// ## Block Certification Columns
-/// - `track_height` - 8-byte TrackHeightKey (BlockBased)
-/// - `block` - 8-byte BlockNumberKey (BlockBased)
-/// - `block_bitmap` - 17-byte BlockBitmapKey (BlockBased)
+/// - `block_proposal` - 48-byte BlockKey (`[epoch 8B][group 8B][block_id 32B]`, BlockBased)
+/// - `block_turn` - 24-byte BlockTurnKey (`[epoch 8B][group 8B][turn 8B]`, BlockBased)
+/// - `pending_object_overwrite` - 32-byte track Address key (BlockBased)
 ///
 /// ## Snapshot Coordination Columns
 /// - `snapshot_artifact` - 24-byte key with 16-byte group prefix (BlobDB)
@@ -249,16 +249,17 @@ pub fn tape_store_column_configs(cache: &Cache) -> Vec<ColumnFamilyConfig> {
             .with_block_based(cache)
             .with_prefix_extractor(32),
 
-        // Track height - 8-byte big-endian track_height, total-order range scans.
-        ColumnFamilyConfig::new("track_height")
+        // Certification block proposals - 48-byte key ([epoch 8B][group 8B][block_id 32B]).
+        // Scanned by both 8-byte epoch prefix (prune) and 16-byte group prefix, so no prefix extractor.
+        ColumnFamilyConfig::new("block_proposal")
             .with_block_based(cache),
 
-        // Block cuts - 8-byte big-endian block_number, total-order scans.
-        ColumnFamilyConfig::new("block")
+        // Per-turn block equivocation guard - 24-byte key ([epoch 8B][group 8B][turn 8B]).
+        ColumnFamilyConfig::new("block_turn")
             .with_block_based(cache),
 
-        // Block bitmaps - 17-byte BlockBitmapKey ([block_number 8B][group 8B][spool_index 1B]).
-        ColumnFamilyConfig::new("block_bitmap")
+        // Parked coded named-object overwrites awaiting block certification (32-byte track key).
+        ColumnFamilyConfig::new("pending_object_overwrite")
             .with_block_based(cache),
     ]
 }

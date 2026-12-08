@@ -43,8 +43,8 @@ mod tests {
     use tape_core::track::types::{CompressedTrack, TrackFlags, TrackState, ValueKind};
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        BlockNumber, ChunkNumber, ContentType, EpochNumber, SlotNumber, StorageUnits, StripeCount,
-        TapeNumber, TrackNumber,
+        ChunkNumber, ContentType, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber,
+        TrackNumber,
     };
     use tape_crypto::address::Address;
     use tape_crypto::tx::Txid;
@@ -58,9 +58,9 @@ mod tests {
 
     use super::ApplyParams;
     use crate::core::error::NodeError;
+    use tape_core::block::{compute_block_id, BlockTrackEntry};
+    use tape_core::types::SpoolMask;
     use tape_core::spooler::GroupIndex;
-    use tape_store::ops::BlockOps;
-    use tape_store::types::EpochBlockMeta;
 
     fn test_store() -> TapeStore<MemoryStore> {
         TapeStore::new(MemoryStore::new())
@@ -217,8 +217,6 @@ mod tests {
             epoch,
             start_slot: start,
             end_slot: end,
-            next_block_number: BlockNumber::zero(),
-            next_track_height: 0,
             entries,
         }
     }
@@ -319,34 +317,46 @@ mod tests {
         let track_a = track_address(&written_a);
         let track_b = track_address(&written_b);
 
-        // Seed epoch 7 with block_size = 1, upload_window = 1 so track_a cuts block 0
-        // at slot 100 (freeze_slot = 101) and certifies via 14 BlockProposed events at slot 101.
-        store
-            .put_epoch_block_meta(
-                EpochNumber(7),
-                EpochBlockMeta {
-                    start_slot: SlotNumber(100),
-                    total_groups: 1,
-                    block_size: 1,
-                    upload_window: 1,
-                    closed_at_slot: None,
-                    sealed_next_block_number: None,
-                    sealed_next_track_height: None,
-                },
-            )
-            .unwrap();
-
+        // Build a 7-leader block chain at slot 101 to certify track_a.
         let mut slot_101_records = vec![record(written_b)];
-        for spool in 0..14u64 {
+        let mask = SpoolMask::first_n(14);
+        let mut parent: Option<Hash> = None;
+        for step in 0..7u64 {
+            let parents: Vec<Hash> = parent.into_iter().collect();
+            let leader = step as u8;
+            let node = Address::new([leader + 1; 32]);
+            let tracks = if step == 0 {
+                vec![BlockTrackEntry::new(track_a, mask)]
+            } else {
+                vec![]
+            };
+            let receipts_root = if tracks.is_empty() {
+                Hash::default()
+            } else {
+                Hash::from([0xAA; 32])
+            };
+            let block_id = compute_block_id(
+                EpochNumber(7),
+                GroupIndex(0),
+                10 + step,
+                leader,
+                &node,
+                &receipts_root,
+                &parents,
+                &tracks,
+            );
             slot_101_records.push(record(ReplayableEvent::BlockProposed {
+                block_id,
                 epoch: EpochNumber(7),
                 group: GroupIndex(0),
-                block_number: BlockNumber::zero(),
-                spool_index: spool,
-                node: Address::new([spool as u8 + 1; 32]),
-                bit_count: 1,
-                bitmap: vec![0b1],
+                turn: 10 + step,
+                leader_spool: leader,
+                node,
+                receipts_root,
+                parents,
+                tracks,
             }));
+            parent = Some(block_id);
         }
 
         let log = log_with_entries(
@@ -391,7 +401,7 @@ mod tests {
             TrackNumber(2)
         );
 
-        // 14 BlockProposed bitmaps at slot 101 certified track_a.
+        // 7-leader block chain at slot 101 certified track_a.
         let info_a = store.get_track(track_a).unwrap().unwrap();
         assert_eq!(info_a.state, TrackState::Certified as u8);
     }
@@ -403,34 +413,47 @@ mod tests {
         let written = track_event(tape, TrackNumber(5), EpochNumber(4));
         let track = track_address(&written);
 
-        store
-            .put_epoch_block_meta(
+        // 7-leader block chain at slot 51 certifies track.
+        let mask = SpoolMask::first_n(14);
+        let mut parent: Option<Hash> = None;
+        let mut propose_records = Vec::new();
+        for step in 0..7u64 {
+            let parents: Vec<Hash> = parent.into_iter().collect();
+            let leader = step as u8;
+            let node = Address::new([leader + 1; 32]);
+            let tracks = if step == 0 {
+                vec![BlockTrackEntry::new(track, mask)]
+            } else {
+                vec![]
+            };
+            let receipts_root = if tracks.is_empty() {
+                Hash::default()
+            } else {
+                Hash::from([0xAA; 32])
+            };
+            let block_id = compute_block_id(
                 EpochNumber(4),
-                EpochBlockMeta {
-                    start_slot: SlotNumber(50),
-                    total_groups: 1,
-                    block_size: 1,
-                    upload_window: 1,
-                    closed_at_slot: None,
-                    sealed_next_block_number: None,
-                    sealed_next_track_height: None,
-                },
-            )
-            .unwrap();
-
-        let propose_records: Vec<_> = (0..14u64)
-            .map(|spool| {
-                record(ReplayableEvent::BlockProposed {
-                    epoch: EpochNumber(4),
-                    group: GroupIndex(0),
-                    block_number: BlockNumber::zero(),
-                    spool_index: spool,
-                    node: Address::new([spool as u8 + 1; 32]),
-                    bit_count: 1,
-                    bitmap: vec![0b1],
-                })
-            })
-            .collect();
+                GroupIndex(0),
+                5 + step,
+                leader,
+                &node,
+                &receipts_root,
+                &parents,
+                &tracks,
+            );
+            propose_records.push(record(ReplayableEvent::BlockProposed {
+                block_id,
+                epoch: EpochNumber(4),
+                group: GroupIndex(0),
+                turn: 5 + step,
+                leader_spool: leader,
+                node,
+                receipts_root,
+                parents,
+                tracks,
+            }));
+            parent = Some(block_id);
+        }
 
         let log = log_with_entries(
             EpochNumber(4),

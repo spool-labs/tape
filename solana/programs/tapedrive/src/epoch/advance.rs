@@ -229,8 +229,7 @@ mod tests {
             spool_size: StorageUnits::zero(),
             max_reservation_epochs: 520,
             challenge_cadence: TEST_CHALLENGE_CADENCE,
-            block_size: DEFAULT_BLOCK_SIZE,
-            upload_window: DEFAULT_UPLOAD_WINDOW,
+            leader_window_slots: DEFAULT_LEADER_WINDOW_SLOTS,
         }
     }
 

@@ -1,5 +1,5 @@
 use tape_api::program::tapedrive::DEFAULT_SUBSIDY_DECAY_BPS;
-use tape_core::block::{DEFAULT_BLOCK_SIZE, DEFAULT_UPLOAD_WINDOW};
+use tape_core::block::SIMNET_LEADER_WINDOW_SLOTS;
 
 use crate::{TEST_CHALLENGE_CADENCE, TEST_EPOCH_DURATION};
 use tape_core::encoding::ErasureCode;
@@ -60,8 +60,7 @@ pub struct HarnessNodeSpec {
     pub subsidy_decay_bps: BasisPoints,
     pub max_reservation_epochs: u64,
     pub challenge_cadence: u64,
-    pub block_size: u64,
-    pub upload_window: u64,
+    pub leader_window_slots: u64,
 }
 
 impl HarnessNodeSpec {
@@ -78,8 +77,7 @@ impl HarnessNodeSpec {
             subsidy_decay_bps: DEFAULT_SUBSIDY_DECAY_BPS,
             max_reservation_epochs: 520,
             challenge_cadence: TEST_CHALLENGE_CADENCE,
-            block_size: DEFAULT_BLOCK_SIZE,
-            upload_window: DEFAULT_UPLOAD_WINDOW,
+            leader_window_slots: SIMNET_LEADER_WINDOW_SLOTS,
         }
     }
 }

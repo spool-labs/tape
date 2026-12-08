@@ -1,0 +1,43 @@
+[package]
+name = "tape-replay"
+description = "Replay event and instruction parsing for Tapedrive Solana blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme.workspace = true
+
+[dependencies]
+# Internal crates
+tape-api = { workspace = true }
+tape-core = { workspace = true }
+tape-crypto = { workspace = true }
+
+# Solana RPC block types
+solana-transaction-status = { workspace = true }
+solana-transaction = { workspace = true }
+wincode = "0.5"
+
+# Serialization/parsing
+base64 = { workspace = true }
+bs58 = "0.5"
+bytemuck = { workspace = true }
+serde = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+
+[features]
+default = []
+test-utils = []
+
+[dev-dependencies]
+serde_json = { workspace = true }
+solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
+solana-keypair = { workspace = true }
+solana-message = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-signer = { workspace = true }

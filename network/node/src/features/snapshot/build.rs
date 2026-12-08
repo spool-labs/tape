@@ -19,17 +19,20 @@ use tape_core::spooler::VirtualGroup;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{BlockNumber, ChunkNumber, EpochNumber, SlotNumber};
+use tape_core::types::{ChunkNumber, EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 use tape_crypto::hash::hash as hash_bytes;
 use tape_crypto::hash::Hash;
+use tape_blocks::score_group_epoch;
 use tape_protocol::{Api, ProtocolState};
 use tape_snapshot::{encode_snapshot_streaming, SnapshotChunk};
 use tape_store::ops::{
-    BlockOps, EventLogOps, ObjectInfoOps, SliceOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps,
+    BlockOps, EventLogOps, ObjectInfoOps, SliceOps, SnapshotOps, TapeBlockStore, TapeOps, TrackDataOps,
+    TrackOps,
 };
 use tape_store::types::{ObjectInfo, SnapshotArtifact, SystemObjectKind, TapeInfo};
 use tokio_util::sync::CancellationToken;
+use tracing::debug;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
@@ -114,14 +117,43 @@ where
     let start_slot = entries.first().map(|e| e.slot).unwrap_or(SlotNumber(0));
     let end_slot = entries.last().map(|e| e.slot).unwrap_or(SlotNumber(0));
 
-    let (next_block_number, next_track_height) = sealed_block_counters(ctx.store.as_ref(), epoch)?;
+    // Telemetry: log deterministic 40/60 block points for the sealed epoch.
+    if let Ok(block_rows) = ctx.store.iter_epoch_blocks(epoch) {
+        if !block_rows.is_empty() {
+            let groups: std::collections::BTreeSet<tape_core::spooler::GroupIndex> =
+                block_rows.iter().map(|(g, _, _)| *g).collect();
+            let block_store = TapeBlockStore::new(ctx.store.as_ref());
+            let mut total_points: u64 = 0;
+            let mut scored_nodes: usize = 0;
+            for group in &groups {
+                if let Ok(score) = score_group_epoch(&block_store, epoch, *group) {
+                    total_points = total_points.saturating_add(score.total_points);
+                    scored_nodes += score.points_by_node.len();
+                    debug!(
+                        epoch = epoch.0,
+                        group = group.0,
+                        finalized_blocks = score.finalized_blocks,
+                        certified_tracks = score.certified_tracks,
+                        points = score.total_points,
+                        nodes = score.points_by_node.len(),
+                        "snapshot: sealed block group telemetry"
+                    );
+                }
+            }
+            debug!(
+                epoch = epoch.0,
+                groups = groups.len(),
+                total_points,
+                scored_nodes,
+                "snapshot: sealed block epoch points summary"
+            );
+        }
+    }
 
     let snapshot_log = SnapshotLog {
         epoch,
         start_slot,
         end_slot,
-        next_block_number,
-        next_track_height,
         entries,
     };
 
@@ -152,32 +184,6 @@ where
         tape,
         tracks,
     }))
-}
-
-/// Sealed global `(next_block_number, next_track_height)` counters for `epoch`.
-fn sealed_block_counters<Db: Store>(
-    store: &tape_store::TapeStore<Db>,
-    epoch: EpochNumber,
-) -> Result<(BlockNumber, u64), NodeError> {
-    if let Some(meta) = store
-        .get_epoch_block_meta(epoch)
-        .map_err(store_err("get_epoch_block_meta"))?
-    {
-        if let (Some(next_block), Some(next_height)) =
-            (meta.sealed_next_block_number, meta.sealed_next_track_height)
-        {
-            return Ok((next_block, next_height));
-        }
-    }
-
-    let blocks = store
-        .iter_blocks_for_epoch(epoch)
-        .map_err(store_err("iter_blocks_for_epoch"))?;
-    if let Some(&(last_block, last_cut)) = blocks.last() {
-        return Ok((last_block.next(), last_cut.end_height));
-    }
-
-    Ok((BlockNumber::zero(), 0))
 }
 
 /// Fold one chunk's track into the candidate tape and keep only the slice of a spool this node owns
@@ -328,13 +334,15 @@ mod tests {
             tx_id: Txid::default(),
             actor: None,
             event: ReplayableEvent::BlockProposed {
+                block_id: Hash::from([0x11; 32]),
                 epoch: EPOCH,
                 group: tape_core::spooler::GroupIndex(0),
-                block_number: BlockNumber::zero(),
-                spool_index: 0,
+                turn: 1,
+                leader_spool: 0,
                 node: Address::from([3u8; 32]),
-                bit_count: 1,
-                bitmap: vec![0b1],
+                receipts_root: Hash::default(),
+                parents: vec![],
+                tracks: vec![],
             },
         }
     }
@@ -370,8 +378,6 @@ mod tests {
             epoch: EPOCH,
             start_slot: EVENT_SLOT,
             end_slot: EVENT_SLOT,
-            next_block_number: BlockNumber::zero(),
-            next_track_height: 0,
             entries: ctx.store.get_epoch_events(EPOCH).expect("epoch events"),
         };
         let full = encode_snapshot(

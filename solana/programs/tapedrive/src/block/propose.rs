@@ -1,10 +1,11 @@
-use tape_api::event::BlockProposed;
+use tape_api::event::{encode_block_proposed_event, BlockProposed, EventType};
 use tape_api::program::prelude::*;
-
-use crate::vote::helpers::verify_spool_signer;
+use tape_core::block::{
+    compute_block_id, scheduled_leader, MAX_BLOCK_PARENTS, MAX_TRACKS_PER_BLOCK,
+};
 
 pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
-    let (args, bitmap) = parse_propose_block(data)?;
+    let (args, parents, tracks) = parse_propose_block(data)?;
     let [
         signer_info,
         system_info,
@@ -40,11 +41,14 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(TapeError::BadEpochState.into());
     }
 
+    let curr_slot = Clock::get()?.slot;
+    let is_closeout = curr_epoch_id.0 > 1 && args.epoch == curr_epoch_id.prev();
+
     let target_epoch = if args.epoch == curr_epoch_id {
         target_epoch_info
             .is_epoch(args.epoch)?
             .as_account::<Epoch>(&tapedrive::ID)?
-    } else if curr_epoch_id.0 > 1 && args.epoch == curr_epoch_id.prev() {
+    } else if is_closeout {
         let prev_epoch = target_epoch_info
             .is_epoch(args.epoch)?
             .as_account::<Epoch>(&tapedrive::ID)?;
@@ -52,7 +56,7 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
             .start_slot
             .0
             .saturating_add(system.effective_close_grace_slots());
-        if Clock::get()?.slot > cutoff {
+        if curr_slot > cutoff {
             return Err(TapeError::TooLate.into());
         }
         prev_epoch
@@ -64,39 +68,90 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(TapeError::BadMember.into());
     }
 
+    if parents.len() > MAX_BLOCK_PARENTS || tracks.len() > MAX_TRACKS_PER_BLOCK {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+
+    // Verify turn matches the current slot's leader window.
+    let window = target_epoch.preferences.leader_window_slots.max(1);
+    let expected_turn = curr_slot / window;
+    if args.turn != expected_turn {
+        return Err(TapeError::BadSchedule.into());
+    }
+
     let group = group_info
         .is_group(args.epoch, args.group)?
         .as_account::<Group>(&tapedrive::ID)?;
 
-    let spool_idx = verify_spool_signer(signer_info, system, group, args.spool_index)?;
-
-    let bit_count = args.bit_count as usize;
-    if bit_count == 0 || bit_count > MAX_GROUP_BLOCK_TRACKS {
-        return Err(ProgramError::InvalidInstructionData);
-    }
-    let expected_bytes = bit_count.div_ceil(8);
-    if bitmap.len() != expected_bytes {
-        return Err(ProgramError::InvalidInstructionData);
+    let width = system.code()?.n();
+    let leader_spool = scheduled_leader(&target_epoch.nonce, args.group, args.turn, width);
+    let spool = &group.spools[usize::from(leader_spool)];
+    if spool.vote_authority == Address::zeroed()
+        || spool.vote_authority != (*signer_info.key).into()
+    {
+        return Err(TapeError::BadMember.into());
     }
 
-    // Trailing unused bits in the final byte must be zero.
-    let rem = bit_count % 8;
-    if rem != 0 {
-        let unused_mask = !((1u8 << rem) - 1);
-        if (bitmap[bitmap.len() - 1] & unused_mask) != 0 {
+    // Reject duplicate parents.
+    for i in 0..parents.len() {
+        if parents[i] == Hash::zeroed() {
             return Err(ProgramError::InvalidInstructionData);
+        }
+        for j in (i + 1)..parents.len() {
+            if parents[i] == parents[j] {
+                return Err(ProgramError::InvalidInstructionData);
+            }
         }
     }
 
-    BlockProposed {
+    // Validate receipts_root and track entries.
+    if tracks.is_empty() {
+        if args.receipts_root != Hash::zeroed() {
+            return Err(ProgramError::InvalidInstructionData);
+        }
+    } else {
+        if args.receipts_root == Hash::zeroed() {
+            return Err(ProgramError::InvalidInstructionData);
+        }
+        let min_signers = system.thresholds()?.certify;
+        for i in 0..tracks.len() {
+            if tracks[i].track == Address::zeroed()
+                || !tracks[i].signer_mask.has_quorum(width, min_signers)
+            {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            for j in (i + 1)..tracks.len() {
+                if tracks[i].track == tracks[j].track {
+                    return Err(ProgramError::InvalidInstructionData);
+                }
+            }
+        }
+    }
+
+    let block_id = compute_block_id(
+        args.epoch,
+        args.group,
+        args.turn,
+        leader_spool,
+        &spool.node,
+        &args.receipts_root,
+        &parents,
+        &tracks,
+    );
+
+    let event_header = BlockProposed {
+        block_id,
         epoch: args.epoch,
         group: args.group,
-        block_number: args.block_number,
-        spool_index: args.spool_index,
-        node: group.spools[spool_idx].node,
-        bit_count: u64::from(args.bit_count),
-    }
-    .emit(event_info, program_info)?;
+        turn: args.turn,
+        node: spool.node,
+        receipts_root: args.receipts_root,
+        leader_spool: u64::from(leader_spool),
+        parent_count: args.parent_count,
+        track_count: args.track_count,
+    };
+    let event_bytes = encode_block_proposed_event(&event_header, &parents, &tracks);
+    EventType::emit(&event_bytes, event_info, program_info)?;
 
     Ok(())
 }
@@ -104,13 +159,16 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_core::types::SpoolMask;
+    use solana_account::Account;
     use tape_test::*;
 
     const CURR: EpochNumber = EpochNumber(5);
     const PREV: EpochNumber = EpochNumber(4);
     const GROUP_ID: GroupIndex = GroupIndex(0);
     const START_SLOT: u64 = 1_000;
-    const CLOSE_GRACE: u64 = 10;
+    const LEADER_WINDOW: u64 = 10;
+    const CLOSE_GRACE: u64 = 120;
 
     fn system_with_grace() -> System {
         System {
@@ -122,273 +180,256 @@ mod tests {
         }
     }
 
-    fn epoch_account(epoch_id: EpochNumber, phase: EpochPhase, start_slot: u64) -> Epoch {
+    fn epoch_with(epoch_id: EpochNumber, phase: EpochPhase, start_slot: u64) -> Epoch {
+        let mut prefs = NodePreferences::from(&GenesisConfig::devnet());
+        prefs.leader_window_slots = LEADER_WINDOW;
         Epoch {
             id: epoch_id,
             start_slot: SlotNumber(start_slot),
+            state: EpochState { phase: phase as u64, synced_count: 0 },
+            preferences: prefs,
+            nonce: Hash::from([epoch_id.0 as u8; 32]),
             total_groups: 2,
-            state: EpochState {
-                phase: phase as u64,
-                ..EpochState::zeroed()
-            },
             ..Epoch::zeroed()
         }
     }
 
+    fn group_with_signers(epoch: EpochNumber) -> (Group, [Pubkey; MAX_GROUP_SIZE]) {
+        let mut group = Group::zeroed();
+        group.id = GROUP_ID;
+        group.epoch = epoch;
+        let signers = core::array::from_fn(|_| Pubkey::new_unique());
+        for (i, &signer) in signers.iter().enumerate() {
+            group.spools[i] = Spool::new(
+                Address::new_unique(),
+                signer.into(),
+                NetworkAddress::zeroed(),
+                NetworkTlsPubkey::zeroed(),
+            );
+        }
+        (group, signers)
+    }
+
+    fn valid_mask_14() -> SpoolMask {
+        SpoolMask::first_n(14)
+    }
+
+    fn run_at_slot(
+        slot: u64,
+        ix: &Instruction,
+        accounts: &[(Pubkey, Account)],
+        checks: &[Check<'_>],
+    ) {
+        let mut env = test_env();
+        env.set_slot(slot);
+        env.process_instruction(ix, accounts, checks);
+    }
+
     #[test]
-    fn propose_block_current_epoch_and_read_only_group() {
-        let (vote_auths, group) = make_group(CURR, GROUP_ID);
-        let spool_idx = 3usize;
-        let signer = vote_auths[spool_idx];
-        let bitmap = vec![0b1101_0111, 0b0000_0011]; // 10 bits, upper 6 bits of byte 1 are 0
+    fn current_epoch_scheduled_leader_succeeds() {
+        let (group, signers) = group_with_signers(CURR);
+        let curr_epoch = epoch_with(CURR, EpochPhase::Active, START_SLOT);
+        let slot = START_SLOT + 25;
+        let turn = slot / LEADER_WINDOW;
+        let leader = scheduled_leader(&curr_epoch.nonce, GROUP_ID, turn, 20) as usize;
+        let signer = signers[leader];
+
+        let parents = vec![Hash::from([0x11; 32])];
+        let tracks = vec![BlockTrackEntry::new(Address::new_unique(), valid_mask_14())];
         let header = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: BlockNumber(42),
-            spool_index: spool_idx as u64,
-            bit_count: 10,
-            bitmap_len: bitmap.len() as u32,
+            turn,
+            receipts_root: Hash::from([0xAA; 32]),
+            parent_count: parents.len() as u64,
+            track_count: tracks.len() as u64,
         };
 
-        let ix = build_propose_block_ix(signer.into(), CURR, header, &bitmap).expect("ix");
-        assert!(!ix.accounts[4].is_writable, "Group account must stay read-only");
-
-        let system = system_with_grace();
-        let curr_epoch = epoch_account(CURR, EpochPhase::Active, START_SLOT);
+        let ix = build_propose_block_ix(signer.into(), CURR, header, &parents, &tracks).expect("ix");
         let accounts = vec![
             sol(signer, 1_000_000_000),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(group_pda(CURR, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
         ];
 
-        let mut env = test_env();
-        env.set_slot(START_SLOT + 500);
-        env.process_instruction(&ix, &accounts, &[Check::success()]);
-
-        let events = env.events_of(EventType::BlockProposed);
-        assert_eq!(events.len(), 1);
-        let ev = BlockProposed::try_from_bytes(&events[0]).expect("event");
-        assert_eq!(ev.epoch, CURR);
-        assert_eq!(ev.group, GROUP_ID);
-        assert_eq!(ev.block_number, BlockNumber(42));
-        assert_eq!(ev.spool_index, spool_idx as u64);
-        assert_eq!(ev.node, group.spools[spool_idx].node);
-        assert_eq!(ev.bit_count, 10);
+        run_at_slot(slot, &ix, &accounts, &[Check::success()]);
     }
 
     #[test]
-    fn propose_block_previous_epoch_within_and_past_close_grace() {
-        let (vote_auths, prev_group) = make_group(PREV, GROUP_ID);
-        let signer = vote_auths[0];
-        let bitmap = vec![0b0000_0101];
-        let header = ProposeBlockHeader {
-            epoch: PREV,
-            group: GROUP_ID,
-            block_number: BlockNumber(11),
-            spool_index: 0,
-            bit_count: 3,
-            bitmap_len: 1,
-        };
+    fn off_turn_leader_rejected() {
+        let (group, signers) = group_with_signers(CURR);
+        let curr_epoch = epoch_with(CURR, EpochPhase::Active, START_SLOT);
+        let slot = START_SLOT + 25;
+        let turn = slot / LEADER_WINDOW;
+        let leader = scheduled_leader(&curr_epoch.nonce, GROUP_ID, turn, 20) as usize;
+        let wrong_signer = signers[(leader + 1) % 20];
 
-        let ix = build_propose_block_ix(signer.into(), CURR, header, &bitmap).expect("ix");
-        let system = system_with_grace();
-        let curr_epoch = epoch_account(CURR, EpochPhase::Sync, START_SLOT);
-        let prev_epoch = epoch_account(PREV, EpochPhase::Completed, START_SLOT - 200);
-        let accounts = vec![
-            sol(signer, 1_000_000_000),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
-            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
-            pda(epoch_pda(PREV).0, prev_epoch.pack(), tapedrive::ID),
-            pda(group_pda(PREV, GROUP_ID).0, prev_group.pack(), tapedrive::ID),
-        ];
-
-        // Exactly at cutoff (`start_slot + close_grace`) succeeds.
-        let mut env = test_env();
-        env.set_slot(START_SLOT + CLOSE_GRACE);
-        env.process_instruction(&ix, &accounts, &[Check::success()]);
-        assert_eq!(env.events_of(EventType::BlockProposed).len(), 1);
-
-        // One slot past cutoff is rejected with TooLate.
-        let mut late_env = test_env();
-        late_env.set_slot(START_SLOT + CLOSE_GRACE + 1);
-        late_env.process_instruction(&ix, &accounts, &[Check::err(TapeError::TooLate.into())]);
-    }
-
-    #[test]
-    fn propose_block_rejects_old_or_future_epoch() {
-        for bad_epoch in [EpochNumber(CURR.0 - 2), CURR.next()] {
-            let (vote_auths, bad_group) = make_group(bad_epoch, GROUP_ID);
-            let signer = vote_auths[0];
-            let bitmap = vec![0b0000_0001];
-            let header = ProposeBlockHeader {
-                epoch: bad_epoch,
-                group: GROUP_ID,
-                block_number: BlockNumber(1),
-                spool_index: 0,
-                bit_count: 1,
-                bitmap_len: 1,
-            };
-
-            let ix = build_propose_block_ix(signer.into(), CURR, header, &bitmap).expect("ix");
-            let system = system_with_grace();
-            let curr_epoch = epoch_account(CURR, EpochPhase::Active, START_SLOT);
-            let other_epoch = epoch_account(bad_epoch, EpochPhase::Completed, START_SLOT);
-            let accounts = vec![
-                sol(signer, 1_000_000_000),
-                pda(system_pda().0, system.pack(), tapedrive::ID),
-                pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
-                pda(epoch_pda(bad_epoch).0, other_epoch.pack(), tapedrive::ID),
-                pda(group_pda(bad_epoch, GROUP_ID).0, bad_group.pack(), tapedrive::ID),
-            ];
-
-            let mut env = test_env();
-            env.set_slot(START_SLOT);
-            env.process_instruction(&ix, &accounts, &[Check::err(TapeError::BadEpochState.into())]);
-        }
-    }
-
-    #[test]
-    fn propose_block_rejects_epoch_zero_prev_when_curr_is_one() {
-        let curr = EpochNumber(1);
-        let prev = EpochNumber(0);
-        let (vote_auths, prev_group) = make_group(prev, GROUP_ID);
-        let signer = vote_auths[0];
-        let bitmap = vec![0b0000_0001];
-        let header = ProposeBlockHeader {
-            epoch: prev,
-            group: GROUP_ID,
-            block_number: BlockNumber::zero(),
-            spool_index: 0,
-            bit_count: 1,
-            bitmap_len: 1,
-        };
-
-        let ix = build_propose_block_ix(signer.into(), curr, header, &bitmap).expect("ix");
-        let system = System {
-            current_epoch: curr,
-            ..system_with_grace()
-        };
-        let curr_epoch = epoch_account(curr, EpochPhase::Snapshot, START_SLOT);
-        let prev_epoch = epoch_account(prev, EpochPhase::Unknown, 0);
-        let accounts = vec![
-            sol(signer, 1_000_000_000),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
-            pda(epoch_pda(curr).0, curr_epoch.pack(), tapedrive::ID),
-            pda(epoch_pda(prev).0, prev_epoch.pack(), tapedrive::ID),
-            pda(group_pda(prev, GROUP_ID).0, prev_group.pack(), tapedrive::ID),
-        ];
-
-        let mut env = test_env();
-        env.set_slot(START_SLOT);
-        env.process_instruction(&ix, &accounts, &[Check::err(TapeError::BadEpochState.into())]);
-    }
-
-    #[test]
-    fn propose_block_rejects_wrong_signer() {
-        let (vote_auths, group) = make_group(CURR, GROUP_ID);
-        let wrong_signer = vote_auths[1];
-        let bitmap = vec![0b0000_0001];
         let header = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: BlockNumber(5),
-            spool_index: 0,
-            bit_count: 1,
-            bitmap_len: 1,
+            turn,
+            receipts_root: Hash::zeroed(),
+            parent_count: 0,
+            track_count: 0,
         };
 
-        let ix = build_propose_block_ix(wrong_signer.into(), CURR, header, &bitmap).expect("ix");
-        let system = system_with_grace();
-        let curr_epoch = epoch_account(CURR, EpochPhase::Active, START_SLOT);
+        let ix = build_propose_block_ix(wrong_signer.into(), CURR, header, &[], &[]).expect("ix");
         let accounts = vec![
             sol(wrong_signer, 1_000_000_000),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(group_pda(CURR, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
         ];
 
-        test_env().process_instruction(&ix, &accounts, &[Check::err(TapeError::BadMember.into())]);
+        run_at_slot(slot, &ix, &accounts, &[Check::err(TapeError::BadMember.into())]);
     }
 
     #[test]
-    fn propose_block_rejects_bad_bitmap_len_and_nonzero_trailing_bits() {
-        let (vote_auths, group) = make_group(CURR, GROUP_ID);
-        let signer = vote_auths[0];
-        let system = system_with_grace();
-        let curr_epoch = epoch_account(CURR, EpochPhase::Active, START_SLOT);
+    fn wrong_turn_rejected() {
+        let (group, signers) = group_with_signers(CURR);
+        let curr_epoch = epoch_with(CURR, EpochPhase::Active, START_SLOT);
+        let slot = START_SLOT + 25;
+        let wrong_turn = (slot / LEADER_WINDOW) + 1;
+        let leader = scheduled_leader(&curr_epoch.nonce, GROUP_ID, wrong_turn, 20) as usize;
+        let signer = signers[leader];
+
+        let header = ProposeBlockHeader {
+            epoch: CURR,
+            group: GROUP_ID,
+            turn: wrong_turn,
+            receipts_root: Hash::zeroed(),
+            parent_count: 0,
+            track_count: 0,
+        };
+
+        let ix = build_propose_block_ix(signer.into(), CURR, header, &[], &[]).expect("ix");
         let accounts = vec![
             sol(signer, 1_000_000_000),
-            pda(system_pda().0, system.pack(), tapedrive::ID),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
             pda(group_pda(CURR, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
         ];
 
-        // bit_count == 0
-        let zero_bits = ProposeBlockHeader {
-            epoch: CURR,
-            group: GROUP_ID,
-            block_number: BlockNumber(1),
-            spool_index: 0,
-            bit_count: 0,
-            bitmap_len: 0,
-        };
-        let ix = build_propose_block_ix(signer.into(), CURR, zero_bits, &[]).expect("ix");
-        test_env().process_instruction(
-            &ix,
-            &accounts,
-            &[Check::err(ProgramError::InvalidInstructionData)],
-        );
+        run_at_slot(slot, &ix, &accounts, &[Check::err(TapeError::BadSchedule.into())]);
+    }
 
-        // bitmap.len() != bit_count.div_ceil(8) (1 byte for 9 bits)
-        let wrong_len = ProposeBlockHeader {
-            epoch: CURR,
-            group: GROUP_ID,
-            block_number: BlockNumber(1),
-            spool_index: 0,
-            bit_count: 9,
-            bitmap_len: 1,
-        };
-        let ix = build_propose_block_ix(signer.into(), CURR, wrong_len, &[0xFF]).expect("ix");
-        test_env().process_instruction(
-            &ix,
-            &accounts,
-            &[Check::err(ProgramError::InvalidInstructionData)],
-        );
+    #[test]
+    fn closeout_accepts_blocks_in_grace_and_rejects_late() {
+        let (group, signers) = group_with_signers(PREV);
+        let curr_epoch = epoch_with(CURR, EpochPhase::Sync, START_SLOT);
+        let prev_epoch = epoch_with(PREV, EpochPhase::Completed, START_SLOT - 500);
 
-        // Non-zero trailing bit (bit 3 set when bit_count == 3)
-        let dirty_tail = ProposeBlockHeader {
-            epoch: CURR,
-            group: GROUP_ID,
-            block_number: BlockNumber(1),
-            spool_index: 0,
-            bit_count: 3,
-            bitmap_len: 1,
-        };
-        let ix =
-            build_propose_block_ix(signer.into(), CURR, dirty_tail, &[0b0000_1001]).expect("ix");
-        test_env().process_instruction(
-            &ix,
-            &accounts,
-            &[Check::err(ProgramError::InvalidInstructionData)],
-        );
+        let slot_ok = START_SLOT + CLOSE_GRACE;
+        let turn_ok = slot_ok / LEADER_WINDOW;
+        let leader = scheduled_leader(&prev_epoch.nonce, GROUP_ID, turn_ok, 20) as usize;
+        let signer = signers[leader];
 
-        // bit_count > MAX_GROUP_BLOCK_TRACKS
-        let too_many_bits = ProposeBlockHeader {
+        let parents = vec![Hash::from([0x22; 32])];
+        let empty_hdr = ProposeBlockHeader {
+            epoch: PREV,
+            group: GROUP_ID,
+            turn: turn_ok,
+            receipts_root: Hash::zeroed(),
+            parent_count: 1,
+            track_count: 0,
+        };
+        let accounts = vec![
+            sol(signer, 1_000_000_000),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(PREV).0, prev_epoch.pack(), tapedrive::ID),
+            pda(group_pda(PREV, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
+        ];
+
+        let ix_ok = build_propose_block_ix(signer.into(), CURR, empty_hdr, &parents, &[]).expect("ix");
+        run_at_slot(slot_ok, &ix_ok, &accounts, &[Check::success()]);
+
+        // Late-arriving previous-epoch tracks may also be packed during close-out grace.
+        let tracks = vec![BlockTrackEntry::new(Address::new_unique(), valid_mask_14())];
+        let non_empty_hdr = ProposeBlockHeader {
+            epoch: PREV,
+            group: GROUP_ID,
+            turn: turn_ok,
+            receipts_root: Hash::from([0xBB; 32]),
+            parent_count: 1,
+            track_count: 1,
+        };
+        let ix_non_empty =
+            build_propose_block_ix(signer.into(), CURR, non_empty_hdr, &parents, &tracks).expect("ix");
+        run_at_slot(slot_ok, &ix_non_empty, &accounts, &[Check::success()]);
+
+        // One slot past close_grace must be rejected with TooLate.
+        let slot_late = START_SLOT + CLOSE_GRACE + 1;
+        let turn_late = slot_late / LEADER_WINDOW;
+        let leader_late = scheduled_leader(&prev_epoch.nonce, GROUP_ID, turn_late, 20) as usize;
+        let signer_late = signers[leader_late];
+        let late_hdr = ProposeBlockHeader {
+            turn: turn_late,
+            ..empty_hdr
+        };
+        let late_accounts = vec![
+            sol(signer_late, 1_000_000_000),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(PREV).0, prev_epoch.pack(), tapedrive::ID),
+            pda(group_pda(PREV, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
+        ];
+        let ix_late =
+            build_propose_block_ix(signer_late.into(), CURR, late_hdr, &parents, &[]).expect("ix");
+        run_at_slot(slot_late, &ix_late, &late_accounts, &[Check::err(TapeError::TooLate.into())]);
+    }
+
+    #[test]
+    fn rejects_bad_mask_and_zero_receipts_root() {
+        let (group, signers) = group_with_signers(CURR);
+        let curr_epoch = epoch_with(CURR, EpochPhase::Active, START_SLOT);
+        let slot = START_SLOT + 25;
+        let turn = slot / LEADER_WINDOW;
+        let leader = scheduled_leader(&curr_epoch.nonce, GROUP_ID, turn, 20) as usize;
+        let signer = signers[leader];
+
+        let accounts = vec![
+            sol(signer, 1_000_000_000),
+            pda(system_pda().0, system_with_grace().pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
+            pda(epoch_pda(CURR).0, curr_epoch.pack(), tapedrive::ID),
+            pda(group_pda(CURR, GROUP_ID).0, group.pack(), tapedrive::ID),
+            pda(event_pda().0, vec![], tapedrive::ID),
+            tapedrive_program(),
+        ];
+
+        // 13 signers < 14 quorum.
+        let low_mask = SpoolMask::first_n(13);
+        let bad_tracks = vec![BlockTrackEntry::new(Address::new_unique(), low_mask)];
+        let hdr = ProposeBlockHeader {
             epoch: CURR,
             group: GROUP_ID,
-            block_number: BlockNumber(1),
-            spool_index: 0,
-            bit_count: (MAX_GROUP_BLOCK_TRACKS + 1) as u32,
-            bitmap_len: MAX_BLOCK_BITMAP_BYTES as u32,
+            turn,
+            receipts_root: Hash::from([0xCC; 32]),
+            parent_count: 0,
+            track_count: 1,
         };
-        let full_bitmap = vec![0u8; MAX_BLOCK_BITMAP_BYTES];
-        let ix = build_propose_block_ix(signer.into(), CURR, too_many_bits, &full_bitmap)
-            .expect("ix");
-        test_env().process_instruction(
-            &ix,
-            &accounts,
-            &[Check::err(ProgramError::InvalidInstructionData)],
-        );
+        let ix = build_propose_block_ix(signer.into(), CURR, hdr, &[], &bad_tracks).expect("ix");
+        run_at_slot(slot, &ix, &accounts, &[Check::err(ProgramError::InvalidInstructionData)]);
+
+        // Non-empty tracks with zero receipts_root.
+        let good_tracks = vec![BlockTrackEntry::new(Address::new_unique(), valid_mask_14())];
+        let zero_root = ProposeBlockHeader { receipts_root: Hash::zeroed(), ..hdr };
+        let ix2 = build_propose_block_ix(signer.into(), CURR, zero_root, &[], &good_tracks).expect("ix");
+        run_at_slot(slot, &ix2, &accounts, &[Check::err(ProgramError::InvalidInstructionData)]);
     }
 }

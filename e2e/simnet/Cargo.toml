@@ -53,6 +53,7 @@ rand.workspace = true
 solana-account.workspace = true
 solana-hash.workspace = true
 solana-transaction.workspace = true
+tape-replay.workspace = true
 tape-blocks.workspace = true
 tape-digest.workspace = true
 tape-privacy.workspace = true

@@ -38,12 +38,12 @@ use crate::node::{
     process_join_committee,
     process_register_node,
     process_set_authority,
-    process_set_block_size,
     process_set_burn_fee_bps,
     process_set_challenge_cadence,
     process_set_commission_rate,
     process_set_committee_size,
     process_set_epoch_duration,
+    process_set_leader_window_slots,
     process_set_access_threshold,
     process_set_max_reservation_epochs,
     process_set_name,
@@ -54,7 +54,6 @@ use crate::node::{
     process_set_spool_size,
     process_set_storage_price,
     process_set_subsidy_decay_bps,
-    process_set_upload_window,
     process_set_vote_authority,
 };
 use crate::permission::{
@@ -157,8 +156,7 @@ pub fn process_instruction(
         TapeInstruction::SetMaxReservationEpochs => process_set_max_reservation_epochs(accounts, data)?,
         TapeInstruction::SetChallengeCadence => process_set_challenge_cadence(accounts, data)?,
         TapeInstruction::ClaimCommission => process_claim_commission(accounts, data)?,
-        TapeInstruction::SetBlockSize => process_set_block_size(accounts, data)?,
-        TapeInstruction::SetUploadWindow => process_set_upload_window(accounts, data)?,
+        TapeInstruction::SetLeaderWindowSlots => process_set_leader_window_slots(accounts, data)?,
         TapeInstruction::AddToBlacklist => process_add_to_blacklist(accounts, data)?,
         TapeInstruction::RemoveFromBlacklist => process_remove_from_blacklist(accounts, data)?,
 

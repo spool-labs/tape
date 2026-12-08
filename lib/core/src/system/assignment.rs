@@ -18,8 +18,8 @@ pub const ASSIGNMENT_VOTE_HASH_TAG: &[u8; 8] = b"VOTEHASH";
 /// Assignment Merkle tree height. Supports up to 65,536 groups.
 pub const ASSIGNMENT_TREE_HEIGHT: usize = 16;
 
-/// A group's entry for one spool: its holder, hot vote authority, and the
-/// network address and TLS key that reach the holder.
+/// A group's entry for one spool: its holder, hot vote authority, network
+/// address, and TLS key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[cfg_attr(feature = "wincode", derive(SchemaRead, SchemaWrite))]

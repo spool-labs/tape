@@ -18,7 +18,7 @@ tape-rpc-solana.workspace = true
 tape-api.workspace = true
 tape-core.workspace = true
 tape-crypto.workspace = true
-tape-blocks.workspace = true
+tape-replay.workspace = true
 tape-metrics = { workspace = true, optional = true }
 
 # Solana dependencies

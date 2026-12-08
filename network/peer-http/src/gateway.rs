@@ -442,6 +442,22 @@ impl Api for GatewayApi {
         Err(unsupported("challenge"))
     }
 
+    async fn submit_block_receipts(
+        &self,
+        _node: Address,
+        _req: &SubmitBlockReceiptsReq,
+    ) -> Result<SubmitBlockReceiptsRes, ApiError> {
+        Err(unsupported("submit_block_receipts"))
+    }
+
+    async fn get_block(
+        &self,
+        _node: Address,
+        _req: &GetBlockReq,
+    ) -> Result<GetBlockRes, ApiError> {
+        Err(unsupported("get_block"))
+    }
+
     async fn get_health(
         &self,
         _node: Address,

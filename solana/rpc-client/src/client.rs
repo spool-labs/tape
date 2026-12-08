@@ -1,6 +1,6 @@
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_rpc::{BlockWindow, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError};
-use tape_blocks::wire::Block;
+use tape_replay::wire::Block;
 use tape_crypto::tx::Txid;
 
 #[cfg(feature = "metrics")]

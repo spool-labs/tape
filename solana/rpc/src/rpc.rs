@@ -13,7 +13,7 @@ use solana_hash::Hash;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction::TransactionError;
 use solana_transaction_status::EncodedConfirmedTransactionWithStatusMeta;
-use tape_blocks::wire::Block;
+use tape_replay::wire::Block;
 use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;

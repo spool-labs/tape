@@ -29,9 +29,9 @@
 //! - `event_log`: Per-epoch replayable events (EventLogKey -> CapturedEvent)
 //!
 //! ## Block Certification Columns
-//! - `track_height`: Append-only coded track height index (TrackHeightKey -> TrackHeightEntry)
-//! - `block`: Global certification block cuts (BlockNumberKey -> BlockCut)
-//! - `block_bitmap`: Per-spool valid certification bitmaps (BlockBitmapKey -> BlockBitmapRecord)
+//! - `block_proposal`: Per-`(epoch, group, block_id)` block records (`BlockKey -> BlockRecord`)
+//! - `block_turn`: Per-`(epoch, group, turn)` first-block equivocation guard (`BlockTurnKey -> Hash`)
+//! - `pending_object_overwrite`: Parked coded overwrites awaiting certification (`Address -> PendingObjectOverwrite`)
 //!
 //! ## Snapshot Coordination Columns
 //! - `snapshot_artifact`: Local build artifacts retained until snapshot finalization
@@ -51,8 +51,8 @@
 
 pub mod audit_log;
 pub mod auth_state;
-pub mod block;
 pub mod credential;
+pub mod block;
 pub mod event_log;
 pub mod gc;
 pub mod ledger;
@@ -78,8 +78,8 @@ pub mod track_lookup;
 // Re-export all column types
 pub use audit_log::AuditLogCol;
 pub use auth_state::AuthStateCol;
-pub use block::{BlockBitmapCol, BlockCol, TrackHeightCol};
 pub use credential::CredentialCol;
+pub use block::{BlockCol, BlockTurnCol, PendingObjectOverwriteCol};
 pub use event_log::EventLogCol;
 pub use gc::GcCol;
 pub use ledger::{LedgerCol, LedgerReservationCol};
@@ -135,7 +135,7 @@ pub const ALL_COLUMN_FAMILIES: &[&str] = &[
     "removal_log",
     "share",
     "share_by_reader",
-    "track_height",
-    "block",
-    "block_bitmap",
+    "block_proposal",
+    "block_turn",
+    "pending_object_overwrite",
 ];

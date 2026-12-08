@@ -2,11 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use tape_core::erasure::{slice_root_from_sidecar, slice_sidecar};
-use tape_core::spooler::GroupIndex;
 use tape_core::track::blob::BlobEncoding;
 use tape_core::types::{
-    BlockNumber, ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber,
-    TrackNumber, WallTime,
+    ContentType, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, TapeNumber, TrackNumber,
+    WallTime,
 };
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
@@ -167,49 +166,14 @@ pub struct CountedTrack {
     pub certified_epoch: EpochNumber,
 }
 
-/// Append-only coded track entry indexed by global `track_height`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct TrackHeightEntry {
-    pub track: Address,
-    pub group: GroupIndex,
-    pub write_slot: SlotNumber,
-    pub epoch: EpochNumber,
-}
-
-/// Global certification block cut covering `[start_height, end_height)`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct BlockCut {
-    pub epoch: EpochNumber,
-    pub start_height: u64,
-    pub end_height: u64,
-    pub freeze_slot: SlotNumber,
-}
-
-/// First valid certification bitmap submitted by a group spool for a cut block.
+/// A coded named-object overwrite parked until the new track is certified, so an
+/// already-certified object under the same `(bucket, name)` keeps serving cleanly
+/// until the replacement reaches block finality.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct BlockBitmapRecord {
-    pub node: Address,
-    pub bitmap: Vec<u8>,
-}
-
-/// Persisted global counters for deterministic block cutting and snapshot handoff.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct BlockCursor {
-    pub next_block_number: BlockNumber,
-    pub next_track_height: u64,
-    pub open_block_start_height: u64,
-}
-
-/// Deterministic per-epoch block parameters persisted in `MetaCol` for replay and close-out.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, SchemaRead, SchemaWrite, Serialize)]
-pub struct EpochBlockMeta {
-    pub start_slot: SlotNumber,
-    pub total_groups: u64,
-    pub block_size: u64,
-    pub upload_window: u64,
-    pub closed_at_slot: Option<SlotNumber>,
-    pub sealed_next_block_number: Option<BlockNumber>,
-    pub sealed_next_track_height: Option<u64>,
+pub struct PendingObjectOverwrite {
+    pub bucket: Address,
+    pub name: Vec<u8>,
+    pub entry: ObjectListEntry,
 }
 
 /// Listing-plane metadata for one object, keyed in `object_list` by

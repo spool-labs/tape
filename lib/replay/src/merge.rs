@@ -281,21 +281,36 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 }
             }
 
-            RawInstruction::ProposeBlock { header, bitmap } => {
-                let event = match events.pop_front() {
-                    Some(TapedriveEvent::BlockProposed(e)) => e,
+            RawInstruction::ProposeBlock {
+                header,
+                parents,
+                tracks,
+            } => {
+                let (event, ev_parents, ev_tracks) = match events.pop_front() {
+                    Some(TapedriveEvent::BlockProposed {
+                        event,
+                        parents,
+                        tracks,
+                    }) => (event, parents, tracks),
                     None => return Err(ParseError::MissingEvent("BlockProposed")),
                     _ => return Err(ParseError::EventMismatch("expected BlockProposed event")),
                 };
                 if event.epoch != header.epoch
                     || event.group != header.group
-                    || event.block_number != header.block_number
-                    || event.spool_index != header.spool_index
-                    || event.bit_count != u64::from(header.bit_count)
+                    || event.turn != header.turn
+                    || event.receipts_root != header.receipts_root
+                    || event.parent_count != header.parent_count
+                    || event.track_count != header.track_count
+                    || ev_parents != parents
+                    || ev_tracks != tracks
                 {
                     return Err(ParseError::EventMismatch("unexpected BlockProposed event"));
                 }
-                ParsedInstruction::BlockProposed { event, bitmap }
+                ParsedInstruction::BlockProposed {
+                    event,
+                    parents,
+                    tracks,
+                }
             }
 
             RawInstruction::DeleteTrack { owner, track } => {
@@ -1196,52 +1211,74 @@ mod tests {
 
     #[test]
     fn merge_propose_block() {
-        let bitmap = vec![0b0000_0101];
+        use tape_core::block::BlockTrackEntry;
+        use tape_core::types::SpoolMask;
+
+        let parents = vec![Hash::from([0x11; 32])];
+        let tracks = vec![BlockTrackEntry::new(
+            Address::new_unique(),
+            SpoolMask::first_n(14),
+        )];
         let header = ProposeBlockHeader {
             epoch: EpochNumber(10),
             group: GroupIndex(1),
-            block_number: BlockNumber(4),
-            spool_index: 2,
-            bit_count: 3,
-            bitmap_len: 1,
+            turn: 4,
+            receipts_root: Hash::from([0xAA; 32]),
+            parent_count: parents.len() as u64,
+            track_count: tracks.len() as u64,
         };
         let event = BlockProposed {
+            block_id: Hash::from([0xBB; 32]),
             epoch: header.epoch,
             group: header.group,
-            block_number: header.block_number,
-            spool_index: header.spool_index,
+            turn: header.turn,
             node: Address::new_unique(),
-            bit_count: u64::from(header.bit_count),
+            receipts_root: header.receipts_root,
+            leader_spool: 2,
+            parent_count: header.parent_count,
+            track_count: header.track_count,
         };
 
         let merged = merge(vec![emitted(
             RawInstruction::ProposeBlock {
                 header,
-                bitmap: bitmap.clone(),
+                parents: parents.clone(),
+                tracks: tracks.clone(),
             },
-            vec![TapedriveEvent::BlockProposed(event)],
+            vec![TapedriveEvent::BlockProposed {
+                event,
+                parents: parents.clone(),
+                tracks: tracks.clone(),
+            }],
         )])
         .unwrap();
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {
-            ParsedInstruction::BlockProposed { event: e, bitmap: b } => {
+            ParsedInstruction::BlockProposed {
+                event: e,
+                parents: p,
+                tracks: t,
+            } => {
                 assert_eq!(*e, event);
-                assert_eq!(b, &bitmap);
+                assert_eq!(p, &parents);
+                assert_eq!(t, &tracks);
             }
             _ => panic!("Expected BlockProposed"),
         }
 
-        // Mismatched block number is rejected.
+        // Mismatched turn is rejected.
         let bad = merge(vec![emitted(
             RawInstruction::ProposeBlock {
-                header: ProposeBlockHeader {
-                    block_number: BlockNumber(5),
-                    ..header
-                },
-                bitmap,
+                header: ProposeBlockHeader { turn: 5, ..header },
+                parents: parents.clone(),
+                tracks: tracks.clone(),
             },
-            vec![TapedriveEvent::BlockProposed(event)],
+            vec![TapedriveEvent::BlockProposed {
+                event,
+                parents,
+                tracks,
+            }],
         )]);
         assert!(bad.is_err());
     }
@@ -1257,15 +1294,16 @@ mod tests {
         let header = ProposeBlockHeader {
             epoch: EpochNumber(10),
             group: GroupIndex(0),
-            block_number: BlockNumber(1),
-            spool_index: 0,
-            bit_count: 1,
-            bitmap_len: 1,
+            turn: 1,
+            receipts_root: Hash::zeroed(),
+            parent_count: 0,
+            track_count: 0,
         };
         let result = merge(vec![emitted(
             RawInstruction::ProposeBlock {
                 header,
-                bitmap: vec![1],
+                parents: vec![],
+                tracks: vec![],
             },
             vec![],
         )]);
@@ -1274,6 +1312,9 @@ mod tests {
 
     #[test]
     fn merge_multiple_instructions() {
+        use tape_core::block::BlockTrackEntry;
+        use tape_core::types::SpoolMask;
+
         let track1 = Address::new_unique();
         let owner = Address::new_unique();
 
@@ -1290,22 +1331,28 @@ mod tests {
             track_hash: Hash::default(),
         };
 
-        let bitmap = vec![0b0000_0001];
+        let tracks = vec![BlockTrackEntry::new(
+            track1,
+            SpoolMask::first_n(14),
+        )];
         let block_header = ProposeBlockHeader {
             epoch: EpochNumber(2),
             group: GroupIndex(0),
-            block_number: BlockNumber::zero(),
-            spool_index: 0,
-            bit_count: 1,
-            bitmap_len: 1,
+            turn: 0,
+            receipts_root: Hash::from([0xCC; 32]),
+            parent_count: 0,
+            track_count: 1,
         };
         let block_event = BlockProposed {
+            block_id: Hash::from([0xDD; 32]),
             epoch: EpochNumber(2),
             group: GroupIndex(0),
-            block_number: BlockNumber::zero(),
-            spool_index: 0,
+            turn: 0,
             node: Address::new_unique(),
-            bit_count: 1,
+            receipts_root: Hash::from([0xCC; 32]),
+            leader_spool: 0,
+            parent_count: 0,
+            track_count: 1,
         };
 
         let instructions = vec![
@@ -1332,9 +1379,14 @@ mod tests {
             emitted(
                 RawInstruction::ProposeBlock {
                     header: block_header,
-                    bitmap: bitmap.clone(),
+                    parents: vec![],
+                    tracks: tracks.clone(),
                 },
-                vec![TapedriveEvent::BlockProposed(block_event)],
+                vec![TapedriveEvent::BlockProposed {
+                    event: block_event,
+                    parents: vec![],
+                    tracks: tracks.clone(),
+                }],
             ),
         ];
 
@@ -1358,9 +1410,14 @@ mod tests {
         }
 
         match &merged[2] {
-            ParsedInstruction::BlockProposed { event, bitmap: b } => {
+            ParsedInstruction::BlockProposed {
+                event,
+                parents: p,
+                tracks: t,
+            } => {
                 assert_eq!(*event, block_event);
-                assert_eq!(b, &bitmap);
+                assert!(p.is_empty());
+                assert_eq!(t, &tracks);
             }
             _ => panic!("Expected BlockProposed"),
         }
@@ -1932,7 +1989,11 @@ mod tests {
     fn merge_wrong_event_type() {
         let result = merge(vec![emitted(
             RawInstruction::AdvanceEpoch,
-            vec![TapedriveEvent::BlockProposed(BlockProposed::zeroed())],
+            vec![TapedriveEvent::BlockProposed {
+                event: BlockProposed::zeroed(),
+                parents: vec![],
+                tracks: vec![],
+            }],
         )]);
         assert!(result.is_err());
     }

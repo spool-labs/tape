@@ -374,7 +374,7 @@ impl NodeConfig {
         })
     }
 
-    /// Load the Ed25519 vote authority keypair referenced by the config.
+    /// Load the vote authority keypair referenced by the config.
     pub fn load_vote_keypair(&self) -> Result<Keypair, NodeError> {
         load_ed25519_keypair(&self.node.vote_keypair).map_err(|error| {
             NodeError::Keypair(format!(
@@ -384,7 +384,7 @@ impl NodeConfig {
         })
     }
 
-    /// Load the node's Ed25519 TLS keypair, generating and persisting a fresh
+    /// Load the node's TLS keypair, generating and persisting a fresh
     /// one if `https.identity_keypair` does not yet exist.
     pub fn load_or_generate_tls_keypair(&self) -> Result<Keypair, NodeError> {
         ensure_ed25519_keypair(&self.https.identity_keypair).map_err(|error| {
@@ -441,7 +441,7 @@ pub struct IdentityConfig {
     )]
     pub node_keypair: PathBuf,
 
-    /// Path to the Ed25519 vote authority keypair.
+    /// Path to the vote authority keypair.
     #[serde(
         default = "default_vote_keypair_path",
         deserialize_with = "deserialize_pathbuf"

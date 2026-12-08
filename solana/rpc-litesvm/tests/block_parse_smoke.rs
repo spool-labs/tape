@@ -13,7 +13,7 @@ use tape_api::compute::{
 use tape_api::helpers::build_authority_with_tokens_ix;
 use tape_api::prelude::TAPENET_PROFILE;
 use tape_api::program::{MINT_ADDRESS, SPL_TOKEN_PROGRAM_ID};
-use tape_blocks::wire::Transaction;
+use tape_replay::wire::Transaction;
 use tape_core::types::coin::TAPE;
 use tape_crypto::address::Address;
 
@@ -23,7 +23,7 @@ const MINT_SIZE: usize = 82;
 const MINT_INITIALIZED_OFFSET: usize = 45;
 
 #[tokio::test]
-async fn fetched_block_is_parseable_by_tape_blocks() {
+async fn fetched_block_is_parseable_by_tape_replay() {
     let rpc = LiteSvmRpc::new();
     let payer = Keypair::new();
     let recipient = Pubkey::new_unique();
@@ -54,7 +54,7 @@ async fn fetched_block_is_parseable_by_tape_blocks() {
     rpc.warp_to_slot(slot + 1).expect("warp past tx slot");
     let block = rpc.get_block(slot + 1).await.expect("block exists");
 
-    let parsed = tape_blocks::parse(&block, TAPENET_PROFILE).expect("block should parse");
+    let parsed = tape_replay::parse(&block, TAPENET_PROFILE).expect("block should parse");
     assert_eq!(parsed.tx_count, 1, "block parser should see one transaction");
 }
 

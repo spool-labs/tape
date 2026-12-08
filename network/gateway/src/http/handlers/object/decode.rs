@@ -219,6 +219,12 @@ async fn fetch_decoding_slices<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     crate::metrics::inc_decode_result("insufficient_slices");
+    if track.is_registered() {
+        return Err(RouteError::ServiceUnavailable {
+            message: "track upload still propagating (< k verified slices)".into(),
+            retry_after_secs: 2,
+        });
+    }
     Err(RouteError::BadGateway(
         "insufficient verified slices for object decode".into(),
     ))

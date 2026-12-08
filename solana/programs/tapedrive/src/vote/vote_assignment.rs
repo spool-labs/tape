@@ -300,8 +300,7 @@ mod tests {
             spool_size: StorageUnits::zero(),
             max_reservation_epochs: 520,
             challenge_cadence: TEST_CHALLENGE_CADENCE,
-            block_size: DEFAULT_BLOCK_SIZE,
-            upload_window: DEFAULT_UPLOAD_WINDOW,
+            leader_window_slots: DEFAULT_LEADER_WINDOW_SLOTS,
         }
     }
 
@@ -357,10 +356,8 @@ mod tests {
             NodePreferences { spool_groups: MAX_LIVE_GROUPS + 1, ..settings() },
             NodePreferences { spool_groups: 0, ..settings() },
             NodePreferences { committee_size: MAX_GROUP_SIZE as u64 - 1, ..settings() },
-            NodePreferences { block_size: 0, ..settings() },
-            NodePreferences { block_size: MAX_BLOCK_SIZE + 1, ..settings() },
-            NodePreferences { upload_window: 0, ..settings() },
-            NodePreferences { upload_window: MAX_UPLOAD_WINDOW + 1, ..settings() },
+            NodePreferences { leader_window_slots: 0, ..settings() },
+            NodePreferences { leader_window_slots: MAX_LEADER_WINDOW_SLOTS + 1, ..settings() },
         ];
         for s in outside {
             let fixture = Fixture::with_settings(base, GroupIndex(0), 2, s);

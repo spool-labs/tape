@@ -20,8 +20,8 @@ use crate::http_util::{
 use crate::metrics::ApiMetrics;
 use crate::body::{
     get_object_list_limit, get_track_list_limit, read_body, touched_body,
-    watched_body, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT, SMALL_ANSWER_LIMIT,
-    SYNC_ANSWER_LIMIT,
+    watched_body, BLOCK_ANSWER_LIMIT, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT,
+    SMALL_ANSWER_LIMIT, SYNC_ANSWER_LIMIT,
 };
 use crate::watch::{Watch, current_slice_watch, paced_body, silence};
 
@@ -880,6 +880,64 @@ impl Api for HttpApi {
         self.record(node, "challenge", &resp, start, bytes_sent);
         check_status(resp).await?;
         Ok(ChallengeRes)
+    }
+
+    async fn submit_block_receipts(
+        &self,
+        node: Address,
+        req: &SubmitBlockReceiptsReq,
+    ) -> Result<SubmitBlockReceiptsRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let url = format!("{base}{BLOCK_RECEIPTS_PATH}");
+        let wire_req = SubmitReceiptsRequest {
+            receipts: req.receipts.clone(),
+        };
+        let body = wincode::serialize(&wire_req)
+            .map_err(|e| ApiError::Serialization(e.to_string()))?;
+
+        let bytes_sent = body.len() as u64;
+        let start = Instant::now();
+        let resp = stamp_request_id(
+            client
+                .post(&url)
+                .timeout(CHALLENGE_TIMEOUT)
+                .header("content-type", BINARY_CONTENT)
+                .body(body),
+        )
+        .send()
+        .await
+        .map_err(map_reqwest)?;
+
+        self.record(node, "submit_block_receipts", &resp, start, bytes_sent);
+        check_status(resp).await?;
+        Ok(SubmitBlockReceiptsRes)
+    }
+
+    async fn get_block(
+        &self,
+        node: Address,
+        req: &GetBlockReq,
+    ) -> Result<GetBlockRes, ApiError> {
+        let (client, base) = self.resolve(node)?;
+        let block_id = req.block_id.to_string();
+        let url = format!("{base}{}", block_url(&block_id));
+
+        let start = Instant::now();
+        let resp = stamp_request_id(client.get(&url).timeout(CHALLENGE_TIMEOUT))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        self.record(node, "get_block", &resp, start, 0);
+        let resp = check_status(resp).await?;
+        let bytes = read_body(resp, BLOCK_ANSWER_LIMIT).await?;
+        self.record_rx(node, "get_block", bytes.len() as u64);
+        let wire: BlockResponse = wincode::deserialize(&bytes)
+            .map_err(|e| ApiError::Serialization(e.to_string()))?;
+        Ok(GetBlockRes {
+            block_id: wire.block_id,
+            receipts: wire.receipts,
+        })
     }
 
     async fn get_health(

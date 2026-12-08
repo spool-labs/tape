@@ -32,6 +32,7 @@ use crate::core::metrics::NodeMetrics;
 use crate::core::state::StateBus;
 use crate::core::store_epoch::StoreEpoch;
 use crate::features::blacklist::BlacklistCache;
+use crate::features::block::handle::BlockHandle;
 use crate::features::ingest::pending_tracks::PendingTracks;
 use crate::features::challenge::handle::ChallengeHandle;
 use crate::features::http::admission::AdmissionLimiter;
@@ -59,6 +60,7 @@ pub struct NodeContext<Db: Store, Cluster: Api, Blockchain: Rpc> {
     pub api: Arc<Cluster>,
     pub admission: Arc<AdmissionLimiter>,
     pub challenge: Arc<ChallengeHandle>,
+    pub blocks: Arc<BlockHandle>,
     pub metrics: NodeMetrics,
 
     node_id: NodeId,
@@ -332,6 +334,11 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             params.profile,
             self.config.challenge_enabled(),
         );
+        let vote_keypair = Arc::new(self.vote_keypair);
+        let blocks = Arc::new(BlockHandle::new(
+            node_address,
+            Arc::clone(&vote_keypair),
+        ));
 
         Ok(Arc::new(NodeContext {
             node_id,
@@ -339,7 +346,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             params,
             config: Arc::new(self.config),
             keypair: Arc::new(self.keypair),
-            vote_keypair: Arc::new(self.vote_keypair),
+            vote_keypair,
             tls_keypair: self.tls_keypair,
             store: Arc::new(self.store),
             rpc: Arc::new(self.rpc),
@@ -353,6 +360,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             api: self.api,
             admission,
             challenge: Arc::new(challenge),
+            blocks,
             metrics: NodeMetrics,
             reclaim_pending: AtomicBool::new(false),
             fee_payer_balance: AtomicU64::new(UNSAMPLED_BALANCE),

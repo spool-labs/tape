@@ -67,6 +67,12 @@ pub async fn decode_track_range<Db: Store, Cluster: Api, Blockchain: Rpc>(
     .await;
     if windows.len() < k {
         debug!(track = %track_addr, failed = failures.len(), "gateway range read found too few slice windows");
+        if track.is_registered() {
+            return Err(RouteError::ServiceUnavailable {
+                message: "track upload still propagating (< k verified slice windows)".into(),
+                retry_after_secs: 2,
+            });
+        }
         return Err(RouteError::BadGateway("insufficient verified slice windows for range".into()));
     }
 

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use tape_blocks::ParsedInstruction;
+use tape_replay::ParsedInstruction;
 use tape_core::system::EpochPhase;
 use tape_core::types::EpochNumber;
 use tape_crypto::Address;

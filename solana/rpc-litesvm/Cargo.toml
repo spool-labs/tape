@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-tape-blocks = { path = "../../lib/blocks" }
+tape-replay = { path = "../../lib/replay" }
 tape-rpc.workspace = true
 async-trait = "0.1"
 solana-client.workspace = true

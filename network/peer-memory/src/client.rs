@@ -3,14 +3,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tape_protocol::api::{
     Api, ApiError, ChallengeReq, ChallengeRes, FindTrackByNameReq,
-    FindTrackByNameRes, FindTrackReq, FindTrackRes, GetHealthReq, GetHealthRes, GetSliceReq,
+    FindTrackByNameRes, FindTrackReq, FindTrackRes, GetBlockReq, GetBlockRes, GetHealthReq,
+    GetHealthRes, GetSliceReq,
     GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes,
     GetTrackDataReq, GetTrackDataRes, GetTrackNameReq, GetTrackNameRes, GetTrackProofReq,
     GetTrackProofRes, GetTrackReq, GetTrackRes, ListObjectsReq,
     ListObjectsRes, ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq,
     ListSharesByTapeRes, ListTracksByTapeReq, ListTracksByTapeRes, PeerReq, PeerRes, PutSliceReq,
-    PutSliceRes, RepairReq, RepairRes, SyncSlicesReq, SyncSlicesRes, SyncTrackDataReq,
-    SyncTrackDataRes,
+    PutSliceRes, RepairReq, RepairRes, SubmitBlockReceiptsReq, SubmitBlockReceiptsRes,
+    SyncSlicesReq, SyncSlicesRes, SyncTrackDataReq, SyncTrackDataRes,
 };
 use tape_crypto::Address;
 
@@ -47,6 +48,8 @@ impl MemoryApi {
             PeerReq::SyncTrackData(_) => PeerRes::SyncTrackData(Err(not_impl())),
             PeerReq::Repair(_) => PeerRes::Repair(Err(not_impl())),
             PeerReq::Challenge(_) => PeerRes::Challenge(Err(not_impl())),
+            PeerReq::SubmitBlockReceipts(_) => PeerRes::SubmitBlockReceipts(Err(not_impl())),
+            PeerReq::GetBlock(_) => PeerRes::GetBlock(Err(not_impl())),
             PeerReq::GetHealth(_) => PeerRes::GetHealth(Err(not_impl())),
         })
     }
@@ -187,6 +190,36 @@ impl Api for MemoryApi {
                 proofs: req.proofs.clone(),
             },
             Challenge
+        )
+    }
+
+    async fn submit_block_receipts(
+        &self,
+        node: Address,
+        req: &SubmitBlockReceiptsReq,
+    ) -> Result<SubmitBlockReceiptsRes, ApiError> {
+        dispatch!(
+            self,
+            node,
+            SubmitBlockReceiptsReq {
+                receipts: req.receipts.clone(),
+            },
+            SubmitBlockReceipts
+        )
+    }
+
+    async fn get_block(
+        &self,
+        node: Address,
+        req: &GetBlockReq,
+    ) -> Result<GetBlockRes, ApiError> {
+        dispatch!(
+            self,
+            node,
+            GetBlockReq {
+                block_id: req.block_id,
+            },
+            GetBlock
         )
     }
 

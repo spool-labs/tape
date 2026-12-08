@@ -22,8 +22,8 @@
 
 mod audit_log;
 mod auth_state;
-mod block;
 mod credential;
+mod block;
 mod event_log;
 mod ledger;
 mod meta;
@@ -47,13 +47,13 @@ mod track_scan;
 // Re-export operation traits
 pub use audit_log::AuditOps;
 pub use auth_state::AuthStateOps;
-pub use block::BlockOps;
 pub use credential::CredentialOps;
+pub use block::{BlockOps, TapeBlockStore};
 pub use event_log::EventLogOps;
 pub use ledger::{LedgerOps, ReserveOutcome, ReserveRequest};
 pub use meta::MetaOps;
 pub use object_info::ObjectInfoOps;
-pub use object_list::{ObjectListOps, ObjectListPage};
+pub use object_list::{ObjectListOps, ObjectListPage, PendingOverwriteOps};
 pub use object_metadata::ObjectMetadataOps;
 pub use policy::{PolicyDecision, PolicyOps};
 pub use removal::{RemovalOps, object_has_left, track_has_left};

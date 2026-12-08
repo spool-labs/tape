@@ -1,16 +1,15 @@
 use tape_store_api::Store;
-use tape_blocks::capture_block;
+use tape_replay::capture_block;
 use tape_core::snapshot::replay::SnapshotLog;
 use tape_core::types::EpochNumber;
-use tape_store::ops::{BlockOps, EventLogOps};
-use tape_store::types::BlockCursor;
+use tape_store::ops::EventLogOps;
 use tape_store::TapeStore;
 use tracing::debug;
 
 use crate::core::error::NodeError;
 use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::replay::types::ReplayBatch;
-use crate::features::store::apply::{apply_event, seal_epoch_blocks, ApplyParams, DeletePolicy};
+use crate::features::store::apply::{apply_event_with_seq, ApplyParams, DeletePolicy};
 use crate::features::store::manager::persist_batch;
 
 pub type ReplayPersistFn<Db> =
@@ -110,27 +109,13 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
             "bootstrap: applying snapshot log"
         );
 
-        let closed_at_slot = self
-            .store
-            .get_epoch_block_meta(log.epoch)
-            .map_err(store_error)?
-            .and_then(|meta| meta.closed_at_slot);
-        let mut sealed = false;
-
         // A snapshot log is a closed epoch, so no round still counts its deletes.
         for entry in &log.entries {
-            if !sealed {
-                if let Some(close_slot) = closed_at_slot {
-                    if entry.slot >= close_slot {
-                        seal_epoch_blocks(self.store, log.epoch, close_slot)?;
-                        sealed = true;
-                    }
-                }
-            }
-            for record in &entry.records {
-                apply_event(
+            for (seq, record) in entry.records.iter().enumerate() {
+                apply_event_with_seq(
                     self.store,
                     entry.slot,
+                    seq as u32,
                     entry.block_time,
                     &record.event,
                     self.params,
@@ -138,21 +123,6 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
                 )?;
             }
         }
-
-        if !sealed {
-            if let Some(close_slot) = closed_at_slot {
-                seal_epoch_blocks(self.store, log.epoch, close_slot)?;
-            }
-        }
-
-        // Restore the canonical global block/track-height cursor sealed with this snapshot.
-        self.store
-            .put_block_cursor(BlockCursor {
-                next_block_number: log.next_block_number,
-                next_track_height: log.next_track_height,
-                open_block_start_height: log.next_track_height,
-            })
-            .map_err(store_error)?;
 
         self.current_epoch = log.epoch;
         self.snapshot_epoch = Some(log.epoch);
@@ -169,9 +139,9 @@ fn store_error(error: impl std::fmt::Display) -> NodeError {
 mod tests {
     use bytemuck::Zeroable;
     use tape_api::event::{EpochAdvanced, TapeReserved};
-    use tape_blocks::ParsedInstruction;
+    use tape_replay::ParsedInstruction;
     use tape_core::encoding::TAPENET_PROFILE;
-    use tape_core::types::{BlockNumber, SlotNumber, TapeNumber};
+    use tape_core::types::{SlotNumber, TapeNumber};
     use tape_crypto::address::Address;
     use tape_crypto::tx::Txid;
     use tape_crypto::Hash;
@@ -257,8 +227,6 @@ mod tests {
             epoch: EPOCH,
             start_slot: block.slot,
             end_slot: block.slot,
-            next_block_number: BlockNumber::zero(),
-            next_track_height: 0,
             entries,
         };
 

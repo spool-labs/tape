@@ -89,8 +89,7 @@ pub fn process_start_network(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         spool_size: StorageUnits::zero(),
         max_reservation_epochs: archive.max_reservation_epochs,
         challenge_cadence,
-        block_size: args.block_size,
-        upload_window: args.upload_window,
+        leader_window_slots: args.leader_window_slots,
     };
 
     if !genesis_preferences.is_within(&system.get_preference_bounds()?) {

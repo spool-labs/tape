@@ -63,10 +63,8 @@ pub struct SimnetConfig {
     pub seed_accounts: Vec<SeededAccount>,
     /// Challenge rounds, shared by every node unless a node is set otherwise.
     pub challenge: ChallengeConfig,
-    /// Target coded tracks per group in a certification block.
-    pub block_size: u64,
-    /// Upload window in slots before a cut block freezes.
-    pub upload_window: u64,
+    /// Leader turn window in slots for block proposals.
+    pub leader_window_slots: u64,
     /// Close-out grace slots after `AdvanceEpoch` for previous-epoch blocks.
     pub close_grace_slots: u64,
 }
@@ -82,8 +80,7 @@ impl SimnetConfig {
             profile,
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
-            block_size: self.block_size,
-            upload_window: self.upload_window,
+            leader_window_slots: self.leader_window_slots,
             close_grace_slots: self.close_grace_slots,
             ..GenesisConfig::simnet()
         })
@@ -102,8 +99,7 @@ impl Default for SimnetConfig {
             file_log: false,
             seed_accounts: Vec::new(),
             challenge: ChallengeConfig { enabled: force_challenge() },
-            block_size: 1,
-            upload_window: 6,
+            leader_window_slots: GenesisConfig::simnet().leader_window_slots,
             close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
         }
     }

@@ -898,27 +898,43 @@ fn set_vote_authority() -> Case {
 }
 
 fn propose_block() -> Case {
+    use tape_core::block::{
+        scheduled_leader, BlockTrackEntry, DEFAULT_LEADER_WINDOW_SLOTS,
+        MAX_BLOCK_PARENTS, MAX_TRACKS_PER_BLOCK,
+    };
+
     let mut rng = StdRng::seed_from_u64(SEED);
     let (keys, group) = make_signing_group(&mut rng);
     let system = System {
         current_epoch: CURR,
         ..make_system()
     };
-    let epoch = Epoch {
+    let mut epoch = Epoch {
         nonce: NONCE,
         total_groups: MAX_LIVE_GROUPS,
         ..make_epoch(CURR, EpochPhase::Active)
     };
-    let signer = keys.into_iter().next().expect("signer");
+    epoch.preferences.leader_window_slots = DEFAULT_LEADER_WINDOW_SLOTS;
 
-    let bitmap = vec![0xFFu8; MAX_BLOCK_BITMAP_BYTES];
+    // measuring_env starts at clock.slot = 0 -> turn = 0.
+    let turn = 0u64;
+    let leader = scheduled_leader(&NONCE, LAST_GROUP, turn, WIDTH as u8) as usize;
+    let signer = keys.into_iter().nth(leader).expect("leader signer");
+
+    let parents: Vec<Hash> = (0..MAX_BLOCK_PARENTS)
+        .map(|i| Hash::from([(i + 1) as u8; 32]))
+        .collect();
+    let mask = tape_core::types::SpoolMask::first_n(14);
+    let tracks: Vec<BlockTrackEntry> = (0..MAX_TRACKS_PER_BLOCK)
+        .map(|i| BlockTrackEntry::new(Address::new([(i + 1) as u8; 32]), mask))
+        .collect();
     let header = ProposeBlockHeader {
         epoch: CURR,
         group: LAST_GROUP,
-        block_number: BlockNumber(42),
-        spool_index: 0,
-        bit_count: MAX_GROUP_BLOCK_TRACKS as u32,
-        bitmap_len: MAX_BLOCK_BITMAP_BYTES as u32,
+        turn,
+        receipts_root: Hash::from([0xAA; 32]),
+        parent_count: parents.len() as u64,
+        track_count: tracks.len() as u64,
     };
 
     let accounts = vec![
@@ -930,9 +946,10 @@ fn propose_block() -> Case {
 
     Case {
         instruction: "ProposeBlock",
-        name: format!("{MAX_BLOCK_BITMAP_BYTES}B bitmap"),
+        name: format!("{MAX_BLOCK_PARENTS} parents, {MAX_TRACKS_PER_BLOCK} tracks"),
         budget: PROPOSE_BLOCK_CU,
-        ix: build_propose_block_ix(signer.address(), CURR, header, &bitmap).expect("propose ix"),
+        ix: build_propose_block_ix(signer.address(), CURR, header, &parents, &tracks)
+            .expect("propose ix"),
         accounts,
         signers: vec![signer],
     }

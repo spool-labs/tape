@@ -258,6 +258,22 @@ impl Api for HybridApi {
         self.direct.challenge(node, req).await
     }
 
+    async fn submit_block_receipts(
+        &self,
+        node: Address,
+        req: &SubmitBlockReceiptsReq,
+    ) -> Result<SubmitBlockReceiptsRes, ApiError> {
+        self.direct.submit_block_receipts(node, req).await
+    }
+
+    async fn get_block(
+        &self,
+        node: Address,
+        req: &GetBlockReq,
+    ) -> Result<GetBlockRes, ApiError> {
+        self.direct.get_block(node, req).await
+    }
+
     async fn get_health(
         &self,
         node: Address,

@@ -1,34 +1,34 @@
-//! Block certification columns: track height index, block cuts, and per-spool bitmaps.
+//! Block certification columns and certified-cutover overwrite parking.
 
+use tape_crypto::{Address, Hash};
+use tape_blocks::BlockRecord;
 use tape_store_api::Column;
 
-use crate::types::{
-    BlockBitmapKey, BlockBitmapRecord, BlockCut, BlockNumberKey, TrackHeightEntry, TrackHeightKey,
-};
+use crate::types::{BlockKey, BlockTurnKey, PendingObjectOverwrite};
 
-/// Append-only global coded track height index (`track_height -> TrackHeightEntry`).
-pub struct TrackHeightCol;
-
-impl Column for TrackHeightCol {
-    const CF_NAME: &'static str = "track_height";
-    type Key = TrackHeightKey;
-    type Value = TrackHeightEntry;
-}
-
-/// Global certification block cuts (`block_number -> BlockCut`).
+/// Persisted certification block proposals keyed by `(epoch, group, block_id)`.
 pub struct BlockCol;
 
 impl Column for BlockCol {
-    const CF_NAME: &'static str = "block";
-    type Key = BlockNumberKey;
-    type Value = BlockCut;
+    const CF_NAME: &'static str = "block_proposal";
+    type Key = BlockKey;
+    type Value = BlockRecord;
 }
 
-/// First valid per-spool certification bitmap for a `(block_number, group, spool_index)`.
-pub struct BlockBitmapCol;
+/// First-block-per-`(epoch, group, turn)` equivocation guard (`BlockTurnKey -> block_id`).
+pub struct BlockTurnCol;
 
-impl Column for BlockBitmapCol {
-    const CF_NAME: &'static str = "block_bitmap";
-    type Key = BlockBitmapKey;
-    type Value = BlockBitmapRecord;
+impl Column for BlockTurnCol {
+    const CF_NAME: &'static str = "block_turn";
+    type Key = BlockTurnKey;
+    type Value = Hash;
+}
+
+/// Coded named-object overwrites parked until the replacement track reaches block finality.
+pub struct PendingObjectOverwriteCol;
+
+impl Column for PendingObjectOverwriteCol {
+    const CF_NAME: &'static str = "pending_object_overwrite";
+    type Key = Address;
+    type Value = PendingObjectOverwrite;
 }

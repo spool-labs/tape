@@ -8,7 +8,7 @@
 //! float ops and no local clock.
 
 use tape_core::bft::is_supermajority;
-use tape_core::block::{MAX_BLOCK_SIZE, MAX_UPLOAD_WINDOW};
+use tape_core::block::MAX_LEADER_WINDOW_SLOTS;
 use tape_core::system::NodePreferences;
 use tape_core::types::{BasisPoints, EpochDuration, SpoolCount, StorageUnits, TAPE};
 use tape_protocol::ProtocolState;
@@ -74,8 +74,7 @@ pub fn tally_preferences(
     let mut spool_sizes: Vec<ValueAndWeight> = Vec::new();
     let mut max_reservation_epochs: Vec<ValueAndWeight> = Vec::new();
     let mut challenge_cadences: Vec<ValueAndWeight> = Vec::new();
-    let mut block_sizes: Vec<ValueAndWeight> = Vec::new();
-    let mut upload_windows: Vec<ValueAndWeight> = Vec::new();
+    let mut leader_window_slots: Vec<ValueAndWeight> = Vec::new();
 
     for vote in votes {
         let preferences = vote.preferences;
@@ -92,8 +91,7 @@ pub fn tally_preferences(
         spool_sizes.push((preferences.spool_size.0, weight));
         max_reservation_epochs.push((preferences.max_reservation_epochs, weight));
         challenge_cadences.push((preferences.challenge_cadence, weight));
-        block_sizes.push((preferences.block_size, weight));
-        upload_windows.push((preferences.upload_window, weight));
+        leader_window_slots.push((preferences.leader_window_slots, weight));
 
         total_weight = total_weight.saturating_add(weight);
     }
@@ -146,13 +144,10 @@ pub fn tally_preferences(
         // The longest interval two thirds of the weight voted at or above.
         challenge_cadence: quorum_above(&challenge_cadences, total_weight)
             .max(bounds.challenge_cadence),
-        // Weighted medians for async block certification parameters, bounded by protocol caps.
-        block_size: weighted_median(&block_sizes, total_weight)
-            .min(MAX_BLOCK_SIZE)
-            .max(bounds.block_size),
-        upload_window: weighted_median(&upload_windows, total_weight)
-            .min(MAX_UPLOAD_WINDOW)
-            .max(bounds.upload_window),
+        // Weighted median for leader turn window, bounded by protocol caps.
+        leader_window_slots: weighted_median(&leader_window_slots, total_weight)
+            .min(MAX_LEADER_WINDOW_SLOTS)
+            .max(bounds.leader_window_slots),
     })
 }
 
@@ -623,8 +618,7 @@ mod tests {
                 spool_size: StorageUnits(row[8]),
                 max_reservation_epochs: row[9],
                 challenge_cadence: row[10],
-                block_size: 1,
-                upload_window: 1,
+                leader_window_slots: 1,
             }
         }
 
@@ -828,8 +822,7 @@ mod tests {
         fn block_preferences_weighted_medians_and_bounds() {
             let bounds = NodePreferences {
                 spool_groups: 1,
-                block_size: 1,
-                upload_window: 1,
+                leader_window_slots: 1,
                 ..NodePreferences::zeroed()
             };
             let current = NodePreferences {
@@ -839,32 +832,28 @@ mod tests {
             let votes = vec![
                 PreferenceVote {
                     preferences: NodePreferences {
-                        block_size: 50,
-                        upload_window: 100,
+                        leader_window_slots: 4,
                         ..NodePreferences::zeroed()
                     },
                     weight: SpoolCount(2),
                 },
                 PreferenceVote {
                     preferences: NodePreferences {
-                        block_size: 200,
-                        upload_window: 600,
+                        leader_window_slots: 10,
                         ..NodePreferences::zeroed()
                     },
                     weight: SpoolCount(3),
                 },
                 PreferenceVote {
                     preferences: NodePreferences {
-                        block_size: 9_999,
-                        upload_window: 9_999,
+                        leader_window_slots: 9_999,
                         ..NodePreferences::zeroed()
                     },
                     weight: SpoolCount(2),
                 },
             ];
             let res = tally_preferences(&votes, current, bounds).expect("tally");
-            assert_eq!(res.block_size, 200);
-            assert_eq!(res.upload_window, 600);
+            assert_eq!(res.leader_window_slots, 10);
 
             // Order independence.
             let mut rev = votes.clone();
@@ -874,23 +863,20 @@ mod tests {
             // Clamping to ceiling and floor.
             let over = vec![PreferenceVote {
                 preferences: NodePreferences {
-                    block_size: MAX_BLOCK_SIZE + 50,
-                    upload_window: MAX_UPLOAD_WINDOW + 50,
+                    leader_window_slots: MAX_LEADER_WINDOW_SLOTS + 50,
                     ..NodePreferences::zeroed()
                 },
                 weight: SpoolCount(1),
             }];
             let clamped_hi = tally_preferences(&over, current, bounds).expect("hi");
-            assert_eq!(clamped_hi.block_size, MAX_BLOCK_SIZE);
-            assert_eq!(clamped_hi.upload_window, MAX_UPLOAD_WINDOW);
+            assert_eq!(clamped_hi.leader_window_slots, MAX_LEADER_WINDOW_SLOTS);
 
             let under = vec![PreferenceVote {
                 preferences: NodePreferences::zeroed(),
                 weight: SpoolCount(1),
             }];
             let clamped_lo = tally_preferences(&under, current, bounds).expect("lo");
-            assert_eq!(clamped_lo.block_size, 1);
-            assert_eq!(clamped_lo.upload_window, 1);
+            assert_eq!(clamped_lo.leader_window_slots, 1);
         }
     }
 }

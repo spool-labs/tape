@@ -277,7 +277,7 @@ async fn immutable_tracks_inner() {
     assert_eq!(read_private(&reader, &vault_key, "vault/late.bin").await, late);
 
     // A write under a name the tape holds lands as a new track, the name moves
-    // to it, and the old track stays where it was.
+    // to it once the replacement certifies, and the old track stays where it was.
     let second = vec![0xC3u8; 40 * 1024];
     let moved = vault_writer
         .put_object(&vault, "vault/page.bin", &second, None)
@@ -297,6 +297,10 @@ async fn immutable_tracks_inner() {
     assert_eq!(latest.address(), moved);
     let old = owner.get_track(&vault_page).await.expect("old track stays");
     assert!(old.is_immutable() && old.is_certified());
+    scenario
+        .wait_for_certified_track(&moved, Duration::from_secs(60))
+        .await
+        .expect("overwrite track should certify via block");
     assert_eq!(read_private(&reader, &vault_key, "vault/page.bin").await, second);
 
     harness.stop_all().await.expect("stop runtimes");

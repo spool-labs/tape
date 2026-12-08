@@ -1,7 +1,7 @@
 use tape_api::program::prelude::*;
 
-pub fn process_set_block_size(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
-    let args = SetBlockSize::try_from_bytes(data)?;
+pub fn process_set_leader_window_slots(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
+    let args = SetLeaderWindowSlots::try_from_bytes(data)?;
     let [
         fee_payer_info,
         authority_info,
@@ -22,7 +22,9 @@ pub fn process_set_block_size(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         .as_account::<System>(&tapedrive::ID)?;
 
     let bounds = system.get_preference_bounds()?;
-    if args.block_size < bounds.floor.block_size || args.block_size > bounds.ceiling.block_size {
+    if args.leader_window_slots < bounds.floor.leader_window_slots
+        || args.leader_window_slots > bounds.ceiling.leader_window_slots
+    {
         return Err(ProgramError::InvalidArgument);
     }
 
@@ -34,7 +36,7 @@ pub fn process_set_block_size(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
         return Err(ProgramError::InvalidAccountData);
     }
 
-    node.preferences.block_size = args.block_size;
+    node.preferences.leader_window_slots = args.leader_window_slots;
 
     Ok(())
 }
@@ -42,20 +44,21 @@ pub fn process_set_block_size(accounts: &[AccountInfo<'_>], data: &[u8]) -> Prog
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tape_core::block::MAX_LEADER_WINDOW_SLOTS;
     use tape_test::*;
 
-    fn vote(block_size: u64, expected: Result<(), ProgramError>) {
+    fn vote(leader_window_slots: u64, expected: Result<(), ProgramError>) {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
         let (system_address, _) = system_pda();
         let (node_address, _) = node_pda(authority.into());
         let node_key: Pubkey = node_address.into();
 
-        let instruction = build_set_block_size_ix(
+        let instruction = build_set_leader_window_slots_ix(
             fee_payer.into(),
             authority.into(),
             node_address,
-            block_size,
+            leader_window_slots,
         );
 
         let system = System {
@@ -70,7 +73,7 @@ mod tests {
         };
         let voted = Node {
             preferences: NodePreferences {
-                block_size,
+                leader_window_slots,
                 ..node.preferences
             },
             ..node
@@ -96,11 +99,11 @@ mod tests {
     }
 
     #[test]
-    fn set_block_size_and_bounds() {
+    fn set_leader_window_slots_and_bounds() {
         vote(0, Err(ProgramError::InvalidArgument));
         vote(1, Ok(()));
-        vote(DEFAULT_BLOCK_SIZE, Ok(()));
-        vote(MAX_BLOCK_SIZE, Ok(()));
-        vote(MAX_BLOCK_SIZE + 1, Err(ProgramError::InvalidArgument));
+        vote(10, Ok(()));
+        vote(MAX_LEADER_WINDOW_SLOTS, Ok(()));
+        vote(MAX_LEADER_WINDOW_SLOTS + 1, Err(ProgramError::InvalidArgument));
     }
 }

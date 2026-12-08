@@ -48,6 +48,16 @@ pub fn process_propose_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
         return Err(TapeError::BadEpochState.into());
     }
 
+    if voting_epoch_id.0 > 1 {
+        let cutoff = voting_epoch
+            .start_slot
+            .0
+            .saturating_add(system.effective_close_grace_slots());
+        if Clock::get()?.slot <= cutoff {
+            return Err(TapeError::TooSoon.into());
+        }
+    }
+
     let target_epoch = target_epoch_info
         .is_epoch(target_epoch_id)?
         .as_account::<Epoch>(&tapedrive::ID)?;
@@ -173,7 +183,8 @@ mod tests {
             bitmap: Tail::new(bitmap_len as u64, bitmap_len as u64),
         };
 
-        let env = test_env();
+        let mut env = test_env();
+        env.set_slot(system.effective_close_grace_slots() + 1);
         env.process_instruction(
             &instruction,
             &accounts,

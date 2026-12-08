@@ -286,19 +286,25 @@ fn capture_instruction(
         ParsedInstruction::DeleteTrack { event, .. } => {
             capture_delete(*current_epoch, tx_id, actor, event)
         }
-        ParsedInstruction::BlockProposed { event, bitmap } => Captured {
+        ParsedInstruction::BlockProposed {
+            event,
+            parents,
+            tracks,
+        } => Captured {
             event: captured_event(
                 event.epoch,
                 tx_id,
                 actor,
                 ReplayableEvent::BlockProposed {
+                    block_id: event.block_id,
                     epoch: event.epoch,
                     group: event.group,
-                    block_number: event.block_number,
-                    spool_index: event.spool_index,
+                    turn: event.turn,
+                    leader_spool: event.leader_spool as u8,
                     node: event.node,
-                    bit_count: event.bit_count as u32,
-                    bitmap: bitmap.clone(),
+                    receipts_root: event.receipts_root,
+                    parents: parents.clone(),
+                    tracks: tracks.clone(),
                 },
             ),
             raw_track: None,
@@ -742,8 +748,7 @@ mod tests {
     };
     use tape_core::types::coin::TAPE;
     use tape_core::types::{
-        BlockNumber, EpochNumber, SlotNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber,
-        TrackNumber,
+        EpochNumber, SlotNumber, SpoolIndex, StorageUnits, StripeCount, TapeNumber, TrackNumber,
     };
     use tape_crypto::address::Address;
     use tape_crypto::merkle::root_from_leaf_hashes;
@@ -895,17 +900,27 @@ mod tests {
     }
 
     fn block_proposed_instruction(epoch: EpochNumber) -> ParsedInstruction {
-        let bitmap = vec![0b0000_0001];
+        use tape_core::block::BlockTrackEntry;
+        use tape_core::types::SpoolMask;
+
+        let tracks = vec![BlockTrackEntry::new(
+            Address::new_unique(),
+            SpoolMask::first_n(14),
+        )];
         ParsedInstruction::BlockProposed {
             event: BlockProposed {
+                block_id: Hash::from([0x11; 32]),
                 epoch,
                 group: GroupIndex(0),
-                block_number: BlockNumber(1),
-                spool_index: 0,
+                turn: 1,
                 node: Address::new_unique(),
-                bit_count: 1,
+                receipts_root: Hash::from([0x22; 32]),
+                leader_spool: 0,
+                parent_count: 0,
+                track_count: 1,
             },
-            bitmap,
+            parents: vec![],
+            tracks,
         }
     }
 

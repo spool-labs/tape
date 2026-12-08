@@ -2,7 +2,7 @@ use tape_core::snapshot::replay::ReplayRecord;
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::Hash;
 
-pub use tape_blocks::RawTrack;
+pub use tape_replay::RawTrack;
 
 #[derive(Debug, Clone)]
 pub struct ReplayBatch {

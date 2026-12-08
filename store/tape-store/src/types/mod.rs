@@ -17,18 +17,17 @@ pub use enums::{
 
 // Re-export key types
 pub use keys::{
-    AuditKey, BlockBitmapKey, BlockNumberKey, EpochKey, EventLogKey, LedgerReservationKey,
+    AuditKey, BlockKey, BlockTurnKey, EpochKey, EventLogKey, LedgerReservationKey,
     MultipartPartChunkKey, MultipartPartKey, ObjectListKey, PendingWriteChunkKey, PendingWriteKey,
     PolicyRuleKey, RemovalKey, ShareByReaderKey, ShareKey, SliceKey, SnapshotArtifactKey,
-    TrackHeightKey, TrackLookupKey, UnitKey,
+    TrackLookupKey, UnitKey,
 };
 
 // Re-export value types
 pub use values::{
-    AppliedMigration, AuditEntry, AuthState, BlockBitmapRecord, BlockCursor, BlockCut,
-    BudgetLimits, CountedTrack, Credential, CredentialCaps, EpochBlockMeta, LedgerEntry,
-    LedgerReservation, MultipartPart, MultipartPartChunk, MultipartUpload, MULTIPART_CHUNK_BYTES,
-    ObjectListEntry, ObjectMetadata, PendingOp, PendingState, PendingWrite, PendingWriteChunk,
-    PENDING_WRITE_CHUNK_BYTES, PolicyRule, ShareRecord, SliceWrite, SnapshotArtifact, TapeInfo,
-    TrackHeightEntry,
+    AppliedMigration, AuditEntry, AuthState, BudgetLimits, CountedTrack, Credential,
+    CredentialCaps, LedgerEntry, LedgerReservation, MultipartPart, MultipartPartChunk,
+    MultipartUpload, MULTIPART_CHUNK_BYTES, ObjectListEntry, ObjectMetadata, PendingObjectOverwrite,
+    PendingOp, PendingState, PendingWrite, PendingWriteChunk, PENDING_WRITE_CHUNK_BYTES,
+    PolicyRule, ShareRecord, SliceWrite, SnapshotArtifact, TapeInfo,
 };

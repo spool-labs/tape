@@ -10,8 +10,8 @@ use tracing::warn;
 use tape_api::compute::{MAX_COMPUTE_UNIT_LIMIT, TRACK_WRITE_CU};
 use tape_api::event::TrackWritten;
 use tape_api::instruction::{build_track_write_ix, track_write_ix_len, MAX_INLINE_WRITE};
-use tape_blocks::wire::Transaction;
-use tape_blocks::{parse_events, TapedriveEvent};
+use tape_replay::wire::Transaction;
+use tape_replay::{parse_events, TapedriveEvent};
 use tape_core::prelude::{BlobEncoding, CompressedTrack, StorageUnits};
 use tape_core::track::data::{
     get_key_hash, BlobData, BlobDataSlice, BlobInfo, KeyInput, KeyInputSlice, TrackMeta,

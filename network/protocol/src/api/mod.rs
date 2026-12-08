@@ -46,6 +46,8 @@ pub trait Api: Send + Sync + 'static {
     async fn sync_track_data(&self, node: Address, req: &SyncTrackDataReq) -> Result<SyncTrackDataRes, ApiError>;
     async fn repair(&self, node: Address, req: &RepairReq) -> Result<RepairRes, ApiError>;
     async fn challenge(&self, node: Address, req: &ChallengeReq) -> Result<ChallengeRes, ApiError>;
+    async fn submit_block_receipts(&self, node: Address, req: &SubmitBlockReceiptsReq) -> Result<SubmitBlockReceiptsRes, ApiError>;
+    async fn get_block(&self, node: Address, req: &GetBlockReq) -> Result<GetBlockRes, ApiError>;
     async fn get_health(&self, node: Address, req: &GetHealthReq) -> Result<GetHealthRes, ApiError>;
 
     fn accepted_bytes(&self) -> u64 { 0 }

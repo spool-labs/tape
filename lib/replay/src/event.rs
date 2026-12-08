@@ -1,13 +1,15 @@
 //! Tapedrive event parsing from the data of `Event` inner instructions.
 
 use tape_api::event::{
-    AssignmentFinalized, BlockProposed, CommissionClaimed, EpochAdvanced, EpochCommitted,
-    EpochCreated, EventType, NodeEvicted, NodeJoinedCommittee, NodeRegistered, PermissionClosed,
-    PermissionCreated, PoolAdvanced, SnapshotFinalized, SpoolSynced, StakeDeposited,
-    StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed, TapeExtended, TapeKeyRotated,
-    TapeRenewed, TapeReserved, TapeRewound, TrackDeleted, TrackInvalidated, TrackWritten,
-    VoteProposed, VoteRecorded,
+    parse_block_proposed_event, AssignmentFinalized, BlockProposed, CommissionClaimed,
+    EpochAdvanced, EpochCommitted, EpochCreated, EventType, NodeEvicted, NodeJoinedCommittee,
+    NodeRegistered, PermissionClosed, PermissionCreated, PoolAdvanced, SnapshotFinalized,
+    SpoolSynced, StakeDeposited, StakeUnlockRequested, StakeWithdrawn, StandbyVoted, TapeClosed,
+    TapeExtended, TapeKeyRotated, TapeRenewed, TapeReserved, TapeRewound, TrackDeleted,
+    TrackInvalidated, TrackWritten, VoteProposed, VoteRecorded,
 };
+use tape_core::block::BlockTrackEntry;
+use tape_crypto::Hash;
 
 use crate::error::ParseError;
 
@@ -28,7 +30,11 @@ pub enum TapedriveEvent {
     EpochCreated(EpochCreated),
     EpochCommitted(EpochCommitted),
     EpochAdvanced(EpochAdvanced),
-    BlockProposed(BlockProposed),
+    BlockProposed {
+        event: BlockProposed,
+        parents: Vec<Hash>,
+        tracks: Vec<BlockTrackEntry>,
+    },
     TrackDeleted(TrackDeleted),
     TrackInvalidated(TrackInvalidated),
     TrackWritten(TrackWritten),
@@ -104,9 +110,13 @@ pub fn parse_event_data(data: &[u8]) -> Result<TapedriveEvent, ParseError> {
             Ok(TapedriveEvent::EpochAdvanced(event))
         }
         EventType::BlockProposed => {
-            let event = bytemuck::try_pod_read_unaligned::<BlockProposed>(event_data)
-                .map_err(|_| ParseError::InvalidEvent)?;
-            Ok(TapedriveEvent::BlockProposed(event))
+            let (event, parents, tracks) =
+                parse_block_proposed_event(event_data).map_err(|_| ParseError::InvalidEvent)?;
+            Ok(TapedriveEvent::BlockProposed {
+                event,
+                parents,
+                tracks,
+            })
         }
         EventType::TrackDeleted => {
             let event = bytemuck::try_pod_read_unaligned::<TrackDeleted>(event_data)
@@ -274,8 +284,7 @@ mod tests {
                 spool_size: StorageUnits::zero(),
                 max_reservation_epochs: 0,
                 challenge_cadence: 0,
-                block_size: 0,
-                upload_window: 0,
+                leader_window_slots: 10,
             },
             nonce: Hash::default(),
             subsidy: TAPE(0),
@@ -294,23 +303,40 @@ mod tests {
     }
 
     #[test]
-    fn parse_block_proposed_event() {
+    fn parse_block_proposed_event_test() {
+        use tape_api::event::encode_block_proposed_event;
+        use tape_core::types::SpoolMask;
+
         let node = Address::new_unique();
+        let parents = vec![Hash::from([0x11; 32])];
+        let tracks = vec![BlockTrackEntry::new(
+            Address::new_unique(),
+            SpoolMask::first_n(14),
+        )];
         let event = BlockProposed {
+            block_id: Hash::from([0x99; 32]),
             epoch: EpochNumber(10),
             group: GroupIndex(2),
-            block_number: BlockNumber(7),
-            spool_index: 3,
+            turn: 7,
             node,
-            bit_count: 16,
+            receipts_root: Hash::from([0xAA; 32]),
+            leader_spool: 3,
+            parent_count: parents.len() as u64,
+            track_count: tracks.len() as u64,
         };
 
-        let data = encode_event(EventType::BlockProposed, &event);
+        let data = encode_block_proposed_event(&event, &parents, &tracks);
         let parsed = parse_event_data(&data).unwrap();
 
         match parsed {
-            TapedriveEvent::BlockProposed(e) => {
+            TapedriveEvent::BlockProposed {
+                event: e,
+                parents: p,
+                tracks: t,
+            } => {
                 assert_eq!(e, event);
+                assert_eq!(p, parents);
+                assert_eq!(t, tracks);
             }
             _ => panic!("Expected BlockProposed event"),
         }

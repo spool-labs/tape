@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
-use tape_blocks::ParsedInstruction;
+use tape_replay::ParsedInstruction;
 use tape_core::encoding::ErasureCode;
 use tape_core::object::object_etag;
 use tape_core::snapshot::replay::ReplayTrackObject;
@@ -118,6 +118,7 @@ pub struct PendingNamedObject {
     pub etag: Hash,
     pub block_time: Option<i64>,
     pub content_type: ContentType,
+    pub is_certified: bool,
 }
 
 #[derive(Debug, Default)]
@@ -762,6 +763,7 @@ impl PendingTracks {
                 etag: object_etag(&state, blob),
                 block_time,
                 content_type: object.content_type,
+                is_certified: state.is_certified(),
             });
         }
 

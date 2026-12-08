@@ -8,7 +8,7 @@ use tape_api::event::{
     PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, VoteRecorded,
 };
 use tape_api::state::Epoch;
-use tape_blocks::ParsedInstruction;
+use tape_replay::ParsedInstruction;
 use tape_peer_manager::PeerNode;
 use tape_core::types::coin::TAPE;
 use tape_core::system::{EpochPhase, NodePreferences, VoteKind};

@@ -5,12 +5,12 @@ use std::time::Duration;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::snapshot_tape_pda;
-use tape_blocks::ParsedInstruction;
+use tape_replay::ParsedInstruction;
 use tape_core::system::{EpochPhase, VoteKind};
 use tape_core::types::{EpochNumber, SlotNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_protocol::{Api, ProtocolState, ReaderScores};
-use tape_store::ops::{EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
+use tape_store::ops::{BlockOps, EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -268,6 +268,10 @@ where
             .store
             .delete_snapshot_epoch(epoch)
             .map_err(|e| NodeError::Store(format!("delete_snapshot_epoch: {e}")))?;
+        self.context
+            .store
+            .prune_block_epoch(epoch)
+            .map_err(|e| NodeError::Store(format!("prune_block_epoch: {e}")))?;
 
         debug!(epoch = epoch.0, "snapshot: finalized local cleanup complete");
         Ok(())
@@ -504,7 +508,7 @@ mod tests {
     use tape_api::event::{SpoolSynced, VoteProposed};
     use tape_api::program::tapedrive::snapshot_proposal_pda;
     use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent};
-    use tape_core::types::{BlockNumber, SlotNumber};
+    use tape_core::types::SlotNumber;
     use tape_crypto::tx::Txid;
     use tape_crypto::Address;
 
@@ -535,13 +539,15 @@ mod tests {
             tx_id: Txid::default(),
             actor: None,
             event: ReplayableEvent::BlockProposed {
+                block_id: Hash::from([0x11; 32]),
                 epoch: target,
                 group: tape_core::spooler::GroupIndex(0),
-                block_number: BlockNumber::zero(),
-                spool_index: 0,
+                turn: 1,
+                leader_spool: 0,
                 node: Address::from([3u8; 32]),
-                bit_count: 1,
-                bitmap: vec![0b1],
+                receipts_root: Hash::default(),
+                parents: vec![],
+                tracks: vec![],
             },
         };
         ctx.store
@@ -557,6 +563,10 @@ mod tests {
         ctx.store
             .set_sync_cursor(SlotNumber(grace_end + 1), None)
             .expect("advance sync cursor past close grace");
+        harness
+            .rpc()
+            .warp_to_slot(grace_end + 1)
+            .expect("warp litesvm past close grace");
 
         let candidate = build_snapshot(&ctx, ctx.state(), target, &cancel)
             .await

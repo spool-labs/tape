@@ -8,9 +8,8 @@
 //! - TrackLookupKey: (tape, tape_number BE, track_number BE) (48 bytes)
 //! - RemovalKey: (tape, tape_number BE, epoch BE) (48 bytes)
 //! - SnapshotArtifactKey: (epoch BE, group BE, chunk BE) (24 bytes)
-//! - TrackHeightKey: track_height BE (8 bytes)
-//! - BlockNumberKey: block_number BE (8 bytes)
-//! - BlockBitmapKey: (block_number BE, group BE, spool_index) (17 bytes)
+//! - BlockKey: (epoch BE, group BE, block_id) (48 bytes)
+//! - BlockTurnKey: (epoch BE, group BE, turn BE) (24 bytes)
 //! - MissingTrackKey: (position, origin, virtual group BE, track) (36 bytes)
 //! - SpoolStateKey: (position, virtual group BE) (3 bytes)
 //! - OwnerKey: (epoch BE, stored spool BE) (10 bytes)
@@ -23,7 +22,7 @@ use std::mem::MaybeUninit;
 use serde::{Deserialize, Serialize};
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
-use tape_core::types::{BlockNumber, EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
+use tape_core::types::{EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use tape_recover::track::TrackOrigin;
@@ -517,114 +516,46 @@ impl<'de> SchemaRead<'de> for SnapshotArtifactKey {
     }
 }
 
-/// Key for the append-only coded track height index (8 bytes).
+/// Key for certification block proposals (48 bytes).
 ///
-/// Format: `[track_height BE 8 bytes]`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TrackHeightKey(pub u64);
-
-impl TrackHeightKey {
-    pub const SIZE: usize = 8;
-
-    pub fn new(height: u64) -> Self {
-        Self(height)
-    }
-}
-
-impl SchemaWrite for TrackHeightKey {
-    type Src = Self;
-
-    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
-        Ok(Self::SIZE)
-    }
-
-    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        writer.write_exact(&src.0.to_be_bytes())?;
-        Ok(())
-    }
-}
-
-impl<'de> SchemaRead<'de> for TrackHeightKey {
-    type Dst = Self;
-
-    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<TrackHeightKey>) -> ReadResult<()> {
-        let bytes: [u8; 8] = unsafe { reader.get_t()? };
-        dst.write(TrackHeightKey(u64::from_be_bytes(bytes)));
-        Ok(())
-    }
-}
-
-/// Key for global certification block cuts (8 bytes).
+/// Format: `[epoch BE 8 bytes][group BE 8 bytes][block_id 32 bytes]`
 ///
-/// Format: `[block_number BE 8 bytes]`
+/// Enables:
+/// - Prefix scan / prune by epoch (8 bytes)
+/// - Prefix scan by `(epoch, group)` (16 bytes)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BlockNumberKey(pub BlockNumber);
-
-impl BlockNumberKey {
-    pub const SIZE: usize = 8;
-
-    pub fn new(block_number: BlockNumber) -> Self {
-        Self(block_number)
-    }
-}
-
-impl SchemaWrite for BlockNumberKey {
-    type Src = Self;
-
-    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
-        Ok(Self::SIZE)
-    }
-
-    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        writer.write_exact(&src.0.as_u64().to_be_bytes())?;
-        Ok(())
-    }
-}
-
-impl<'de> SchemaRead<'de> for BlockNumberKey {
-    type Dst = Self;
-
-    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockNumberKey>) -> ReadResult<()> {
-        let bytes: [u8; 8] = unsafe { reader.get_t()? };
-        dst.write(BlockNumberKey(BlockNumber(u64::from_be_bytes(bytes))));
-        Ok(())
-    }
-}
-
-/// Key for per-spool certification bitmaps (17 bytes).
-///
-/// Format: `[block_number BE 8 bytes][group BE 8 bytes][spool_index 1 byte]`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BlockBitmapKey {
-    pub block_number: BlockNumber,
+pub struct BlockKey {
+    pub epoch: EpochNumber,
     pub group: GroupIndex,
-    pub spool_index: u8,
+    pub block_id: Hash,
 }
 
-impl BlockBitmapKey {
-    pub const SIZE: usize = 17;
+impl BlockKey {
+    pub const SIZE: usize = 48;
+    pub const EPOCH_PREFIX_SIZE: usize = 8;
     pub const GROUP_PREFIX_SIZE: usize = 16;
 
-    pub fn new(block_number: BlockNumber, group: GroupIndex, spool_index: u8) -> Self {
+    pub fn new(epoch: EpochNumber, group: GroupIndex, block_id: Hash) -> Self {
         Self {
-            block_number,
+            epoch,
             group,
-            spool_index,
+            block_id,
         }
     }
 
-    pub fn group_prefix(
-        block_number: BlockNumber,
-        group: GroupIndex,
-    ) -> [u8; Self::GROUP_PREFIX_SIZE] {
+    pub fn epoch_prefix(epoch: EpochNumber) -> [u8; Self::EPOCH_PREFIX_SIZE] {
+        epoch.as_u64().to_be_bytes()
+    }
+
+    pub fn group_prefix(epoch: EpochNumber, group: GroupIndex) -> [u8; Self::GROUP_PREFIX_SIZE] {
         let mut buf = [0u8; Self::GROUP_PREFIX_SIZE];
-        buf[0..8].copy_from_slice(&block_number.as_u64().to_be_bytes());
+        buf[0..8].copy_from_slice(&epoch.as_u64().to_be_bytes());
         buf[8..16].copy_from_slice(&group.0.to_be_bytes());
         buf
     }
 }
 
-impl SchemaWrite for BlockBitmapKey {
+impl SchemaWrite for BlockKey {
     type Src = Self;
 
     fn size_of(_src: &Self::Src) -> WriteResult<usize> {
@@ -632,24 +563,86 @@ impl SchemaWrite for BlockBitmapKey {
     }
 
     fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
-        writer.write_exact(&src.block_number.as_u64().to_be_bytes())?;
+        writer.write_exact(&src.epoch.as_u64().to_be_bytes())?;
         writer.write_exact(&src.group.0.to_be_bytes())?;
-        writer.write_exact(&[src.spool_index])?;
+        writer.write_exact(src.block_id.as_ref())?;
         Ok(())
     }
 }
 
-impl<'de> SchemaRead<'de> for BlockBitmapKey {
+impl<'de> SchemaRead<'de> for BlockKey {
     type Dst = Self;
 
-    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockBitmapKey>) -> ReadResult<()> {
-        let block_bytes: [u8; 8] = unsafe { reader.get_t()? };
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockKey>) -> ReadResult<()> {
+        let epoch_bytes: [u8; 8] = unsafe { reader.get_t()? };
         let group_bytes: [u8; 8] = unsafe { reader.get_t()? };
-        let spool_bytes: [u8; 1] = unsafe { reader.get_t()? };
-        dst.write(BlockBitmapKey {
-            block_number: BlockNumber(u64::from_be_bytes(block_bytes)),
+        let id_bytes: [u8; 32] = unsafe { reader.get_t()? };
+        dst.write(BlockKey {
+            epoch: EpochNumber(u64::from_be_bytes(epoch_bytes)),
             group: GroupIndex(u64::from_be_bytes(group_bytes)),
-            spool_index: spool_bytes[0],
+            block_id: Hash::from(id_bytes),
+        });
+        Ok(())
+    }
+}
+
+/// Key for per-turn block equivocation index (24 bytes).
+///
+/// Format: `[epoch BE 8 bytes][group BE 8 bytes][turn BE 8 bytes]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockTurnKey {
+    pub epoch: EpochNumber,
+    pub group: GroupIndex,
+    pub turn: u64,
+}
+
+impl BlockTurnKey {
+    pub const SIZE: usize = 24;
+    pub const EPOCH_PREFIX_SIZE: usize = 8;
+    pub const GROUP_PREFIX_SIZE: usize = 16;
+
+    pub fn new(epoch: EpochNumber, group: GroupIndex, turn: u64) -> Self {
+        Self { epoch, group, turn }
+    }
+
+    pub fn epoch_prefix(epoch: EpochNumber) -> [u8; Self::EPOCH_PREFIX_SIZE] {
+        epoch.as_u64().to_be_bytes()
+    }
+
+    pub fn group_prefix(epoch: EpochNumber, group: GroupIndex) -> [u8; Self::GROUP_PREFIX_SIZE] {
+        let mut buf = [0u8; Self::GROUP_PREFIX_SIZE];
+        buf[0..8].copy_from_slice(&epoch.as_u64().to_be_bytes());
+        buf[8..16].copy_from_slice(&group.0.to_be_bytes());
+        buf
+    }
+}
+
+impl SchemaWrite for BlockTurnKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(&src.epoch.as_u64().to_be_bytes())?;
+        writer.write_exact(&src.group.0.to_be_bytes())?;
+        writer.write_exact(&src.turn.to_be_bytes())?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for BlockTurnKey {
+    type Dst = Self;
+
+    fn read(reader: &mut Reader<'de>, dst: &mut MaybeUninit<BlockTurnKey>) -> ReadResult<()> {
+        let epoch_bytes: [u8; 8] = unsafe { reader.get_t()? };
+        let group_bytes: [u8; 8] = unsafe { reader.get_t()? };
+        let turn_bytes: [u8; 8] = unsafe { reader.get_t()? };
+        dst.write(BlockTurnKey {
+            epoch: EpochNumber(u64::from_be_bytes(epoch_bytes)),
+            group: GroupIndex(u64::from_be_bytes(group_bytes)),
+            turn: u64::from_be_bytes(turn_bytes),
         });
         Ok(())
     }

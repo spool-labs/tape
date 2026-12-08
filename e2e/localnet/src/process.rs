@@ -441,6 +441,7 @@ fn open_admission_block() -> String {
     block
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_node_yaml(
     id: usize,
     port: u16,

@@ -8,6 +8,7 @@ members = [
   "lib/core",
   "lib/crypto",
   "solana/framework",
+  "lib/replay",
   "lib/blocks",
   "lib/blacklist",
   "lib/rack",
@@ -79,6 +80,7 @@ default-members = [
   "lib/core",
   "lib/crypto",
   "solana/framework",
+  "lib/replay",
   "lib/blocks",
   "lib/blacklist",
   "lib/rack",
@@ -128,6 +130,7 @@ keywords = ["object", "storage", "solana"]
 
 [workspace.dependencies]
 tape-api = { version = "0.6.0", path = "./solana/api" }
+tape-replay = { version = "0.6.0", path = "./lib/replay" }
 tape-blocks = { version = "0.6.0", path = "./lib/blocks" }
 tape-blacklist = { version = "0.6.0", path = "./lib/blacklist" }
 tape-rack = { version = "0.6.0", path = "./lib/rack" }

@@ -453,13 +453,25 @@ mod tests {
     }
 
     async fn snapshot_harness() -> NodeHarness {
-        NodeHarness::builder()
+        let harness = NodeHarness::builder()
             .nodes(25)
             .phase(EpochPhase::Snapshot)
             .no_prev_snapshot_tape()
             .build()
             .await
-            .expect("build harness")
+            .expect("build harness");
+        let state = harness.ctx_for(0).state();
+        let grace_end = state
+            .current
+            .epoch
+            .start_slot
+            .0
+            .saturating_add(state.system.effective_close_grace_slots());
+        harness
+            .rpc()
+            .warp_to_slot(grace_end + 1)
+            .expect("warp past close grace");
+        harness
     }
 
     async fn has_vote_account(ctx: &TestContext, candidate: &SnapshotCandidate) -> bool {

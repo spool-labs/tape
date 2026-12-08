@@ -8,13 +8,12 @@ use solana_keypair::Keypair;
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::spooler::{GroupIndex, VirtualGroup};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{BlockNumber, EpochNumber};
+use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
-use tape_store::ops::{BlockOps, SliceOps, SpoolOps, TrackOps};
-use tape_store::types::BlockCut;
+use tape_store::ops::{BlockOps, ObjectInfoOps, SliceOps, SpoolOps, TrackOps};
 
 use crate::gateway::TestGateway;
 use crate::scenario::SimnetScenario;
@@ -238,60 +237,13 @@ impl SimnetScenario<'_> {
         }
     }
 
-    /// Wait until every running storage node has cut `block_number`.
-    pub async fn wait_for_block_cut(
+    /// Wait until every running storage node has ingested at least `min_blocks`
+    /// block proposals for `(epoch, group)`.
+    pub async fn wait_for_blocks(
         &self,
-        block_number: BlockNumber,
-        timeout: Duration,
-    ) -> Result<BlockCut> {
-        let start = Instant::now();
-        loop {
-            let mut running = 0usize;
-            let mut sample: Option<BlockCut> = None;
-            let mut all_have = true;
-
-            for node in self.harness.nodes() {
-                if !node.is_running() {
-                    continue;
-                }
-                running += 1;
-                match node.context().store.get_block_cut(block_number)? {
-                    Some(cut) => {
-                        if sample.is_none() {
-                            sample = Some(cut);
-                        }
-                    }
-                    None => {
-                        all_have = false;
-                    }
-                }
-            }
-
-            if running > 0 && all_have {
-                if let Some(cut) = sample {
-                    return Ok(cut);
-                }
-            }
-
-            if start.elapsed() >= timeout {
-                let slot = self.harness.chain().current_slot().await.unwrap_or(0);
-                bail!(
-                    "timed out after {:?} waiting for block_number {block_number} cut (slot={slot})",
-                    timeout
-                );
-            }
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Wait until at least `min_bitmaps` distinct `ProposeBlock` bitmaps are
-    /// recorded for `(block_number, group)` on all running storage nodes.
-    pub async fn wait_for_block_bitmaps(
-        &self,
-        block_number: BlockNumber,
+        epoch: EpochNumber,
         group: GroupIndex,
-        min_bitmaps: usize,
+        min_blocks: usize,
         timeout: Duration,
     ) -> Result<usize> {
         let start = Instant::now();
@@ -307,20 +259,21 @@ impl SimnetScenario<'_> {
                 let count = node
                     .context()
                     .store
-                    .iter_block_bitmaps(block_number, group)?
+                    .iter_group_blocks(epoch, group)?
                     .len();
                 min_seen = min_seen.min(count);
             }
 
-            if running > 0 && min_seen >= min_bitmaps {
+            if running > 0 && min_seen >= min_blocks {
                 return Ok(min_seen);
             }
 
             if start.elapsed() >= timeout {
                 let slot = self.harness.chain().current_slot().await.unwrap_or(0);
                 bail!(
-                    "timed out after {:?} waiting for >= {min_bitmaps} bitmaps on (block={block_number}, group={}) (slot={slot}, min_seen={min_seen})",
+                    "timed out after {:?} waiting for >= {min_blocks} blocks on (epoch={}, group={}) (slot={slot}, min_seen={min_seen})",
                     timeout,
+                    epoch.0,
                     group.0
                 );
             }
@@ -333,12 +286,11 @@ impl SimnetScenario<'_> {
         let slot = self.harness.chain().current_slot().await.unwrap_or(0);
         let epoch_info = match self.read_epoch().await {
             Ok(e) => format!(
-                "epoch={} phase={:?} start_slot={} block_size={} upload_window={}",
+                "epoch={} phase={:?} start_slot={} leader_window_slots={}",
                 e.id.0,
                 e.state.phase(),
                 e.start_slot.0,
-                e.preferences.block_size,
-                e.preferences.upload_window,
+                e.preferences.leader_window_slots,
             ),
             Err(err) => format!("epoch=<err: {err}>"),
         };
@@ -349,35 +301,80 @@ impl SimnetScenario<'_> {
                 continue;
             }
             let ctx = node.context();
-            let track_state = ctx
-                .store
-                .get_track(*track)
-                .ok()
-                .flatten()
-                .map(|t| format!("state={:?} group={} track={}", t.state, t.group.0, t.track_number.0))
+            let track_row = ctx.store.get_track(*track).ok().flatten();
+            let obj_info = ctx.store.get_object_info(*track).ok().flatten();
+            let track_state = track_row
+                .as_ref()
+                .map(|t| format!("state={:?} vg={} track={}", t.state, t.group.0, t.track_number.0))
                 .unwrap_or_else(|| "missing".into());
-            let cursor = ctx.store.get_block_cursor().unwrap_or_default();
-            let blocks = ctx.store.iter_blocks_for_epoch(epoch_id).unwrap_or_default();
+            let obj_summary = match &obj_info {
+                Some(tape_store::types::ObjectInfo::Valid {
+                    registered_epoch,
+                    certified_epoch,
+                    ..
+                }) => format!("reg_ep={} cert_ep={:?}", registered_epoch.0, certified_epoch.map(|e| e.0)),
+                Some(other) => format!("{other:?}"),
+                None => "obj=none".into(),
+            };
+            let live_group = track_row
+                .as_ref()
+                .and_then(|t| {
+                    let st = ctx.state();
+                    tape_core::spooler::GroupFold::new(st.current.epoch.total_groups)
+                        .map(|f| f.live_group(t.group))
+                })
+                .unwrap_or(GroupIndex(0));
+            let blocks = ctx.store.iter_group_blocks(epoch_id, live_group).unwrap_or_default();
             let block_summary: Vec<String> = blocks
                 .iter()
-                .map(|(num, cut)| {
-                    let bms = ctx
-                        .store
-                        .iter_block_bitmaps(*num, GroupIndex(0))
-                        .map(|v| v.len())
-                        .unwrap_or(0);
+                .map(|(_, rec)| {
                     format!(
-                        "#{num}[{}..{},freeze={},g0_bms={bms}]",
-                        cut.start_height, cut.end_height, cut.freeze_slot.0
+                        "t{}(s{},p={},tr={},d={},fin={})",
+                        rec.turn,
+                        rec.leader_spool,
+                        rec.parents.len(),
+                        rec.tracks.len(),
+                        rec.leader_count(),
+                        rec.finalized,
                     )
                 })
                 .collect();
+            let reg_ep_blocks = match obj_info {
+                Some(tape_store::types::ObjectInfo::Valid { registered_epoch, .. })
+                    if registered_epoch != epoch_id =>
+                {
+                    let prev_blocks = ctx
+                        .store
+                        .iter_group_blocks(registered_epoch, live_group)
+                        .unwrap_or_default();
+                    let bs: Vec<String> = prev_blocks
+                        .iter()
+                        .map(|(_, rec)| {
+                            format!(
+                                "t{}(s{},tr={},d={},fin={})",
+                                rec.turn,
+                                rec.leader_spool,
+                                rec.tracks.len(),
+                                rec.leader_count(),
+                                rec.finalized,
+                            )
+                        })
+                        .collect();
+                    format!(" reg_ep_blocks=[{}]", bs.join(", "))
+                }
+                _ => String::new(),
+            };
+            let has_local_slice = track_row.as_ref().is_some_and(|t| {
+                (0..ctx.params().n()).any(|pos| {
+                    ctx.store
+                        .has_slice(t.group.spool_at(pos), *track)
+                        .unwrap_or(false)
+                })
+            });
             lines.push(format!(
-                "  node-{}: {track_state} cursor=(blk={},h={},open={}) blocks=[{}]",
+                "  node-{}: {track_state} {obj_summary} lg={} has_slice={has_local_slice} cur_blocks=[{}]{reg_ep_blocks}",
                 node.id(),
-                cursor.next_block_number,
-                cursor.next_track_height,
-                cursor.open_block_start_height,
+                live_group.0,
                 block_summary.join(", "),
             ));
         }

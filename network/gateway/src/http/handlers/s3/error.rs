@@ -201,6 +201,11 @@ impl From<RouteError> for S3Error {
             RouteError::RangeNotSatisfiable(total) => Self::InvalidRange(total),
             RouteError::BadRequest(message) => Self::InvalidRequest(message),
             RouteError::Forbidden(message) => Self::AccessDenied(message),
+            RouteError::ServiceUnavailable {
+                retry_after_secs, ..
+            } => Self::SlowDown {
+                retry_after_seconds: retry_after_secs,
+            },
             RouteError::BadGateway(message) | RouteError::Internal(message) => {
                 Self::Internal(message)
             }

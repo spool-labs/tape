@@ -69,9 +69,9 @@ mod tests {
 
     use super::*;
 
-    const EPOCH_SIZE: usize = 280;
+    const EPOCH_SIZE: usize = 272;
 
-    // Epoch layout is 280 bytes with no trailing padding.
+    // Epoch layout is 272 bytes with no trailing padding.
     #[test]
     fn epoch_size() {
         assert_eq!(size_of::<Epoch>(), EPOCH_SIZE);

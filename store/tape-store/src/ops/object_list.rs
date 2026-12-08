@@ -3,12 +3,12 @@
 use tape_store_api::{Column, Direction, Store};
 use tape_crypto::address::Address;
 
-use crate::columns::ObjectListCol;
+use crate::columns::{ObjectListCol, PendingObjectOverwriteCol};
 use crate::error::{Result, TapeStoreError};
 use crate::ops::object_info::ObjectInfoOps;
 use crate::ops::removal::object_has_left;
 use crate::ops::tape::TapeOps;
-use crate::types::{ObjectInfo, ObjectListEntry, ObjectListKey};
+use crate::types::{ObjectInfo, ObjectListEntry, ObjectListKey, PendingObjectOverwrite};
 use crate::TapeStore;
 
 /// One page of a listing scan.
@@ -188,6 +188,61 @@ impl<S: Store> ObjectListOps for TapeStore<S> {
         }
 
         Ok(page)
+    }
+}
+
+/// Operations for coded named-object overwrites parked until block certification.
+pub trait PendingOverwriteOps {
+    fn put_pending_object_overwrite(
+        &self,
+        track: Address,
+        pending: &PendingObjectOverwrite,
+    ) -> Result<()>;
+
+    fn get_pending_object_overwrite(
+        &self,
+        track: Address,
+    ) -> Result<Option<PendingObjectOverwrite>>;
+
+    fn take_pending_object_overwrite(
+        &self,
+        track: Address,
+    ) -> Result<Option<PendingObjectOverwrite>>;
+
+    fn delete_pending_object_overwrite(&self, track: Address) -> Result<()>;
+}
+
+impl<S: Store> PendingOverwriteOps for TapeStore<S> {
+    fn put_pending_object_overwrite(
+        &self,
+        track: Address,
+        pending: &PendingObjectOverwrite,
+    ) -> Result<()> {
+        self.put::<PendingObjectOverwriteCol>(&track, pending)?;
+        Ok(())
+    }
+
+    fn get_pending_object_overwrite(
+        &self,
+        track: Address,
+    ) -> Result<Option<PendingObjectOverwrite>> {
+        Ok(self.get::<PendingObjectOverwriteCol>(&track)?)
+    }
+
+    fn take_pending_object_overwrite(
+        &self,
+        track: Address,
+    ) -> Result<Option<PendingObjectOverwrite>> {
+        let existing = self.get::<PendingObjectOverwriteCol>(&track)?;
+        if existing.is_some() {
+            self.delete::<PendingObjectOverwriteCol>(&track)?;
+        }
+        Ok(existing)
+    }
+
+    fn delete_pending_object_overwrite(&self, track: Address) -> Result<()> {
+        self.delete::<PendingObjectOverwriteCol>(&track)?;
+        Ok(())
     }
 }
 

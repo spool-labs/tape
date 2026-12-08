@@ -6,7 +6,7 @@ use solana_account::Account;
 use solana_hash::Hash;
 use solana_transaction::versioned::VersionedTransaction;
 use rpc_litesvm::LiteSvmRpc;
-use tape_blocks::wire::Block;
+use tape_replay::wire::Block;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::types::{BasisPoints, BlockHeight, ContentType, StorageUnits};
 use tape_crypto::Address;

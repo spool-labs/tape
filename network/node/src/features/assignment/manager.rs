@@ -6,7 +6,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::program::tapedrive::blacklist_pda;
 use tape_api::state::Epoch;
-use tape_blocks::ParsedInstruction;
+use tape_replay::ParsedInstruction;
 use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
 use tape_core::track::data::BlobData;
 use tape_core::track::types::CompressedTrack;

@@ -4,7 +4,6 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use tape_core::types::NodeId;
 
-#[derive(Debug)]
 pub struct HarnessNode {
     pub index: usize,
     pub node_id: NodeId,
@@ -15,7 +14,20 @@ pub struct HarnessNode {
     vote_keypair: Arc<Keypair>,
 }
 
+impl std::fmt::Debug for HarnessNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessNode")
+            .field("index", &self.index)
+            .field("node_id", &self.node_id)
+            .field("authority", &self.authority)
+            .field("vote_authority", &self.vote_authority)
+            .field("node_address", &self.node_address)
+            .finish()
+    }
+}
+
 impl HarnessNode {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: usize,
         node_id: NodeId,

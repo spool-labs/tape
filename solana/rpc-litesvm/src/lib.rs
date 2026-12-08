@@ -489,7 +489,7 @@ impl Rpc for LiteSvmRpc {
         Ok(LITESVM_GENESIS_HASH)
     }
 
-    async fn get_block(&self, slot: u64) -> Result<tape_blocks::wire::Block, RpcError> {
+    async fn get_block(&self, slot: u64) -> Result<tape_replay::wire::Block, RpcError> {
         let inner = self
             .inner
             .lock()
@@ -503,7 +503,7 @@ impl Rpc for LiteSvmRpc {
         let data = inner.slots.get(&slot).ok_or(RpcError::SlotSkipped)?;
 
         data.to_ui_confirmed_block()
-            .and_then(tape_blocks::wire::Block::try_from)
+            .and_then(tape_replay::wire::Block::try_from)
             .map_err(|e| RpcError::Internal(format!("failed to encode block: {e}")))
     }
 

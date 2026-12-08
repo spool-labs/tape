@@ -51,15 +51,15 @@ use tape_node::features::bootstrap::{discovery, fetch};
 use tape_peer_http::{HttpApi, HttpApiBuilder, TRANSFER_CEILING};
 use tape_peer_manager::PeerManager;
 use tape_protocol::api::{
-    CertifyReq, CertifyRes, ChallengeReq, ChallengeRes, FindTrackByNameReq,
-    FindTrackByNameRes, FindTrackReq, FindTrackRes, GetHealthReq, GetHealthRes,
-    GetSliceReq, GetSliceRes, GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq,
-    GetTrackByNumberRes, GetTrackDataReq, GetTrackDataRes, GetTrackNameReq,
-    GetTrackNameRes, GetTrackProofReq, GetTrackProofRes, GetTrackReq, GetTrackRes,
-    InvalidateReq, InvalidateRes, ListObjectsReq, ListObjectsRes, ListSharesByReaderReq,
-    ListSharesByReaderRes, ListSharesByTapeReq, ListSharesByTapeRes, ListTracksByTapeReq,
-    ListTracksByTapeRes, PutSliceReq, PutSliceRes, RepairReq, RepairRes, SyncSlicesReq,
-    SyncSlicesRes, SyncTrackDataReq, SyncTrackDataRes, VoteReq, VoteRes,
+    ChallengeReq, ChallengeRes, FindTrackByNameReq, FindTrackByNameRes, FindTrackReq,
+    FindTrackRes, GetBlockReq, GetBlockRes, GetHealthReq, GetHealthRes, GetSliceReq, GetSliceRes,
+    GetSliceWindowReq, GetSliceWindowRes, GetTrackByNumberReq, GetTrackByNumberRes,
+    GetTrackDataReq, GetTrackDataRes, GetTrackNameReq, GetTrackNameRes, GetTrackProofReq,
+    GetTrackProofRes, GetTrackReq, GetTrackRes, ListObjectsReq, ListObjectsRes,
+    ListSharesByReaderReq, ListSharesByReaderRes, ListSharesByTapeReq, ListSharesByTapeRes,
+    ListTracksByTapeReq, ListTracksByTapeRes, PutSliceReq, PutSliceRes, RepairReq, RepairRes,
+    SubmitBlockReceiptsReq, SubmitBlockReceiptsRes, SyncSlicesReq, SyncSlicesRes, SyncTrackDataReq,
+    SyncTrackDataRes,
 };
 use tape_protocol::fetch::fetch_state_with_commitment;
 use tape_protocol::{Api, ApiError, ReaderScores};
@@ -494,6 +494,7 @@ fn get_call_error(error: &ApiError) -> CallError {
         ApiError::BlacklistedObject => "blacklisted".to_string(),
         ApiError::NotInCommittee => "not in committee".to_string(),
         ApiError::StaleTrackProof => "stale proof".to_string(),
+        ApiError::UploadWindowExpired => "upload window expired".to_string(),
         ApiError::Other(_) => "other".to_string(),
     };
     CallError {
@@ -736,32 +737,34 @@ impl Api for TimedApi {
         self.time("repair", node, self.inner.repair(node, req)).await
     }
 
-    async fn certify(
-        &self,
-        node: Address,
-        req: &CertifyReq,
-    ) -> Result<CertifyRes, ApiError> {
-        self.time("certify", node, self.inner.certify(node, req)).await
-    }
-
-    async fn invalidate(
-        &self,
-        node: Address,
-        req: &InvalidateReq,
-    ) -> Result<InvalidateRes, ApiError> {
-        self.time("invalidate", node, self.inner.invalidate(node, req)).await
-    }
-
-    async fn vote(&self, node: Address, req: &VoteReq) -> Result<VoteRes, ApiError> {
-        self.time("vote", node, self.inner.vote(node, req)).await
-    }
-
     async fn challenge(
         &self,
         node: Address,
         req: &ChallengeReq,
     ) -> Result<ChallengeRes, ApiError> {
         self.time("challenge", node, self.inner.challenge(node, req)).await
+    }
+
+    async fn submit_block_receipts(
+        &self,
+        node: Address,
+        req: &SubmitBlockReceiptsReq,
+    ) -> Result<SubmitBlockReceiptsRes, ApiError> {
+        self.time(
+            "submit_block_receipts",
+            node,
+            self.inner.submit_block_receipts(node, req),
+        )
+        .await
+    }
+
+    async fn get_block(
+        &self,
+        node: Address,
+        req: &GetBlockReq,
+    ) -> Result<GetBlockRes, ApiError> {
+        self.time("get_block", node, self.inner.get_block(node, req))
+            .await
     }
 
     async fn get_health(

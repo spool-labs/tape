@@ -11,7 +11,7 @@ use tape_crypto::address::Address;
 use tape_node::features::ingest::pending_tracks::{PendingNamedObject, PendingTracks};
 use tape_store::TapeStore;
 use tape_store::error::TapeStoreError;
-use tape_store::ops::{ObjectListOps, TapeOps, object_has_left, track_has_left};
+use tape_store::ops::{ObjectListOps, TapeOps, TrackOps, object_has_left, track_has_left};
 use tape_store::types::{ObjectListEntry, PendingOp, PendingState};
 
 use crate::staging::StagingStore;
@@ -75,7 +75,17 @@ pub fn resolve_object_with_pending<Db: Store>(
             .is_some_and(|track| !track_has_left(tape_row.as_ref(), &track))
     });
 
-    if let Some(entry) = confirmed.filter(|object| pending_is_newer(stored.as_ref(), object)) {
+    let stored_is_certified = stored.as_ref().is_some_and(|entry| {
+        store
+            .get_track(entry.track)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.is_certified())
+    });
+
+    if let Some(entry) = confirmed.filter(|object| {
+        pending_is_newer(stored.as_ref(), object) && (!stored_is_certified || object.is_certified)
+    }) {
         return Ok(Some(ResolvedObject {
             track_address: entry.track_address,
             size: entry.size,
@@ -259,6 +269,7 @@ mod tests {
             etag: Hash::default(),
             block_time: None,
             content_type: ContentType::TextHtml,
+            is_certified: true,
         }
     }
 

@@ -99,8 +99,6 @@ fn sample_log() -> SnapshotLog {
         epoch: EPOCH,
         start_slot: SlotNumber(100),
         end_slot: SlotNumber(100),
-        next_block_number: BlockNumber::zero(),
-        next_track_height: 0,
         entries: vec![SnapshotEntry {
             slot: SlotNumber(100),
             block_time: Some(1_700_000_000),
@@ -229,6 +227,8 @@ fn serve(
         | PeerReq::SyncTrackData(_)
         | PeerReq::Repair(_)
         | PeerReq::Challenge(_)
+        | PeerReq::SubmitBlockReceipts(_)
+        | PeerReq::GetBlock(_)
         | PeerReq::GetHealth(_) => {
             PeerRes::GetHealth(Err(ApiError::Other("unexpected request".into())))
         }

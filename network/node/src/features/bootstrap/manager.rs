@@ -31,7 +31,7 @@ use crate::features::ingest::fetch::fetch_blocks_ordered;
 use crate::features::bootstrap::{block, discovery, fetch, validate};
 use crate::features::replay::engine::{ReplayEngine, ReplayPersistFn};
 use crate::features::state::handlers::ProtocolStateHandlers;
-use crate::features::store::apply::{seed_epoch_block_meta, ApplyParams};
+use crate::features::store::apply::ApplyParams;
 use crate::features::store::manager::persist_batch;
 
 const BOOTSTRAP_EPOCH: EpochNumber = EpochNumber(0);
@@ -192,11 +192,10 @@ where
         .get_sync_cursor()
         .map_err(|error| NodeError::Store(format!("get_sync_cursor: {error}")))?;
 
-    let close_grace = checkpoint.state.system.effective_close_grace_slots();
     let mut replay = ReplayEngine::new(
         context.store.as_ref(),
         BOOTSTRAP_EPOCH,
-        ApplyParams::from_network(context.params(), close_grace),
+        ApplyParams::from_network(context.params()),
     );
 
     if let Some(cursor) = cursor {
@@ -317,7 +316,6 @@ where
                 .rpc
                 .get_epoch_with_commitment(FIRST_LIVE_EPOCH, CommitmentLevel::Finalized, None)
                 .await?;
-            seed_epoch_block_meta(context.store.as_ref(), &epoch, None)?;
 
             execute_block_phase(
                 context,
@@ -447,7 +445,6 @@ where
         .rpc
         .get_epoch_with_commitment(FIRST_LIVE_EPOCH, CommitmentLevel::Finalized, None)
         .await?;
-    seed_epoch_block_meta(context.store.as_ref(), &epoch, None)?;
 
     execute_block_phase(
         context,
@@ -576,21 +573,6 @@ where
     }
 
     context.bootstrap.begin_snapshot_replay(epoch.0);
-    if !epoch.is_zero() {
-        if let Ok(epoch_account) = context
-            .rpc
-            .get_epoch_with_commitment(epoch, CommitmentLevel::Finalized, None)
-            .await
-        {
-            let closed_at = context
-                .rpc
-                .get_epoch_with_commitment(epoch.next(), CommitmentLevel::Finalized, None)
-                .await
-                .ok()
-                .map(|next| next.start_slot);
-            seed_epoch_block_meta(context.store.as_ref(), &epoch_account, closed_at)?;
-        }
-    }
     let decoded = fetch::fetch_and_decode_epoch(context, epoch, scores, cancel).await?;
     replay.apply_snapshot_log(&decoded.log)?;
     fetch::persist_snapshot_metadata(context.store.as_ref(), epoch, &decoded)?;
@@ -677,14 +659,6 @@ where
     Blockchain: Rpc,
 {
     context.set_state(checkpoint.state.clone())?;
-    seed_epoch_block_meta(context.store.as_ref(), &checkpoint.state.current.epoch, None)?;
-    if let Some(prev) = checkpoint.state.previous.as_ref() {
-        seed_epoch_block_meta(
-            context.store.as_ref(),
-            &prev.epoch,
-            Some(checkpoint.state.current.epoch.start_slot),
-        )?;
-    }
     if let Err(error) = context.refresh_peers().await {
         warn!(error = %error, "peer resolution failed during bootstrap");
     }
@@ -972,10 +946,7 @@ mod tests {
         let mut replay = ReplayEngine::new(
             context.store.as_ref(),
             EPOCH,
-            ApplyParams::from_network(
-                context.params(),
-                context.state().system.effective_close_grace_slots(),
-            ),
+            ApplyParams::from_network(context.params()),
         );
         let mut parent = None;
         for slot in [advanced, joined] {

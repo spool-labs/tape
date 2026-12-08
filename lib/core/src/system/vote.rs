@@ -98,7 +98,7 @@ mod tests {
         );
 
         let other = NodePreferences {
-            block_size: 200,
+            leader_window_slots: 20,
             ..settings
         };
         assert_ne!(vote_hash, hash_assignment_vote(&root, &other));

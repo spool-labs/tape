@@ -10,6 +10,7 @@ use tape_api::event::{
 };
 use tape_api::instruction::{self as ix, TapeInstruction};
 use tape_api::program::tapedrive::{TrackAddress, ID as TAPE_PROGRAM_ID};
+use tape_core::block::BlockTrackEntry;
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
 use tape_core::snapshot::replay::ReplayTrackObject;
@@ -118,7 +119,8 @@ pub enum RawInstruction {
     },
     ProposeBlock {
         header: ix::ProposeBlockHeader,
-        bitmap: Vec<u8>,
+        parents: Vec<Hash>,
+        tracks: Vec<BlockTrackEntry>,
     },
     ProposeInvalidation {
         track_hash: Hash,
@@ -313,7 +315,8 @@ pub enum ParsedInstruction {
     },
     BlockProposed {
         event: BlockProposed,
-        bitmap: Vec<u8>,
+        parents: Vec<Hash>,
+        tracks: Vec<BlockTrackEntry>,
     },
     ProposeInvalidation {
         track_hash: Hash,
@@ -612,11 +615,12 @@ pub fn parse_raw_instruction(
         }
 
         TapeInstruction::ProposeBlock => {
-            let (header, bitmap) = ix::parse_propose_block(&ix_data[1..])
+            let (header, parents, tracks) = ix::parse_propose_block(&ix_data[1..])
                 .map_err(|e| ParseError::Deserialization(format!("propose_block: {e:?}")))?;
             Ok(Some(RawInstruction::ProposeBlock {
                 header,
-                bitmap: bitmap.to_vec(),
+                parents,
+                tracks,
             }))
         }
 
@@ -853,8 +857,7 @@ pub fn parse_raw_instruction(
         | TapeInstruction::SetSpoolSize
         | TapeInstruction::SetMaxReservationEpochs
         | TapeInstruction::SetChallengeCadence
-        | TapeInstruction::SetBlockSize
-        | TapeInstruction::SetUploadWindow
+        | TapeInstruction::SetLeaderWindowSlots
         | TapeInstruction::SplitPoolStake
         | TapeInstruction::MergePoolStake
         | TapeInstruction::RegisterReader
@@ -901,7 +904,7 @@ mod tests {
     use tape_api::program::tapedrive::{permission_pda, stake_pda, tape_pda};
     use tape_core::staking::PoolRate;
     use tape_core::tape::TapeFlags;
-    use tape_core::types::{BlockNumber, SpoolIndex};
+    use tape_core::types::SpoolIndex;
     use tape_core::system::{
         AssignmentGroupPayload, NodeKind, NodePreferences, VoteKind, ASSIGNMENT_TREE_HEIGHT,
     };
@@ -1104,26 +1107,40 @@ mod tests {
 
     #[test]
     fn parses_propose_block_and_invalidation() {
-        let bitmap = vec![0b0000_0101];
+        use tape_core::types::SpoolMask;
+
+        let parents = vec![Hash::from([0x11; 32])];
+        let tracks = vec![BlockTrackEntry::new(
+            Address::new_unique(),
+            SpoolMask::first_n(14),
+        )];
         let header = ix::ProposeBlockHeader {
             epoch: EpochNumber(7),
             group: GroupIndex(2),
-            block_number: BlockNumber(11),
-            spool_index: 4,
-            bit_count: 3,
-            bitmap_len: 1,
+            turn: 11,
+            receipts_root: Hash::from([0xAA; 32]),
+            parent_count: parents.len() as u64,
+            track_count: tracks.len() as u64,
         };
         let (ix, keys) = compiled_instruction(
-            &build_propose_block_ix(Address::new_unique(), EpochNumber(7), header, &bitmap)
-                .expect("propose block ix"),
+            &build_propose_block_ix(
+                Address::new_unique(),
+                EpochNumber(7),
+                header,
+                &parents,
+                &tracks,
+            )
+            .expect("propose block ix"),
         );
         match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
             Some(RawInstruction::ProposeBlock {
                 header: parsed_header,
-                bitmap: parsed_bitmap,
+                parents: parsed_parents,
+                tracks: parsed_tracks,
             }) => {
                 assert_eq!(parsed_header, header);
-                assert_eq!(parsed_bitmap, bitmap);
+                assert_eq!(parsed_parents, parents);
+                assert_eq!(parsed_tracks, tracks);
             }
             other => panic!("expected RawInstruction::ProposeBlock, got {other:?}"),
         }

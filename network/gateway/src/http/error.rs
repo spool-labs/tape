@@ -15,6 +15,11 @@ pub enum RouteError {
     RangeNotSatisfiable(u64),
     /// Content this gateway no longer serves
     Gone,
+    /// Track is still uploading/confirming and fewer than `k` slices are ready yet.
+    ServiceUnavailable {
+        message: String,
+        retry_after_secs: u64,
+    },
     BadGateway(String),
     Internal(String),
 }
@@ -31,6 +36,18 @@ impl IntoResponse for RouteError {
             )
                 .into_response(),
             Self::Gone => (StatusCode::GONE, "content removed").into_response(),
+            Self::ServiceUnavailable {
+                message,
+                retry_after_secs,
+            } => {
+                tracing::debug!("gateway temporary unavailable: {message}");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, retry_after_secs.to_string())],
+                    "service unavailable",
+                )
+                    .into_response()
+            }
             Self::BadGateway(message) => {
                 tracing::warn!("gateway upstream error: {message}");
                 (StatusCode::BAD_GATEWAY, "bad gateway").into_response()
@@ -53,6 +70,9 @@ impl Display for RouteError {
                 write!(f, "range not satisfiable for object of {total} bytes")
             }
             Self::Gone => f.write_str("content removed"),
+            Self::ServiceUnavailable { message, .. } => {
+                write!(f, "service unavailable: {message}")
+            }
             Self::BadGateway(message) => write!(f, "bad gateway: {message}"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
         }

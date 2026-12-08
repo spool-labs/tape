@@ -283,6 +283,24 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static>
                         admission::metered_route_admission::<Db, Cluster, Blockchain>,
                     )),
             )
+            .route(
+                api_routes::BLOCK_RECEIPTS_PATH,
+                post(handlers::blocks::submit_receipts::<Db, Cluster, Blockchain>)
+                    .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+                    .layer(from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    )),
+            )
+            .route(
+                api_routes::BLOCK_PATH,
+                get(handlers::blocks::get_block::<Db, Cluster, Blockchain>).layer(
+                    from_fn_with_state(
+                        state.clone(),
+                        admission::metered_route_admission::<Db, Cluster, Blockchain>,
+                    ),
+                ),
+            )
             .layer(from_fn_with_state(
                 state.clone(),
                 require_ready::<Db, Cluster, Blockchain>,

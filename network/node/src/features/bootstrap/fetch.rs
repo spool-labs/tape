@@ -135,7 +135,7 @@ mod tests {
     use tape_core::track::data::BlobData;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{
-        BlockNumber, EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber,
+        EpochNumber, SlotNumber, StorageUnits, StripeCount, TapeNumber, TrackNumber,
     };
     use tape_crypto::address::Address;
     use tape_crypto::Hash;
@@ -187,8 +187,6 @@ mod tests {
                 epoch,
                 start_slot: SlotNumber(100),
                 end_slot: SlotNumber(120),
-                next_block_number: BlockNumber::zero(),
-                next_track_height: 0,
                 entries: Vec::new(),
             },
             tracks: vec![DecodedSnapshotTrack { state: track, blob }],

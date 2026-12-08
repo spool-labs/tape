@@ -1,11 +1,12 @@
 use std::time::Duration;
 
+use bytemuck::Zeroable;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::types::{BasisPoints, ContentType, EpochNumber, StorageUnits};
+use tape_crypto::Hash;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::object::ObjectBatchItem;
-use tape_store::ops::BlockOps;
 
 const TARGET_GROUPS: u64 = 1;
 
@@ -109,19 +110,16 @@ async fn epoch_turn_certify_inner() {
         .await
         .expect("all nodes active after the turn");
 
-    // Every running node must have cut blocks for `stored_epoch`.
-    for node in harness.nodes() {
-        let cuts = node
-            .context()
-            .store
-            .iter_blocks_for_epoch(EpochNumber(stored_epoch))
-            .expect("iter_blocks_for_epoch");
-        assert!(
-            !cuts.is_empty(),
-            "node {} should have cut at least one block in epoch {stored_epoch}",
-            node.id()
-        );
-    }
+    // Snapshot for `stored_epoch` must commit after close-out grace.
+    let sealed = scenario
+        .read_epoch_at(EpochNumber(stored_epoch))
+        .await
+        .expect("read sealed epoch");
+    assert_ne!(
+        sealed.snapshot_hash,
+        Hash::zeroed(),
+        "Snapshot({stored_epoch}) must commit a non-zero snapshot_hash"
+    );
 
     // Every coded object in the batch must be certified on all nodes and readable.
     for (receipt, (name, expected)) in receipts.iter().zip(&payloads) {

@@ -438,83 +438,81 @@ fn entries_flushed() {
     assert!(store.has_handover_tracks(live, fold).expect("handover"));
 }
 
-// block certification columns persist and scan in numeric order after flush
+// Block certification columns persist and prune cleanly by epoch after flush
 #[test]
 fn block_certification_columns_flushed() {
+    use tape_core::block::{compute_block_id, BlockTrackEntry};
+    use tape_core::types::SpoolMask;
+    use tape_blocks::{ingest_block, BlockInput};
+    use tape_store::ops::{BlockOps, PendingOverwriteOps, TapeBlockStore};
+    use tape_store::types::{ObjectListEntry, PendingObjectOverwrite};
+
     let temp_dir = TempDir::new().expect("tempdir");
     let store = TapeStore::open_primary(temp_dir.path()).expect("open");
 
-    let cursor = BlockCursor {
-        next_block_number: BlockNumber(2),
-        next_track_height: 4,
-        open_block_start_height: 4,
-    };
-    store.put_block_cursor(cursor).expect("cursor");
-    let meta = EpochBlockMeta {
-        start_slot: SlotNumber(100),
-        total_groups: 2,
-        block_size: 2,
-        upload_window: 10,
-        closed_at_slot: None,
-        sealed_next_block_number: None,
-        sealed_next_track_height: None,
-    };
-    store.put_epoch_block_meta(EpochNumber(1), meta).expect("meta");
+    let e1 = EpochNumber(1);
+    let g0 = GroupIndex(0);
+    let track = Address::new([1u8; 32]);
+    let tracks = vec![BlockTrackEntry::new(track, SpoolMask::first_n(14))];
+    let receipts_root = Hash::from([0xAA; 32]);
+    let leader_node = Address::new([9u8; 32]);
+    let block_id = compute_block_id(e1, g0, 10, 0, &leader_node, &receipts_root, &[], &tracks);
 
-    for h in 0..4u64 {
-        store
-            .put_track_height(
-                h,
-                TrackHeightEntry {
-                    track: Address::new([h as u8 + 1; 32]),
-                    group: GroupIndex(h % 2),
-                    write_slot: SlotNumber(100 + h),
-                    epoch: EpochNumber(1),
-                },
-            )
-            .expect("track height");
-    }
+    let out = ingest_block(
+        &mut TapeBlockStore::new(&store),
+        &BlockInput {
+            block_id,
+            epoch: e1,
+            group: g0,
+            turn: 10,
+            slot: SlotNumber(100),
+            seq: 0,
+            leader_spool: 0,
+            leader_node,
+            receipts_root,
+            parents: vec![],
+            tracks,
+        },
+        3,
+    )
+    .expect("ingest");
+    assert!(out.accepted);
 
-    let cut0 = BlockCut {
-        epoch: EpochNumber(1),
-        start_height: 0,
-        end_height: 2,
-        freeze_slot: SlotNumber(111),
-    };
-    let cut1 = BlockCut {
-        epoch: EpochNumber(1),
-        start_height: 2,
-        end_height: 4,
-        freeze_slot: SlotNumber(113),
-    };
-    store.put_block_cut(BlockNumber(0), cut0).expect("cut0");
-    store.put_block_cut(BlockNumber(1), cut1).expect("cut1");
-
-    let rec = BlockBitmapRecord {
-        node: Address::new([9u8; 32]),
-        bitmap: vec![0b0000_0001],
+    let pending = PendingObjectOverwrite {
+        bucket: Address::new([5u8; 32]),
+        name: b"file.bin".to_vec(),
+        entry: ObjectListEntry {
+            size: StorageUnits(1024),
+            etag: Hash::from([3u8; 32]),
+            block_time: Some(1_700_000_000),
+            slot: SlotNumber(100),
+            data_tape: Address::new([5u8; 32]),
+            tape_number: TapeNumber(1),
+            track_number: TrackNumber(2),
+            track,
+            value_kind: 1,
+            content_type: tape_core::types::ContentType::ApplicationOctetStream,
+        },
     };
     store
-        .put_block_bitmap(BlockNumber(0), GroupIndex(0), 2, rec.clone())
-        .expect("bitmap");
+        .put_pending_object_overwrite(track, &pending)
+        .expect("put pending");
 
     store.inner().inner().flush().expect("flush");
 
-    assert_eq!(store.get_block_cursor().expect("cursor"), cursor);
-    assert_eq!(store.get_epoch_block_meta(EpochNumber(1)).expect("meta"), Some(meta));
-    let heights = store.iter_track_heights_in_range(1, 3).expect("range");
-    assert_eq!(heights.len(), 2);
-    assert_eq!(heights[0].0, 1);
-    assert_eq!(heights[1].0, 2);
+    assert!(store.get_block_proposal(e1, g0, &block_id).expect("get").is_some());
+    assert_eq!(store.get_block_turn(e1, g0, 10).expect("turn"), Some(block_id));
+    assert_eq!(store.iter_group_blocks(e1, g0).expect("iter").len(), 1);
     assert_eq!(
-        store.iter_blocks_for_epoch(EpochNumber(1)).expect("blocks"),
-        vec![(BlockNumber(0), cut0), (BlockNumber(1), cut1)]
+        store.take_pending_object_overwrite(track).expect("take"),
+        Some(pending)
     );
-    assert!(store.has_block_bitmap(BlockNumber(0), GroupIndex(0), 2).expect("has bitmap"));
-    assert_eq!(
-        store.iter_block_bitmaps(BlockNumber(0), GroupIndex(0)).expect("iter bitmaps"),
-        vec![(2, rec)]
-    );
+    assert!(store
+        .get_pending_object_overwrite(track)
+        .expect("gone")
+        .is_none());
+    assert_eq!(store.prune_block_epoch(e1).expect("prune"), 2);
+    assert!(store.iter_group_blocks(e1, g0).expect("empty").is_empty());
 }
 
 // deleting one epoch's snapshot artifacts leaves the next epoch's in place

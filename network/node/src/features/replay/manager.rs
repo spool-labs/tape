@@ -44,11 +44,10 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> ReplayManager<Db, Cluster, Blockc
             "replay manager started"
         );
 
-        let close_grace = self.context.state().system.effective_close_grace_slots();
         let mut replay = ReplayEngine::new(
             self.context.store.as_ref(),
             self.context.state().epoch(),
-            ApplyParams::from_network(self.context.params(), close_grace),
+            ApplyParams::from_network(self.context.params()),
         );
 
         loop {

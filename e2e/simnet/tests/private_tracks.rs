@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use tape_peer_http::HybridApi;
 use rpc_litesvm::LiteSvmRpc;
 use tape_api::program::tapedrive::TrackAddress;
-use tape_blocks::wire::Block;
-use tape_blocks::{parse, RawInstruction};
+use tape_replay::wire::Block;
+use tape_replay::{parse, RawInstruction};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::tape::TapeFlags;
 use tape_core::track::data::BlobData;
@@ -267,7 +267,7 @@ async fn private_tracks_inner() {
     let stale = scenario.reader_sdk(expiring_identity).expect("expiring reader sdk");
     assert!(stale.get_object(&tape, &stored_name).await.is_err());
 
-    // a put-over keeps the name, so the share for that key opens the new version
+    // a put-over keeps the name, so the share for that key opens the new version once certified
     let previous = track_number(&owner, &tape, key_hash).await;
     let second = vec![0xA5u8; 32 * 1024];
     let second_track = writer
@@ -280,6 +280,10 @@ async fn private_tracks_inner() {
         .await
         .expect("nodes ingested the put-over");
     wait_track_advanced(&owner, &tape, key_hash, previous).await;
+    scenario
+        .wait_for_certified_track(&second_track, VISIBILITY_TIMEOUT)
+        .await
+        .expect("put-over track should certify via block");
     let (_, read_over) = read_private(&reader, &shared_key, NAME)
         .await
         .expect("read the put-over");

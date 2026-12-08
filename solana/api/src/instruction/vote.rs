@@ -45,7 +45,6 @@ pub struct FinalizeSnapshot {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ProposeAssignment {
-    /// The vote hash, over the assignment root and the settings result.
     pub hash: Hash,
 }
 
@@ -583,7 +582,7 @@ mod tests {
     use super::*;
 
     const VOTE_SNAPSHOT_SIZE: usize = 48;
-    const VOTE_ASSIGNMENT_SIZE: usize = 184;
+    const VOTE_ASSIGNMENT_SIZE: usize = 176;
     const FINALIZE_GROUP_FIXED_ACCOUNTS: usize = 7;
 
     fn payload() -> AssignmentGroupPayload {

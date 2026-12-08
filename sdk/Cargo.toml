@@ -16,7 +16,7 @@ metrics = ["tape-metrics/metrics"]
 [dependencies]
 # Internal crates
 tape-api = { workspace = true }
-tape-blocks = { workspace = true }
+tape-replay = { workspace = true }
 tape-core = { workspace = true }
 tape-crypto = { workspace = true, features = ["wincode"] }
 tape-digest = { workspace = true }

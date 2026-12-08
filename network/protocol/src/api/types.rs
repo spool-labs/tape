@@ -5,6 +5,7 @@ use core::mem::size_of;
 use tape_core::erasure::SLICE_TREE_HEIGHT;
 pub use tape_core::system::VoteCandidate;
 use tape_core::prelude::{BlobData, EpochNumber, SpoolIndex, TapeNumber, TrackNumber};
+use tape_core::spooler::GroupIndex;
 use tape_core::track::types::{KeyKind, PackedTrack, PackedTrackProof};
 use tape_core::types::{ContentType, RoundNumber, SlotNumber, StorageUnits};
 use bytes::Bytes;
@@ -476,6 +477,31 @@ pub enum ChallengeOutcome {
     Ok,
     Invalid,
     WrongTrack,
+}
+
+/// One deterministic receipt signed by a spool holder's `vote_authority`
+/// proving it persisted its assigned slice for `(epoch, group, spool_index, track)`.
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct SignedTrackReceipt {
+    pub epoch: EpochNumber,
+    pub group: GroupIndex,
+    pub spool_index: u8,
+    pub track: Address,
+    pub value_hash: Hash,
+    pub signature: [u8; 64],
+}
+
+/// Batched track receipts pushed over mTLS to group peers.
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct SubmitReceiptsRequest {
+    pub receipts: Vec<SignedTrackReceipt>,
+}
+
+/// Response from `GET /v1/blocks/{block_id}` carrying the signed receipts backing a proposed block.
+#[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct BlockResponse {
+    pub block_id: Hash,
+    pub receipts: Vec<SignedTrackReceipt>,
 }
 
 #[cfg(test)]

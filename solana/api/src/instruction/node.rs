@@ -118,14 +118,8 @@ pub struct SetChallengeCadence {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct SetBlockSize {
-    pub block_size: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct SetUploadWindow {
-    pub upload_window: u64,
+pub struct SetLeaderWindowSlots {
+    pub leader_window_slots: u64,
 }
 
 #[repr(C)]
@@ -499,11 +493,11 @@ pub fn build_set_challenge_cadence_ix(
     }
 }
 
-pub fn build_set_block_size_ix(
+pub fn build_set_leader_window_slots_ix(
     fee_payer: Address,
     authority: Address,
     node_address: Address,
-    block_size: u64,
+    leader_window_slots: u64,
 ) -> Instruction {
     let (system_address, _) = system_pda();
 
@@ -515,27 +509,7 @@ pub fn build_set_block_size_ix(
             AccountMeta::new(node_address.into(), false),
             AccountMeta::new_readonly(system_address.into(), false),
         ],
-        data: SetBlockSize { block_size }.to_bytes(),
-    }
-}
-
-pub fn build_set_upload_window_ix(
-    fee_payer: Address,
-    authority: Address,
-    node_address: Address,
-    upload_window: u64,
-) -> Instruction {
-    let (system_address, _) = system_pda();
-
-    Instruction {
-        program_id: tapedrive::ID,
-        accounts: vec![
-            AccountMeta::new(fee_payer.into(), true),
-            AccountMeta::new_readonly(authority.into(), true),
-            AccountMeta::new(node_address.into(), false),
-            AccountMeta::new_readonly(system_address.into(), false),
-        ],
-        data: SetUploadWindow { upload_window }.to_bytes(),
+        data: SetLeaderWindowSlots { leader_window_slots }.to_bytes(),
     }
 }
 

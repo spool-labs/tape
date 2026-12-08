@@ -29,8 +29,7 @@ pub const VOTE_STANDBY_CU:         u32 = 100_000;
 pub const PROPOSE_INVALIDATION_CU: u32 =  50_000;
 pub const VOTE_INVALIDATION_CU:    u32 = 100_000;
 pub const SET_VOTE_AUTHORITY_CU:   u32 =  15_000;
-pub const SET_BLOCK_SIZE_CU:       u32 =  15_000;
-pub const SET_UPLOAD_WINDOW_CU:    u32 =  15_000;
+pub const SET_LEADER_WINDOW_CU:    u32 =  15_000;
 
 // CPI-bearing: AdvanceEpoch moves the subsidy release through SPL Token, and
 // FinalizeGroup creates the Group account. ~23k and ~30k CU measured.

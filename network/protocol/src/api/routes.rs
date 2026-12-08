@@ -17,6 +17,9 @@ pub const OBSERVE_STREAM_PATH: &str = tape_observe_api::STREAM_PATH;
 pub const CHALLENGE_PATH: &str = "/v1/challenges";
 pub const CHALLENGE_BOARD_PATH: &str = "/v1/challenges/board";
 
+pub const BLOCK_RECEIPTS_PATH: &str = "/v1/blocks/receipts";
+pub const BLOCK_PATH: &str = "/v1/blocks/{block_id}";
+
 pub const SYNC_SLICES_PATH: &str = "/v1/sync/slices";
 pub const SYNC_TRACK_DATA_PATH: &str = "/v1/sync/track-data";
 
@@ -103,6 +106,10 @@ pub fn list_shares_by_reader_url(reader_id: &str) -> String {
 
 pub fn repair_url(track_id: &str) -> String {
     format!("/v1/tracks/{track_id}/repair")
+}
+
+pub fn block_url(block_id: &str) -> String {
+    format!("/v1/blocks/{block_id}")
 }
 
 #[cfg(test)]

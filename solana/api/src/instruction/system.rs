@@ -23,14 +23,8 @@ pub struct CreateSystem {
     pub spool_groups: u64,
     pub min_epoch_duration: EpochDuration,
     pub max_epoch_duration: EpochDuration,
-
-    /// Erasure code every track uses.
     pub profile: EncodingProfile,
-
-    /// What the network assumes about its nodes (TrustModel as u64).
     pub trust_model: u64,
-
-    /// Grace slots after `AdvanceEpoch` for previous-epoch block close-out.
     pub close_grace_slots: u64,
 }
 
@@ -61,11 +55,8 @@ pub struct StartNetwork {
     /// TAPE flux units transferred into the subsidy vault.
     pub subsidy_amount: Coin<TAPE>,
 
-    /// Initial target coded tracks per group in a certification block.
-    pub block_size: u64,
-
-    /// Initial upload window in slots before a block freezes.
-    pub upload_window: u64,
+    /// Initial leader turn window in Solana slots for block proposals.
+    pub leader_window_slots: u64,
 }
 
 
@@ -210,8 +201,7 @@ pub fn build_start_network_ix(
             epoch_duration: config.epoch_duration,
             challenge_cadence: config.challenge_cadence,
             subsidy_amount: config.subsidy_amount,
-            block_size: config.block_size,
-            upload_window: config.upload_window,
+            leader_window_slots: config.leader_window_slots,
         }.to_bytes(),
     }
 }

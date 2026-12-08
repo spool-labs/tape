@@ -86,8 +86,7 @@ impl<Db: Store + 'static, Cluster: Api, Blockchain: Rpc> GatewayStoreManager<Db,
                         };
                     };
 
-                    let close_grace = self.context.state().system.effective_close_grace_slots();
-                    let params = ApplyParams::from_network(self.context.params(), close_grace);
+                    let params = ApplyParams::from_network(self.context.params());
                     persist_batch(self.context.store.as_ref(), &batch, params)?;
                     if let Some(epoch) = batch.advanced_epoch {
                         self.context.store_epoch.reach(epoch);

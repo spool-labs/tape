@@ -1,52 +1,16 @@
-//! Block parsing library for Tapedrive.
+//! Pure, storage-agnostic block replay, finality, and scoring engine.
 //!
-//! This crate provides shared block parsing functionality for extracting
-//! Tapedrive instructions and events from Solana blocks.
-//!
-//! The program emits an event by calling its own `Event` instruction, so an
-//! event is an inner instruction directly under the instruction that emitted
-//! it. Nothing here reads a transaction's log.
-//!
-//! # Usage
-//!
-//! ## Event-only parsing (for UI/monitoring)
-//! ```ignore
-//! let parsed = tape_blocks::parse(&block, profile)?;
-//! for event in parsed.events {
-//!     // Process events directly
-//! }
-//! ```
-//!
-//! ## Instruction parsing with event merging (for node operation)
-//! ```ignore
-//! let merged = tape_blocks::parse_and_merge(&block, profile)?;
-//! for instruction in merged {
-//!     // Process instructions with embedded events
-//! }
-//! ```
-//!
-//! ## The events of one transaction (for a client reading its own)
-//! ```ignore
-//! let events = tape_blocks::parse_events(&transaction)?;
-//! ```
-//!
-//! `profile` is the network's erasure code, read from the `System` account.
+//! Shared identically by `tape-node`, `tape-gateway`, `explorer`, and any external
+//! Solana replayer.
 
-mod block;
-mod capture;
-mod error;
-mod event;
-mod instruction;
-mod merge;
-pub mod wire;
+pub mod engine;
+pub mod memory;
+pub mod receipts;
+pub mod score;
+pub mod types;
 
-// Re-export main types and functions
-pub use block::{
-    pair_events, parse, parse_and_merge, parse_and_merge_with_sources, parse_events,
-    PairedInstruction, ParsedBlock, ParsedInstructionWithSource, ParsedTransaction,
-};
-pub use capture::{capture_block, CaptureOutput, CapturedEvent, RawTrack};
-pub use error::ParseError;
-pub use event::{parse_event_data, TapedriveEvent};
-pub use instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};
-pub use merge::merge;
+pub use engine::{has_unfinalized_tracks, ingest_block, tracks_in_ancestors, unfinalized_tips};
+pub use memory::MemoryBlockStore;
+pub use receipts::compute_receipts_root;
+pub use score::{score_group_epoch, GroupScore, CONFIRMER_POINTS, PROPOSER_POINTS};
+pub use types::{BlockInput, BlockRecord, BlockStore, IngestOutcome};

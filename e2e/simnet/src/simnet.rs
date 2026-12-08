@@ -60,13 +60,8 @@ impl SimnetBuilder {
         self
     }
 
-    pub fn block_size(mut self, block_size: u64) -> Self {
-        self.config.block_size = block_size;
-        self
-    }
-
-    pub fn upload_window(mut self, upload_window: u64) -> Self {
-        self.config.upload_window = upload_window;
+    pub fn leader_window_slots(mut self, leader_window_slots: u64) -> Self {
+        self.config.leader_window_slots = leader_window_slots;
         self
     }
 

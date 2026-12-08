@@ -91,9 +91,12 @@ const fn tape_columns(track_data_codec: Codec) -> [ColumnSpec; ALL_COLUMN_FAMILI
     plain(35, "removal_log"),
     plain(36, "share"),
     plain(37, "share_by_reader"),
-    plain(44, "track_height"),
-    plain(45, "block"),
-    plain(46, "block_bitmap"),
+    // ColumnId(44) ("track_height") retired without reuse.
+    // ColumnId(45) ("block") retired without reuse.
+    // ColumnId(46) ("block_bitmap") retired without reuse.
+    plain(47, "block_proposal"),
+    plain(48, "block_turn"),
+    plain(49, "pending_object_overwrite"),
     ]
 }
 

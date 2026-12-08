@@ -7,6 +7,7 @@ use wincode::len::BincodeLen;
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
+use crate::block::BlockTrackEntry;
 #[cfg(feature = "wincode")]
 use crate::snapshot::error::SnapshotError;
 use crate::spooler::GroupIndex;
@@ -15,7 +16,7 @@ use crate::track::blob::BlobEncoding;
 use crate::track::types::CompressedTrack;
 use crate::types::coin::{Coin, TAPE};
 use crate::types::{
-    BlockNumber, ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits,
+    ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits,
     TapeNumber, TrackNumber,
 };
 use tape_crypto::address::Address;
@@ -23,7 +24,7 @@ use tape_crypto::hash::Hash;
 use tape_crypto::tx::Txid;
 
 /// Wire-format version for the framed snapshot binary.
-pub const SNAPSHOT_VERSION: u8 = 5;
+pub const SNAPSHOT_VERSION: u8 = 6;
 
 #[cfg(feature = "wincode")]
 const SNAPSHOT_FRAME_LIMIT: usize = 4 * 1024 * 1024;
@@ -41,15 +42,17 @@ pub enum ReplayableEvent {
     /// Track was written.
     Track(ReplayTrack),
 
-    /// Group member submitted a certification bitmap for a frozen block.
+    /// Scheduled group leader submitted a certification block proposal.
     BlockProposed {
+        block_id: Hash,
         epoch: EpochNumber,
         group: GroupIndex,
-        block_number: BlockNumber,
-        spool_index: u64,
+        turn: u64,
+        leader_spool: u8,
         node: Address,
-        bit_count: u32,
-        bitmap: Vec<u8>,
+        receipts_root: Hash,
+        parents: Vec<Hash>,
+        tracks: Vec<BlockTrackEntry>,
     },
 
     /// Track was deleted.
@@ -342,10 +345,6 @@ pub struct SnapshotLog {
     pub start_slot: SlotNumber,
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
-    /// Next global block number after this epoch seals.
-    pub next_block_number: BlockNumber,
-    /// Next global coded track height after this epoch seals.
-    pub next_track_height: u64,
     /// Ordered entries (one per slot that had events).
     pub entries: Vec<SnapshotEntry>,
 }
@@ -362,10 +361,6 @@ pub struct SnapshotHeader {
     pub start_slot: SlotNumber,
     /// Last slot in this epoch.
     pub end_slot: SlotNumber,
-    /// Next global block number after this epoch seals.
-    pub next_block_number: BlockNumber,
-    /// Next global coded track height after this epoch seals.
-    pub next_track_height: u64,
     /// Number of [`SnapshotEntryFrame`]s following the header.
     pub entry_count: u64,
 }
@@ -394,8 +389,6 @@ impl SnapshotLog {
             epoch: self.epoch,
             start_slot: self.start_slot,
             end_slot: self.end_slot,
-            next_block_number: self.next_block_number,
-            next_track_height: self.next_track_height,
             entry_count: self.entries.len() as u64,
         };
 
@@ -437,8 +430,6 @@ impl SnapshotLog {
             epoch: header.epoch,
             start_slot: header.start_slot,
             end_slot: header.end_slot,
-            next_block_number: header.next_block_number,
-            next_track_height: header.next_track_height,
             entries,
         })
     }
@@ -521,13 +512,15 @@ mod tests {
         let events = vec![
             ReplayableEvent::Track(raw_replay_track()),
             ReplayableEvent::BlockProposed {
+                block_id: Hash::from([1u8; 32]),
                 epoch: EpochNumber(10),
                 group: GroupIndex(0),
-                block_number: BlockNumber(1),
-                spool_index: 2,
+                turn: 1,
+                leader_spool: 2,
                 node: Address::from([2u8; 32]),
-                bit_count: 3,
-                bitmap: vec![0b0000_0111],
+                receipts_root: Hash::from([9u8; 32]),
+                parents: vec![],
+                tracks: vec![BlockTrackEntry::new(Address::from([3u8; 32]), crate::types::SpoolMask::first_n(14))],
             },
             ReplayableEvent::DeleteTrack {
                 track: Address::from([3u8; 32]),
@@ -592,8 +585,6 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: BlockNumber(5),
-            next_track_height: 500,
             entries: vec![
                 SnapshotEntry {
                     slot: SlotNumber(100),
@@ -618,13 +609,15 @@ mod tests {
                             ..raw_replay_track()
                         })),
                         record(ReplayableEvent::BlockProposed {
+                            block_id: Hash::from([4u8; 32]),
                             epoch: EpochNumber(42),
                             group: GroupIndex(0),
-                            block_number: BlockNumber(4),
-                            spool_index: 0,
+                            turn: 4,
+                            leader_spool: 0,
                             node: Address::from([1u8; 32]),
-                            bit_count: 1,
-                            bitmap: vec![0b0000_0001],
+                            receipts_root: Hash::from([5u8; 32]),
+                            parents: vec![],
+                            tracks: vec![BlockTrackEntry::new(Address::from([1u8; 32]), crate::types::SpoolMask::first_n(14))],
                         }),
                     ],
                 },
@@ -643,8 +636,6 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: BlockNumber(3),
-            next_track_height: 250,
             entries: vec![SnapshotEntry {
                 slot: SlotNumber(150),
                 block_time: Some(1_700_000_050),
@@ -689,13 +680,15 @@ mod tests {
             ReplayableEvent::Track(raw_replay_track()),
             ReplayableEvent::Track(blob_replay_track()),
             ReplayableEvent::BlockProposed {
+                block_id: Hash::from([2u8; 32]),
                 epoch: EpochNumber(10),
                 group: GroupIndex(1),
-                block_number: BlockNumber(2),
-                spool_index: 3,
+                turn: 2,
+                leader_spool: 3,
                 node: Address::from([2u8; 32]),
-                bit_count: 8,
-                bitmap: vec![0xFF],
+                receipts_root: Hash::from([8u8; 32]),
+                parents: vec![Hash::from([1u8; 32])],
+                tracks: vec![BlockTrackEntry::new(Address::from([4u8; 32]), crate::types::SpoolMask::first_n(14))],
             },
             ReplayableEvent::JoinCommittee {
                 node: Address::from([3u8; 32]),
@@ -730,8 +723,6 @@ mod tests {
             epoch: EpochNumber(42),
             start_slot: SlotNumber(100),
             end_slot: SlotNumber(200),
-            next_block_number: BlockNumber(7),
-            next_track_height: 700,
             entries: vec![
                 SnapshotEntry {
                     slot: SlotNumber(100),
@@ -753,13 +744,15 @@ mod tests {
                     records: vec![
                         record(ReplayableEvent::Track(blob_replay_track())),
                         record(ReplayableEvent::BlockProposed {
+                            block_id: Hash::from([6u8; 32]),
                             epoch: EpochNumber(42),
                             group: GroupIndex(0),
-                            block_number: BlockNumber(6),
-                            spool_index: 0,
+                            turn: 6,
+                            leader_spool: 0,
                             node: Address::from([1u8; 32]),
-                            bit_count: 1,
-                            bitmap: vec![0b0000_0001],
+                            receipts_root: Hash::from([7u8; 32]),
+                            parents: vec![],
+                            tracks: vec![BlockTrackEntry::new(Address::from([9u8; 32]), crate::types::SpoolMask::first_n(14))],
                         }),
                         record(ReplayableEvent::SyncSpool {
                             node: Address::from([0xCD; 32]),
@@ -786,8 +779,6 @@ mod tests {
             epoch: EpochNumber(5),
             start_slot: SlotNumber(0),
             end_slot: SlotNumber(0),
-            next_block_number: BlockNumber::zero(),
-            next_track_height: 0,
             entries: vec![],
         };
 

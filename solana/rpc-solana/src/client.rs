@@ -28,7 +28,7 @@ use std::time::Duration;
 use tape_rpc::{BlockWindow, LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult};
 use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
-use tape_blocks::wire::Block;
+use tape_replay::wire::Block;
 use tape_crypto::tx::Txid;
 
 /// A confirmation wait gives up after this long, in case the chain stops finalizing
@@ -1460,8 +1460,8 @@ pub fn redact_url_query(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_blocks::wire::Transaction;
-    use tape_blocks::{pair_events, ParseError};
+    use tape_replay::wire::Transaction;
+    use tape_replay::{pair_events, ParseError};
     use tape_rpc::looks_like_transaction_error;
     use solana_instruction_error::InstructionError;
     use solana_transaction::TransactionError;

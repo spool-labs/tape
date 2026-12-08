@@ -1,13 +1,155 @@
+use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
-use bytemuck::{Pod, Zeroable};
 use crate::erasure::MAX_GROUP_SIZE;
 
 /// Bitmap for Groups.
 pub type GroupBitmap = DynamicBitmap;
 
-/// Bitmap for Spools within a Group (fixed size)
+/// Bitmap for Spools within a Group (fixed size, 8-byte aligned)
 pub type SpoolBitmap = Bitmap<MAX_GROUP_SIZE, { aligned_bytes_for_members(MAX_GROUP_SIZE, 8) }>;
+
+/// Number of bytes needed to store one bit per spool in a group.
+pub const SPOOL_MASK_BYTES: usize = bytes_for_members(MAX_GROUP_SIZE);
+
+/// Compact set of spools within a group.
+///
+/// Used in wire messages and on-chain events where every byte counts (unlike
+/// [`SpoolBitmap`], which is padded to 8-byte alignment for on-chain accounts).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable, Serialize, Deserialize)]
+#[cfg_attr(feature = "wincode", derive(SchemaRead, SchemaWrite))]
+pub struct SpoolMask([u8; SPOOL_MASK_BYTES]);
+
+impl SpoolMask {
+    pub const SIZE: usize = SPOOL_MASK_BYTES;
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self([0u8; SPOOL_MASK_BYTES])
+    }
+
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; SPOOL_MASK_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; SPOOL_MASK_BYTES] {
+        &self.0
+    }
+
+    /// Mask containing only `spool` (or empty if `spool >= MAX_GROUP_SIZE`).
+    #[inline]
+    pub const fn from_spool(spool: u8) -> Self {
+        let mut mask = Self::empty();
+        mask.insert(spool);
+        mask
+    }
+
+    /// Mask with the first `count` spool bits (`0..count`, clamped to `MAX_GROUP_SIZE`) set.
+    #[inline]
+    pub const fn first_n(count: u8) -> Self {
+        let mut mask = Self::empty();
+        let limit = if (count as usize) < MAX_GROUP_SIZE {
+            count as usize
+        } else {
+            MAX_GROUP_SIZE
+        };
+        let mut i = 0;
+        while i < limit {
+            mask.0[i / 8] |= 1u8 << (i % 8);
+            i += 1;
+        }
+        mask
+    }
+
+    /// Returns `true` if `spool` is in range and its bit is set.
+    #[inline]
+    pub const fn contains(&self, spool: u8) -> bool {
+        let idx = spool as usize;
+        if idx >= MAX_GROUP_SIZE {
+            return false;
+        }
+        ((self.0[idx / 8] >> (idx % 8)) & 1) == 1
+    }
+
+    /// Set the bit for `spool`. Returns `true` if it was newly set, `false` if already set or out of range.
+    #[inline]
+    pub const fn insert(&mut self, spool: u8) -> bool {
+        let idx = spool as usize;
+        if idx >= MAX_GROUP_SIZE {
+            return false;
+        }
+        let bit = 1u8 << (idx % 8);
+        if (self.0[idx / 8] & bit) != 0 {
+            return false;
+        }
+        self.0[idx / 8] |= bit;
+        true
+    }
+
+    /// Number of valid spool bits (`0..MAX_GROUP_SIZE`) set in this mask.
+    #[inline]
+    pub const fn count(&self) -> u8 {
+        let mut total = 0u32;
+        let mut i = 0;
+        while i < MAX_GROUP_SIZE {
+            if ((self.0[i / 8] >> (i % 8)) & 1) == 1 {
+                total += 1;
+            }
+            i += 1;
+        }
+        total as u8
+    }
+
+    /// Check that no bits are set at or above `width` (including trailing bits in the last byte)
+    /// and that at least `min_signers` bits are set.
+    #[inline]
+    pub const fn has_quorum(&self, width: u8, min_signers: u64) -> bool {
+        if width == 0 || (width as usize) > MAX_GROUP_SIZE {
+            return false;
+        }
+        let w = width as usize;
+        let total_bits = SPOOL_MASK_BYTES * 8;
+        let mut count = 0u64;
+        let mut i = 0;
+        while i < total_bits {
+            let set = ((self.0[i / 8] >> (i % 8)) & 1) == 1;
+            if set {
+                if i >= w {
+                    return false;
+                }
+                count += 1;
+            }
+            i += 1;
+        }
+        count >= min_signers
+    }
+
+    /// Iterate over every set spool index (`0..MAX_GROUP_SIZE`) in ascending order.
+    #[inline]
+    pub fn iter_spools(&self) -> impl Iterator<Item = u8> + '_ {
+        (0..MAX_GROUP_SIZE as u8).filter(|&s| self.contains(s))
+    }
+}
+
+impl BitmapRead for SpoolMask {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn bits(&self) -> usize {
+        MAX_GROUP_SIZE
+    }
+}
+
+impl BitmapWrite for SpoolMask {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
 
 
 /// Read operations over a bit-addressed `[u8]` region.
@@ -278,5 +420,29 @@ mod tests {
         assert!(view.is_set(0));
         assert!(view.is_set(19));
         assert!(!view.is_set(10));
+    }
+
+    #[test]
+    fn spool_mask_quorum_and_ops() {
+        assert_eq!(core::mem::size_of::<SpoolMask>(), SpoolMask::SIZE);
+        assert_eq!(core::mem::align_of::<SpoolMask>(), 1);
+
+        let mask14 = SpoolMask::first_n(14);
+        assert_eq!(mask14.count(), 14);
+        assert!(mask14.has_quorum(20, 14));
+        assert!(!mask14.has_quorum(20, 15));
+        assert!(!mask14.has_quorum(13, 10));
+        assert_eq!(mask14.iter_spools().collect::<Vec<_>>(), (0..14u8).collect::<Vec<_>>());
+
+        let mut single = SpoolMask::from_spool(5);
+        assert!(single.contains(5));
+        assert!(!single.insert(5));
+        assert!(single.insert(19));
+        assert_eq!(single.count(), 2);
+
+        // Trailing bit 20 (out of bounds for width = 20) fails quorum check.
+        let mut bad_bytes = *mask14.as_bytes();
+        bad_bytes[2] |= 1 << 4; // bit 20
+        assert!(!SpoolMask::from_bytes(bad_bytes).has_quorum(20, 14));
     }
 }

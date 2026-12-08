@@ -296,7 +296,15 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
 
     let rpc = build_rpc_client(config)?;
 
-    ensure_registered(config, kind, &rpc, &keypair, &vote_keypair, &tls_keypair).await?;
+    ensure_registered(
+        config,
+        kind,
+        &rpc,
+        &keypair,
+        &vote_keypair,
+        &tls_keypair,
+    )
+    .await?;
 
     let peer_manager = Arc::new(PeerManager::new());
     let tls_identity = Arc::new(tls_keypair);
@@ -793,7 +801,14 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&tls)).await;
+        register_fresh_node(
+            &harness,
+            &keypair,
+            &vote,
+            address,
+            tls_pubkey(&tls),
+        )
+        .await;
 
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
@@ -820,7 +835,14 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&old_tls)).await;
+        register_fresh_node(
+            &harness,
+            &keypair,
+            &vote,
+            address,
+            tls_pubkey(&old_tls),
+        )
+        .await;
 
         let mut config = test_config_with_address([10, 0, 0, 1], 443);
         config.https.auto_update = true;
@@ -851,7 +873,14 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&old_tls)).await;
+        register_fresh_node(
+            &harness,
+            &keypair,
+            &vote,
+            address,
+            tls_pubkey(&old_tls),
+        )
+        .await;
 
         let mut config = test_config_with_address([10, 0, 0, 1], 443);
         config.https.auto_update = false;
@@ -883,14 +912,28 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &vote_original, address, tls_pubkey(&tls)).await;
+        register_fresh_node(
+            &harness,
+            &keypair,
+            &vote_original,
+            address,
+            tls_pubkey(&tls),
+        )
+        .await;
 
         let vote_different = Keypair::new(&mut rng);
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
-        let err = ensure_registered(&config, NodeKind::Storage, &rpc, &keypair, &vote_different, &tls)
-            .await
-            .unwrap_err();
+        let err = ensure_registered(
+            &config,
+            NodeKind::Storage,
+            &rpc,
+            &keypair,
+            &vote_different,
+            &tls,
+        )
+        .await
+        .unwrap_err();
 
         match err {
             NodeError::Config(msg) => assert!(msg.contains("vote_authority")),
@@ -915,7 +958,14 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
         );
 
-        register_fresh_node(&harness, &keypair, &vote, address, tls_pubkey(&tls)).await;
+        register_fresh_node(
+            &harness,
+            &keypair,
+            &vote,
+            address,
+            tls_pubkey(&tls),
+        )
+        .await;
 
         let config = test_config_with_address([10, 0, 0, 2], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());

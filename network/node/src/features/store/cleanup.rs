@@ -6,7 +6,8 @@ use tape_core::track::types::CompressedTrack;
 use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
 use tape_store::ops::{
-    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
+    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, PendingOverwriteOps, SpoolOps, TapeOps,
+    TrackDataOps, TrackOps,
 };
 use tape_store::TapeStore;
 
@@ -36,6 +37,9 @@ pub fn delete_track_local<Db: Store>(
     store.delete_track_data(track).map_err(store_error)?;
     store.delete_object_info(track).map_err(store_error)?;
     store.delete_object_metadata(track).map_err(store_error)?;
+    store
+        .delete_pending_object_overwrite(track)
+        .map_err(store_error)?;
 
     Ok(stats)
 }
@@ -88,6 +92,9 @@ pub fn delete_tape_tracks<Db: Store>(
             store.delete_track_data(track).map_err(store_error)?;
             store.delete_object_info(track).map_err(store_error)?;
             store.delete_object_metadata(track).map_err(store_error)?;
+            store
+                .delete_pending_object_overwrite(track)
+                .map_err(store_error)?;
             stats.tracks_deleted += 1;
         }
     }

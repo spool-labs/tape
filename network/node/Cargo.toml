@@ -21,8 +21,9 @@ tape-forwarded = { workspace = true }
 tape-api = { workspace = true, features = ["wincode"] }
 tape-core = { workspace = true, features = ["wincode"] }
 tape-crypto = { workspace = true, features = ["wincode"] }
-tape-store = { workspace = true }
 tape-blocks = { workspace = true }
+tape-store = { workspace = true }
+tape-replay = { workspace = true }
 tape-spooler = { workspace = true }
 tape-peer = { workspace = true }
 tape-recover = { workspace = true }

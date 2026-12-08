@@ -109,9 +109,9 @@ mod tests {
 
     use super::*;
 
-    const NODE_SIZE: usize = 800;
+    const NODE_SIZE: usize = 792;
 
-    // Node layout is 800 bytes with no trailing padding.
+    // Node layout is 792 bytes with no trailing padding.
     #[test]
     fn node_size() {
         assert_eq!(size_of::<Node>(), NODE_SIZE);

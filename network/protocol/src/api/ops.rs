@@ -7,7 +7,7 @@ use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_crypto::prelude::{Address, Hash};
 
 use crate::api::types::{
-    ChallengeProof, ObjectListItem, ShareListItem, StripeSubChunkRequest,
+    ChallengeProof, ObjectListItem, ShareListItem, SignedTrackReceipt, StripeSubChunkRequest,
     SyncSliceEntry, SyncTrackDataEntry,
 };
 use wincode_derive::{SchemaRead, SchemaWrite};
@@ -240,6 +240,25 @@ pub struct GetHealthRes {
     pub ok: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct SubmitBlockReceiptsReq {
+    pub receipts: Vec<SignedTrackReceipt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubmitBlockReceiptsRes;
+
+#[derive(Clone, Debug)]
+pub struct GetBlockReq {
+    pub block_id: Hash,
+}
+
+#[derive(Clone, Debug)]
+pub struct GetBlockRes {
+    pub block_id: Hash,
+    pub receipts: Vec<SignedTrackReceipt>,
+}
+
 
 pub enum PeerReq {
     PutSlice(PutSliceReq),
@@ -259,6 +278,8 @@ pub enum PeerReq {
     SyncTrackData(SyncTrackDataReq),
     Repair(RepairReq),
     Challenge(ChallengeReq),
+    SubmitBlockReceipts(SubmitBlockReceiptsReq),
+    GetBlock(GetBlockReq),
     GetHealth(GetHealthReq),
 }
 
@@ -280,5 +301,7 @@ pub enum PeerRes {
     SyncTrackData(Result<SyncTrackDataRes, ApiError>),
     Repair(Result<RepairRes, ApiError>),
     Challenge(Result<ChallengeRes, ApiError>),
+    SubmitBlockReceipts(Result<SubmitBlockReceiptsRes, ApiError>),
+    GetBlock(Result<GetBlockRes, ApiError>),
     GetHealth(Result<GetHealthRes, ApiError>),
 }

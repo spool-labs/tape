@@ -451,6 +451,7 @@ fn to_fetch_error(error: RouteError) -> S3Error {
         | RouteError::BadRequest(_)
         | RouteError::Forbidden(_)
         | RouteError::Gone
+        | RouteError::ServiceUnavailable { .. }
         | RouteError::BadGateway(_)
         | RouteError::Internal(_) => S3Error::from(error),
     }

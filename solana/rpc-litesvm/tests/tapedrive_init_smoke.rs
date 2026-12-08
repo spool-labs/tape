@@ -14,8 +14,8 @@ use tape_api::instruction::{
 };
 use tape_api::prelude::{EpochNumber, TAPENET_PROFILE};
 use tape_api::program::tapedrive::{EVENT_ADDRESS, PROGRAM_ID};
-use tape_blocks::wire::Transaction;
-use tape_blocks::{parse_and_merge, parse_events, ParsedInstruction, TapedriveEvent};
+use tape_replay::wire::Transaction;
+use tape_replay::{parse_and_merge, parse_events, ParsedInstruction, TapedriveEvent};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as TapeKeypair;
 
