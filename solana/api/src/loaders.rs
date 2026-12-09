@@ -214,6 +214,9 @@ impl FromAccountSlice for AccountInfo<'_> {
 
             // Skip discriminator
             let offset = offset + 8;
+            if data.len() < offset.saturating_add(len) {
+                return Err(ProgramError::AccountDataTooSmall);
+            }
 
             let slice = core::slice::from_raw_parts(
                 data.as_ptr().add(offset), len);
@@ -250,6 +253,9 @@ impl FromAccountSlice for AccountInfo<'_> {
 
             // Skip discriminator
             let offset = offset + 8;
+            if data.len() < offset.saturating_add(len) {
+                return Err(ProgramError::AccountDataTooSmall);
+            }
 
             let slice = core::slice::from_raw_parts_mut(
                 data.as_mut_ptr().add(offset), len);

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures::stream::{FuturesUnordered, StreamExt};
 use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use tape_api::compute::{CLOSE_PERMISSION_CU, ROTATE_TAPE_KEY_CU};
 use tape_api::instruction::{
@@ -17,7 +17,8 @@ use tape_api::state::{Permission, Tape};
 use tape_core::share::{keyring_key_hash, FOLDER_END};
 use tape_core::track::data::KeyInput;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
-use tape_core::types::{unix_now, TapeNumber};
+use tape_core::types::{unix_now, StorageUnits, TapeNumber, TrackNumber};
+use crate::stream::manifest::MAX_TRACKS_PER_TAPE;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::hash::Hash;
@@ -115,11 +116,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
 
         // Fail closed before creating any Permission PDA if the target reader has not registered
         // a valid post-quantum Reader PDA on-chain.
-        let target_rk = self
+        let (target_rk, target_key) = self
             .get_reader(&reader)
             .await?
             .ok_or(TapedriveError::ReaderNotRegistered(reader))?;
-        let target_reader_key = validate_reader(reader_pubkey, &target_rk)?;
+        let target_reader_key = validate_reader(reader_pubkey, &target_rk, &target_key)?;
 
         let auth = ReadAuth::issue_default(operator.keypair(), tape_addr);
         with_read_auth(Some(auth), async {
@@ -342,20 +343,23 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             })?;
 
             // Prepare: group remaining active readers by scope, excluding the revoked share,
-            // and batch-fetch their verified on-chain Reader PDAs (skipping any closed/invalid
-            // existing readers so they cannot DoS unshare for surviving readers).
+            // batch-fetch their verified on-chain Reader PDAs, and build all `K_next` keyring
+            // payloads in memory so capacity can be checked before touching Solana.
             let surviving_by_scope =
                 resolve_unshare_keyring_readers(self, &discovered.active_shares, target_addr)
                     .await?;
 
-            // Write `K_next` at `index + 1` for every scope that still has >= 1 active reader
-            // with a valid Reader PDA. Any failure here (e.g., NoSpace) aborts cleanly with Solana untouched.
+            let mut planned_keyrings: Vec<(Hash, Vec<u8>)> = Vec::new();
             for (scope_hash, readers) in surviving_by_scope {
-                let Some(meta) = discovered.scopes.get(&scope_hash) else {
+                let Some(meta) = discovered
+                    .scopes
+                    .get(&scope_hash)
+                    .or_else(|| discovered.fallback_scopes.get(&scope_hash))
+                else {
                     debug!(
                         tape = %tape_addr,
                         scope = %scope_hash,
-                        "unshare: skipping orphaned permission scope with no current keyring track"
+                        "unshare: skipping orphaned permission scope with no keyring metadata"
                     );
                     continue;
                 };
@@ -371,19 +375,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     &readers,
                 )
                 .map_err(PrivacyError::Share)?;
-
-                write_key_input_track(
-                    self,
-                    operator,
-                    KeyInput::Share(keyring_key_hash(scope_hash, next_index)),
-                    &keyring_bytes,
-                    None,
-                    TrackFlags::PRIVATE,
-                )
-                .await?;
+                planned_keyrings.push((keyring_key_hash(scope_hash, next_index), keyring_bytes));
             }
 
-            // Commit: ClosePermission + RotateTapeKey in one atomic Solana transaction.
+            preflight_keyring_writes(&discovered.tape, &planned_keyrings)?;
+
+            // Commit FIRST: ClosePermission + CAS RotateTapeKey in one atomic Solana transaction.
+            // Rotating before writing `K_next` guarantees a failed or racing unshare never leaks
+            // future key material for an unrotated index.
             let ixs = vec![
                 build_close_permission_ix(
                     payer_addr,
@@ -392,15 +391,114 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     target_addr,
                     target_share.rent_payer,
                 ),
-                build_rotate_tape_key_ix(payer_addr, signer_addr, tape_addr),
+                build_rotate_tape_key_ix(
+                    payer_addr,
+                    signer_addr,
+                    tape_addr,
+                    u64::from(current_index),
+                ),
             ];
             self.rpc()
                 .send_instructions_with_signers(payer, ixs, &[operator.keypair()])
                 .await?;
 
+            // Publish `K_next` at `index + 1` for every surviving scope. If a write fails after
+            // Solana rotated, the revoked reader is already locked out and the owner can finish
+            // publishing missing keyrings via `sync_keyrings`.
+            for (key_hash, keyring_bytes) in planned_keyrings {
+                write_key_input_track(
+                    self,
+                    operator,
+                    KeyInput::Share(key_hash),
+                    &keyring_bytes,
+                    None,
+                    TrackFlags::PRIVATE,
+                )
+                .await?;
+            }
+
             // Cleanup (mutable tapes only): best-effort delete old K_curr tracks.
             cleanup_keyring_tracks(self, operator, &discovered.tape, &discovered.curr_keyring_tracks)
                 .await;
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Publish any missing keyring tracks at the tape's current `encryption_index`
+    /// for active scopes with surviving readers.
+    ///
+    /// Idempotent recovery companion to `unshare`: if `unshare` rotated the tape key
+    /// on Solana and then failed while uploading `K_next` (for example due to a transient
+    /// network failure or raced `NoSpace`), calling `sync_keyrings` after resolving the
+    /// issue writes the missing current-index keyrings without rotating again.
+    pub async fn sync_keyrings(
+        &self,
+        operator: &impl TapeOperator,
+    ) -> Result<(), TapedriveError> {
+        let _payer = self.payer()?;
+        let encryption_key = operator
+            .encryption_key()?
+            .ok_or(PrivacyError::MissingKey)?;
+
+        let tape_addr = operator.address();
+        let auth = ReadAuth::issue_default(operator.keypair(), tape_addr);
+        with_read_auth(Some(auth), async {
+            let discovered = discover_tape_shares(self, &encryption_key, tape_addr).await?;
+            let current_index = to_encryption_index(discovered.tape.encryption_index)?;
+
+            let active_by_scope = resolve_unshare_keyring_readers(
+                self,
+                &discovered.active_shares,
+                Address::default(),
+            )
+            .await?;
+
+            let mut planned_keyrings: Vec<(Hash, Vec<u8>)> = Vec::new();
+            for (scope_hash, readers) in active_by_scope {
+                if discovered.scopes.contains_key(&scope_hash) {
+                    continue;
+                }
+                let Some(meta) = discovered.fallback_scopes.get(&scope_hash) else {
+                    warn!(
+                        tape = %tape_addr,
+                        scope = %scope_hash,
+                        "sync_keyrings: skipping active scope with no recoverable keyring metadata"
+                    );
+                    continue;
+                };
+                let keyring_bytes = build_keyring(
+                    operator.keypair(),
+                    &encryption_key,
+                    tape_addr,
+                    discovered.tape.id.as_u64(),
+                    discovered.tape.rewind_count,
+                    current_index,
+                    &meta.plain_path,
+                    meta.is_folder,
+                    &readers,
+                )
+                .map_err(PrivacyError::Share)?;
+                planned_keyrings.push((
+                    keyring_key_hash(scope_hash, current_index),
+                    keyring_bytes,
+                ));
+            }
+
+            preflight_keyring_writes(&discovered.tape, &planned_keyrings)?;
+
+            for (key_hash, keyring_bytes) in planned_keyrings {
+                write_key_input_track(
+                    self,
+                    operator,
+                    KeyInput::Share(key_hash),
+                    &keyring_bytes,
+                    None,
+                    TrackFlags::PRIVATE,
+                )
+                .await?;
+            }
 
             Ok(())
         })
@@ -444,12 +542,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     && s.tape_rewind_count == discovered.tape.rewind_count
             });
 
-            if needs_rotate {
+            let current_index = if needs_rotate {
                 let current_index = to_encryption_index(discovered.tape.encryption_index)?;
                 current_index.checked_add(1).ok_or_else(|| {
                     TapedriveError::InvalidArgument("tape encryption_index reached u16::MAX".into())
                 })?;
-            }
+                Some(current_index)
+            } else {
+                None
+            };
 
             let payer_addr: Address = payer.pubkey().into();
             let signer_addr: Address = operator.pubkey().into();
@@ -467,8 +568,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                         )
                     })
                     .collect();
-                let rotate_ix = needs_rotate
-                    .then(|| build_rotate_tape_key_ix(payer_addr, signer_addr, tape_addr));
+                let rotate_ix = current_index.map(|idx| {
+                    build_rotate_tape_key_ix(payer_addr, signer_addr, tape_addr, u64::from(idx))
+                });
                 let batches =
                     pack_close_batches(payer, operator.keypair(), close_ixs, rotate_ix)?;
 
@@ -507,6 +609,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .filter(|(_, share)| {
                 share.tape == *tape
                     && share.is_active(tape_account.id, tape_account.rewind_count, now)
+                    && share.is_signer_active(tape_account.authority, tape_account.delegate)
             })
             .map(|(addr, share)| ShareInfo::from_onchain(addr, &share))
             .collect();
@@ -553,8 +656,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .into_iter()
             .filter_map(|(addr, share)| {
                 let tape = tapes.get(&share.tape)?;
-                share
-                    .is_active(tape.id, tape.rewind_count, now)
+                (share.is_active(tape.id, tape.rewind_count, now)
+                    && share.is_signer_active(tape.authority, tape.delegate))
                     .then(|| ShareInfo::from_onchain(addr, &share))
             })
             .collect();
@@ -631,7 +734,36 @@ struct DiscoveredTapeShares {
     active_shares: Vec<(Address, Permission)>,
     stale_shares: Vec<(Address, Permission)>,
     scopes: HashMap<Hash, ScopeMeta>,
+    fallback_scopes: HashMap<Hash, ScopeMeta>,
     curr_keyring_tracks: Vec<CompressedTrack>,
+}
+
+/// Preflight check that `tape` has enough remaining capacity and track slots for `keyrings`
+/// before committing a rotation transaction on Solana.
+fn preflight_keyring_writes(
+    tape: &Tape,
+    keyrings: &[(Hash, Vec<u8>)],
+) -> Result<(), TapedriveError> {
+    if keyrings.is_empty() {
+        return Ok(());
+    }
+    let mut need = StorageUnits::from_bytes(0);
+    for (_, bytes) in keyrings {
+        need = need
+            .checked_add(StorageUnits::from_bytes(bytes.len() as u64))
+            .ok_or_else(|| TapedriveError::InvalidArgument("keyring batch size overflow".into()))?;
+    }
+    let available = tape.capacity.saturating_sub(tape.used);
+    if need > available {
+        return Err(TapedriveError::InsufficientCapacity { need, available });
+    }
+    let used_tracks = TrackNumber(tape.tracks.tree.next_index);
+    let available_tracks = TrackNumber(MAX_TRACKS_PER_TAPE).saturating_sub(used_tracks);
+    let tracks_needed = TrackNumber(keyrings.len() as u64);
+    if tracks_needed > available_tracks {
+        return Err(TapedriveError::InsufficientCapacity { need, available });
+    }
+    Ok(())
 }
 
 /// Resolve verified post-quantum reader encryption keys for `share()`, batch-fetching
@@ -825,29 +957,61 @@ async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
     }
 
     let mut scopes: HashMap<Hash, ScopeMeta> = HashMap::new();
+    let mut fallback_scopes: HashMap<Hash, ScopeMeta> = HashMap::new();
+    let mut fallback_index: HashMap<Hash, u16> = HashMap::new();
     let mut curr_keyring_tracks: Vec<CompressedTrack> = Vec::new();
     for (track_key_hash, track) in latest_by_key_hash {
-        let bytes = client
+        let bytes = match client
             .read_known(&track.address(), track, Operation::ReadTrack, ReadRole::Lone)
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(
+                    tape = %tape_addr,
+                    track = %track.address(),
+                    error = %error,
+                    "discover_tape_shares: skipping unreadable keyring track"
+                );
+                continue;
+            }
+        };
 
         let Ok(header) = KeyringHeader::unpack(&bytes) else {
             continue;
         };
-        if header.encryption_index != current_index {
+        if header.encryption_index > current_index {
             continue;
         }
 
-        let info = decrypt_keyring_as_owner(
+        let info = match decrypt_keyring_as_owner(
             &bytes,
             encryption_key,
             tape_addr,
             tape.id.as_u64(),
             tape.rewind_count,
-        )
-        .map_err(PrivacyError::Share)?;
-        if info.encryption_index != current_index
-            || keyring_key_hash(info.scope_hash, current_index) != track_key_hash
+        ) {
+            Ok(info) => info,
+            Err(error) => {
+                // Only skip unopenable keyrings written by a non-authority (e.g. a
+                // delegate using a different encryption key). If an authority-signed
+                // keyring cannot be opened, fail hard so a wrong `--encryption-key`
+                // never silently drops surviving scopes during `unshare`.
+                if header.signer == tape.authority {
+                    return Err(PrivacyError::Share(error).into());
+                }
+                warn!(
+                    tape = %tape_addr,
+                    track = %track.address(),
+                    signer = %header.signer,
+                    error = %error,
+                    "discover_tape_shares: skipping delegate keyring that owner key cannot decrypt"
+                );
+                continue;
+            }
+        };
+        if info.encryption_index != header.encryption_index
+            || keyring_key_hash(info.scope_hash, info.encryption_index) != track_key_hash
         {
             continue;
         }
@@ -855,15 +1019,34 @@ async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
         for r in info.readers {
             candidates.insert((r, info.scope_hash));
         }
-        scopes.insert(
-            info.scope_hash,
-            ScopeMeta {
-                plain_path: info.plain_path,
-                is_folder: info.is_folder,
-            },
-        );
-        if let Some(tracks) = all_by_key_hash.remove(&track_key_hash) {
-            curr_keyring_tracks.extend(tracks);
+
+        if info.encryption_index == current_index {
+            scopes.insert(
+                info.scope_hash,
+                ScopeMeta {
+                    plain_path: info.plain_path,
+                    is_folder: info.is_folder,
+                },
+            );
+            if let Some(tracks) = all_by_key_hash.remove(&track_key_hash) {
+                curr_keyring_tracks.extend(tracks);
+            }
+        } else {
+            // Keep latest prior-index scope metadata as fallback for `sync_keyrings`
+            // if a previous rotation failed before publishing `current_index`.
+            let replace = fallback_index
+                .get(&info.scope_hash)
+                .is_none_or(|&prev| info.encryption_index > prev);
+            if replace {
+                fallback_index.insert(info.scope_hash, info.encryption_index);
+                fallback_scopes.insert(
+                    info.scope_hash,
+                    ScopeMeta {
+                        plain_path: info.plain_path,
+                        is_folder: info.is_folder,
+                    },
+                );
+            }
         }
     }
 
@@ -880,7 +1063,9 @@ async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
         if share.tape != tape_addr {
             continue;
         }
-        if share.is_active(tape.id, tape.rewind_count, now) {
+        if share.is_active(tape.id, tape.rewind_count, now)
+            && share.is_signer_active(tape.authority, tape.delegate)
+        {
             active_shares.push((addr, share));
         } else {
             stale_shares.push((addr, share));
@@ -892,6 +1077,7 @@ async fn discover_tape_shares<Blockchain: Rpc, Cluster: Api>(
         active_shares,
         stale_shares,
         scopes,
+        fallback_scopes,
         curr_keyring_tracks,
     })
 }
@@ -1712,7 +1898,7 @@ mod tests {
                 )
             })
             .collect();
-        let rotate_ix = build_rotate_tape_key_ix(payer_addr, op_addr, tape);
+        let rotate_ix = build_rotate_tape_key_ix(payer_addr, op_addr, tape, 0);
 
         let batches = pack_close_batches(&payer, &op, close_ixs, Some(rotate_ix.clone()))
             .expect("pack batches");
@@ -1885,18 +2071,21 @@ mod tests {
     }
 
     fn put_reader(cluster: &Cluster, reader: &Keypair) -> Address {
+        use tape_api::dynamic::DynamicState;
+        use tape_core::types::Tail;
+        let ek = reader_mlkem_encapsulation_key(reader);
         let rk = Reader {
             reader: reader.address(),
             alg: READER_ALG_MLKEM768,
             updated_at: 1_900_000_000,
-            ml_kem_ek: reader_mlkem_encapsulation_key(reader),
+            key: Tail::new(ek.len() as u64, ek.len() as u64),
         };
-        let (pda, _) = reader_pda(reader.address());
+        let (pda, _) = reader_pda(reader.address(), READER_ALG_MLKEM768);
         cluster
             .client
             .rpc()
             .rpc()
-            .set_account_data(pda, tapedrive::ID, &rk.pack())
+            .set_account_data(pda, tapedrive::ID, &rk.pack_with(&ek))
             .expect("put reader");
         pda
     }
@@ -1932,18 +2121,25 @@ mod tests {
             .is_none());
 
         // 2. Reader with unsupported alg -> InvalidArgument, no Permission PDA created.
+        use tape_api::dynamic::DynamicState;
+        use tape_core::types::Tail;
         let bad_alg_reader = Keypair::new(&mut rand::thread_rng());
+        let bad_alg_ek = reader_mlkem_encapsulation_key(&bad_alg_reader);
         let bad_alg_rk = Reader {
             reader: bad_alg_reader.address(),
             alg: 99,
             updated_at: 1_900_000_000,
-            ml_kem_ek: reader_mlkem_encapsulation_key(&bad_alg_reader),
+            key: Tail::new(bad_alg_ek.len() as u64, bad_alg_ek.len() as u64),
         };
-        let (bad_alg_pda, _) = reader_pda(bad_alg_reader.address());
+        let (bad_alg_pda, _) = reader_pda(bad_alg_reader.address(), READER_ALG_MLKEM768);
         client
             .rpc()
             .rpc()
-            .set_account_data(bad_alg_pda, tapedrive::ID, &bad_alg_rk.pack())
+            .set_account_data(
+                bad_alg_pda,
+                tapedrive::ID,
+                &bad_alg_rk.pack_with(&bad_alg_ek),
+            )
             .expect("put bad alg");
         let err = client
             .share(&cassette, FOLDER, bad_alg_reader.address(), TTL)
@@ -1959,17 +2155,18 @@ mod tests {
 
         // 3. Reader with corrupt ML-KEM-768 encapsulation key -> InvalidArgument, no Permission PDA created.
         let bad_ek_reader = Keypair::new(&mut rand::thread_rng());
+        let bad_ek = [0xFFu8; MLKEM768_EK_BYTES];
         let bad_ek_rk = Reader {
             reader: bad_ek_reader.address(),
             alg: READER_ALG_MLKEM768,
             updated_at: 1_900_000_000,
-            ml_kem_ek: [0xFF; MLKEM768_EK_BYTES],
+            key: Tail::new(bad_ek.len() as u64, bad_ek.len() as u64),
         };
-        let (bad_ek_pda, _) = reader_pda(bad_ek_reader.address());
+        let (bad_ek_pda, _) = reader_pda(bad_ek_reader.address(), READER_ALG_MLKEM768);
         client
             .rpc()
             .rpc()
-            .set_account_data(bad_ek_pda, tapedrive::ID, &bad_ek_rk.pack())
+            .set_account_data(bad_ek_pda, tapedrive::ID, &bad_ek_rk.pack_with(&bad_ek))
             .expect("put bad ek");
         let err = client
             .share(&cassette, FOLDER, bad_ek_reader.address(), TTL)
@@ -2019,13 +2216,14 @@ mod tests {
 
         // --- share() path: adding carol while alice is registered and bob closed his Reader ---
         let verified_existing = vec![(alice_addr, alice_share), (bob_addr, bob_share)];
-        let carol_rk = cluster
+        let (carol_rk, carol_key_bytes) = cluster
             .client
             .get_reader(&carol.address())
             .await
             .expect("get carol rk")
             .expect("carol rk present");
-        let carol_key = validate_reader(carol.pubkey(), &carol_rk).expect("validate carol");
+        let carol_key =
+            validate_reader(carol.pubkey(), &carol_rk, &carol_key_bytes).expect("validate carol");
 
         let share_readers = resolve_share_keyring_readers(
             &cluster.client,
@@ -2158,5 +2356,194 @@ mod tests {
                 ShareError::ReaderNotFound
             )))
         ));
+    }
+
+    // Unopenable delegate-signed keyrings are skipped, while unopenable authority keyrings fail hard.
+    #[tokio::test]
+    async fn delegate_keyring_skipped() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let delegate = Keypair::new(&mut rand::thread_rng());
+        let other_enc = TapeKey::generate().encryption_key().unwrap().unwrap();
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let alice = Keypair::new(&mut rand::thread_rng());
+        let (_, _, photos_scope) =
+            parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
+        let (_, _, other_scope) =
+            parse_and_encrypt_scope(&other_enc, &cassette.address(), b"secret/").unwrap();
+
+        let mut tape = make_tape(&cassette, 21, 0, 0);
+        tape.delegate = delegate.pubkey().address();
+
+        let owner_kr = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            21,
+            0,
+            0,
+            b"photos",
+            true,
+            &[ReaderEncryptionKey::from_keypair(&alice)],
+        )
+        .unwrap();
+        let delegate_kr = build_keyring(
+            &delegate,
+            &other_enc,
+            cassette.address(),
+            21,
+            0,
+            0,
+            b"secret",
+            true,
+            &[ReaderEncryptionKey::from_keypair(&alice)],
+        )
+        .unwrap();
+
+        let t0 = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(photos_scope, 0),
+            0,
+            TrackFlags::PRIVATE,
+            &owner_kr,
+        );
+        let t1 = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(other_scope, 0),
+            1,
+            TrackFlags::PRIVATE,
+            &delegate_kr,
+        );
+        tape.tracks.append(&t0).unwrap();
+        tape.tracks.append(&t1).unwrap();
+        put_tape(&cluster, &cassette, &tape);
+        cluster.hold(t0, &owner_kr);
+        cluster.hold(t1, &delegate_kr);
+
+        let discovered = discover_tape_shares(&cluster.client, &enc, cassette.address())
+            .await
+            .expect("delegate keyring skipped");
+        assert_eq!(discovered.scopes.len(), 1);
+        assert!(discovered.scopes.contains_key(&photos_scope));
+
+        // Wrong encryption key against an authority-signed keyring must still fail hard.
+        let err = discover_tape_shares(&cluster.client, &other_enc, cassette.address())
+            .await
+            .err()
+            .expect("authority keyring failure must propagate");
+        assert!(matches!(err, TapedriveError::Privacy(PrivacyError::Share(_))));
+    }
+
+    // Shares signed by a revoked delegate are treated as stale and omitted from list_shared.
+    #[tokio::test]
+    async fn revoked_delegate_shares_ignored() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let old_delegate = Keypair::new(&mut rand::thread_rng());
+        let alice = Keypair::new(&mut rand::thread_rng());
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let (_, _, scope) = parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
+
+        let tape = make_tape(&cassette, 22, 0, 0);
+        put_tape(&cluster, &cassette, &tape);
+
+        let mut share = make_share(
+            cassette.address(),
+            &tape,
+            alice.pubkey().address(),
+            scope,
+            unix_now() + 3600,
+        );
+        share.signer = old_delegate.pubkey().address();
+        let share_addr = put_share(&cluster, &share);
+        cluster.shelf.lock().unwrap().shares.push(to_list_item(&share));
+
+        let listed = cluster.client.list_shared(&cassette.address()).await.unwrap();
+        assert!(listed.is_empty());
+
+        let discovered = discover_tape_shares(&cluster.client, &enc, cassette.address())
+            .await
+            .unwrap();
+        assert!(discovered.active_shares.is_empty());
+        assert_eq!(discovered.stale_shares.len(), 1);
+        assert_eq!(discovered.stale_shares[0].0, share_addr);
+    }
+
+    // preflight_keyring_writes rejects tapes without enough byte capacity or track slots.
+    #[test]
+    fn preflight_rejects_full_tape() {
+        let cassette = TapeKey::generate();
+        let mut tape = make_tape(&cassette, 23, 0, 0);
+        tape.capacity = StorageUnits::from_bytes(100);
+        tape.used = StorageUnits::from_bytes(90);
+
+        let err = preflight_keyring_writes(&tape, &[(Hash::default(), vec![0u8; 20])])
+            .expect_err("insufficient bytes");
+        assert!(matches!(err, TapedriveError::InsufficientCapacity { .. }));
+
+        tape.capacity = StorageUnits::from_bytes(10_000);
+        tape.used = StorageUnits::from_bytes(0);
+        tape.tracks.tree.next_index = MAX_TRACKS_PER_TAPE;
+        let err = preflight_keyring_writes(&tape, &[(Hash::default(), vec![0u8; 10])])
+            .expect_err("insufficient track slots");
+        assert!(matches!(err, TapedriveError::InsufficientCapacity { .. }));
+    }
+
+    // Prior-index keyrings populate fallback_scopes and recover active readers without polluting scopes.
+    #[tokio::test]
+    async fn discover_fallback_scope() {
+        let cluster = Cluster::new();
+        let cassette = TapeKey::generate();
+        let enc = cassette.encryption_key().unwrap().unwrap();
+        let alice = Keypair::new(&mut rand::thread_rng());
+        let (_, _, scope) = parse_and_encrypt_scope(&enc, &cassette.address(), FOLDER).unwrap();
+
+        let mut tape = make_tape(&cassette, 24, 0, 1);
+        let k0 = build_keyring(
+            cassette.keypair(),
+            &enc,
+            cassette.address(),
+            24,
+            0,
+            0,
+            b"photos",
+            true,
+            &[ReaderEncryptionKey::from_keypair(&alice)],
+        )
+        .unwrap();
+        let t0 = inline_track(
+            cassette.address(),
+            KeyKind::Share,
+            keyring_key_hash(scope, 0),
+            0,
+            TrackFlags::PRIVATE,
+            &k0,
+        );
+        tape.tracks.append(&t0).unwrap();
+        put_tape(&cluster, &cassette, &tape);
+        cluster.hold(t0, &k0);
+
+        let share = make_share(
+            cassette.address(),
+            &tape,
+            alice.pubkey().address(),
+            scope,
+            unix_now() + 3600,
+        );
+        put_share(&cluster, &share);
+
+        let discovered = discover_tape_shares(&cluster.client, &enc, cassette.address())
+            .await
+            .unwrap();
+        assert!(discovered.scopes.is_empty());
+        assert_eq!(discovered.active_shares.len(), 1);
+        let meta = discovered
+            .fallback_scopes
+            .get(&scope)
+            .expect("fallback scope recovered");
+        assert_eq!(meta.plain_path, b"photos");
+        assert!(meta.is_folder);
     }
 }

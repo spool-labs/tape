@@ -512,6 +512,26 @@ async fn private_s3_encryption_inner() {
         .wait_healthy(GATEWAY_HEALTH_TIMEOUT)
         .await
         .expect("gateway healthy");
+    // Bootstrap dev key defaults to deny on private reads; grant explicit read policy for this fixture.
+    {
+        use tape_store::ops::PolicyOps;
+        use tape_store::types::{PolicyAction, PolicyEffect, PolicyRule, PolicyRuleKey};
+
+        gateway
+            .context()
+            .store
+            .put_policy_rule(
+                PolicyRuleKey::new(1, 1),
+                &PolicyRule {
+                    principal: Some(Address::default()),
+                    bucket: None,
+                    action: PolicyAction::Read,
+                    effect: PolicyEffect::Allow,
+                    reason: "simnet bootstrap read".to_string(),
+                },
+            )
+            .expect("seed bootstrap read policy");
+    }
     for tape in [vault, shelf] {
         wait_tape_known(&gateway, tape).await;
     }

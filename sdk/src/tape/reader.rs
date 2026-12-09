@@ -4,9 +4,10 @@
 use std::collections::{HashMap, HashSet};
 
 use tape_api::compute::{CLOSE_READER_CU, REGISTER_READER_CU};
+use tape_api::dynamic::DynamicState;
 use tape_api::instruction::{build_close_reader_ix, build_register_reader_ix};
 use tape_api::program::tapedrive::{self, reader_pda};
-use tape_api::state::{Reader, READER_ALG_MLKEM768};
+use tape_api::state::{MLKEM768_EK_BYTES, Reader, READER_ALG_MLKEM768};
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::{Keypair, Pubkey};
 use tape_crypto::signer::Signer as TapeSigner;
@@ -57,7 +58,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             )
             .await?;
 
-        Ok(reader_pda(reader_addr).0)
+        Ok(reader_pda(reader_addr, READER_ALG_MLKEM768).0)
     }
 
     /// Close `reader`'s on-chain `Reader` PDA and refund its rent to the configured fee payer.
@@ -71,7 +72,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .await?
             .ok_or(TapedriveError::ReaderNotRegistered(reader_addr))?;
 
-        let ix = build_close_reader_ix(payer_addr, reader_addr);
+        let ix = build_close_reader_ix(payer_addr, reader_addr, READER_ALG_MLKEM768);
         let signers: &[&dyn TapeSigner] = if payer_addr == reader_addr {
             &[]
         } else {
@@ -96,15 +97,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     pub async fn get_reader(
         &self,
         reader: &Address,
-    ) -> Result<Option<Reader>, TapedriveError> {
-        let (pda, _) = reader_pda(*reader);
+    ) -> Result<Option<(Reader, Vec<u8>)>, TapedriveError> {
+        let (pda, _) = reader_pda(*reader, READER_ALG_MLKEM768);
         match self.rpc().rpc().get_account(&pda).await {
             Ok(account) => {
                 if account.owner != tapedrive::ID || account.data.is_empty() {
                     return Ok(None);
                 }
-                let rk = Reader::unpack_with_discriminator(&account.data)
-                    .copied()
+                let (rk, key) = Reader::read_bytes(&account.data)
                     .map_err(|e| TapedriveError::Rpc(RpcError::Deserialization(e.to_string())))?;
                 if rk.reader != *reader {
                     return Err(TapedriveError::Rpc(RpcError::Deserialization(format!(
@@ -112,7 +112,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                         rk.reader
                     ))));
                 }
-                Ok(Some(rk))
+                Ok(Some((*rk, key.to_vec())))
             }
             Err(RpcError::AccountNotFound(_)) => Ok(None),
             Err(error) => Err(TapedriveError::Rpc(error)),
@@ -120,10 +120,11 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     }
 }
 
-/// Validate a fetched `Reader` account and convert it into a `ReaderEncryptionKey`.
+/// Validate a fetched `Reader` account and its key bytes, converting it into a `ReaderEncryptionKey`.
 pub(crate) fn validate_reader(
     reader_pubkey: Pubkey,
     rk: &Reader,
+    key: &[u8],
 ) -> Result<ReaderEncryptionKey, TapedriveError> {
     if rk.alg != READER_ALG_MLKEM768 {
         return Err(TapedriveError::InvalidArgument(format!(
@@ -131,7 +132,14 @@ pub(crate) fn validate_reader(
             rk.alg, rk.reader
         )));
     }
-    validate_mlkem_encapsulation_key(&rk.ml_kem_ek).map_err(|e| {
+    let ml_kem_ek: [u8; MLKEM768_EK_BYTES] = key.try_into().map_err(|_| {
+        TapedriveError::InvalidArgument(format!(
+            "invalid ML-KEM-768 key length {} for reader {}",
+            key.len(),
+            rk.reader
+        ))
+    })?;
+    validate_mlkem_encapsulation_key(&ml_kem_ek).map_err(|e| {
         TapedriveError::InvalidArgument(format!(
             "invalid ML-KEM-768 encapsulation key for reader {}: {e}",
             rk.reader
@@ -139,7 +147,7 @@ pub(crate) fn validate_reader(
     })?;
     Ok(ReaderEncryptionKey {
         reader: reader_pubkey,
-        ml_kem_ek: rk.ml_kem_ek,
+        ml_kem_ek,
     })
 }
 
@@ -161,7 +169,7 @@ pub(crate) async fn fetch_verified_readers<Blockchain: Rpc, Cluster: Api>(
     let mut unique: Vec<(Address, Address)> = Vec::with_capacity(readers.len());
     for &reader in readers {
         if seen.insert(reader) {
-            let (pda, _) = reader_pda(reader);
+            let (pda, _) = reader_pda(reader, READER_ALG_MLKEM768);
             unique.push((reader, pda));
         }
     }
@@ -190,13 +198,16 @@ pub(crate) async fn fetch_verified_readers<Blockchain: Rpc, Cluster: Api>(
             if account.owner != tapedrive::ID || account.data.is_empty() {
                 continue;
             }
-            let Ok(rk) = Reader::unpack_with_discriminator(&account.data).copied() else {
+            let Ok((rk, key)) = Reader::read_bytes(&account.data) else {
                 continue;
             };
             if rk.reader != reader_addr || rk.alg != READER_ALG_MLKEM768 {
                 continue;
             }
-            if validate_mlkem_encapsulation_key(&rk.ml_kem_ek).is_err() {
+            let Ok(ml_kem_ek) = <[u8; MLKEM768_EK_BYTES]>::try_from(key) else {
+                continue;
+            };
+            if validate_mlkem_encapsulation_key(&ml_kem_ek).is_err() {
                 continue;
             }
             let Ok(pubkey) = Pubkey::try_from(reader_addr) else {
@@ -206,7 +217,7 @@ pub(crate) async fn fetch_verified_readers<Blockchain: Rpc, Cluster: Api>(
                 reader_addr,
                 ReaderEncryptionKey {
                     reader: pubkey,
-                    ml_kem_ek: rk.ml_kem_ek,
+                    ml_kem_ek,
                 },
             );
         }
@@ -220,6 +231,7 @@ mod tests {
     use std::path::PathBuf;
 
     use tape_api::state::MLKEM768_EK_BYTES;
+    use tape_core::types::Tail;
 
     use crate::testing::Cluster;
 
@@ -232,22 +244,24 @@ mod tests {
             .join("target/deploy/tapedrive.so")
     }
 
-    fn make_reader(reader: &Keypair) -> Reader {
-        Reader {
+    fn make_reader(reader: &Keypair) -> (Reader, Vec<u8>) {
+        let key = reader_mlkem_encapsulation_key(reader).to_vec();
+        let header = Reader {
             reader: reader.address(),
             alg: READER_ALG_MLKEM768,
             updated_at: 1_900_000_000,
-            ml_kem_ek: reader_mlkem_encapsulation_key(reader),
-        }
+            key: Tail::new(key.len() as u64, key.len() as u64),
+        };
+        (header, key)
     }
 
-    fn put_reader(cluster: &Cluster, reader: Address, rk: &Reader) -> Address {
-        let (pda, _) = reader_pda(reader);
+    fn put_reader(cluster: &Cluster, reader: Address, rk: &Reader, key: &[u8]) -> Address {
+        let (pda, _) = reader_pda(reader, READER_ALG_MLKEM768);
         cluster
             .client
             .rpc()
             .rpc()
-            .set_account_data(pda, tapedrive::ID, &rk.pack())
+            .set_account_data(pda, tapedrive::ID, &rk.pack_with(key))
             .expect("put reader");
         pda
     }
@@ -292,16 +306,16 @@ mod tests {
             .register_reader(&reader)
             .await
             .expect("register reader");
-        assert_eq!(pda, reader_pda(reader.address()).0);
+        assert_eq!(pda, reader_pda(reader.address(), READER_ALG_MLKEM768).0);
 
-        let fetched = client
+        let (fetched, fetched_key) = client
             .get_reader(&reader.address())
             .await
             .expect("get registered")
             .expect("reader exists");
         assert_eq!(fetched.reader, reader.address());
         assert_eq!(fetched.alg, READER_ALG_MLKEM768);
-        assert_eq!(fetched.ml_kem_ek, reader_mlkem_encapsulation_key(&reader));
+        assert_eq!(fetched_key.as_slice(), &reader_mlkem_encapsulation_key(&reader)[..]);
 
         // Re-registering with a different payer succeeds idempotently in place.
         let client_second = client.with_payer(clone_kp(&second_payer));
@@ -310,13 +324,13 @@ mod tests {
             .await
             .expect("re-register reader");
         assert_eq!(pda2, pda);
-        let refetched = client_second
+        let (refetched, refetched_key) = client_second
             .get_reader(&reader.address())
             .await
             .expect("get re-registered")
             .expect("reader exists");
         assert_eq!(refetched.reader, reader.address());
-        assert_eq!(refetched.ml_kem_ek, fetched.ml_kem_ek);
+        assert_eq!(refetched_key, fetched_key);
 
         // Closing via second_payer refunds rent to second_payer (matching CloseTape).
         let second_payer_before = client_second
@@ -352,7 +366,7 @@ mod tests {
             .register_reader(&payer)
             .await
             .expect("self-paid register");
-        assert_eq!(self_pda, reader_pda(payer.address()).0);
+        assert_eq!(self_pda, reader_pda(payer.address(), READER_ALG_MLKEM768).0);
         assert!(self_client
             .get_reader(&payer.address())
             .await
@@ -394,13 +408,17 @@ mod tests {
         let bob = Keypair::new(&mut rand::thread_rng());
 
         // Account owned by another program is ignored (None).
-        let (alice_pda, _) = reader_pda(alice.address());
-        let valid_rk = make_reader(&alice);
+        let (alice_pda, _) = reader_pda(alice.address(), READER_ALG_MLKEM768);
+        let (valid_rk, valid_key) = make_reader(&alice);
         cluster
             .client
             .rpc()
             .rpc()
-            .set_account_data(alice_pda, Address::new_unique(), &valid_rk.pack())
+            .set_account_data(
+                alice_pda,
+                Address::new_unique(),
+                &valid_rk.pack_with(&valid_key),
+            )
             .expect("wrong owner");
         assert_eq!(
             cluster
@@ -412,8 +430,8 @@ mod tests {
         );
 
         // Account owned by tapedrive::ID but with mismatched rk.reader returns Deserialization error.
-        let mismatched = make_reader(&bob);
-        put_reader(&cluster, alice.address(), &mismatched);
+        let (mismatched, mismatched_key) = make_reader(&bob);
+        put_reader(&cluster, alice.address(), &mismatched, &mismatched_key);
         assert!(matches!(
             cluster.client.get_reader(&alice.address()).await,
             Err(TapedriveError::Rpc(RpcError::Deserialization(_)))
@@ -430,8 +448,8 @@ mod tests {
         let mut query = Vec::with_capacity(110);
         for _ in 0..105 {
             let kp = Keypair::new(&mut rand::thread_rng());
-            let rk = make_reader(&kp);
-            put_reader(&cluster, kp.address(), &rk);
+            let (rk, key) = make_reader(&kp);
+            put_reader(&cluster, kp.address(), &rk, &key);
             query.push(kp.address());
             valid_readers.push(kp);
         }
@@ -445,7 +463,8 @@ mod tests {
 
         // Wrong owner
         let wrong_owner = Keypair::new(&mut rand::thread_rng());
-        let (wo_pda, _) = reader_pda(wrong_owner.address());
+        let (wo_pda, _) = reader_pda(wrong_owner.address(), READER_ALG_MLKEM768);
+        let (wo_rk, wo_key) = make_reader(&wrong_owner);
         cluster
             .client
             .rpc()
@@ -453,30 +472,29 @@ mod tests {
             .set_account_data(
                 wo_pda,
                 Address::new_unique(),
-                &make_reader(&wrong_owner).pack(),
+                &wo_rk.pack_with(&wo_key),
             )
             .expect("wrong owner");
         query.push(wrong_owner.address());
 
         // Unsupported alg
         let bad_alg = Keypair::new(&mut rand::thread_rng());
-        let mut bad_alg_rk = make_reader(&bad_alg);
+        let (mut bad_alg_rk, bad_alg_key) = make_reader(&bad_alg);
         bad_alg_rk.alg = 99;
-        put_reader(&cluster, bad_alg.address(), &bad_alg_rk);
+        put_reader(&cluster, bad_alg.address(), &bad_alg_rk, &bad_alg_key);
         query.push(bad_alg.address());
 
         // Invalid ML-KEM-768 encapsulation key bytes (0xFF exceeds q=3329 in 12-bit coefficients)
         let bad_ek = Keypair::new(&mut rand::thread_rng());
-        let mut bad_ek_rk = make_reader(&bad_ek);
-        bad_ek_rk.ml_kem_ek = [0xFF; MLKEM768_EK_BYTES];
-        put_reader(&cluster, bad_ek.address(), &bad_ek_rk);
+        let (bad_ek_rk, _) = make_reader(&bad_ek);
+        put_reader(&cluster, bad_ek.address(), &bad_ek_rk, &[0xFF; MLKEM768_EK_BYTES]);
         query.push(bad_ek.address());
 
         // Mismatched rk.reader field
         let mismatched = Keypair::new(&mut rand::thread_rng());
-        let mut mm_rk = make_reader(&mismatched);
+        let (mut mm_rk, mm_key) = make_reader(&mismatched);
         mm_rk.reader = valid_readers[0].address();
-        put_reader(&cluster, mismatched.address(), &mm_rk);
+        put_reader(&cluster, mismatched.address(), &mm_rk, &mm_key);
         query.push(mismatched.address());
 
         let verified = fetch_verified_readers(&cluster.client, &query)

@@ -57,7 +57,9 @@ pub fn process_close_permission(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pr
     if !tape_closed {
         let tape = tape_info.as_account::<Tape>(&tapedrive::ID)?;
         let now = Clock::get()?.unix_timestamp;
-        if permission.is_active(tape.id, tape.rewind_count, now) {
+        if permission.is_active(tape.id, tape.rewind_count, now)
+            && permission.is_signer_active(tape.authority, tape.delegate)
+        {
             signer_info.is_signer()?;
             authorize_tape_operator(tape, (*signer_info.key).into())?;
         }
@@ -243,6 +245,36 @@ mod tests {
         let permission = make_permission(tape_address, tape.id, tape.rewind_count, reader, authority, rent_payer, now);
 
         run_close(pda(tape_address, tape.pack(), tapedrive::ID), permission, stranger, rent_payer, Ok(()));
+    }
+
+    // A permission created by a delegate can be closed permissionlessly once the delegate is revoked.
+    #[test]
+    fn revoked_delegate_permissionless() {
+        let now = test_env().now();
+        let authority = Pubkey::new_unique();
+        let old_delegate = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let rent_payer = Pubkey::new_unique();
+        let reader = Pubkey::new_unique();
+        let (tape_address, _) = tape_pda(authority.into());
+        let tape = live_tape(authority, Pubkey::default());
+        let permission = make_permission(
+            tape_address,
+            tape.id,
+            tape.rewind_count,
+            reader,
+            old_delegate,
+            rent_payer,
+            now + 3600,
+        );
+
+        run_close(
+            pda(tape_address, tape.pack(), tapedrive::ID),
+            permission,
+            stranger,
+            rent_payer,
+            Ok(()),
+        );
     }
 
     // A permission with a stale rewind count can be closed permissionlessly.

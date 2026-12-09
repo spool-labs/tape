@@ -329,11 +329,10 @@ pub(crate) fn build_keyring_with_randomness(
             tape_rewind_count,
             idx,
         )?;
-        let descended = top.descend(&normalized_path)?;
         if is_folder {
-            content_keys.push(*descended.as_bytes());
+            content_keys.push(*top.descend(&normalized_path)?.as_bytes());
         } else {
-            content_keys.push(*descended.content_key()?.as_bytes());
+            content_keys.push(*top.file_key(&normalized_path)?.as_bytes());
         }
     }
 

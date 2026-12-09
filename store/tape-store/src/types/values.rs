@@ -150,10 +150,14 @@ pub struct ShareRecord {
 
 impl ShareRecord {
     /// Whether this share grant is still active for `tape` at unix timestamp `now`.
+    ///
+    /// A grant signed by a delegate becomes inactive as soon as that delegate is
+    /// revoked or replaced (matching `decrypt_keyring_as_reader`).
     pub fn is_active(&self, tape: &TapeInfo, now: i64) -> bool {
         self.tape_number == tape.id
             && self.tape_rewind_count == tape.rewind_count
             && now < self.expiry
+            && tape.is_operator(self.signer)
     }
 }
 
@@ -286,10 +290,23 @@ impl Credential {
             && self.not_after.is_none_or(|not_after| now < not_after)
     }
 
-    /// Whether this credential's scope admits writes to `bucket`.
-    pub fn allows_bucket(&self, bucket: &Address) -> bool {
+    /// Whether this credential's scope admits access to `bucket`, given the
+    /// bucket tape's `(authority, delegate)` pair when present in the store.
+    ///
+    /// `CredentialScope::AnyOwned` requires `tape_owner` to exist and its
+    /// `authority` (or non-default `delegate`) to match `self.principal`.
+    /// `CredentialScope::Buckets` explicitly grants access to listed buckets.
+    pub fn allows_bucket(
+        &self,
+        bucket: &Address,
+        tape_owner: Option<(Address, Address)>,
+    ) -> bool {
         match &self.scope {
-            CredentialScope::AnyOwned => true,
+            CredentialScope::AnyOwned => tape_owner.is_some_and(|(authority, delegate)| {
+                self.principal != Address::default()
+                    && (self.principal == authority
+                        || (delegate != Address::default() && self.principal == delegate))
+            }),
             CredentialScope::Buckets(buckets) => buckets.contains(bucket),
         }
     }
@@ -751,29 +768,42 @@ mod tests {
         assert!(no_expiry.is_usable(i64::MAX));
     }
 
-    // scope admits exactly the permitted buckets
+    // scope admits exactly the permitted buckets, and AnyOwned checks authority/delegate
     #[test]
     fn scope_buckets() {
         let bucket = Address::new([7u8; 32]);
         let other = Address::new([8u8; 32]);
+        let owner = Address::new([1u8; 32]);
+        let delegate = Address::new([2u8; 32]);
+        let stranger = Address::new([3u8; 32]);
 
         let any = Credential {
             secret_hmac: [0u8; 32],
-            principal: Address::new([1u8; 32]),
+            principal: owner,
             scope: CredentialScope::AnyOwned,
             caps: CredentialCaps::all(),
             status: CredentialStatus::Active,
             not_after: None,
             grade: None,
         };
-        assert!(any.allows_bucket(&bucket));
+        assert!(any.allows_bucket(&bucket, Some((owner, Address::default()))));
+        assert!(any.allows_bucket(&bucket, Some((stranger, owner))));
+        assert!(!any.allows_bucket(&bucket, Some((stranger, delegate))));
+        assert!(!any.allows_bucket(&bucket, None));
+
+        // Default principal never matches a tape with an unset (default) delegate.
+        let default_principal = Credential {
+            principal: Address::default(),
+            ..any.clone()
+        };
+        assert!(!default_principal.allows_bucket(&bucket, Some((owner, Address::default()))));
 
         let scoped = Credential {
             scope: CredentialScope::Buckets(vec![bucket]),
             ..any
         };
-        assert!(scoped.allows_bucket(&bucket));
-        assert!(!scoped.allows_bucket(&other));
+        assert!(scoped.allows_bucket(&bucket, None));
+        assert!(!scoped.allows_bucket(&other, Some((owner, Address::default()))));
     }
 
     // a policy rule round-trips and matches the right requests
@@ -951,6 +981,8 @@ mod tests {
         assert_eq!(record, decoded_rec);
         assert!(record.is_active(&delegated, 1_899_999_999));
         assert!(!record.is_active(&delegated, 1_900_000_000));
+        // Revoking the delegate immediately deactivates shares it created.
+        assert!(!record.is_active(&info, 1_899_999_999));
         let rewound = TapeInfo { rewind_count: 4, ..delegated };
         assert!(!record.is_active(&rewound, 1_899_999_999));
     }

@@ -7,7 +7,7 @@ use crate::tape::helpers::{
 };
 
 pub fn process_rotate_tape_key(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
-    let _args = RotateTapeKey::try_from_bytes(data)?;
+    let args = RotateTapeKey::try_from_bytes(data)?;
     let [
         fee_payer_info,
         signer_info,
@@ -51,6 +51,10 @@ pub fn process_rotate_tape_key(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         return Err(TapeError::TapeExpired.into());
     }
 
+    if tape.encryption_index != args.expected_encryption_index {
+        return Err(TapeError::UnexpectedState.into());
+    }
+
     tape.advance_encryption_index()?;
 
     TapeKeyRotated {
@@ -91,7 +95,12 @@ mod tests {
         }
     }
 
-    fn rotate_case(tape: Tape, signer: Pubkey, outcome: Result<(), ProgramError>) {
+    fn rotate_case_with_expected(
+        tape: Tape,
+        signer: Pubkey,
+        expected_encryption_index: u64,
+        outcome: Result<(), ProgramError>,
+    ) {
         let fee_payer = Pubkey::new_unique();
         let (tape_address, _) = tape_pda(tape.authority);
         let (system_address, _) = system_pda();
@@ -100,6 +109,7 @@ mod tests {
             fee_payer.into(),
             signer.into(),
             tape_address,
+            expected_encryption_index,
         );
 
         let accounts = vec![
@@ -144,6 +154,11 @@ mod tests {
         let emitted = TapeKeyRotated::try_from_bytes(&events[0]).expect("TapeKeyRotated");
         assert_eq!(emitted.tape, tape_address);
         assert_eq!(emitted.encryption_index, expected.encryption_index);
+    }
+
+    fn rotate_case(tape: Tape, signer: Pubkey, outcome: Result<(), ProgramError>) {
+        let expected = tape.encryption_index;
+        rotate_case_with_expected(tape, signer, expected, outcome);
     }
 
     #[test]
@@ -200,5 +215,23 @@ mod tests {
             ..live_tape(authority, Pubkey::default())
         };
         rotate_case(tape, authority, Err(TapeError::EncryptionIndexOverflow.into()));
+    }
+
+    #[test]
+    fn rejects_stale_expected_index() {
+        let authority = Pubkey::new_unique();
+        let tape = live_tape(authority, Pubkey::default());
+        rotate_case_with_expected(
+            tape,
+            authority,
+            tape.encryption_index - 1,
+            Err(TapeError::UnexpectedState.into()),
+        );
+        rotate_case_with_expected(
+            tape,
+            authority,
+            tape.encryption_index + 1,
+            Err(TapeError::UnexpectedState.into()),
+        );
     }
 }

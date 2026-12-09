@@ -333,8 +333,8 @@ pub fn permission_pda(tape: Address, reader: Address, key_hash: Hash) -> (Addres
 }
 
 #[inline(always)]
-pub fn reader_pda(reader: Address) -> (Address, u8) {
-    Address::find_program_address(&[READER, reader.as_ref()], id())
+pub fn reader_pda(reader: Address, alg: u64) -> (Address, u8) {
+    Address::find_program_address(&[READER, reader.as_ref(), &alg.to_le_bytes()], id())
 }
 
 #[cfg(test)]
@@ -487,12 +487,13 @@ mod tests {
     #[test]
     fn reader_pda_distinct_per_reader() {
         let reader = Address::new([2u8; 32]);
-        let (pda, bump) = reader_pda(reader);
+        let (pda, bump) = reader_pda(reader, 1);
         let (recomputed, recomputed_bump) =
-            Pubkey::find_program_address(&[READER, reader.as_ref()], &id());
+            Pubkey::find_program_address(&[READER, reader.as_ref(), &1u64.to_le_bytes()], &id());
         assert_eq!(pda, Address::from(recomputed));
         assert_eq!(bump, recomputed_bump);
 
-        assert_ne!(pda, reader_pda(Address::new([9u8; 32])).0);
+        assert_ne!(pda, reader_pda(Address::new([9u8; 32]), 1).0);
+        assert_ne!(pda, reader_pda(reader, 2).0);
     }
 }

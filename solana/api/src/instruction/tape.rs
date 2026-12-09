@@ -53,7 +53,10 @@ pub struct RenewTape {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct RotateTapeKey {}
+pub struct RotateTapeKey {
+    /// Compare-and-swap guard: must equal the tape's current `encryption_index`.
+    pub expected_encryption_index: u64,
+}
 
 pub fn build_reserve_tape_ix(
     fee_payer: Address,
@@ -276,6 +279,7 @@ pub fn build_rotate_tape_key_ix(
     fee_payer: Address,
     signer: Address,
     tape: Address,
+    expected_encryption_index: u64,
 ) -> Instruction {
     let (system_address, _) = system_pda();
     let (event_address, _) = event_pda();
@@ -290,7 +294,10 @@ pub fn build_rotate_tape_key_ix(
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
         ],
-        data: RotateTapeKey {}.to_bytes(),
+        data: RotateTapeKey {
+            expected_encryption_index,
+        }
+        .to_bytes(),
     }
 }
 
@@ -305,8 +312,10 @@ mod tests {
         let signer = Address::new_unique();
         let tape = Address::new_unique();
 
-        let rotate_ix = build_rotate_tape_key_ix(fee_payer, signer, tape);
+        let rotate_ix = build_rotate_tape_key_ix(fee_payer, signer, tape, 7);
         assert_eq!(rotate_ix.data[0], TapeInstruction::RotateTapeKey as u8);
-        RotateTapeKey::try_from_bytes(&rotate_ix.data[1..]).expect("decode RotateTapeKey");
+        let decoded =
+            RotateTapeKey::try_from_bytes(&rotate_ix.data[1..]).expect("decode RotateTapeKey");
+        assert_eq!(decoded.expected_encryption_index, 7);
     }
 }

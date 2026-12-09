@@ -779,7 +779,7 @@ fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: 
     let top = encryption_key
         .content_top_key(&cassette.address(), 0, 0, 0)
         .expect("top key");
-    let content_key = top.descend(name).expect("path key").content_key().expect("content key");
+    let content_key = top.file_key(name).expect("content key");
     let mut metadata = [0u8; METADATA_BYTES];
     metadata[..size_of::<u16>()].copy_from_slice(&u16::from(content_type).to_le_bytes());
     let length = PlaintextLength(plain.len() as u64);

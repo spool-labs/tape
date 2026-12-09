@@ -1,5 +1,11 @@
 //! Tape key type for controlling tape ownership.
 
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use tape_api::program::tapedrive::tape_pda;
@@ -9,6 +15,9 @@ use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
 
 use crate::keys::helpers::{load_ed25519_keypair, load_ed25519_keypair_bytes, HelperError};
+
+#[cfg(unix)]
+const CASSETTE_FILE_MODE: u32 = 0o600;
 
 /// A key that controls a tape on the Tapedrive network.
 ///
@@ -70,7 +79,7 @@ impl TapeKey {
         Ok(EncryptionKey::from_cassette(self.signing_key.secret_key())?)
     }
 
-    /// Save to a JSON keypair file. Creates parent directories if needed.
+    /// Save to a JSON keypair file with mode 0600 on Unix. Creates parent directories if needed.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -78,9 +87,16 @@ impl TapeKey {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let file = std::fs::File::create(path)?;
-        serde_json::to_writer(file, &self.signing_key.to_keypair_bytes().to_vec())
-            .map_err(std::io::Error::other)
+        let json = serde_json::to_vec(&self.signing_key.to_keypair_bytes().to_vec())
+            .map_err(std::io::Error::other)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(CASSETTE_FILE_MODE);
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        file.set_permissions(Permissions::from_mode(CASSETTE_FILE_MODE))?;
+        file.write_all(&json)
     }
 
     /// The on-chain address of the tape this key controls.
@@ -124,6 +140,11 @@ mod tests {
         let loaded = TapeKey::load(&path).unwrap();
         assert_eq!(original.pubkey(), loaded.pubkey());
         assert_eq!(original.address(), loaded.address());
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, CASSETTE_FILE_MODE);
+        }
 
         std::fs::remove_dir_all(dir).ok();
     }

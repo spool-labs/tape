@@ -35,6 +35,36 @@ pub trait DynamicState: Pod + Discriminator {
         out
     }
 
+    fn read_bytes(data: &[u8]) -> Result<(&Self, &[Self::Entry]), ProgramError>
+    where Self: Sized,
+    {
+        let header_size = Self::size_for_capacity(0);
+        if data.len() < header_size || data[0] != Self::discriminator() {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let header: &Self = bytemuck::try_from_bytes(&data[8..header_size])
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        let cap = usize::try_from(header.tail().capacity)
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        let count = usize::try_from(header.tail().count)
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        if count > cap {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let cap_bytes = cap
+            .checked_mul(size_of::<Self::Entry>())
+            .ok_or(ProgramError::InvalidAccountData)?;
+        let total = header_size
+            .checked_add(cap_bytes)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        if data.len() < total {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let body: &[Self::Entry] = bytemuck::try_cast_slice(&data[header_size..total])
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        Ok((header, &body[..count]))
+    }
+
     fn read_full<'a>(
         info: &'a AccountInfo<'_>,
         program_id: &Pubkey,

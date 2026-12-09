@@ -174,7 +174,7 @@ mod tests {
             let names = n_key.names_key().expect("names key");
             let c_key =
                 content_top.descend(name.as_bytes()).expect("content path");
-            let content = c_key.content_key().expect("content key");
+            let content = content_top.file_key(name.as_bytes()).expect("content key");
 
             assert_eq!(
                 n_key.as_bytes()[..],
@@ -452,7 +452,7 @@ mod tests {
                 let nk = names_top.descend(name.as_bytes()).expect("nk");
                 let names_k = nk.names_key().expect("names_k");
                 let ck = content_top.descend(name.as_bytes()).expect("ck");
-                let content_k = ck.content_key().expect("content_k");
+                let content_k = content_top.file_key(name.as_bytes()).expect("content_k");
                 json!({
                     "name": name,
                     "names_path_key": hex::encode(nk.as_bytes()),
@@ -485,16 +485,12 @@ mod tests {
             .collect();
 
         let notes_ck = content_top
-            .descend(b"notes.txt")
-            .expect("notes")
-            .content_key()
+            .file_key(b"notes.txt")
             .expect("notes ck");
         let notes_ck_v1 = enc_key
             .content_top_key(&tape, tape_number, tape_rewind_count, 1)
             .expect("v1")
-            .descend(b"notes.txt")
-            .expect("notes")
-            .content_key()
+            .file_key(b"notes.txt")
             .expect("notes ck v1");
 
         let fox = b"The quick brown fox jumps over the lazy dog";

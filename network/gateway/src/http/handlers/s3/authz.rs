@@ -9,7 +9,8 @@ use tape_node::config::gateway::WriteDefault;
 use crate::encryption_keys::TapeKeys;
 use tape_protocol::Api;
 use tape_store::ops::{
-    AuditOps, AuthStateOps, CredentialOps, PolicyDecision, PolicyOps, ReserveOutcome, ReserveRequest,
+    AuditOps, AuthStateOps, CredentialOps, PolicyDecision, PolicyOps, ReserveOutcome,
+    ReserveRequest, TapeOps,
 };
 use tape_store::types::{
     AuditDecision, AuditEntry, AuditOp, Credential, CredentialCaps, LedgerReservationKey,
@@ -304,13 +305,16 @@ impl Decision {
 }
 
 
-/// The three durable reads the synchronous decision core (decide) makes,
+/// The durable reads the synchronous decision core (`decide` / `decide_private_read`) makes.
 trait AuthzReads {
     /// Whether the global write kill switch is engaged
     fn is_write_killed(&self) -> Result<bool, String>;
 
     /// The credential record for `access_key_id`, if any
     fn get_credential(&self, access_key_id: &str) -> Result<Option<Credential>, String>;
+
+    /// The bucket tape's `(authority, delegate)` pair, if the tape is known locally.
+    fn get_tape_owner(&self, bucket: &Address) -> Result<Option<(Address, Address)>, String>;
 
     /// Evaluate the policy ruleset for `(owner, bucket, action)` with the
     /// configured default applied when no rule matches.
@@ -330,6 +334,12 @@ impl<S: Store> AuthzReads for TapeStore<S> {
 
     fn get_credential(&self, access_key_id: &str) -> Result<Option<Credential>, String> {
         CredentialOps::get_credential(self, access_key_id).map_err(|error| error.to_string())
+    }
+
+    fn get_tape_owner(&self, bucket: &Address) -> Result<Option<(Address, Address)>, String> {
+        TapeOps::get_tape(self, *bucket)
+            .map(|opt| opt.map(|info| (info.authority, info.delegate)))
+            .map_err(|error| error.to_string())
     }
 
     fn evaluate_policy(
@@ -394,7 +404,17 @@ fn decide<R: AuthzReads>(
                     format!("credential is not permitted to perform {op:?}"),
                 );
             }
-            if !credential.allows_bucket(&bucket) {
+            let tape_owner = match reads.get_tape_owner(&bucket) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    tracing::warn!(%error, "s3 write authz: tape store unavailable");
+                    return Decision::deny(
+                        credential.principal,
+                        "tape store is unavailable".to_string(),
+                    );
+                }
+            };
+            if !credential.allows_bucket(&bucket, tape_owner) {
                 return Decision::deny(
                     credential.principal,
                     "credential scope does not include this bucket",
@@ -668,7 +688,13 @@ where
                     "credential is not permitted to perform multipart operations".to_string(),
                 ));
             }
-            if !credential.allows_bucket(&bucket) {
+            let tape_owner = TapeOps::get_tape(store, bucket)
+                .map(|opt| opt.map(|info| (info.authority, info.delegate)))
+                .map_err(|error| {
+                    tracing::warn!(%error, "s3 multipart read authz: tape store unavailable");
+                    S3Error::Internal("tape store is unavailable".to_string())
+                })?;
+            if !credential.allows_bucket(&bucket, tape_owner) {
                 return Err(S3Error::AccessDenied(
                     "credential scope does not include this bucket".to_string(),
                 ));
@@ -763,7 +789,7 @@ fn decide_private_read<Reads: AuthzReads>(
         }
     };
 
-    let principal = match reads.get_credential(access_key_id) {
+    let (principal, default_allow) = match reads.get_credential(access_key_id) {
         Ok(Some(credential)) => {
             if !credential.is_usable(now_unix()) {
                 return Err(S3Error::AccessDenied(
@@ -775,19 +801,23 @@ fn decide_private_read<Reads: AuthzReads>(
                     "credential is not permitted to read private objects".to_string(),
                 ));
             }
-            if !credential.allows_bucket(&bucket) {
+            let tape_owner = reads.get_tape_owner(&bucket).map_err(|error| {
+                tracing::warn!(%error, "s3 private read authz: tape store unavailable");
+                S3Error::Internal("tape store is unavailable".to_string())
+            })?;
+            if !credential.allows_bucket(&bucket, tape_owner) {
                 return Err(S3Error::AccessDenied(
                     "credential scope does not include this bucket".to_string(),
                 ));
             }
-            credential.principal
+            (credential.principal, true)
         }
         // The bootstrap credential carries no owner of its own, so it resolves
-        // to the default principal and leaves the decision to policy. Resolving
-        // it to the bucket instead would make it every bucket's owner, and one
-        // dev key would open every private object on the gateway.
+        // to the default principal and leaves the decision to policy (default-deny).
+        // Resolving it to the bucket or default-allowing it would let one dev key
+        // open every private object on the gateway.
         Ok(None) => match bootstrap_id {
-            Some(bootstrap) if bootstrap == access_key_id => Address::default(),
+            Some(bootstrap) if bootstrap == access_key_id => (Address::default(), false),
             Some(_) | None => {
                 return Err(S3Error::AccessDenied(
                     "no active credential for this access key id".to_string(),
@@ -802,7 +832,7 @@ fn decide_private_read<Reads: AuthzReads>(
         }
     };
 
-    match reads.evaluate_policy(&principal, &bucket, PolicyAction::Read, true) {
+    match reads.evaluate_policy(&principal, &bucket, PolicyAction::Read, default_allow) {
         Ok(decision) if decision.is_allowed => Ok(()),
         Ok(decision) => Err(S3Error::AccessDenied(decision.reason)),
         Err(error) => {
@@ -828,6 +858,7 @@ mod tests {
     struct FakeReads {
         killed: Result<bool, String>,
         credential: Result<Option<Credential>, String>,
+        tape_owner: Result<Option<(Address, Address)>, String>,
         policy: Result<PolicyDecision, String>,
     }
 
@@ -838,6 +869,7 @@ mod tests {
             Self {
                 killed: Ok(false),
                 credential: Ok(None),
+                tape_owner: Ok(None),
                 policy: Ok(PolicyDecision {
                     is_allowed: true,
                     reason: "default-allow".to_string(),
@@ -853,6 +885,10 @@ mod tests {
 
         fn get_credential(&self, _access_key_id: &str) -> Result<Option<Credential>, String> {
             self.credential.clone()
+        }
+
+        fn get_tape_owner(&self, _bucket: &Address) -> Result<Option<(Address, Address)>, String> {
+            self.tape_owner.clone()
         }
 
         fn evaluate_policy(
@@ -1249,6 +1285,7 @@ mod tests {
         let decision = decide(
             &FakeReads {
                 credential: Ok(Some(credential)),
+                tape_owner: Ok(Some((principal, Address::default()))),
                 policy: Ok(PolicyDecision {
                     is_allowed: false,
                     reason: "explicit deny rule".to_string(),
@@ -1275,6 +1312,7 @@ mod tests {
         let decision = decide(
             &FakeReads {
                 credential: Ok(Some(credential)),
+                tape_owner: Ok(Some((principal, Address::default()))),
                 policy: Ok(PolicyDecision {
                     is_allowed: true,
                     reason: "allow rule".to_string(),
@@ -1342,6 +1380,7 @@ mod tests {
         let credential = active_credential(principal, CredentialCaps::all(), CredentialScope::AnyOwned);
         let reads = FakeReads {
             credential: Ok(Some(credential)),
+            tape_owner: Ok(Some((principal, Address::default()))),
             policy: Err("store unavailable".to_string()),
             ..FakeReads::default()
         };
@@ -1420,6 +1459,7 @@ mod tests {
         let store = memory_store();
         let principal = Address::new_unique();
         let bucket = Address::new_unique();
+        seed_tape_owner(&store, bucket, principal, Address::default());
         store
             .put_credential(
                 "AKID",
@@ -1650,6 +1690,98 @@ mod tests {
         assert!(ask_tape_keys(&reads_with(revoked), bucket, &keys).is_none());
         assert!(ask_tape_keys(&denied_by_policy, bucket, &keys).is_none());
         assert!(ask_tape_keys(&broken_store, bucket, &keys).is_none());
+    }
+
+    fn seed_tape_owner(
+        store: &TapeStore<MemoryStore>,
+        bucket: Address,
+        authority: Address,
+        delegate: Address,
+    ) {
+        use tape_core::types::{EpochNumber, TapeNumber, TrackNumber};
+        use tape_store::types::TapeInfo;
+
+        store
+            .put_tape(
+                bucket,
+                TapeInfo {
+                    id: TapeNumber(1),
+                    flags: 0,
+                    end_epoch: EpochNumber(u64::MAX),
+                    next_track_number: TrackNumber(0),
+                    tree_start: TrackNumber(0),
+                    authority,
+                    delegate,
+                    rewind_count: 0,
+                    encryption_index: 0,
+                },
+            )
+            .expect("seed tape");
+    }
+
+    // AnyOwned enforces authority/delegate ownership on writes and private reads, and
+    // the bootstrap credential is default-denied on private reads without an explicit rule.
+    #[test]
+    fn any_owned_enforces_owner() {
+        let store = memory_store();
+        let alice = Address::new_unique();
+        let bob = Address::new_unique();
+        let delegate = Address::new_unique();
+        let alice_bucket = Address::new_unique();
+        let keys = tape_keys();
+        seed_tape_owner(&store, alice_bucket, alice, delegate);
+
+        store
+            .put_credential(
+                "ALICE",
+                &active_credential(alice, CredentialCaps::all(), CredentialScope::AnyOwned),
+            )
+            .expect("alice cred");
+        store
+            .put_credential(
+                "DELEGATE",
+                &active_credential(delegate, CredentialCaps::all(), CredentialScope::AnyOwned),
+            )
+            .expect("delegate cred");
+        store
+            .put_credential(
+                "BOB",
+                &active_credential(bob, CredentialCaps::all(), CredentialScope::AnyOwned),
+            )
+            .expect("bob cred");
+
+        // Owner and delegate can read private files and pass write scope.
+        assert!(decide_tape_keys(&store, None, &verified("ALICE"), alice_bucket, Some(&keys)).is_some());
+        assert!(decide_tape_keys(&store, None, &verified("DELEGATE"), alice_bucket, Some(&keys)).is_some());
+        assert!(decide(&store, None, true, &verified("ALICE"), alice_bucket, WriteOp::Put, 1_000).allowed);
+
+        // Stranger Bob with AnyOwned + can_read + can_put is refused on both reads and writes.
+        assert!(decide_tape_keys(&store, None, &verified("BOB"), alice_bucket, Some(&keys)).is_none());
+        let bob_write = decide(&store, None, true, &verified("BOB"), alice_bucket, WriteOp::Put, 1_000);
+        assert!(!bob_write.allowed);
+        assert!(bob_write.reason.contains("scope does not include"));
+
+        // Bootstrap key is denied private reads by default without an explicit Allow rule.
+        assert!(
+            decide_tape_keys(&store, Some("BOOT"), &verified("BOOT"), alice_bucket, Some(&keys))
+                .is_none()
+        );
+        store
+            .put_policy_rule(
+                PolicyRuleKey::new(1, 1),
+                &PolicyRule {
+                    principal: Some(Address::default()),
+                    bucket: Some(alice_bucket),
+                    action: PolicyAction::Read,
+                    effect: PolicyEffect::Allow,
+                    reason: "allow bootstrap".to_string(),
+                },
+            )
+            .expect("allow rule");
+        assert!(
+            decide_tape_keys(&store, Some("BOOT"), &verified("BOOT"), alice_bucket, Some(&keys))
+                .is_some()
+        );
     }
 
     // an admitted caller gets no tape keys for a tape this gateway holds no key for

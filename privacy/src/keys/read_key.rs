@@ -329,8 +329,7 @@ impl ReadKey {
                     *tape_rewind_count,
                     encryption_index,
                 )?;
-                let key = top.descend(name)?;
-                Ok(key.content_key()?)
+                Ok(top.file_key(name)?)
             }
             ReadKeyInner::Reader {
                 plain_path,
@@ -343,12 +342,7 @@ impl ReadKey {
                     .ok_or(PrivacyError::UnknownEncryptionIndex {
                         index: encryption_index,
                     })?;
-                let key = if rest.is_empty() {
-                    base.child(b"")?
-                } else {
-                    base.descend(rest)?
-                };
-                Ok(key.content_key()?)
+                Ok(base.file_key(rest)?)
             }
             ReadKeyInner::Reader {
                 plain_path,
@@ -486,12 +480,7 @@ mod tests {
             let top = enc
                 .content_top_key(&tape, TAPE_NUMBER, TAPE_REWIND_COUNT, v)
                 .expect("content top");
-            content_keys.push(
-                top.descend(file)
-                    .expect("file content")
-                    .content_key()
-                    .expect("leaf"),
-            );
+            content_keys.push(top.file_key(file).expect("leaf"));
         }
 
         ReadKey::from_reader_scope(

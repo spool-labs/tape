@@ -1253,6 +1253,7 @@ fn rotate_tape_key() -> Case {
             fee_payer.address(),
             authority.address(),
             tape_address,
+            tape.encryption_index,
         ),
         accounts,
         signers: vec![fee_payer, authority],
@@ -1263,7 +1264,7 @@ fn register_reader_create() -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let (pda_addr, _) = reader_pda(reader.address());
+    let (pda_addr, _) = reader_pda(reader.address(), READER_ALG_MLKEM768);
     let ek = [0x42u8; MLKEM768_EK_BYTES];
 
     let accounts = vec![
@@ -1292,19 +1293,20 @@ fn register_reader_update(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let (pda_addr, _) = reader_pda(reader.address());
+    let (pda_addr, _) = reader_pda(reader.address(), READER_ALG_MLKEM768);
+    let old_ek = [0x11u8; MLKEM768_EK_BYTES];
     let existing = Reader {
         reader: reader.address(),
         alg: READER_ALG_MLKEM768,
         updated_at: now - 10,
-        ml_kem_ek: [0x11u8; MLKEM768_EK_BYTES],
+        key: Tail::new(old_ek.len() as u64, old_ek.len() as u64),
     };
     let new_ek = [0x22u8; MLKEM768_EK_BYTES];
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
         sol(reader.address(), 0),
-        make_account(pda_addr, existing.pack()),
+        make_account(pda_addr, existing.pack_with(&old_ek)),
         system_program(),
     ];
 
@@ -1327,25 +1329,26 @@ fn close_reader(now: i64) -> Case {
     let mut rng = StdRng::seed_from_u64(SEED);
     let fee_payer = Keypair::new(&mut rng);
     let reader = Keypair::new(&mut rng);
-    let (pda_addr, _) = reader_pda(reader.address());
+    let (pda_addr, _) = reader_pda(reader.address(), READER_ALG_MLKEM768);
+    let ek = [0x33u8; MLKEM768_EK_BYTES];
     let existing = Reader {
         reader: reader.address(),
         alg: READER_ALG_MLKEM768,
         updated_at: now,
-        ml_kem_ek: [0x33u8; MLKEM768_EK_BYTES],
+        key: Tail::new(ek.len() as u64, ek.len() as u64),
     };
 
     let accounts = vec![
         sol(fee_payer.address(), LAMPORTS),
         sol(reader.address(), 0),
-        make_account(pda_addr, existing.pack()),
+        make_account(pda_addr, existing.pack_with(&ek)),
     ];
 
     Case {
         instruction: "CloseReader",
         name: "close".to_string(),
         budget: CLOSE_READER_CU,
-        ix: build_close_reader_ix(fee_payer.address(), reader.address()),
+        ix: build_close_reader_ix(fee_payer.address(), reader.address(), READER_ALG_MLKEM768),
         accounts,
         signers: vec![fee_payer, reader],
     }

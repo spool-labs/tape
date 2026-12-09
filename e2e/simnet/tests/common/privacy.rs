@@ -29,9 +29,7 @@ pub fn content_key(cassette: &TapeKey, tape: &Tape, name: &[u8]) -> ContentKey {
             encryption_index,
         )
         .expect("content top key");
-    let path = top.descend(name).expect("content path key");
-
-    path.content_key().expect("content key")
+    top.file_key(name).expect("content key")
 }
 
 /// Encrypt a payload under its name's content key, with no content type

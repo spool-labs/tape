@@ -1163,21 +1163,21 @@ async fn scenario_pq_reader_lifecycle(
 
     // 2. register_reader succeeds in 1 Solana v1 tx, is idempotent on re-register,
     //    and enables PQ share -> decrypt_shares -> read -> unshare.
-    let expected_bob_rk_pda = reader_pda(bob_addr).0;
+    let expected_bob_rk_pda = reader_pda(bob_addr, READER_ALG_MLKEM768).0;
     let registered_pda = owner
         .register_reader(&bob)
         .await
         .expect("register Bob's PQ Reader in 1 v1 tx");
     assert_eq!(registered_pda, expected_bob_rk_pda);
 
-    let rk_first = owner
+    let (rk_first, rk_first_key) = owner
         .get_reader(&bob_addr)
         .await
         .expect("fetch Bob's Reader")
         .expect("Bob's Reader must exist");
     assert_eq!(rk_first.reader, bob_addr);
     assert_eq!(rk_first.alg, READER_ALG_MLKEM768);
-    assert_eq!(rk_first.ml_kem_ek, reader_mlkem_encapsulation_key(&bob));
+    assert_eq!(rk_first_key.as_slice(), &reader_mlkem_encapsulation_key(&bob)[..]);
 
     // Re-register with a distinct fee payer and verify idempotent in-place update.
     let other_payer_solana = Keypair::new();
@@ -1193,13 +1193,13 @@ async fn scenario_pq_reader_lifecycle(
         .expect("idempotent re-register from another payer");
     assert_eq!(reregistered_pda, expected_bob_rk_pda);
 
-    let rk_second = owner
+    let (rk_second, rk_second_key) = owner
         .get_reader(&bob_addr)
         .await
         .expect("fetch Bob's Reader after re-register")
         .expect("Bob's Reader must still exist");
     assert_eq!(rk_second.reader, bob_addr);
-    assert_eq!(rk_second.ml_kem_ek, rk_first.ml_kem_ek);
+    assert_eq!(rk_second_key, rk_first_key);
 
     // Full PQ share -> decrypt_shares -> private read -> unshare lifecycle for Bob.
     pq_op

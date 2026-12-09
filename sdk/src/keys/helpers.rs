@@ -119,17 +119,24 @@ pub fn ensure_ed25519_keypair(path: &Path) -> Result<Keypair, HelperError> {
         message: e.to_string(),
     })?;
 
-    std::fs::write(path, &json).map_err(|e| HelperError::FileRead {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(ENCRYPTION_KEY_FILE_MODE);
+    let mut file = options.open(path).map_err(|e| HelperError::FileRead {
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
-
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(path, perms);
-    }
+    file.set_permissions(Permissions::from_mode(ENCRYPTION_KEY_FILE_MODE))
+        .map_err(|e| HelperError::FileRead {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+    file.write_all(&json).map_err(|e| HelperError::FileRead {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
 
     Ok(keypair)
 }

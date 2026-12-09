@@ -1316,7 +1316,7 @@ mod tests {
         assert_eq!(closed_tape, tape);
         assert_eq!(parsed_permission, permission_addr);
 
-        let rotate = build_rotate_tape_key_ix(fee_payer, authority, tape);
+        let rotate = build_rotate_tape_key_ix(fee_payer, authority, tape, 0);
         let RawInstruction::RotateTapeKey {
             signer: rotate_signer,
             tape: rotated_tape,

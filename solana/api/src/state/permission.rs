@@ -41,6 +41,12 @@ impl Permission {
             && self.tape_rewind_count == tape_rewind_count
             && now < self.expiry
     }
+
+    /// Whether the given authority or delegate is the signer of this permission.
+    #[inline(always)]
+    pub fn is_signer_active(&self, authority: Address, delegate: Address) -> bool {
+        self.signer == authority || (delegate != Address::default() && self.signer == delegate)
+    }
 }
 
 tape_solana::state!(AccountType, Permission);

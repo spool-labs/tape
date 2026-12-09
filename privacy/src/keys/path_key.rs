@@ -29,12 +29,10 @@ pub const NAMES_LABEL: &[u8] = b"tapedrive/privacy/v1/names";
 /// HKDF info for a child content path key, ahead of the part's plain bytes
 pub const CONTENT_CHILD_LABEL: &[u8] = b"tapedrive/privacy/v1/content-child";
 
-/// HKDF info for the object encryption key of the object at a path
+/// HKDF info for the object encryption key of a file inside a folder.
 pub const FILE_LABEL: &[u8] = b"tapedrive/privacy/v1/file";
 
 /// Static path key for encrypting and decrypting names under one folder
-///
-/// Never rotates for a given tape address.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct NamesPathKey([u8; PATH_KEY_BYTES]);
 
@@ -140,11 +138,29 @@ impl ContentPathKey {
         Ok(key)
     }
 
-    /// Derive the object encryption key of the object at this path
-    pub fn content_key(&self) -> Result<ContentKey, KeyError> {
-        let derived = derive_key(&self.0, FILE_LABEL, &[])?;
+    /// Derive the object encryption key of a direct leaf file named `part` inside this folder.
+    pub fn file_part(&self, part: &[u8]) -> Result<ContentKey, KeyError> {
+        if part.contains(&SEPARATOR) {
+            return Err(KeyError::Separator);
+        }
+
+        let derived = derive_key(&self.0, FILE_LABEL, part)?;
 
         Ok(ContentKey::new(*derived))
+    }
+
+    /// Derive the object encryption key of the file at `name` relative to this folder.
+    pub fn file_key(&self, name: &[u8]) -> Result<ContentKey, KeyError> {
+        let mut key = ContentPathKey(self.0);
+        let mut parts = name.split(is_separator).peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_some() {
+                key = key.child(part)?;
+            } else {
+                return key.file_part(part);
+            }
+        }
+        unreachable!("split always yields at least one part")
     }
 }
 
@@ -262,11 +278,13 @@ mod tests {
         assert_ne!(names.as_bytes()[..PATH_KEY_BYTES], n_child.as_bytes()[..]);
 
         let c = content_top();
-        let content = c.content_key().expect("content");
-        let c_child = c.child(b"file").expect("child");
-        assert_ne!(content.as_bytes(), c.as_bytes());
-        assert_ne!(c_child.as_bytes(), c.as_bytes());
-        assert_ne!(content.as_bytes(), c_child.as_bytes());
+        let file = c.file_part(b"photos").expect("file");
+        let folder = c.child(b"photos").expect("folder");
+        assert_ne!(file.as_bytes(), c.as_bytes());
+        assert_ne!(folder.as_bytes(), c.as_bytes());
+        assert_ne!(file.as_bytes(), folder.as_bytes());
+        // A folder key for `photos/` cannot derive the file key for `photos`
+        assert_ne!(folder.file_part(b"").expect("trailing").as_bytes(), file.as_bytes());
     }
 
     // a single step refuses a part that holds a separator
@@ -276,23 +294,27 @@ mod tests {
         assert_eq!(names_top().child(b"/").err(), Some(KeyError::Separator));
         assert_eq!(content_top().child(b"a/b").err(), Some(KeyError::Separator));
         assert_eq!(content_top().child(b"/").err(), Some(KeyError::Separator));
+        assert_eq!(content_top().file_part(b"a/b").err(), Some(KeyError::Separator));
+        assert_eq!(content_top().file_part(b"/").err(), Some(KeyError::Separator));
     }
 
-    // an object's encryption key depends on its whole path
+    // an object's encryption key depends on its whole path and matches folder descent
     #[test]
     fn content_per_path() {
-        let first = content_top()
-            .descend(b"a/x")
-            .expect("walk")
-            .content_key()
-            .expect("content");
-        let second = content_top()
-            .descend(b"b/x")
-            .expect("walk")
-            .content_key()
-            .expect("content");
+        let first = content_top().file_key(b"a/x").expect("content");
+        let second = content_top().file_key(b"b/x").expect("content");
+        let via_folder = content_top()
+            .descend(b"a")
+            .expect("folder")
+            .file_key(b"x")
+            .expect("rel");
 
         assert_ne!(first.as_bytes(), second.as_bytes());
+        assert_eq!(first.as_bytes(), via_folder.as_bytes());
+        assert_ne!(
+            content_top().file_key(b"photos").expect("file").as_bytes(),
+            content_top().file_key(b"photos/").expect("trailing").as_bytes(),
+        );
     }
 
     // the debug forms show no key byte

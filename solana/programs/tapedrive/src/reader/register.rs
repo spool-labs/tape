@@ -1,8 +1,8 @@
 use tape_api::program::prelude::*;
 
 pub fn process_register_reader(accounts: &[AccountInfo<'_>], data: &[u8]) -> ProgramResult {
-    // Parse zero-copy so the 1,184 B encapsulation key never sits on the 4 KB SBF stack.
-    if data.len() != 8 + MLKEM768_EK_BYTES {
+    // Parse zero-copy so the encapsulation key never sits on the 4 KB SBF stack.
+    if data.len() < 8 {
         return Err(ProgramError::InvalidInstructionData);
     }
 
@@ -11,9 +11,15 @@ pub fn process_register_reader(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
             .try_into()
             .map_err(|_| ProgramError::InvalidInstructionData)?,
     );
-    let ek = &data[8..8 + MLKEM768_EK_BYTES];
+    let Some(expected_key_len) = reader_key_len_for_alg(alg) else {
+        return Err(TapeError::InvalidReader.into());
+    };
+    if data.len() != 8 + expected_key_len {
+        return Err(ProgramError::InvalidInstructionData);
+    }
 
-    if alg != READER_ALG_MLKEM768 || ek.iter().all(|&b| b == 0) {
+    let ek = &data[8..];
+    if ek.iter().all(|&b| b == 0) {
         return Err(TapeError::InvalidReader.into());
     }
 
@@ -37,35 +43,40 @@ pub fn process_register_reader(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
         .is_program(&system_program::ID)?;
 
     let reader: Address = (*reader_info.key).into();
-    let (expected_pda, bump) = reader_pda(reader);
+    let alg_bytes = alg.to_le_bytes();
+    let (expected_pda, bump) = reader_pda(reader, alg);
     reader_pda_info.has_address(&expected_pda.into())?;
 
     let now = Clock::get()?.unix_timestamp;
+    let space = Reader::size_for_capacity(expected_key_len as u64);
 
     if reader_pda_info.data_is_empty() {
-        let seeds = [READER, reader.as_ref()];
-        create_program_account_with_bump::<Reader>(
+        let seeds = [READER, reader.as_ref(), &alg_bytes];
+        create_account_with_size::<Reader>(
             reader_pda_info,
             system_program_info,
             fee_payer_info,
+            space,
             &tapedrive::ID,
             &seeds,
             bump,
         )?;
 
-        let r = reader_pda_info.as_account_mut::<Reader>(&tapedrive::ID)?;
-        r.reader = reader;
-        r.alg = alg;
-        r.updated_at = now;
-        r.ml_kem_ek.copy_from_slice(ek);
+        let header = Reader::header_mut(reader_pda_info, &tapedrive::ID)?;
+        header.reader = reader;
+        header.alg = alg;
+        header.updated_at = now;
+        header.key = Tail::new(expected_key_len as u64, expected_key_len as u64);
+
+        let (_, key_slot) = Reader::read_mut(reader_pda_info, &tapedrive::ID)?;
+        key_slot.copy_from_slice(ek);
     } else {
-        let r = reader_pda_info.as_account_mut::<Reader>(&tapedrive::ID)?;
-        if r.reader != reader {
+        let (header, key_slot) = Reader::read_mut(reader_pda_info, &tapedrive::ID)?;
+        if header.reader != reader || header.alg != alg || key_slot.len() != expected_key_len {
             return Err(ProgramError::InvalidAccountData);
         }
-        r.alg = alg;
-        r.updated_at = now;
-        r.ml_kem_ek.copy_from_slice(ek);
+        header.updated_at = now;
+        key_slot.copy_from_slice(ek);
     }
 
     Ok(())
@@ -83,7 +94,7 @@ mod tests {
 
         let fee_payer = Pubkey::new_unique();
         let reader = Pubkey::new_unique();
-        let (pda_addr, _) = reader_pda(reader.into());
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768);
         let ek = [0x42u8; MLKEM768_EK_BYTES];
 
         let ix = build_register_reader_ix(
@@ -104,7 +115,7 @@ mod tests {
             reader: reader.into(),
             alg: READER_ALG_MLKEM768,
             updated_at: now,
-            ml_kem_ek: ek,
+            key: Tail::new(ek.len() as u64, ek.len() as u64),
         };
 
         env.process_instruction(
@@ -114,7 +125,7 @@ mod tests {
                 Check::success(),
                 Check::account(&Pubkey::from(pda_addr))
                     .owner(&tapedrive::ID)
-                    .data(expected.pack().as_ref())
+                    .data(expected.pack_with(&ek).as_ref())
                     .build(),
             ],
         );
@@ -127,7 +138,7 @@ mod tests {
 
         let new_fee_payer = Pubkey::new_unique();
         let reader = Pubkey::new_unique();
-        let (pda_addr, _) = reader_pda(reader.into());
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768);
 
         let old_ek = [0x11u8; MLKEM768_EK_BYTES];
         let new_ek = [0x22u8; MLKEM768_EK_BYTES];
@@ -136,7 +147,7 @@ mod tests {
             reader: reader.into(),
             alg: READER_ALG_MLKEM768,
             updated_at: now - 100,
-            ml_kem_ek: old_ek,
+            key: Tail::new(old_ek.len() as u64, old_ek.len() as u64),
         };
 
         let ix = build_register_reader_ix(
@@ -149,7 +160,7 @@ mod tests {
         let accounts = vec![
             sol(new_fee_payer, 1_000_000_000),
             sol(reader, 0),
-            pda(pda_addr, existing.pack(), tapedrive::ID),
+            pda(pda_addr, existing.pack_with(&old_ek), tapedrive::ID),
             system_program(),
         ];
 
@@ -157,7 +168,7 @@ mod tests {
             reader: reader.into(),
             alg: READER_ALG_MLKEM768,
             updated_at: now,
-            ml_kem_ek: new_ek,
+            key: Tail::new(new_ek.len() as u64, new_ek.len() as u64),
         };
 
         env.process_instruction(
@@ -167,7 +178,7 @@ mod tests {
                 Check::success(),
                 Check::account(&Pubkey::from(pda_addr))
                     .owner(&tapedrive::ID)
-                    .data(expected.pack().as_ref())
+                    .data(expected.pack_with(&new_ek).as_ref())
                     .build(),
             ],
         );
@@ -178,17 +189,18 @@ mod tests {
         let fee_payer = Pubkey::new_unique();
         let reader = Pubkey::new_unique();
         let other = Pubkey::new_unique();
-        let (pda_addr, _) = reader_pda(reader.into());
-        let (other_pda, _) = reader_pda(other.into());
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768);
+        let (other_pda, _) = reader_pda(other.into(), READER_ALG_MLKEM768);
         let valid_ek = [0x33u8; MLKEM768_EK_BYTES];
 
-        // Invalid alg (0 and 2)
+        // Unsupported alg (0 and 2)
         for bad_alg in [0u64, 2u64] {
+            let (bad_pda, _) = reader_pda(reader.into(), bad_alg);
             let ix = build_register_reader_ix(fee_payer.into(), reader.into(), bad_alg, &valid_ek);
             let accounts = vec![
                 sol(fee_payer, 1_000_000_000),
                 sol(reader, 0),
-                empty(pda_addr),
+                empty(bad_pda),
                 system_program(),
             ];
             test_env().process_instruction(
