@@ -1,4 +1,3 @@
-mod keygen;
 mod vote;
 
 use std::process::ExitCode;
@@ -6,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use tape_crypto::hash::sha256_backend;
 use tape_node::VERSION;
+use tape_node::keygen;
 use tape_node::config::node::{NodeConfig, default_config_path};
 use tape_node::core::limits::check_fd_limit;
 use tape_node::runtime::{build_runtime, init_tracing, run_application};

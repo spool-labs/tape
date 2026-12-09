@@ -208,9 +208,16 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                 .send_instructions_with_signers(payer, ixs, &[operator.keypair()])
                 .await?;
 
-            let created = fetch_optional_permission(self, share_address)
-                .await?
-                .ok_or(TapedriveError::NotFound)?;
+            let created = Permission {
+                tape: tape_addr,
+                tape_number: tape.id,
+                tape_rewind_count: tape.rewind_count,
+                reader,
+                key_hash: scope_hash,
+                signer: signer_addr,
+                rent_payer: payer_addr,
+                expiry,
+            };
 
             // Step 2 (Tapedrive second): build and write the updated keyring track.
             let active_readers = resolve_share_keyring_readers(
@@ -344,10 +351,14 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             // Write `K_next` at `index + 1` for every scope that still has >= 1 active reader
             // with a valid Reader PDA. Any failure here (e.g., NoSpace) aborts cleanly with Solana untouched.
             for (scope_hash, readers) in surviving_by_scope {
-                let meta = discovered
-                    .scopes
-                    .get(&scope_hash)
-                    .ok_or(TapedriveError::NotFound)?;
+                let Some(meta) = discovered.scopes.get(&scope_hash) else {
+                    debug!(
+                        tape = %tape_addr,
+                        scope = %scope_hash,
+                        "unshare: skipping orphaned permission scope with no current keyring track"
+                    );
+                    continue;
+                };
                 let keyring_bytes = build_keyring(
                     operator.keypair(),
                     &encryption_key,
@@ -589,7 +600,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let tape_account = self.get_tape(tape).await?;
         let mut keys = Vec::with_capacity(shares.len());
         for share in &shares {
-            keys.push(decrypt_share_with_tape(self, &tape_account, share, reader).await?);
+            match decrypt_share_with_tape(self, &tape_account, share, reader).await {
+                Ok(read_key) => keys.push(read_key),
+                Err(
+                    err @ (TapedriveError::NotFound
+                    | TapedriveError::Privacy(PrivacyError::Share(ShareError::ReaderNotFound))),
+                ) => {
+                    debug!(
+                        tape = %tape,
+                        scope = %share.key_hash,
+                        error = %err,
+                        "decrypt_shares: skipping orphaned or excluded share"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         Ok(keys)

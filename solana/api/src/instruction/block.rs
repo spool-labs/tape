@@ -101,8 +101,8 @@ pub fn parse_propose_block(
 
 /// Build a `ProposeBlock` instruction signed by the scheduled leader's `vote_authority`.
 ///
-/// Accounts (fixed 7, all protocol accounts read-only):
-/// 0. `signer` (writable, signer) — `vote_authority`
+/// Accounts (fixed 7, all read-only):
+/// 0. `signer` (read-only, signer) — `vote_authority`
 /// 1. `system` (read-only)
 /// 2. `curr_epoch` (read-only) — `Epoch(current_epoch)`
 /// 3. `target_epoch` (read-only) — `Epoch(header.epoch)`
@@ -125,7 +125,7 @@ pub fn build_propose_block_ix(
     Ok(Instruction {
         program_id: tapedrive::ID,
         accounts: vec![
-            AccountMeta::new(signer.into(), true),
+            AccountMeta::new_readonly(signer.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
             AccountMeta::new_readonly(curr_epoch_address.into(), false),
             AccountMeta::new_readonly(target_epoch_address.into(), false),

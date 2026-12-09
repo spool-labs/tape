@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use moka::future::Cache;
+use serde_json::Value;
 
 use crate::key::CacheKey;
 
@@ -92,6 +93,35 @@ impl Policy {
             return MethodKind::Read { ttl: *ttl };
         }
         MethodKind::Unknown
+    }
+}
+
+/// Whether a JSON-RPC `result` is safe to insert into the read cache.
+///
+/// Rejects negative/partial responses so a newly created account or landing
+/// transaction is never hidden behind a cached `null` envelope.
+pub fn is_cacheable_result(method: &str, result: &Value) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    match method {
+        "getAccountInfo" => !result.get("value").is_some_and(Value::is_null),
+        "getMultipleAccounts" => !result
+            .get("value")
+            .and_then(Value::as_array)
+            .is_some_and(|accounts| accounts.iter().any(Value::is_null)),
+        _ => true,
+    }
+}
+
+/// Whether request `params` specify a `minContextSlot` freshness constraint.
+pub fn has_min_context_slot(params: &Value) -> bool {
+    match params {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_object().is_some_and(|obj| obj.contains_key("minContextSlot"))),
+        Value::Object(obj) => obj.contains_key("minContextSlot"),
+        _ => false,
     }
 }
 
@@ -187,5 +217,38 @@ mod tests {
             MethodKind::Read { ttl } => assert_eq!(ttl, Duration::from_secs(10)),
             _ => panic!("should be Read"),
         }
+    }
+
+    #[test]
+    fn negative_and_partial_account_results_are_not_cacheable() {
+        use serde_json::json;
+
+        assert!(!is_cacheable_result("getTransaction", &Value::Null));
+        assert!(!is_cacheable_result(
+            "getAccountInfo",
+            &json!({"context": {"slot": 1}, "value": null}),
+        ));
+        assert!(is_cacheable_result(
+            "getAccountInfo",
+            &json!({"context": {"slot": 1}, "value": {"lamports": 1}}),
+        ));
+        assert!(!is_cacheable_result(
+            "getMultipleAccounts",
+            &json!({"context": {"slot": 1}, "value": [{"lamports": 1}, null]}),
+        ));
+        assert!(is_cacheable_result(
+            "getMultipleAccounts",
+            &json!({"context": {"slot": 1}, "value": [{"lamports": 1}]}),
+        ));
+    }
+
+    #[test]
+    fn detects_min_context_slot_in_params() {
+        use serde_json::json;
+
+        assert!(has_min_context_slot(&json!(["abc", {"minContextSlot": 42}])));
+        assert!(has_min_context_slot(&json!({"minContextSlot": 42})));
+        assert!(!has_min_context_slot(&json!(["abc", {"encoding": "base64"}])));
+        assert!(!has_min_context_slot(&Value::Null));
     }
 }

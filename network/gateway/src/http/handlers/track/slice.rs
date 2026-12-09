@@ -12,7 +12,7 @@ use tape_core::track::data::BlobData;
 use tape_core::types::SpoolIndex;
 use tape_crypto::address::Address;
 use tape_protocol::Api;
-use tape_protocol::api::{BINARY_CONTENT, GetSliceReq};
+use tape_protocol::api::{ApiError, BINARY_CONTENT, GetSliceReq};
 use tape_sdk::bootstrap::counts_against_peer;
 use tracing::debug;
 
@@ -132,7 +132,15 @@ async fn fetch_verified_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     let fetched = fetch_slice_from(state, origin, spool_id, owner).await;
     let data = match (fetched, previous_holder(state, spool_id, owner)) {
         (Ok(data), _) => data,
-        (Err(_), Some(previous)) => fetch_slice_from(state, origin, spool_id, previous).await?,
+        (Err(primary), Some(previous)) => {
+            match fetch_slice_from(state, origin, spool_id, previous).await {
+                Ok(data) => data,
+                Err(RouteError::NotFound) if matches!(primary, RouteError::BadGateway(_)) => {
+                    return Err(primary);
+                }
+                Err(fallback) => return Err(fallback),
+            }
+        }
         (Err(error), None) => return Err(error),
     };
 
@@ -189,7 +197,21 @@ async fn fetch_slice_from<Db: Store, Cluster: Api, Blockchain: Rpc>(
             if counts_against_peer(&error) {
                 state.reputation.record_failure(node);
             }
-            Err(RouteError::BadGateway(format!("get_slice: {error}")))
+            Err(map_slice_error(error))
         }
+    }
+}
+
+fn map_slice_error(error: ApiError) -> RouteError {
+    match error {
+        ApiError::NotFound => RouteError::NotFound,
+        ApiError::NotResponsible | ApiError::BlacklistedObject => {
+            RouteError::Forbidden(error.to_string())
+        }
+        ApiError::ServerError {
+            status: 403,
+            message,
+        } => RouteError::Forbidden(message),
+        other => RouteError::BadGateway(format!("get_slice: {other}")),
     }
 }

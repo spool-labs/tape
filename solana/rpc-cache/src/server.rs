@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use tape_crypto::address::Address;
 use tracing::{info, warn};
 
-use crate::cache::{CacheStore, MethodKind, Policy};
+use crate::cache::{CacheStore, MethodKind, Policy, has_min_context_slot, is_cacheable_result};
 use crate::key::CacheKey;
 use crate::public::{PUBLIC_BODY_LIMIT, Public, serve_public};
 use crate::runtime::fetch_slot_block;
@@ -369,9 +369,12 @@ async fn handle(
             forward_raw(&state, &req).await
         }
         MethodKind::Read { ttl } => {
+            let use_cache = !has_min_context_slot(&params);
             let key = CacheKey::from_request(method, &params);
-            if let Some(cached) = state.cache.get(&key).await {
-                return serve_cached_read(id, &cached);
+            if use_cache {
+                if let Some(cached) = state.cache.get(&key).await {
+                    return serve_cached_read(id, &cached);
+                }
             }
 
             // Miss — forward and populate. moka's get_with would coalesce
@@ -382,9 +385,13 @@ async fn handle(
             state.stats.upstream_calls.fetch_add(1, Ordering::Relaxed);
             match state.upstream.forward(&req, CALLER_WAIT).await {
                 Ok(envelope) => {
-                    if let Some(result) = &envelope.result {
-                        if let Ok(serialized) = serde_json::to_vec(result) {
-                            state.cache.insert(key, Bytes::from(serialized), ttl).await;
+                    if use_cache {
+                        if let Some(result) = &envelope.result {
+                            if is_cacheable_result(method, result) {
+                                if let Ok(serialized) = serde_json::to_vec(result) {
+                                    state.cache.insert(key, Bytes::from(serialized), ttl).await;
+                                }
+                            }
                         }
                     }
                     (

@@ -19,8 +19,7 @@ pub fn process_propose_block(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     };
 
     signer_info
-        .is_signer()?
-        .is_writable()?;
+        .is_signer()?;
     event_info
         .is_event()?;
     program_info

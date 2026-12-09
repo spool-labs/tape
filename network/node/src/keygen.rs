@@ -43,24 +43,32 @@ pub enum KeygenError {
     Json(#[from] serde_json::Error),
 }
 
-pub fn run(args: KeygenArgs) -> Result<(), KeygenError> {
-    validate_name(&args.name)?;
+/// Generate a per-node key bundle (`identity.json`, `vote.json`, `tls.json`)
+/// and starter `node.yaml` into `out`.
+pub fn generate_bundle(out: &Path, name: &str, seed: Option<&str>) -> Result<(), KeygenError> {
+    validate_name(name)?;
 
-    fs::create_dir_all(&args.out).map_err(|source| KeygenError::CreateDir {
-        path: args.out.display().to_string(),
+    fs::create_dir_all(out).map_err(|source| KeygenError::CreateDir {
+        path: out.display().to_string(),
         source,
     })?;
 
-    match args.seed.as_deref() {
+    match seed {
         Some(hex_seed) => {
             let mut rng = seeded_rng(hex_seed)?;
-            generate(&args.out, &args.name, &mut rng)
+            generate(out, name, &mut rng)
         }
         None => {
             let mut rng = OsRng;
-            generate(&args.out, &args.name, &mut rng)
+            generate(out, name, &mut rng)
         }
     }
+}
+
+pub fn run(args: KeygenArgs) -> Result<(), KeygenError> {
+    generate_bundle(&args.out, &args.name, args.seed.as_deref())?;
+    println!("wrote keys and node.yaml to {}", args.out.display());
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<(), KeygenError> {
@@ -101,16 +109,15 @@ where
     let tls_path = out.join("tls.json");
     let yaml_path = out.join("node.yaml");
 
-    write_ed25519(&identity_path, &identity)?;
-    write_ed25519(&vote_path, &vote)?;
-    write_ed25519(&tls_path, &tls)?;
+    write_keypair(&identity_path, &identity)?;
+    write_keypair(&vote_path, &vote)?;
+    write_keypair(&tls_path, &tls)?;
     write_node_yaml(&yaml_path, name, &identity_path, &vote_path, &tls_path)?;
 
-    println!("wrote keys and node.yaml to {}", out.display());
     Ok(())
 }
 
-fn write_ed25519(path: &Path, keypair: &Keypair) -> Result<(), KeygenError> {
+fn write_keypair(path: &Path, keypair: &Keypair) -> Result<(), KeygenError> {
     let bytes: [u8; 64] = keypair.to_keypair_bytes();
     let json = serde_json::to_vec(&bytes.to_vec())?;
     write_secret(path, &json)
@@ -158,18 +165,13 @@ fn write_node_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tape_node::config::node::NodeConfig;
+    use crate::config::node::NodeConfig;
     use tempfile::TempDir;
 
     #[test]
     fn generates_files() {
         let dir = TempDir::new().unwrap();
-        run(KeygenArgs {
-            out: dir.path().to_path_buf(),
-            name: "test-node".into(),
-            seed: None,
-        })
-        .unwrap();
+        generate_bundle(dir.path(), "test-node", None).unwrap();
 
         assert!(dir.path().join("identity.json").exists());
         assert!(dir.path().join("vote.json").exists());
@@ -180,12 +182,7 @@ mod tests {
     #[test]
     fn generated_yaml_parses_as_node_config() {
         let dir = TempDir::new().unwrap();
-        run(KeygenArgs {
-            out: dir.path().to_path_buf(),
-            name: "test-node".into(),
-            seed: None,
-        })
-        .unwrap();
+        generate_bundle(dir.path(), "test-node", None).unwrap();
 
         let config = NodeConfig::from_yaml_file(dir.path().join("node.yaml")).unwrap();
         assert_eq!(config.node.name, "test-node");
@@ -198,12 +195,7 @@ mod tests {
         let seed = "0x".to_string() + &"ab".repeat(32);
 
         for dir in [a.path(), b.path()] {
-            run(KeygenArgs {
-                out: dir.to_path_buf(),
-                name: "node".into(),
-                seed: Some(seed.clone()),
-            })
-            .unwrap();
+            generate_bundle(dir, "node", Some(&seed)).unwrap();
         }
 
         let read = |p: &Path| std::fs::read(p).unwrap();
@@ -224,24 +216,14 @@ mod tests {
     #[test]
     fn rejects_short_seed() {
         let dir = TempDir::new().unwrap();
-        let err = run(KeygenArgs {
-            out: dir.path().to_path_buf(),
-            name: "node".into(),
-            seed: Some("abcd".into()),
-        })
-        .unwrap_err();
+        let err = generate_bundle(dir.path(), "node", Some("abcd")).unwrap_err();
         assert!(matches!(err, KeygenError::InvalidSeed(_)));
     }
 
     #[test]
     fn rejects_overlong_name() {
         let dir = TempDir::new().unwrap();
-        let err = run(KeygenArgs {
-            out: dir.path().to_path_buf(),
-            name: "a".repeat(33),
-            seed: None,
-        })
-        .unwrap_err();
+        let err = generate_bundle(dir.path(), &"a".repeat(33), None).unwrap_err();
         assert!(matches!(err, KeygenError::NameTooLong(33)));
     }
 }

@@ -13,7 +13,7 @@ use tape_protocol::api::{Api, ApiError, GetSliceReq, GetSliceRes};
 use tape_retry::{Backoff, RetryConfig, Retryable};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::debug;
 
 use crate::bootstrap::{Reputation, counts_against_peer};
 use crate::error::DownloadError;
@@ -159,7 +159,7 @@ impl ParallelDownloader {
                     }
                 }
                 Err(error) => {
-                    warn!(
+                    debug!(
                         slice = %slice_idx,
                         error = %error,
                         "slice fetch failed, continuing with others"
@@ -229,7 +229,7 @@ async fn download_slice_with_retry<P: Api>(
         match outcome {
             Ok(res) => return Ok(res),
             Err(error) if !error.is_retryable() => {
-                warn!(
+                debug!(
                     track = %track,
                     node = %node,
                     slice = %slice_idx,
@@ -242,7 +242,7 @@ async fn download_slice_with_retry<P: Api>(
             Err(error) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let Some(delay) = backoff.next_delay() else {
-                    warn!(
+                    debug!(
                         track = %track,
                         node = %node,
                         slice = %slice_idx,
@@ -254,7 +254,7 @@ async fn download_slice_with_retry<P: Api>(
                     return Err(error);
                 };
 
-                warn!(
+                debug!(
                     track = %track,
                     node = %node,
                     slice = %slice_idx,

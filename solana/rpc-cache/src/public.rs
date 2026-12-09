@@ -18,7 +18,7 @@ use tracing::{debug, info};
 use tape_forwarded::caller::resolve_caller_ip;
 use tape_forwarded::cidr::CidrBlock;
 
-use crate::cache::MethodKind;
+use crate::cache::{MethodKind, has_min_context_slot, is_cacheable_result};
 use crate::config::PublicConfig;
 use crate::gate::{Gate, Refusal};
 use crate::key::CacheKey;
@@ -57,9 +57,14 @@ const RETRY_AFTER_FLOOR: Duration = Duration::from_secs(1);
 /// A public instance always sends these reads upstream
 ///
 /// A shared blockhash turns two identical sends into one transaction, which
-/// the chain runs once, and a stale status delays every confirmation the CLI
-/// waits on. The upstream bucket bounds what they cost.
-const UNCACHED_METHODS: &[&str] = &["getLatestBlockhash", "getSignatureStatuses"];
+/// the chain runs once, a stale status delays every confirmation the CLI
+/// waits on, and CLI callers routinely read-after-write their own accounts.
+/// The upstream bucket bounds what they cost.
+const UNCACHED_METHODS: &[&str] = &[
+    "getLatestBlockhash",
+    "getSignatureStatuses",
+    "getAccountInfo",
+];
 
 /// A public instance reads request bodies up to this size
 ///
@@ -143,7 +148,8 @@ async fn read(
     call: Call,
     ttl: Duration,
 ) -> Response {
-    let is_cached = !UNCACHED_METHODS.contains(&call.method.as_str());
+    let is_cached = !UNCACHED_METHODS.contains(&call.method.as_str())
+        && !has_min_context_slot(&call.params);
     let key = CacheKey::from_request(&call.method, &call.params);
     if is_cached {
         if let Some(cached) = state.cache.get(&key).await {
@@ -165,9 +171,9 @@ async fn read(
                 return refuse(state, caller, &call.method, call.id, refusal);
             }
         }
-        // A null is a transaction that has not landed yet; caching it would
-        // hide the landing from a CLI that polls until it does.
-        if is_cached && !result.is_null() {
+        // Reject negative/partial results (null tx, missing account) so a
+        // newly created account or landing tx is never hidden behind the cache.
+        if is_cached && is_cacheable_result(&call.method, result) {
             if let Ok(serialized) = serde_json::to_vec(result) {
                 state.cache.insert(key, Bytes::from(serialized), ttl).await;
             }
