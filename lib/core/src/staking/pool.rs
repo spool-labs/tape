@@ -1144,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_settles_at_single_span_rate() {
+    fn gap_single_span_rate() {
         // Node misses several epochs, then advances once. All withdrawals
         // scheduled in the gap settle at the same closing-span rate.
         let mut p = TestPool::new(BasisPoints(0));
@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_withdrawal_dust_stays_in_pool() {
+    fn withdrawal_dust_stays_in_pool() {
         // Two withdrawers exit at the same epoch with 1 share each at rate 3/2.
         // Aggregate floor removes 3 stake; sum of individual floors at unstake
         // time is 1 + 1 = 2. The 1-flux difference is retained in the pool's

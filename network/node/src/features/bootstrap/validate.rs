@@ -396,7 +396,7 @@ mod tests {
 
     // a deleted track with no system kind has no place on a system tape
     #[test]
-    fn rejects_deleted_user_track_on_system_tape() {
+    fn rejects_deleted_user_track() {
         let store = test_store();
         let blacklist = Address::new_unique();
         let (entry, entry_metadata) =

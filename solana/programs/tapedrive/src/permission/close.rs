@@ -245,8 +245,9 @@ mod tests {
         run_close(pda(tape_address, tape.pack(), tapedrive::ID), permission, stranger, rent_payer, Ok(()));
     }
 
+    // A permission with a stale rewind count can be closed permissionlessly.
     #[test]
-    fn stale_rewind_count_closed_permissionlessly() {
+    fn stale_rewind_permissionless() {
         let now = test_env().now();
         let authority = Pubkey::new_unique();
         let stranger = Pubkey::new_unique();
@@ -259,8 +260,9 @@ mod tests {
         run_close(pda(tape_address, tape.pack(), tapedrive::ID), permission, stranger, rent_payer, Ok(()));
     }
 
+    // A permission with a stale tape number can be closed permissionlessly.
     #[test]
-    fn stale_tape_number_closed_permissionlessly() {
+    fn stale_tape_number_permissionless() {
         let now = test_env().now();
         let authority = Pubkey::new_unique();
         let stranger = Pubkey::new_unique();
@@ -274,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_tape_allows_permissionless_close_even_with_dust_lamports() {
+    fn closed_tape_dust_permissionless() {
         let now = test_env().now();
         let authority = Pubkey::new_unique();
         let stranger = Pubkey::new_unique();
@@ -288,8 +290,9 @@ mod tests {
         run_close(closed_tape, permission, stranger, rent_payer, Ok(()));
     }
 
+    // Rejects closing against a wrong tape account even when it is empty.
     #[test]
-    fn rejects_wrong_tape_even_if_empty() {
+    fn rejects_wrong_empty_tape() {
         let now = test_env().now();
         let authority = Pubkey::new_unique();
         let stranger = Pubkey::new_unique();

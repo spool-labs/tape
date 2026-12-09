@@ -991,7 +991,7 @@ mod tests {
 
     // an owner that answers not found once is pushed again a slot later and accepts
     #[tokio::test(start_paused = true)]
-    async fn straggler_accepts_within_a_slot() {
+    async fn straggler_within_slot() {
         let state = make_test_state(WIDTH);
         let straggler = member(0);
         let (api, attempts) = api_with_straggler(straggler, move |attempt| match attempt < 2 {
@@ -1013,7 +1013,7 @@ mod tests {
 
     // a large slice waits until its owner holds the track, then goes out once
     #[tokio::test(start_paused = true)]
-    async fn large_slice_waits_for_the_track() {
+    async fn large_slice_waits() {
         let state = make_test_state(WIDTH);
         let straggler = member(0);
         let probes = Arc::new(AtomicUsize::new(0));
@@ -1155,7 +1155,7 @@ mod tests {
 
     // the registry keeps the newest pushes and aborts the oldest past the cap
     #[tokio::test]
-    async fn straggler_cap_aborts_the_oldest() {
+    async fn straggler_cap_aborts_oldest() {
         let mut registry = StragglerRegistry::new();
         let handles: Vec<JoinHandle<()>> = (0..3)
             .map(|_| tokio::spawn(async { sleep(Duration::from_secs(60)).await }))
@@ -1233,7 +1233,7 @@ mod tests {
 
     // an expired upload window fails immediately without retrying or penalizing peers
     #[tokio::test(start_paused = true)]
-    async fn upload_window_expired_fails_without_retry() {
+    async fn expired_window_no_retry() {
         let state = make_test_state(WIDTH);
         let pushes = Arc::new(AtomicUsize::new(0));
         let counter = pushes.clone();

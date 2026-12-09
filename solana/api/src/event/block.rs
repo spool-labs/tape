@@ -113,8 +113,9 @@ mod tests {
 
     use super::*;
 
+    // BlockProposed layout size/alignment and pack round-trip.
     #[test]
-    fn block_proposed_event_layout_and_roundtrip() {
+    fn block_proposed_roundtrip() {
         assert_eq!(size_of::<BlockProposed>(), 144);
         assert_eq!(align_of::<BlockProposed>(), 8);
 

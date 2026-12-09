@@ -818,8 +818,9 @@ mod tests {
             assert_eq!(tally(&votes), build_settings(MANY_UNEVEN));
         }
 
+        // Block preference tally computes weighted medians clamped to bounds.
         #[test]
-        fn block_preferences_weighted_medians_and_bounds() {
+        fn block_preferences_tally() {
             let bounds = NodePreferences {
                 spool_groups: 1,
                 leader_window_slots: 1,

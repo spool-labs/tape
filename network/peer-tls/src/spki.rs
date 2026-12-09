@@ -76,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_algorithm_mismatch_with_matching_trailing_bytes() {
+    fn rejects_algorithm_mismatch() {
         // A cert with a different algorithm OID but identical trailing 32 bytes
         // must NOT be accepted. This is the exact failure mode of the naive
         // "take last 32 bytes" verifier.

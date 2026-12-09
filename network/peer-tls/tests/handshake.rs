@@ -54,8 +54,9 @@ async fn connect_pinned(
     Ok(buf)
 }
 
+// End-to-end TLS handshake succeeds with a matching pin.
 #[tokio::test]
-async fn end_to_end_handshake_with_matching_pin() {
+async fn handshake_matching_pin() {
     init();
     let mut rng = thread_rng();
     let server_kp = EdKeypair::new(&mut rng);
@@ -74,8 +75,9 @@ async fn end_to_end_handshake_with_matching_pin() {
     handle.await.expect("server join");
 }
 
+// End-to-end TLS handshake rejects a mismatched pin.
 #[tokio::test]
-async fn end_to_end_handshake_rejects_wrong_pin() {
+async fn handshake_rejects_wrong_pin() {
     init();
     let mut rng = thread_rng();
     let server_kp = EdKeypair::new(&mut rng);
@@ -98,8 +100,9 @@ async fn end_to_end_handshake_rejects_wrong_pin() {
     assert!(result.is_err(), "expected pin-mismatch rejection, got {result:?}");
 }
 
+// Pinned verifier exposes its expected key via the public API.
 #[tokio::test]
-async fn pinned_verifier_exposes_expected_key_via_public_api() {
+async fn pinned_verifier_expected_key() {
     init();
     let pubkey = NetworkTlsPubkey::new_unique();
     match TlsVerifier::pinned(pubkey) {

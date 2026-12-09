@@ -308,8 +308,9 @@ mod tests {
         ));
     }
 
+    // Replays events across multiple slots in strict order.
     #[test]
-    fn applies_events_across_multiple_slots_in_order() {
+    fn applies_multi_slot_order() {
         let store = test_store();
         let tape = Address::new_unique();
         let written_a = track_event(tape, TrackNumber(0), EpochNumber(7));

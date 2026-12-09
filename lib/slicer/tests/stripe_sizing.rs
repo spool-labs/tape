@@ -69,7 +69,7 @@ fn padding_stays_at_alignment_floor() {
 // multiples of k * alpha * 2 = 1400 bytes, and the params arithmetic agrees
 // with the constructed coder
 #[test]
-fn clay_alignment_floor_is_1400_bytes() {
+fn clay_alignment_floor() {
     let params = TAPENET_CLAY;
     let coder = ClayCoder::from_params(params);
 

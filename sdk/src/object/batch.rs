@@ -515,8 +515,9 @@ mod tests {
         }
     }
 
+    // Batch validation rejects ambiguous or unbounded inputs.
     #[test]
-    fn batch_validation_rejects_ambiguous_or_unbounded_inputs() {
+    fn batch_validation_rejects_invalid() {
         let largest = max_track_size(TAPENET_PROFILE);
 
         assert!(validate_batch(&[item("asset.js", 1)], TAPENET_PROFILE).is_ok());

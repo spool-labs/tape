@@ -407,7 +407,7 @@ mod tests {
     // a retired group's tracks weigh on the group that carries them, and split
     // off again when the group returns
     #[test]
-    fn retired_group_weighs_on_its_carrier() {
+    fn retired_group_carrier_weight() {
         let store = test_store();
         let tape = Address::new_unique();
         let kept = Address::new_unique();
@@ -483,8 +483,9 @@ mod tests {
         }
     }
 
+    // Counts certified user tracks registered before the cutoff epoch.
     #[test]
-    fn counts_certified_user_tracks_before_cutoff() {
+    fn certified_tracks_before_cutoff() {
         let store = test_store();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -715,8 +716,9 @@ mod tests {
         assert_eq!(sizes[1], StorageUnits::zero());
     }
 
+    // Excludes snapshot tracks that have no ObjectInfo entry.
     #[test]
-    fn excludes_snapshot_tracks_without_object_info() {
+    fn excludes_snapshot_tracks() {
         let store = test_store();
         let user_tape = Address::new_unique();
         let snapshot_tape = Address::new_unique();

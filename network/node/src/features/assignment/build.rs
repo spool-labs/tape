@@ -1239,7 +1239,7 @@ mod tests {
     // and the index from the payload itself, so a proof built at the wrong index
     // fails here where a hand-passed index would have hidden it.
     #[test]
-    fn group_proofs_verify_against_the_root() {
+    fn group_proofs_verify() {
         for count in 1..=8u64 {
             let payloads: Vec<_> = (0..count).map(|g| payload(g, 1024 * (g + 1))).collect();
             let (root, groups) = group_candidates(payloads).expect("candidates build");

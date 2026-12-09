@@ -203,8 +203,9 @@ mod tests {
         (tape, CompressedTrackProof { state: track, proof }, expected_archive)
     }
 
+    // Crossing the invalidation vote threshold invalidates the track.
     #[test]
-    fn vote_invalidation_crosses_threshold_and_invalidates_track() {
+    fn vote_invalidation_lands() {
         let base = System {
             current_epoch: CURR,
             live_group_count: 1,

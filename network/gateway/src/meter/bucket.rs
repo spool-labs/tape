@@ -318,8 +318,9 @@ mod tests {
         }
     }
 
+    // Anonymous requests are rate-limited per client IP.
     #[test]
-    fn anonymous_requests_are_bucketed_per_ip() {
+    fn anonymous_requests_per_ip() {
         let meter = GatewayMeter::new(test_config());
         let first = anon(1);
         let second = anon(2);
@@ -345,7 +346,7 @@ mod tests {
     // A signed caller shares the IP bucket with anonymous traffic, so a
     // blocked IP cannot buy more throughput by signing.
     #[test]
-    fn signed_requests_share_the_ip_bucket() {
+    fn signed_shares_ip_bucket() {
         let meter = GatewayMeter::new(test_config());
         let anonymous = anon(1);
         let caller = signed(1, "AKIDEXAMPLE");
@@ -413,7 +414,7 @@ mod tests {
     // A credential pointing at a deleted grade meters at the default grade,
     // never unlimited.
     #[test]
-    fn unknown_grade_falls_back_to_default() {
+    fn unknown_grade_default() {
         let meter = GatewayMeter::new(test_config());
 
         for i in 1..=3 {
@@ -428,8 +429,9 @@ mod tests {
         ));
     }
 
+    // Object byte transfers are metered per client IP.
     #[test]
-    fn object_bytes_are_bucketed_per_ip() {
+    fn object_bytes_per_ip() {
         let meter = GatewayMeter::new(test_config());
         let first = anon(1);
         let second = anon(2);
@@ -451,7 +453,7 @@ mod tests {
     // Byte reads debit the access-key bucket too, so the key-level byte quota
     // holds across IPs.
     #[test]
-    fn object_bytes_drain_the_access_key_bucket() {
+    fn object_bytes_access_key() {
         let meter = GatewayMeter::new(test_config());
 
         assert_eq!(

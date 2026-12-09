@@ -635,20 +635,23 @@ mod tests {
         assert_eq!(get_block_encoding(&json!([1, {"encoding": "base58"}])), None);
     }
 
+    // Detects flat confirmed commitment on getBlock params.
     #[test]
-    fn confirmed_get_block_detects_flat_commitment() {
+    fn confirmed_block_flat_commitment() {
         let p = json!([12345, {"encoding": "json", "commitment": "confirmed"}]);
         assert!(is_confirmed_get_block(&p));
     }
 
+    // Detects nested confirmed commitment on getBlock params.
     #[test]
-    fn confirmed_get_block_detects_nested_commitment() {
+    fn confirmed_block_nested_commitment() {
         let p = json!([12345, {"commitment": {"commitment": "confirmed"}}]);
         assert!(is_confirmed_get_block(&p));
     }
 
+    // Finalized getBlock requests do not use the confirmed slot store.
     #[test]
-    fn finalized_get_block_does_not_use_slot_store() {
+    fn finalized_block_skips_slot_store() {
         let p = json!([12345, {"encoding": "json", "commitment": "finalized"}]);
         assert!(!is_confirmed_get_block(&p));
     }
@@ -754,8 +757,9 @@ mod tests {
         );
     }
 
+    // Skipped-slot envelope carries the Solana JSON-RPC error code.
     #[test]
-    fn skipped_envelope_carries_solana_error_code() {
+    fn skipped_envelope_error_code() {
         let resp = serve_skipped_envelope(json!(42));
         assert_eq!(resp.status(), StatusCode::OK);
     }

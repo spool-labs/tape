@@ -530,7 +530,7 @@ mod tests {
 
     // the generated yaml must stay parseable by the node it configures
     #[test]
-    fn generated_yaml_parses_as_node_config() {
+    fn generated_node_yaml() {
         let yaml = build_node_yaml(
             3,
             4003,

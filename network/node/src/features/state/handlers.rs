@@ -898,8 +898,9 @@ mod tests {
         assert_eq!(state.phase(), EpochPhase::Sync);
     }
 
+    // SyncSpool marks the spool synced and updates epoch phase.
     #[tokio::test]
-    async fn sync_spool_updates_group_and_phase() {
+    async fn sync_spool_updates_phase() {
         let harness = NodeHarness::builder()
             .nodes(25)
             .epoch(EPOCH)
@@ -928,8 +929,9 @@ mod tests {
         assert!(state.current.groups()[0].synced.is_set(0));
     }
 
+    // AdvancePool does not mutate protocol state.
     #[tokio::test]
-    async fn advance_pool_does_not_mutate_protocol_state() {
+    async fn advance_pool_keeps_state() {
         let harness = NodeHarness::builder()
             .nodes(25)
             .epoch(EPOCH)
@@ -1167,8 +1169,9 @@ mod tests {
         assert!(!state.is_evicted(evicted));
     }
 
+    // StartNetwork is a no-op after genesis.
     #[tokio::test]
-    async fn start_network_is_noop_after_genesis() {
+    async fn start_network_after_genesis() {
         let harness = NodeHarness::builder()
             .nodes(25)
             .epoch(EPOCH)

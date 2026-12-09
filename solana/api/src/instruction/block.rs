@@ -143,8 +143,9 @@ mod tests {
 
     use super::*;
 
+    // ProposeBlockHeader layout size/alignment and pack round-trip.
     #[test]
-    fn propose_block_header_layout_and_roundtrip() {
+    fn propose_block_header_roundtrip() {
         assert_eq!(size_of::<ProposeBlockHeader>(), 72);
         assert_eq!(align_of::<ProposeBlockHeader>(), 8);
 

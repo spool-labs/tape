@@ -319,8 +319,9 @@ mod tests {
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(77)));
     }
 
+    // Persists raw writes for spools owned by this node.
     #[test]
-    fn persists_raw_writes_for_owned_spools() {
+    fn persists_owned_raw_writes() {
         let store = test_store();
         let track = Address::new_unique();
         let group = VirtualGroup::from(5);
@@ -348,8 +349,9 @@ mod tests {
         assert_eq!(store.get_sync_cursor().expect("sync cursor"), Some(SlotNumber(78)));
     }
 
+    // Skips raw writes for spools not owned by this node.
     #[test]
-    fn skips_raw_writes_for_non_owners() {
+    fn skips_unowned_raw_writes() {
         let store = test_store();
         let track = Address::new_unique();
         let group = VirtualGroup::from(6);

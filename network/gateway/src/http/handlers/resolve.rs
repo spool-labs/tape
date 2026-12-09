@@ -273,8 +273,9 @@ mod tests {
         }
     }
 
+    // Pending name resolution only overrides when the track is newer.
     #[test]
-    fn pending_name_resolution_requires_a_newer_track() {
+    fn pending_requires_newer_track() {
         assert!(pending_is_newer(None, &pending(4)));
         assert!(pending_is_newer(Some(&stored(3)), &pending(4)));
         assert!(!pending_is_newer(Some(&stored(4)), &pending(4)));

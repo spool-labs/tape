@@ -2425,7 +2425,7 @@ mod tests {
 
     // 1. Block proposal certifies tracks once 7 distinct leaders cover it; deleted track is a clean no-op
     #[test]
-    fn block_finality_certifies_live_tracks_and_skips_deleted() {
+    fn block_finality_certifies() {
         let store = test_store();
         let tape = Address::new_unique();
         let epoch = EpochNumber(2);
@@ -2480,7 +2480,7 @@ mod tests {
 
     // 2. Same-turn equivocation and out-of-range leader_spool are ignored
     #[test]
-    fn block_equivocation_and_bad_spool_ignored() {
+    fn block_equivocation_ignored() {
         let store = test_store();
         let epoch = EpochNumber(1);
         let group = GroupIndex(0);
@@ -2511,7 +2511,7 @@ mod tests {
 
     // 3. Certified-cutover overwrite parking keeps certified object serving until replacement certifies
     #[test]
-    fn certified_overwrite_is_parked_until_replacement_certifies() {
+    fn certified_overwrite_parked() {
         let store = test_store();
         let tape = Address::new_unique();
         let epoch = EpochNumber(1);

@@ -345,8 +345,9 @@ mod tests {
         out
     }
 
+    // Track write round-trips the object logical size in the trailer.
     #[test]
-    fn track_write_roundtrips_object_logical_size() {
+    fn object_logical_size_roundtrip() {
         let manifest_size = StorageUnits::from_bytes(113);
         let logical_size = StorageUnits::from_bytes(100 * 1024 * 1024);
         let name = b"roms/100_omg.bin".to_vec();
@@ -389,8 +390,9 @@ mod tests {
         assert_eq!(parsed_blob.size, manifest_size);
     }
 
+    // Track write without a trailer parses with no object metadata.
     #[test]
-    fn track_write_without_trailer_has_no_object() {
+    fn no_object_without_trailer() {
         let payload = b"chunk-data".to_vec();
         let ix = build_track_write_ix(
             Address::new_unique(),
@@ -438,8 +440,9 @@ mod tests {
         assert_eq!(header.flags(), TrackFlags::PRIVATE);
     }
 
+    // Track write rejects a partial object trailer.
     #[test]
-    fn track_write_rejects_partial_object_trailer() {
+    fn rejects_partial_object_trailer() {
         let mut ix = build_track_write_ix(
             Address::new_unique(),
             Address::new_unique(),

@@ -604,7 +604,7 @@ mod tests {
 
     // CORS preflight on native gateway routes allows Authorization, x-tape-object-name, Range, and Content-Type
     #[tokio::test]
-    async fn cors_preflight_allows_authorization_and_object_name() {
+    async fn cors_preflight_headers() {
         let app = Router::new()
             .route("/bucket/{tape_id}/{*key}", get(|| async { StatusCode::OK }))
             .route(

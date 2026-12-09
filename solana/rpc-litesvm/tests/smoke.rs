@@ -13,8 +13,9 @@ use tape_api::compute::{
 };
 use tape_crypto::address::Address;
 
+// Basic slot and latest blockhash queries succeed.
 #[tokio::test]
-async fn basic_slot_and_blockhash_are_available() {
+async fn slot_and_blockhash() {
     let rpc = LiteSvmRpc::new();
     let slot = rpc.get_slot().await.expect("slot available");
     let hash = rpc
@@ -26,8 +27,9 @@ async fn basic_slot_and_blockhash_are_available() {
     assert_ne!(hash.hash, SolanaHash::default());
 }
 
+// Sending a transfer records its block and transaction status.
 #[tokio::test]
-async fn send_transfer_records_block_and_status() {
+async fn transfer_records_block() {
     let rpc = LiteSvmRpc::new();
     let payer = Keypair::new();
     let recipient = Pubkey::new_unique();

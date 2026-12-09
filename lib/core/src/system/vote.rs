@@ -104,8 +104,9 @@ mod tests {
         assert_ne!(vote_hash, hash_assignment_vote(&root, &other));
     }
 
+    // Eviction, standby, and invalidation vote hashes are domain-separated and input-sensitive.
     #[test]
-    fn eviction_and_standby_and_invalidation_hashes() {
+    fn vote_hash_variants() {
         let node = Address::new([0xAA; 32]);
         assert_eq!(eviction_vote_node(eviction_vote_hash(node)), node);
 

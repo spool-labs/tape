@@ -271,7 +271,7 @@ mod tests {
 
     // the last writer wins and the file always stays parseable
     #[test]
-    fn concurrent_writes_leave_a_readable_file() {
+    fn concurrent_writes_readable() {
         let path = temp_path("concurrent");
         let network = key();
         let first = populated(network);

@@ -234,7 +234,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pool_rate_retries_stale_track_proof() {
+    fn pool_rate_retries_stale_proof() {
         assert!(should_retry_pool_rate(&TapedriveError::Peer(
             ApiError::StaleTrackProof,
         )));

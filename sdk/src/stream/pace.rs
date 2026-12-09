@@ -443,7 +443,7 @@ mod tests {
 
     // a window above what free memory allows steps down on the next tick
     #[tokio::test(start_paused = true)]
-    async fn short_memory_steps_the_window_down() {
+    async fn short_memory_steps_down() {
         let (sender, receiver) = watch::channel(1);
         let pushed = Arc::new(AtomicU64::new(0));
         let feed = {
@@ -493,7 +493,7 @@ mod tests {
 
     // a link that falls away after the pace settles halves the window, down to the start window and no further
     #[tokio::test(start_paused = true)]
-    async fn a_falling_link_steps_down_to_the_start() {
+    async fn falling_link_steps_down() {
         let (sender, receiver) = watch::channel(0);
         let accepted = Arc::new(AtomicU64::new(0));
         let link = |elapsed: Duration| match elapsed < PACE_SPAN * 12 {
@@ -522,7 +522,7 @@ mod tests {
 
     // a link that moves more with every chunk doubles the window up to the cap
     #[tokio::test(start_paused = true)]
-    async fn a_link_that_scales_doubles_to_the_cap() {
+    async fn scaling_link_doubles() {
         let (sender, receiver) = watch::channel(0);
         let pushed = Arc::new(AtomicU64::new(0));
         let feed = feed(pushed.clone(), receiver.clone(), |_| u64::MAX);
@@ -543,7 +543,7 @@ mod tests {
 
     // a link already full at the start window keeps it
     #[tokio::test(start_paused = true)]
-    async fn a_full_link_keeps_the_start() {
+    async fn full_link_keeps_start() {
         let (sender, receiver) = watch::channel(0);
         let pushed = Arc::new(AtomicU64::new(0));
         let feed = feed(pushed.clone(), receiver.clone(), |_| 2);
@@ -577,7 +577,7 @@ mod tests {
 
     // a slot frees when the last body that holds it drops
     #[tokio::test]
-    async fn a_slot_lives_as_long_as_its_bodies() {
+    async fn slot_held_by_bodies() {
         let (_sender, receiver) = watch::channel(0);
         let slots = slots_for(receiver, 1);
         let slot = slots.acquire().await;

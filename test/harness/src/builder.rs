@@ -516,8 +516,9 @@ mod tests {
         bytemuck::pod_read_unaligned(&seeded.node_accounts[index].data[DISCRIMINATOR_LEN..])
     }
 
+    // Default builder derives certify threshold from the current committee.
     #[test]
-    fn default_builder_uses_current_committee_threshold() {
+    fn default_committee_threshold() {
         let spec = ChainHarness::builder()
             .nodes(25)
             .finalize_spec()
@@ -548,8 +549,9 @@ mod tests {
         assert_eq!(state.member_live_spools(seeded.nodes[0].node_address.into()).len(), 1);
     }
 
+    // Explicit committee nodes determine virtual group ownership.
     #[test]
-    fn explicit_committee_nodes_drive_group_ownership() {
+    fn explicit_committee_ownership() {
         let selected = [
             7, 3, 1, 0, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
         ];

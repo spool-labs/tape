@@ -177,8 +177,9 @@ mod tests {
         assert_eq!(align_of::<BlockTrackEntry>(), 1);
     }
 
+    // Scheduled leader covers every spool once per cycle.
     #[test]
-    fn scheduled_leader_covers_all_spools_each_cycle() {
+    fn leader_schedule_coverage() {
         let nonce = Hash::from([0xAB; 32]);
         for width in [4u8, 10u8, 20u8] {
             for cycle in 0..3u64 {
@@ -195,8 +196,9 @@ mod tests {
         }
     }
 
+    // Block ID is deterministic and changes when any field changes.
     #[test]
-    fn block_id_is_deterministic_and_sensitive() {
+    fn block_id_determinism() {
         let node = Address::new([1u8; 32]);
         let receipts = Hash::from([2u8; 32]);
         let p = [Hash::from([3u8; 32])];

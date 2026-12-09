@@ -331,7 +331,7 @@ mod tests {
 
     // a chain with a shorter slot gets the slots its own slot time comes to
     #[test]
-    fn at_tip_slack_follows_the_measured_slot_time() {
+    fn at_tip_slack_slot_time() {
         let bus = IngestBus::new();
         assert_eq!(bus.at_tip_slots(), AT_TIP_THRESHOLD_SLOTS);
 
@@ -347,7 +347,7 @@ mod tests {
 
     // an idle chain advances the edge over empty slots without shortening its slot
     #[test]
-    fn an_idle_chain_keeps_its_measured_slot_time() {
+    fn idle_chain_slot_time() {
         let bus = IngestBus::new();
         let progress = bus.progress();
 
@@ -370,8 +370,9 @@ mod tests {
         assert_eq!(bus.at_tip_slots(), AT_TIP_MAX_SLOTS);
     }
 
+    // A fresh IngestBus reports Catching with max lag.
     #[test]
-    fn fresh_bus_reports_catching_with_max_lag() {
+    fn fresh_bus_catching() {
         let bus = IngestBus::new();
         let state = bus.compute();
 
@@ -382,8 +383,9 @@ mod tests {
         assert!(!bus.is_at_tip());
     }
 
+    // Caught-up ingest progress reports AtTip.
     #[test]
-    fn caught_up_progress_reports_at_tip() {
+    fn caught_up_at_tip() {
         let bus = IngestBus::new();
         let progress = bus.progress();
 

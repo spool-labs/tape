@@ -347,8 +347,9 @@ mod tests {
         }
     }
 
+    // Node registration rejects an out-of-range commission rate.
     #[test]
-    fn register_rejects_invalid_commission_rate() {
+    fn rejects_invalid_commission() {
         let fee_payer = Pubkey::new_unique();
         let authority = Pubkey::new_unique();
 

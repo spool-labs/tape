@@ -182,7 +182,7 @@ mod tests {
     // content_top_key rotates independently on tape, tape_number, rewind_count,
     // and encryption_index
     #[test]
-    fn content_top_rotates_on_every_axis() {
+    fn content_top_rotation() {
         let key = EncryptionKey::new([7u8; ENCRYPTION_KEY_BYTES]);
         let tape = Address::new([1u8; 32]);
         let other_tape = Address::new([2u8; 32]);

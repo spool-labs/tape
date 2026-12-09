@@ -742,9 +742,9 @@ mod tests {
         ));
     }
 
-    // staked/arbitrary mTLS peer carrying Bob's ReadAuth, ObjectMetadataCol/PendingTracks resolution for KeyKind::Name, and x-tape-object-name for KeyKind::Chunk
+    // share grants enforce scope, key kind, encryption index, rewind count, expiry, and forwarded ReadAuth (including ObjectMetadataCol/PendingTracks for KeyKind::Name and x-tape-object-name for KeyKind::Chunk)
     #[tokio::test]
-    async fn share_grants_enforce_scope_kind_index_rewind_expiry_and_forwarded_read_auth() {
+    async fn share_grant_enforcement() {
         let ctx = NodeHarness::builder()
             .nodes(25)
             .no_prev_snapshot_tape()
@@ -1077,8 +1077,9 @@ mod tests {
         ));
     }
 
+    // Rejects invalidated and left private tracks.
     #[tokio::test]
-    async fn rejects_invalidated_and_left_private_tracks() {
+    async fn rejects_invalid_private_tracks() {
         let ctx = NodeHarness::builder()
             .nodes(25)
             .no_prev_snapshot_tape()

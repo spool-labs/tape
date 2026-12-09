@@ -1747,7 +1747,7 @@ async fn serve_status(status: u16, body: &'static str) -> (String, tokio::task::
 
 // one post handler serves every raw call, and a refusal carries the method it refused
 #[tokio::test]
-async fn a_refused_post_holds_its_method_and_status() {
+async fn refused_post_status() {
     let (url, task) = serve_status(429, "slow down").await;
     let http = reqwest::Client::new();
 
@@ -1829,7 +1829,7 @@ fn client_at(endpoints: Vec<String>) -> SolanaRpc {
 
 // an account the endpoint holds comes back decoded
 #[tokio::test]
-async fn a_held_account_decodes() {
+async fn held_account_decodes() {
     let mock = MockEndpoint::start(account_member(held_account())).await;
     let client = client_for(&[&mock], EndpointStrategy::PreferPrimary);
 
@@ -1845,7 +1845,7 @@ async fn a_held_account_decodes() {
 
 // an answer with no account in it is the only missing account
 #[tokio::test]
-async fn an_empty_answer_is_a_missing_account() {
+async fn empty_answer_missing_account() {
     let address = Address::new_unique();
     let empty = MockEndpoint::start(account_member(serde_json::Value::Null)).await;
     let null = MockEndpoint::start(agave_reply).await;
@@ -1866,7 +1866,7 @@ async fn an_empty_answer_is_a_missing_account() {
 
 // an endpoint that refuses the connection says nothing about the account
 #[tokio::test]
-async fn a_dead_endpoint_is_a_failed_request() {
+async fn dead_endpoint_fails() {
     let client = client_at(vec![dead_url().await]);
 
     let failed = client
@@ -1895,7 +1895,7 @@ async fn hanging_endpoint() {
 
 // an account read moves on to the next endpoint when the first one is dead
 #[tokio::test]
-async fn an_account_read_fails_over() {
+async fn account_read_failover() {
     let live = MockEndpoint::start(account_member(held_account())).await;
     let client = client_at(vec![dead_url().await, live.url.clone()]);
 
@@ -1931,7 +1931,7 @@ fn lagging_member(account: serde_json::Value) -> impl Fn(&str) -> serde_json::Va
 
 // a member behind the asked slot is asked again on the same endpoint
 #[tokio::test]
-async fn a_read_behind_the_min_slot_retries() {
+async fn behind_min_slot_retries() {
     let mock = MockEndpoint::start(lagging_member(held_account())).await;
     let client = client_at(vec![mock.url.clone()]);
 
@@ -1955,7 +1955,7 @@ fn empty_member(tip: u64) -> impl Fn(&str) -> serde_json::Value + Send + Sync + 
 
 // the tip capping an empty window comes from the member that listed it
 #[tokio::test]
-async fn an_empty_window_is_capped_by_the_member_that_listed_it() {
+async fn empty_window_member_cap() {
     let lagging = MockEndpoint::start(empty_member(1_000)).await;
     let current = MockEndpoint::start(empty_member(5_096)).await;
     let client = client_for(&[&lagging, &current], EndpointStrategy::RoundRobin);
@@ -2011,7 +2011,7 @@ fn already_processed_batch() -> serde_json::Value {
 
 // a replayed send that ran clean the first time reads as landed
 #[tokio::test]
-async fn a_replayed_send_that_landed_reads_as_landed() {
+async fn replayed_send_landed() {
     let landed = serde_json::json!({
         "slot": 100,
         "confirmations": serde_json::Value::Null,
@@ -2037,7 +2037,7 @@ async fn a_replayed_send_that_landed_reads_as_landed() {
 
 // a replayed send the chain refused the first time stays refused
 #[tokio::test]
-async fn a_replayed_send_that_failed_stays_refused() {
+async fn replayed_send_refused() {
     let refused = serde_json::json!({
         "slot": 100,
         "confirmations": serde_json::Value::Null,
@@ -2066,7 +2066,7 @@ async fn a_replayed_send_that_failed_stays_refused() {
 
 // the endpoint that answered the batch also answers for its replayed entries
 #[tokio::test]
-async fn a_replayed_send_reads_its_own_endpoint() {
+async fn replayed_send_same_endpoint() {
     let landed = serde_json::json!({
         "slot": 100,
         "confirmations": serde_json::Value::Null,
@@ -2100,7 +2100,7 @@ async fn a_replayed_send_reads_its_own_endpoint() {
 
 // a member holding the window keeps its tip to itself, which saves the round trip
 #[tokio::test]
-async fn a_listed_window_reads_no_tip() {
+async fn listed_window_skips_tip() {
     let member = MockEndpoint::start(|method: &str| match method {
         "getBlocks" => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": [1_001, 1_002] }),
         _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": 5_096 }),
@@ -2125,8 +2125,9 @@ async fn a_listed_window_reads_no_tip() {
         assert!(client.is_ok());
     }
 
+    // Redacts query parameters from endpoint URLs in error text.
     #[test]
-    fn redacts_url_query_in_error_text() {
+    fn redacts_url_query() {
         let msg = "HTTP status server error (502 Bad Gateway) for url (http://143.198.31.76:8899/?api=18a91636db43f5602b706be879b3ad531c32b8248871ee50)";
         let redacted = redact_url_query(msg);
         assert_eq!(
@@ -2171,8 +2172,9 @@ async fn a_listed_window_reads_no_tip() {
         assert_eq!(client.commitment(), CommitmentLevel::Finalized);
     }
 
+    // Block request JSON matches the config sent by the typed client.
     #[test]
-    fn request_matches_the_config_the_typed_client_sent() {
+    fn block_request_config_shape() {
         let request = block_request(77, CommitmentLevel::Confirmed).expect("config encodes");
         let params = &request["params"];
 
@@ -2188,7 +2190,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // a pinned read carries its slot to the server, and an unpinned one sends none
     #[test]
-    fn account_config_carries_the_min_slot() {
+    fn account_config_min_slot() {
         let pinned = serde_json::to_value(account_config(CommitmentLevel::Confirmed, Some(42)))
             .expect("config encodes");
         let unpinned = serde_json::to_value(account_config(CommitmentLevel::Confirmed, None))
@@ -2239,7 +2241,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // one rejected entry stays that entry's, and the sends around it still report their signatures
     #[test]
-    fn batch_entry_error_stays_on_its_entry() {
+    fn batch_entry_error_isolated() {
         let first = Signature::from([1u8; 64]).to_string();
         let third = Signature::from([3u8; 64]).to_string();
         let body = format!(
@@ -2265,7 +2267,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // agave puts the failed transaction's own error under the entry's data
     #[test]
-    fn batch_entry_data_decodes_into_a_transaction_error() {
+    fn batch_entry_tx_error() {
         let body = br#"[{"jsonrpc":"2.0","id":0,"error":{"code":-32002,
             "message":"Transaction simulation failed",
             "data":{"err":{"InstructionError":[0,{"Custom":116}]},
@@ -2283,7 +2285,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // a replayed transaction the chain already ran reads as that transaction landing
     #[test]
-    fn already_processed_reads_as_landed() {
+    fn already_processed_landed() {
         let refusal = RpcError::Request(
             "RPC response error -32002: transaction already processed; ".to_string(),
         );
@@ -2294,7 +2296,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // agave words it its own way, and a retried batch has to read that too
     #[test]
-    fn agave_already_processed_reads_as_replayed() {
+    fn agave_already_processed() {
         let refusal = RpcError::Request(
             "RPC response error -32002: This transaction has already been processed".to_string(),
         );
@@ -2304,7 +2306,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // a reply short of the calls it answers fails the whole batch
     #[test]
-    fn batch_reply_must_answer_every_call() {
+    fn batch_reply_missing_entry() {
         let first = Signature::from([1u8; 64]).to_string();
         let body = format!(r#"[{{"jsonrpc":"2.0","id":0,"result":"{first}"}}]"#);
 
@@ -2340,8 +2342,9 @@ async fn a_listed_window_reads_no_tip() {
         assert_eq!(decoded, transaction);
     }
 
+    // A null JSON-RPC result decodes as RpcError::BlockNotAvailable.
     #[test]
-    fn null_result_reads_as_block_not_available() {
+    fn null_block_not_available() {
         let body = br#"{"jsonrpc":"2.0","result":null,"id":1}"#;
 
         assert!(matches!(
@@ -2350,8 +2353,9 @@ async fn a_listed_window_reads_no_tip() {
         ));
     }
 
+    // A skipped-slot JSON-RPC error preserves its skipped-slot classification.
     #[test]
-    fn skipped_slot_error_survives_as_a_skipped_slot() {
+    fn skipped_slot_error_preserved() {
         let body = br#"{"jsonrpc":"2.0","error":{"code":-32007,
             "message":"Slot 12345 was skipped, or missing due to ledger jump to recent snapshot"},
             "id":1}"#;
@@ -2364,7 +2368,7 @@ async fn a_listed_window_reads_no_tip() {
 
     // a slot the backend lost is retried in place
     #[test]
-    fn long_term_storage_miss_retries_in_place() {
+    fn long_term_storage_miss() {
         let body = br#"{"jsonrpc":"2.0","error":{"code":-32009,
             "message":"Slot 12345 was skipped, or missing in long-term storage"},
             "id":1}"#;
@@ -2386,8 +2390,9 @@ async fn a_listed_window_reads_no_tip() {
         assert!(error.is_retriable(), "got {error:?}");
     }
 
+    // Block response JSON decodes into the replay parser shape.
     #[test]
-    fn result_decodes_into_the_parser_shape() {
+    fn block_result_parser_shape() {
         let body = br#"{"jsonrpc":"2.0","id":1,"result":{
             "blockhash":"abc","previousBlockhash":"def","parentSlot":41,"blockTime":1700,
             "rewards":[],
@@ -2526,16 +2531,18 @@ async fn a_listed_window_reads_no_tip() {
         assert!(matches!(orphaned, Err(ParseError::OrphanEvent)));
     }
 
+    // Non-JSON response bodies map to RpcError::Deserialization.
     #[test]
-    fn garbage_body_is_a_deserialisation_error() {
+    fn garbage_body_deser_error() {
         assert!(matches!(
             decode_block_response(b"not json"),
             Err(RpcError::Deserialization(_))
         ));
     }
 
+    // convert_error maps structured Solana TransactionError variants.
     #[test]
-    fn test_convert_error_maps_structured_transaction_error() {
+    fn convert_structured_tx_error() {
         let tx_error = TransactionError::InstructionError(
             1,
             InstructionError::Custom(0x12),
@@ -2560,8 +2567,9 @@ async fn a_listed_window_reads_no_tip() {
         }
     }
 
+    // convert_error preserves BlockhashNotFound as BlockhashExpired.
     #[test]
-    fn test_convert_error_keeps_blockhash_expired_specific() {
+    fn convert_blockhash_expired() {
         let error = ClientError::from(ClientErrorKind::TransactionError(
             TransactionError::BlockhashNotFound,
         ));

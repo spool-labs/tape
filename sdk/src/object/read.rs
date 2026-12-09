@@ -711,7 +711,7 @@ mod tests {
     // omit x-tape-object-name for owner / single-object / KeyKind::Name reads, and attach it ONLY
     // on KeyKind::Chunk fetches using a folder-scoped ReadKey
     #[tokio::test]
-    async fn private_reads_attach_read_auth_and_object_name() {
+    async fn private_read_headers() {
         use std::sync::Arc;
         use tape_core::types::unix_now;
         use tape_crypto::ed25519::Keypair;

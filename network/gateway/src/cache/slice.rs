@@ -539,8 +539,9 @@ mod tests {
         assert_eq!(misses, 1);
     }
 
+    // Evicts the least-recently-used entry when the byte budget is exceeded.
     #[tokio::test]
-    async fn evicts_lru_entry_when_budget_is_exceeded() {
+    async fn evicts_lru_over_budget() {
         let store = test_store();
         let cache = GatewaySliceCache::new(store.clone(), cache_config(5), blacklists()).unwrap();
         let first = Address::new_unique();
@@ -569,8 +570,9 @@ mod tests {
         assert_eq!(stats.bytes, 3);
     }
 
+    // A zero-byte cache budget does not persist fetched slices.
     #[tokio::test]
-    async fn zero_budget_does_not_persist_fetched_slices() {
+    async fn zero_budget_skips_persist() {
         let store = test_store();
         let cache = GatewaySliceCache::new(store.clone(), cache_config(0), blacklists()).unwrap();
         let track = Address::new_unique();

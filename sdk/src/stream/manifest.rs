@@ -575,7 +575,7 @@ mod tests {
     // splits into stripes at the cap, so peak encode memory does not grow
     // with the track size.
     #[test]
-    fn stripe_sizing_holds_at_track_cap() {
+    fn stripe_cap_sizing() {
         use tape_core::encoding::TAPENET_CLAY;
         use tape_slicer::{derive_stripe_size, num_stripes};
 

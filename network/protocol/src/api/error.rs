@@ -129,8 +129,9 @@ mod tests {
         assert!(!ApiError::BlacklistedObject.is_retryable());
     }
 
+    // UploadWindowExpired is non-retryable and classified as worked.
     #[test]
-    fn upload_window_expired_is_non_retryable_and_worked() {
+    fn upload_window_expired_outcome() {
         let elapsed = Duration::from_secs(1);
         let worked = PeerOutcome::Worked { bytes: StorageUnits(0), elapsed };
         assert!(!ApiError::UploadWindowExpired.is_retryable());

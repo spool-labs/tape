@@ -456,7 +456,7 @@ mod tests {
 
     // malformed Tapedrive headers are rejected with AuthError::Malformed
     #[test]
-    fn rejects_malformed_tapedrive_authorization() {
+    fn rejects_malformed_auth() {
         let (auth, _) = sample_auth();
         let valid = encode_read_auth(&auth);
 

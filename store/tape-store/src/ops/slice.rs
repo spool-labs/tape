@@ -699,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_all_for_spool_keeps_neighbors() {
+    fn delete_spool_keeps_neighbors() {
         // Deleting spool N must leave N-1 and N+1 intact — the range bounds must
         // be exact, not bleed past the [spool, spool+1) prefix.
         let store = test_store();

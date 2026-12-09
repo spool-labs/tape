@@ -355,7 +355,7 @@ mod tests {
     // Gateway::with_identity and ReadOptions::read_auth stamp Authorization: Tapedrive <ReadAuth>
     // on decoded endpoints and on Deref private object reads (without x-tape-object-name for owner KeyKind::Name reads)
     #[tokio::test]
-    async fn gateway_private_reads_stamp_read_auth_and_object_name() {
+    async fn gateway_private_read_headers() {
         use std::sync::Mutex;
 
         use axum::http::HeaderMap;

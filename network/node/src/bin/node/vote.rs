@@ -626,8 +626,9 @@ mod tests {
         assert_eq!(missing, None);
     }
 
+    // Target validation rejects spool 0 and out-of-range spool indices.
     #[test]
-    fn validate_target_rejects_zero_and_out_of_range_spool() {
+    fn validate_target_bad_spool() {
         let params = small_params();
         assert!(matches!(
             validate_target(

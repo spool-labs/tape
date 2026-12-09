@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stripe_size_derives_from_blob() {
+    fn test_stripe_size_from_blob() {
         let slicer = tapenet();
 
         // one stripe under the cap, several equal stripes above it
@@ -889,8 +889,9 @@ mod tests {
         assert!(matches!(result, Err(DecodeError::InvalidLayout)));
     }
 
+    // Different chunk indices produce distinct commitments.
     #[test]
-    fn test_chunk_index_differentiates_commitments() {
+    fn test_chunk_index_commitments() {
         use crate::blob_merkle_root;
 
         // Encode identical zero data at two different chunk indices

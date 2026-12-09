@@ -407,7 +407,7 @@ mod tests {
     // a delete of a missing row leaves a grave, so only spools that hold an
     // entry for the track get deletes, once
     #[test]
-    fn repeated_clears_delete_only_rows_that_exist() {
+    fn repeated_clears_existing_only() {
         let store = TapeStore::new(CountingStore {
             inner: MemoryStore::new(),
             deletes: AtomicUsize::new(0),

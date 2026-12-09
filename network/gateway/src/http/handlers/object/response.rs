@@ -358,7 +358,7 @@ mod tests {
 
     // a nameless response renders inline and revalidates instead of caching
     #[test]
-    fn object_headers_skip_empty_metadata_filename() {
+    fn object_headers_empty_filename() {
         let metadata = ObjectResponseMetadata {
             content_type: ContentType::Unknown,
             filename: None,

@@ -374,8 +374,9 @@ mod tests {
         assert_eq!(context.store.get_gc_completed_epoch().unwrap(), Some(EpochNumber(3)));
     }
 
+    // Sweeping while behind tip leaves the epoch owed for catch-up.
     #[tokio::test]
-    async fn sweep_behind_tip_leaves_epoch_owed() {
+    async fn sweep_behind_tip_owed() {
         let context = test_context().await;
         let config = test_config();
         let epoch = EpochNumber(3);
@@ -406,8 +407,9 @@ mod tests {
         assert_eq!(next_pending_epoch(&context.store, epoch).expect("pending"), None);
     }
 
+    // A repeated tick in the same epoch does not re-run the sweep.
     #[tokio::test]
-    async fn repeat_tick_in_one_epoch_runs_no_sweep() {
+    async fn repeat_tick_skips_sweep() {
         let context = test_context().await;
         let config = test_config();
         let epoch = context.state().epoch();
@@ -446,8 +448,9 @@ mod tests {
             .is_some()
     }
 
+    // Startup defers catch-up GC sweeps until a tick or epoch change.
     #[tokio::test]
-    async fn startup_defers_catch_up_sweep_until_tick_or_epoch_change() {
+    async fn startup_defers_catch_up() {
         let context = test_context().await;
         let config = test_config();
         let cancel = CancellationToken::new();

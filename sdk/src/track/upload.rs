@@ -328,7 +328,7 @@ mod tests {
 
     // wait_for_visibility probes a gateway once per round (required = 1) and attaches operator ReadAuth for private tracks
     #[tokio::test]
-    async fn gateway_visibility_probes_once_with_operator_read_auth() {
+    async fn gateway_visibility_probe() {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen_auth = Arc::new(Mutex::new(None));
         let count = calls.clone();
@@ -381,7 +381,7 @@ mod tests {
 
     // an expired upload window is never retried
     #[test]
-    fn upload_window_expired_is_not_retried() {
+    fn expired_window_no_retry() {
         assert!(!should_retry_upload(&TapedriveError::Upload(
             UploadError::UploadWindowExpired,
         )));

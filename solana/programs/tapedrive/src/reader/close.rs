@@ -54,8 +54,9 @@ mod tests {
         }
     }
 
+    // Closing a reader account refunds rent to the fee payer.
     #[test]
-    fn closes_reader_and_refunds_fee_payer() {
+    fn closes_and_refunds_payer() {
         let env = test_env();
         let fee_payer = Pubkey::new_unique();
         let reader = Pubkey::new_unique();
@@ -85,8 +86,9 @@ mod tests {
         );
     }
 
+    // Closing a reader succeeds when the reader is also the fee payer.
     #[test]
-    fn closes_reader_when_reader_is_fee_payer() {
+    fn closes_when_reader_is_payer() {
         let env = test_env();
         let reader = Pubkey::new_unique();
         let (pda_addr, _) = reader_pda(reader.into());
@@ -113,8 +115,9 @@ mod tests {
         );
     }
 
+    // Rejects wrong signers and invalid close-reader accounts.
     #[test]
-    fn rejects_wrong_signer_and_bad_inputs() {
+    fn rejects_bad_signer_inputs() {
         let now = test_env().now();
         let fee_payer = Pubkey::new_unique();
         let reader = Pubkey::new_unique();

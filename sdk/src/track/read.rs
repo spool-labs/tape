@@ -449,7 +449,7 @@ mod tests {
 
     // fetch_track_data sends a single request when using a gateway transport instead of retrying per group peer
     #[tokio::test]
-    async fn gateway_fetch_track_data_single_request() {
+    async fn gateway_single_fetch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 

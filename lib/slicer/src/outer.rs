@@ -188,8 +188,9 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() == size));
     }
 
+    // Single-group outer roundtrip produces no parity chunks.
     #[test]
-    fn single_group_roundtrip_has_no_parity() {
+    fn test_single_group_no_parity() {
         let mut coder = OuterCoder::new(1, 1);
         let original = make_data(10_000);
         let chunks = coder.encode(&original).unwrap();

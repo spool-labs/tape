@@ -131,8 +131,9 @@ mod tests {
     use crate::core::error::NodeError;
     use crate::core::types::{ChannelName, ServiceName};
 
+    // Channel send errors after cancellation are treated as graceful shutdown.
     #[tokio::test]
-    async fn channel_send_after_cancel_is_graceful() {
+    async fn send_after_cancel_graceful() {
         let cancel = CancellationToken::new();
         let mut supervisor = Supervisor::new(cancel.clone());
 
@@ -149,8 +150,9 @@ mod tests {
             .expect("shutdown channel send should be graceful");
     }
 
+    // Channel send errors before cancellation are fatal.
     #[tokio::test]
-    async fn channel_send_before_cancel_is_fatal() {
+    async fn send_before_cancel_fatal() {
         let cancel = CancellationToken::new();
         let mut supervisor = Supervisor::new(cancel);
 
@@ -173,8 +175,9 @@ mod tests {
         ));
     }
 
+    // Non-channel errors remain fatal even after cancellation.
     #[tokio::test]
-    async fn non_channel_error_after_cancel_is_fatal() {
+    async fn other_error_after_cancel_fatal() {
         let cancel = CancellationToken::new();
         let mut supervisor = Supervisor::new(cancel.clone());
 

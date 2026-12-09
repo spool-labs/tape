@@ -294,7 +294,7 @@ mod tests {
 
     // on agave the buckets stay on
     #[test]
-    fn agave_keeps_the_metered_defaults() {
+    fn agave_metered_defaults() {
         let http = HttpConfig::default();
 
         let policy = http.admission(false);
@@ -304,7 +304,7 @@ mod tests {
 
     // an operator that wrote the rates down gets them on either chain
     #[test]
-    fn the_yaml_block_wins_on_both_chains() {
+    fn explicit_yaml_wins() {
         let explicit = AdmissionConfig {
             anonymous_write_per_sec: 3,
             ..AdmissionConfig::default()

@@ -322,8 +322,9 @@ mod tests {
         run_at_slot(slot, &ix, &accounts, &[Check::err(TapeError::BadSchedule.into())]);
     }
 
+    // Closeout accepts blocks within the grace window and rejects late ones.
     #[test]
-    fn closeout_accepts_blocks_in_grace_and_rejects_late() {
+    fn closeout_grace_window() {
         let (group, signers) = group_with_signers(PREV);
         let curr_epoch = epoch_with(CURR, EpochPhase::Sync, START_SLOT);
         let prev_epoch = epoch_with(PREV, EpochPhase::Completed, START_SLOT - 500);
@@ -392,8 +393,9 @@ mod tests {
         run_at_slot(slot_late, &ix_late, &late_accounts, &[Check::err(TapeError::TooLate.into())]);
     }
 
+    // Rejects an invalid spool mask and a zero receipts root.
     #[test]
-    fn rejects_bad_mask_and_zero_receipts_root() {
+    fn rejects_invalid_block_fields() {
         let (group, signers) = group_with_signers(CURR);
         let curr_epoch = epoch_with(CURR, EpochPhase::Active, START_SLOT);
         let slot = START_SLOT + 25;

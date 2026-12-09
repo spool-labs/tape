@@ -1,11 +1,29 @@
 //! Block certification manager (`ProposeBlock`).
 //!
+//! # Core Verification Invariant
+//!
+//! A block `B` is valid iff this node holds **any** cryptographically valid receipt
+//! bundle matching `B.tracks` whose canonical hash equals `B.receipts_root`.
+//!
+//! - Gossiped receipts in [`BlockCertCache`] (`TrackReceiptBook`) are strictly a
+//!   **0-RPC fast-path cache** for assembling `B`'s bundle locally. Neither Ed25519
+//!   nor post-quantum signatures are unique against a Byzantine signer, so a local
+//!   `receipts_root` mismatch is a fast-path miss — never proof that `B` is invalid.
+//! - Missing receipts, a local root mismatch, or a failed/bad peer pull leave `B` in
+//!   [`BlockVerdict::Pending`] (never permanently `Invalid`). `B` is retried locally
+//!   as receipts arrive and via `GET /v1/blocks/{B}` against `B`'s proposer and any
+//!   endorsing descendant leader in the DAG (`BlockRecord::descendant_leaders`),
+//!   verifying fetched bundles directly against `B.receipts_root`.
+//! - Valid receipt bundles for unfinalized blocks stay pinned until finality so every
+//!   honest endorser can serve `GET /v1/blocks/{B}` to peers that missed a broadcast.
+//!
 //! Responsibilities:
 //! 1. Flush locally signed slice receipts (signed with `vote_authority`)
 //!    in 100ms batches to the 19 group peers.
-//! 2. Verify incoming peer receipts directly against on-chain `Spool.vote_authority`.
-//! 3. Verify incoming `BlockProposed` `receipts_root` commitments (using local receipts first,
-//!    falling back to `GET /v1/blocks/{block_id}` from the proposer).
+//! 2. Admit incoming peer receipts only for current-epoch `Registered` coded tracks
+//!    (isolating not-yet-ingested track addresses in a small evictable staging buffer).
+//! 3. Verify incoming `BlockProposed` `receipts_root` commitments (local fast path,
+//!    falling back to `GET /v1/blocks/{block_id}` from the proposer and endorsing peers).
 //! 4. On each scheduled leader turn (`turn = curr_slot / leader_window_slots`):
 //!    - Merge up to 8 locally-valid block tips (`unfinalized_tips`).
 //!    - Pack up to 36 uncertified ready tracks (`>= certify` valid receipts) in active epochs.
@@ -14,11 +32,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use tape_api::errors::TapeError;
-use tape_blocks::{has_unfinalized_tracks, tracks_in_ancestors, unfinalized_tips};
+use tape_blocks::{
+    compute_receipts_root, has_unfinalized_tracks, tracks_in_ancestors, unfinalized_tips,
+};
 use tape_core::block::{
     compute_block_id, receipt_message, scheduled_leader, BlockTrackEntry,
     DEFAULT_LEADER_WINDOW_SLOTS, MAX_TRACKS_PER_BLOCK,
@@ -43,11 +63,13 @@ use crate::chain::submit_propose_block;
 use crate::context::NodeContext;
 use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::core::error::NodeError;
+use crate::features::block::cache::BlockVerdict;
 use crate::features::block::handle::IncomingReceipts;
 use crate::features::ingest::ingestor::ParsedBlock;
 
 const BLOCK_MANAGER_TICK: Duration = Duration::from_millis(200);
 const OUTBOUND_FLUSH_TICK: Duration = Duration::from_millis(100);
+const PULL_PEER_COOLDOWN: Duration = Duration::from_secs(10);
 
 pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -55,6 +77,7 @@ pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     incoming_rx: Option<mpsc::Receiver<IncomingReceipts>>,
     cancel: CancellationToken,
     submitted_turns: HashSet<(EpochNumber, GroupIndex, u64)>,
+    pull_attempts: HashMap<(EpochNumber, Hash, Address), Instant>,
 }
 
 impl<Db, Cluster, Blockchain> BlockManager<Db, Cluster, Blockchain>
@@ -75,6 +98,7 @@ where
             incoming_rx,
             cancel,
             submitted_turns: HashSet::new(),
+            pull_attempts: HashMap::new(),
         }
     }
 
@@ -196,8 +220,12 @@ where
         join_all(futs).await;
     }
 
-    /// Verify and store incoming receipts (from a direct peer push when `expected_sender`
-    /// is `Some`, or from a `GET /qc` bundle when `None`). Returns the number newly stored.
+    /// Verify and admit incoming receipts pushed by an active group peer.
+    ///
+    /// Receipts for already-certified, prior-epoch, non-coded, or value-hash-mismatched
+    /// tracks are rejected before signature verification. Receipts for tracks not yet
+    /// visible in local `store`/`pending` are isolated in a small evictable staging buffer
+    /// so unknown/bogus addresses can never fill the main receipt cache.
     pub async fn ingest_peer_receipts(
         &self,
         expected_sender: Option<Address>,
@@ -228,11 +256,9 @@ where
                 }
             }
 
-            // If we already know the track locally, enforce its canonical value_hash.
-            if let Some(expected_vh) = self.track_value_hash(receipt.track) {
-                if receipt.value_hash != expected_vh {
-                    continue;
-                }
+            let admission = self.track_admission(receipt.epoch, receipt.track, receipt.value_hash);
+            if matches!(admission, TrackAdmission::Reject) {
+                continue;
             }
 
             let Ok(pk) = Pubkey::try_from(spool.vote_authority) else {
@@ -248,7 +274,11 @@ where
 
             let inserted = {
                 let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                cache.insert_receipt(receipt)
+                match admission {
+                    TrackAdmission::CurrentRegistered => cache.insert_receipt(receipt),
+                    TrackAdmission::UnknownYet => cache.insert_unknown_receipt(receipt),
+                    TrackAdmission::Reject => false,
+                }
             };
             if inserted {
                 accepted += 1;
@@ -258,37 +288,95 @@ where
         accepted
     }
 
-    async fn on_parsed_block(&self, block: &ParsedBlock) {
+    async fn on_parsed_block(&mut self, block: &ParsedBlock) {
         let state = self.context.state();
         let width = self.context.params().n();
         let me = self.context.node_address();
 
         for ix in &block.instructions {
-            let ParsedInstruction::BlockProposed { event, tracks, .. } = ix else {
+            let ParsedInstruction::BlockProposed {
+                event,
+                parents,
+                tracks,
+                ..
+            } = ix
+            else {
                 continue;
             };
             let Some(bundle) = bundle_for_epoch(&state, event.epoch) else {
                 continue;
             };
-            let in_group = bundle
-                .groups()
-                .iter()
-                .find(|g| g.id == event.group)
-                .is_some_and(|g| g.spools.iter().take(width).any(|s| s.node == me));
+            let Some(group) = bundle.groups().iter().find(|g| g.id == event.group) else {
+                continue;
+            };
+            let in_group = group.spools.iter().take(width).any(|s| s.node == me);
             if !in_group {
                 continue;
             }
 
+            self.promote_unknown_receipts(event.epoch, event.group);
+
+            let candidates = if event.node != Address::default() && event.node != me {
+                vec![event.node]
+            } else {
+                Vec::new()
+            };
             let _ = self
                 .verify_block_receipts(
                     event.epoch,
                     event.group,
                     event.block_id,
-                    event.node,
                     event.receipts_root,
                     tracks,
+                    &candidates,
                 )
                 .await;
+
+            // If this new block endorses any parent that is still Pending locally,
+            // immediately try pulling the parent's receipt bundle from this new endorser.
+            if event.node != Address::default() && event.node != me {
+                for &parent_id in parents {
+                    let needs_retry = {
+                        let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                        matches!(
+                            cache.block_verdict(event.epoch, event.group, &parent_id),
+                            None | Some(BlockVerdict::Pending)
+                        )
+                    };
+                    if !needs_retry {
+                        continue;
+                    }
+                    if let Ok(Some(parent_rec)) =
+                        self.context
+                            .store
+                            .get_block_proposal(event.epoch, event.group, &parent_id)
+                    {
+                        if parent_rec.finalized {
+                            let mut cache =
+                                self.context.blocks.cache().lock().expect("block cert cache lock");
+                            cache.mark_block_finalized(
+                                event.epoch,
+                                event.group,
+                                parent_id,
+                                &parent_rec.tracks,
+                            );
+                            continue;
+                        }
+                        let parent_candidates =
+                            candidate_peers_for_block(group, width, me, &parent_rec, Some(event.node));
+                        let _ = self
+                            .verify_block_receipts(
+                                event.epoch,
+                                event.group,
+                                parent_id,
+                                parent_rec.receipts_root,
+                                &parent_rec.tracks,
+                                &parent_candidates,
+                            )
+                            .await;
+                    }
+                }
+            }
         }
     }
 
@@ -320,6 +408,8 @@ where
             .unwrap_or(current_epoch);
         self.submitted_turns
             .retain(|&(epoch, _, _)| epoch >= min_retained_epoch);
+        self.pull_attempts
+            .retain(|&(epoch, _, _), _| epoch >= min_retained_epoch);
         {
             let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
             cache.prune_before_epoch(min_retained_epoch);
@@ -363,6 +453,51 @@ where
         let turn = curr_slot.0 / leader_window;
 
         for group in bundle.groups() {
+            let in_group = group.spools.iter().take(width).any(|s| s.node == me);
+            if !in_group {
+                continue;
+            }
+
+            // Promote any staged receipts whose `TrackWrite` has now landed in store/pending.
+            self.promote_unknown_receipts(epoch, group.id);
+
+            let all_blocks = self
+                .context
+                .store
+                .iter_group_blocks(epoch, group.id)
+                .map_err(|e| NodeError::Store(format!("iter_group_blocks: {e}")))?;
+
+            // Reconcile finalized blocks (pruning certified tracks and unpinning bundles)
+            // and re-check any unfinalized `None | Pending` blocks against local receipts
+            // and endorsing descendant peers — even on non-leader turns so every honest peer
+            // converges immediately when another honest peer endorses a Pending block.
+            for (block_id, record) in &all_blocks {
+                if record.finalized {
+                    let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                    cache.mark_block_finalized(epoch, group.id, *block_id, &record.tracks);
+                    drop(cache);
+                    self.clear_pull_attempts(*block_id);
+                    continue;
+                }
+                let verdict = {
+                    let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                    cache.block_verdict(epoch, group.id, block_id)
+                };
+                if matches!(verdict, None | Some(BlockVerdict::Pending)) {
+                    let candidates = candidate_peers_for_block(group, width, me, record, None);
+                    let _ = self
+                        .verify_block_receipts(
+                            epoch,
+                            group.id,
+                            *block_id,
+                            record.receipts_root,
+                            &record.tracks,
+                            &candidates,
+                        )
+                        .await;
+                }
+            }
+
             let leader_spool = scheduled_leader(&bundle.epoch.nonce, group.id, turn, width as u8);
             let is_my_turn = group
                 .spools
@@ -385,44 +520,13 @@ where
                 continue;
             }
 
-            let all_blocks = self
-                .context
-                .store
-                .iter_group_blocks(epoch, group.id)
-                .map_err(|e| NodeError::Store(format!("iter_group_blocks: {e}")))?;
-
-            // Verify any unfinalized blocks whose receipt bundle hasn't been checked yet.
-            for (block_id, record) in &all_blocks {
-                if record.finalized {
-                    let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                    cache.set_block_validity(epoch, group.id, *block_id, true);
-                    continue;
-                }
-                let known = {
-                    let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                    cache.block_validity(epoch, group.id, block_id)
-                };
-                if known.is_none() {
-                    let _ = self
-                        .verify_block_receipts(
-                            epoch,
-                            group.id,
-                            *block_id,
-                            record.leader_node,
-                            record.receipts_root,
-                            &record.tracks,
-                        )
-                        .await;
-                }
-            }
-
             let validity_snapshot: HashMap<Hash, bool> = {
                 let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
                 all_blocks
                     .iter()
                     .map(|(id, rec)| {
                         let valid = rec.finalized
-                            || cache.block_validity(epoch, group.id, id).unwrap_or(false);
+                            || cache.block_verdict(epoch, group.id, id) == Some(BlockVerdict::Valid);
                         (*id, valid)
                     })
                     .collect()
@@ -498,7 +602,7 @@ where
             }
 
             // Pre-cache our own block QC under `block_id` before submitting so peers
-            // calling `GET /v1/blocks/{block_id}/qc` immediately receive 200 OK.
+            // calling `GET /v1/blocks/{block_id}` immediately receive 200 OK.
             let block_id = compute_block_id(
                 epoch,
                 group.id,
@@ -512,9 +616,9 @@ where
             {
                 let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
                 if !block_receipts.is_empty() {
-                    cache.store_block_receipts(block_id, block_receipts);
+                    cache.store_block_receipts(epoch, block_id, block_receipts);
                 }
-                cache.set_block_validity(epoch, group.id, block_id, true);
+                cache.set_block_verdict(epoch, group.id, block_id, BlockVerdict::Valid);
             }
 
             let outcome = submit_if_at_tip(
@@ -582,73 +686,139 @@ where
         Ok(())
     }
 
+    /// Enforce the core verification invariant for `block_id`:
+    ///
+    /// 1. Structural on-chain checks (permanent `Invalid` on failure, `Pending` if a track's
+    ///    registration hasn't reached local ingest yet).
+    /// 2. 0-RPC fast path using local `TrackReceiptBook` (only returns `Valid` on exact
+    ///    `receipts_root` match; missing receipts OR root mismatch fall through to Step 3).
+    /// 3. Fallback pull `GET /v1/blocks/{block_id}` from the proposer and endorsing peers
+    ///    (subject to per-`(block_id, peer)` cooldown), verifying each returned bundle directly
+    ///    against `receipts_root` rather than routing through `TrackReceiptBook`'s single-slot
+    ///    cache.
     async fn verify_block_receipts(
-        &self,
+        &mut self,
         epoch: EpochNumber,
         group: GroupIndex,
         block_id: Hash,
-        leader_node: Address,
         receipts_root: Hash,
         tracks: &[BlockTrackEntry],
+        candidate_peers: &[Address],
     ) -> bool {
         if tracks.is_empty() {
             let valid = receipts_root == Hash::default();
             let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-            cache.set_block_validity(epoch, group, block_id, valid);
+            cache.set_block_verdict(
+                epoch,
+                group,
+                block_id,
+                if valid {
+                    BlockVerdict::Valid
+                } else {
+                    BlockVerdict::Invalid
+                },
+            );
+            drop(cache);
+            self.clear_pull_attempts(block_id);
             return valid;
         }
 
         let certify = self.context.params().thresholds.certify as u32;
+        let mut has_unknown_track = false;
         for entry in tracks {
             if u32::from(entry.signer_mask.count()) < certify {
                 let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                cache.set_block_validity(epoch, group, block_id, false);
+                cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Invalid);
+                drop(cache);
+                self.clear_pull_attempts(block_id);
                 return false;
             }
-            if !self.is_valid_track_for_epoch(epoch, entry.track) {
-                let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                cache.set_block_validity(epoch, group, block_id, false);
-                return false;
+            match self.track_epoch_status(epoch, entry.track) {
+                TrackEpochStatus::ValidForEpoch => {}
+                TrackEpochStatus::UnknownYet => {
+                    has_unknown_track = true;
+                }
+                TrackEpochStatus::InvalidForEpoch => {
+                    let mut cache =
+                        self.context.blocks.cache().lock().expect("block cert cache lock");
+                    cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Invalid);
+                    drop(cache);
+                    self.clear_pull_attempts(block_id);
+                    return false;
+                }
+            }
+        }
+        if has_unknown_track {
+            let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+            cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Pending);
+            return false;
+        }
+
+        // Fast path: check if our local TrackReceiptBook already yields a matching root.
+        // A missing receipt OR a root mismatch (e.g. a Byzantine signer sent different
+        // valid Ed25519 signatures to different peers) is a fast-path miss — NOT invalidity.
+        if self.try_local_receipts(epoch, group, block_id, receipts_root, tracks) {
+            self.clear_pull_attempts(block_id);
+            return true;
+        }
+
+        // Fallback: pull the exact receipt bundle committed by `receipts_root` from the
+        // proposer or any endorsing descendant leader in the DAG.
+        let now = Instant::now();
+        for &peer in candidate_peers {
+            if let Some(&last_attempt) = self.pull_attempts.get(&(epoch, block_id, peer)) {
+                if now.saturating_duration_since(last_attempt) < PULL_PEER_COOLDOWN {
+                    continue;
+                }
+            }
+            self.pull_attempts.insert((epoch, block_id, peer), now);
+
+            match self
+                .context
+                .api
+                .get_block(peer, &GetBlockReq { block_id })
+                .await
+            {
+                Ok(res) => {
+                    if self.verify_fetched_bundle(
+                        epoch,
+                        group,
+                        block_id,
+                        receipts_root,
+                        tracks,
+                        res.receipts,
+                    ) {
+                        self.clear_pull_attempts(block_id);
+                        return true;
+                    }
+                    debug!(
+                        epoch = epoch.0,
+                        group = group.0,
+                        %block_id,
+                        %peer,
+                        "fetched block receipt bundle did not match receipts_root"
+                    );
+                }
+                Err(error) => {
+                    debug!(
+                        epoch = epoch.0,
+                        group = group.0,
+                        %block_id,
+                        %peer,
+                        %error,
+                        "block receipts fetch failed; keeping block Pending for endorser retry"
+                    );
+                }
             }
         }
 
-        // Fast path: check if we already hold every receipt locally.
-        if let Some(valid_receipts) = self.try_local_receipts(epoch, group, block_id, receipts_root, tracks) {
-            return valid_receipts;
-        }
-
-        // Fallback: fetch missing receipts from the proposing leader over mTLS.
-        match self
-            .context
-            .api
-            .get_block(leader_node, &GetBlockReq { block_id })
-            .await
-        {
-            Ok(res) => {
-                let _ = self.ingest_peer_receipts(None, res.receipts).await;
-                let valid = self
-                    .try_local_receipts(epoch, group, block_id, receipts_root, tracks)
-                    .unwrap_or(false);
-                let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                cache.set_block_validity(epoch, group, block_id, valid);
-                valid
-            }
-            Err(error) => {
-                debug!(
-                    epoch = epoch.0,
-                    group = group.0,
-                    %block_id,
-                    %leader_node,
-                    %error,
-                    "block receipts fetch failed; refusing to reference unverified block"
-                );
-                let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-                cache.set_block_validity(epoch, group, block_id, false);
-                false
-            }
-        }
+        let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+        cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Pending);
+        false
     }
 
+    /// 0-RPC fast path: returns `true` iff local cached receipts hash to `receipts_root`.
+    /// Never marks the block `Invalid` on miss or mismatch.
     fn try_local_receipts(
         &self,
         epoch: EpochNumber,
@@ -656,17 +826,178 @@ where
         block_id: Hash,
         receipts_root: Hash,
         tracks: &[BlockTrackEntry],
-    ) -> Option<bool> {
+    ) -> bool {
         let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
-        let computed = cache.compute_receipts_root(epoch, group, tracks)?;
-        let valid = computed == receipts_root;
-        if valid {
-            if let Some(recs) = cache.collect_block_receipts(epoch, group, tracks) {
-                cache.store_block_receipts(block_id, recs);
+        let Some(computed) = cache.compute_receipts_root(epoch, group, tracks) else {
+            return false;
+        };
+        if computed != receipts_root {
+            return false;
+        }
+        if let Some(recs) = cache.collect_block_receipts(epoch, group, tracks) {
+            cache.store_block_receipts(epoch, block_id, recs);
+        }
+        cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Valid);
+        true
+    }
+
+    /// Verify a fetched `GET /v1/blocks/{block_id}` bundle directly against `receipts_root`.
+    ///
+    /// Bypasses `TrackReceiptBook`'s single-slot cache so a Byzantine member handing out
+    /// distinct valid signatures to different peers cannot break verification of an honest
+    /// proposer's block. Any spool caught producing two distinct valid signatures for the
+    /// same `(epoch, group, track)` is flagged as an equivocator for the rest of the epoch.
+    fn verify_fetched_bundle(
+        &self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        block_id: Hash,
+        receipts_root: Hash,
+        tracks: &[BlockTrackEntry],
+        receipts: Vec<SignedTrackReceipt>,
+    ) -> bool {
+        let state = self.context.state();
+        let width = self.context.params().n();
+        let Some(bundle) = bundle_for_epoch(&state, epoch) else {
+            return false;
+        };
+        let Some(group_info) = bundle.groups().iter().find(|g| g.id == group) else {
+            return false;
+        };
+
+        let mut required: HashSet<(Address, u8)> = HashSet::new();
+        for entry in tracks {
+            for spool in entry.signer_mask.iter_spools() {
+                required.insert((entry.track, spool));
             }
         }
-        cache.set_block_validity(epoch, group, block_id, valid);
-        Some(valid)
+
+        let mut verified: HashMap<(Address, u8), SignedTrackReceipt> =
+            HashMap::with_capacity(required.len());
+        for receipt in receipts {
+            if receipt.epoch != epoch || receipt.group != group {
+                continue;
+            }
+            let key = (receipt.track, receipt.spool_index);
+            if !required.contains(&key) || verified.contains_key(&key) {
+                continue;
+            }
+            let spool_idx = usize::from(receipt.spool_index);
+            if spool_idx >= width {
+                continue;
+            }
+            let spool = &group_info.spools[spool_idx];
+            if spool.node == Address::default() || spool.vote_authority == Address::default() {
+                continue;
+            }
+            if let Some(expected_vh) = self.track_value_hash(receipt.track) {
+                if receipt.value_hash != expected_vh {
+                    continue;
+                }
+            }
+            let Ok(pk) = Pubkey::try_from(spool.vote_authority) else {
+                continue;
+            };
+            let Ok(sig) = Signature::from_bytes(receipt.signature) else {
+                continue;
+            };
+            let msg = receipt_message(epoch, group, &receipt.track);
+            if pk.verify(msg.as_ref(), &sig).is_err() {
+                continue;
+            }
+            verified.insert(key, receipt);
+        }
+
+        let computed = compute_receipts_root(tracks, |track, spool| {
+            verified.get(&(*track, spool)).map(|r| r.signature.as_slice())
+        });
+        if computed != Some(receipts_root) {
+            return false;
+        }
+
+        // Canonical bundle ordering matching `tracks` and each `signer_mask`.
+        let mut canonical_bundle = Vec::with_capacity(required.len());
+        for entry in tracks {
+            for spool in entry.signer_mask.iter_spools() {
+                if let Some(receipt) = verified.remove(&(entry.track, spool)) {
+                    canonical_bundle.push(receipt);
+                }
+            }
+        }
+
+        // Pre-classify admission outside the cache lock.
+        let admissions: Vec<TrackAdmission> = canonical_bundle
+            .iter()
+            .map(|r| self.track_admission(epoch, r.track, r.value_hash))
+            .collect();
+
+        let mut newly_flagged = Vec::new();
+        {
+            let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+            for (receipt, admission) in canonical_bundle.iter().zip(admissions) {
+                if let Some(existing_sig) =
+                    cache.get_sig(epoch, group, &receipt.track, receipt.spool_index)
+                {
+                    if existing_sig != receipt.signature.as_slice()
+                        && cache.record_equivocator(epoch, group, receipt.spool_index)
+                    {
+                        newly_flagged.push((receipt.spool_index, receipt.track));
+                    }
+                } else if matches!(admission, TrackAdmission::CurrentRegistered) {
+                    cache.insert_receipt(receipt.clone());
+                }
+            }
+            cache.store_block_receipts(epoch, block_id, canonical_bundle);
+            cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Valid);
+        }
+
+        for (spool_index, track) in newly_flagged {
+            warn!(
+                epoch = epoch.0,
+                group = group.0,
+                spool_index,
+                %track,
+                "spool produced distinct valid signatures for the same receipt; excluding from future signer masks"
+            );
+        }
+
+        true
+    }
+
+    fn promote_unknown_receipts(&self, epoch: EpochNumber, group: GroupIndex) {
+        let staged = {
+            let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+            cache.unknown_tracks(epoch, group)
+        };
+        if staged.is_empty() {
+            return;
+        }
+
+        let mut to_promote = Vec::new();
+        let mut to_drop = Vec::new();
+        for (track, value_hash) in staged {
+            match self.track_admission(epoch, track, value_hash) {
+                TrackAdmission::CurrentRegistered => to_promote.push(track),
+                TrackAdmission::Reject => to_drop.push(track),
+                TrackAdmission::UnknownYet => {}
+            }
+        }
+
+        if to_promote.is_empty() && to_drop.is_empty() {
+            return;
+        }
+
+        let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+        for track in to_promote {
+            cache.promote_unknown_track(epoch, group, &track);
+        }
+        for track in to_drop {
+            cache.drop_unknown_track(epoch, group, &track);
+        }
+    }
+
+    fn clear_pull_attempts(&mut self, block_id: Hash) {
+        self.pull_attempts.retain(|&(_, id, _), _| id != block_id);
     }
 
     fn track_value_hash(&self, track: Address) -> Option<Hash> {
@@ -681,15 +1012,62 @@ where
             .map(|t| t.value_hash)
     }
 
-    fn is_valid_track_for_epoch(&self, epoch: EpochNumber, track: Address) -> bool {
-        if let Ok(Some(ObjectInfo::Valid {
-            registered_epoch, ..
-        })) = self.context.store.get_object_info(track)
-        {
-            return registered_epoch == epoch;
+    fn track_admission(
+        &self,
+        epoch: EpochNumber,
+        track: Address,
+        receipt_vh: Hash,
+    ) -> TrackAdmission {
+        if let Ok(Some(track_info)) = self.context.store.get_track(track) {
+            if !track_info.is_coded()
+                || !track_info.is_registered()
+                || track_info.value_hash != receipt_vh
+            {
+                return TrackAdmission::Reject;
+            }
+            return match self.context.store.get_object_info(track) {
+                Ok(Some(ObjectInfo::Valid {
+                    registered_epoch,
+                    certified_epoch: None,
+                    ..
+                })) if registered_epoch == epoch => TrackAdmission::CurrentRegistered,
+                _ => TrackAdmission::Reject,
+            };
         }
-        // Track might still be in confirmed pending overlay if finalized store lags slightly.
-        self.context.pending.apply_to_track(track, None).is_some()
+
+        if let Some(pending) = self.context.pending.apply_to_track(track, None) {
+            if pending.is_coded() && pending.is_registered() && pending.value_hash == receipt_vh {
+                return TrackAdmission::CurrentRegistered;
+            }
+            return TrackAdmission::Reject;
+        }
+
+        TrackAdmission::UnknownYet
+    }
+
+    fn track_epoch_status(&self, epoch: EpochNumber, track: Address) -> TrackEpochStatus {
+        if let Ok(Some(track_info)) = self.context.store.get_track(track) {
+            if !track_info.is_coded() {
+                return TrackEpochStatus::InvalidForEpoch;
+            }
+        }
+        match self.context.store.get_object_info(track) {
+            Ok(Some(ObjectInfo::Valid {
+                registered_epoch, ..
+            })) => {
+                if registered_epoch == epoch {
+                    TrackEpochStatus::ValidForEpoch
+                } else {
+                    TrackEpochStatus::InvalidForEpoch
+                }
+            }
+            Ok(Some(_)) => TrackEpochStatus::InvalidForEpoch,
+            Ok(None) | Err(_) => match self.context.pending.apply_to_track(track, None) {
+                Some(pending) if pending.is_coded() => TrackEpochStatus::ValidForEpoch,
+                Some(_) => TrackEpochStatus::InvalidForEpoch,
+                None => TrackEpochStatus::UnknownYet,
+            },
+        }
     }
 
     fn track_packability(
@@ -742,10 +1120,51 @@ where
     }
 }
 
+enum TrackAdmission {
+    CurrentRegistered,
+    UnknownYet,
+    Reject,
+}
+
+enum TrackEpochStatus {
+    ValidForEpoch,
+    UnknownYet,
+    InvalidForEpoch,
+}
+
 enum TrackPackability {
     Packable,
     NotReadyYet,
     Obsolete,
+}
+
+fn candidate_peers_for_block(
+    group: &tape_api::state::Group,
+    width: usize,
+    me: Address,
+    record: &tape_blocks::BlockRecord,
+    extra_endorser: Option<Address>,
+) -> Vec<Address> {
+    let mut peers = Vec::new();
+    let mut push_unique = |node: Address| {
+        if node != Address::default() && node != me && !peers.contains(&node) {
+            peers.push(node);
+        }
+    };
+
+    push_unique(record.leader_node);
+    if let Some(node) = extra_endorser {
+        push_unique(node);
+    }
+    for spool_idx in record.descendant_leaders.iter_spools() {
+        let idx = usize::from(spool_idx);
+        if idx < width {
+            if let Some(spool) = group.spools.get(idx) {
+                push_unique(spool.node);
+            }
+        }
+    }
+    peers
 }
 
 async fn recv_incoming(
@@ -772,5 +1191,745 @@ fn effective_leader_window(raw: u64) -> u64 {
         DEFAULT_LEADER_WINDOW_SLOTS
     } else {
         raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use bytemuck::Zeroable;
+    use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+    use curve25519_dalek::scalar::Scalar;
+    use peer_memory::MemoryApi;
+    use sha2::{Digest, Sha512};
+    use tape_api::program::TrackAddress;
+    use tape_api::state::{Epoch, Group, System};
+    use tape_blocks::{BlockRecord, BlockStore};
+    use tape_core::erasure::MAX_GROUP_SIZE;
+    use tape_core::spooler::VirtualGroup;
+    use tape_core::system::{EpochPhase, Spool};
+    use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
+    use tape_core::types::{SpoolMask, StorageUnits, TapeNumber, TrackNumber};
+    use tape_crypto::ed25519::Keypair;
+    use tape_protocol::api::{ApiError, GetBlockRes, PeerReq, PeerRes};
+    use tape_protocol::{EpochBundle, ProtocolState};
+    use tape_store_memory::MemoryStore;
+    use rpc_litesvm::LiteSvmRpc;
+
+    use crate::core::ingest::IngestState;
+    use crate::features::block::cache::{MAX_TRACKS_PER_GROUP, MAX_UNKNOWN_TRACKS_PER_GROUP};
+    use crate::harness::{NodeHarness, TestContext};
+
+    type TestCtx = TestContext;
+
+    struct GroupFixture {
+        epoch: EpochNumber,
+        group: GroupIndex,
+        nodes: Vec<Address>,
+        vote_keys: Vec<Keypair>,
+        state: ProtocolState,
+    }
+
+    impl GroupFixture {
+        fn new(epoch: EpochNumber, group: GroupIndex) -> Self {
+            let mut rng = rand::thread_rng();
+            let mut nodes = Vec::with_capacity(MAX_GROUP_SIZE);
+            let mut vote_keys = Vec::with_capacity(MAX_GROUP_SIZE);
+            let mut spools = [Spool::zeroed(); MAX_GROUP_SIZE];
+
+            for i in 0..MAX_GROUP_SIZE {
+                let node_kp = Keypair::new(&mut rng);
+                let vote_kp = Keypair::new(&mut rng);
+                let node_addr = node_kp.pubkey().address();
+                let vote_addr = vote_kp.pubkey().address();
+                spools[i].node = node_addr;
+                spools[i].vote_authority = vote_addr;
+                nodes.push(node_addr);
+                vote_keys.push(vote_kp);
+            }
+
+            let mut ep = Epoch::zeroed();
+            ep.id = epoch;
+            ep.total_groups = 1;
+            ep.state.phase = EpochPhase::Active as u64;
+            ep.preferences.leader_window_slots = 4;
+
+            let mut grp = Group::zeroed();
+            grp.id = group;
+            grp.epoch = epoch;
+            grp.spools = spools;
+
+            let mut sys = System::zeroed();
+            sys.current_epoch = epoch;
+            sys.close_grace_slots = 48;
+
+            let state = ProtocolState::new(sys, EpochBundle::new(ep, vec![grp]));
+
+            Self {
+                epoch,
+                group,
+                nodes,
+                vote_keys,
+                state,
+            }
+        }
+
+        async fn build_node(&self, idx: usize, api: MemoryApi) -> TestCtx {
+            let harness = NodeHarness::builder()
+                .nodes(25)
+                .no_prev_snapshot_tape()
+                .api(api)
+                .build()
+                .await
+                .expect("build harness");
+            let ctx = harness.ctx_for(0);
+
+            // Point spool `idx` at `ctx`'s own node & vote keys so `in_group`,
+            // `is_my_turn`, and `record_local_slice` align with `ctx`.
+            let mut state = self.state.clone();
+            let mut groups = state.current.groups().to_vec();
+            groups[0].spools[idx].node = ctx.node_address();
+            groups[0].spools[idx].vote_authority = ctx.vote_keypair().pubkey().address();
+            state.current = EpochBundle::new(state.current.epoch, groups);
+            ctx.set_state(state).expect("set state");
+            ctx.store
+                .set_sync_cursor(SlotNumber(100), None)
+                .expect("set sync cursor");
+            ctx.ingest.publish(IngestState::AtTip);
+            ctx
+        }
+
+        fn sign_receipt(
+            &self,
+            spool_idx: usize,
+            track: Address,
+            value_hash: Hash,
+        ) -> SignedTrackReceipt {
+            let msg = receipt_message(self.epoch, self.group, &track);
+            let sig = self.vote_keys[spool_idx].sign(msg.as_ref());
+            SignedTrackReceipt {
+                epoch: self.epoch,
+                group: self.group,
+                spool_index: spool_idx as u8,
+                track,
+                value_hash,
+                signature: sig.to_bytes(),
+            }
+        }
+
+        /// Produce a cryptographically valid Ed25519 signature for `spool_idx` using a
+        /// non-standard nonce derived from `nonce_tag`, mimicking a Byzantine key holder
+        /// sending distinct valid signatures to different peers for the same receipt message.
+        fn sign_receipt_alt_nonce(
+            &self,
+            spool_idx: usize,
+            track: Address,
+            value_hash: Hash,
+            nonce_tag: u8,
+        ) -> SignedTrackReceipt {
+            let msg = receipt_message(self.epoch, self.group, &track);
+            let kp = &self.vote_keys[spool_idx];
+            let seed: [u8; 32] = kp.to_keypair_bytes()[..32].try_into().unwrap();
+            let pubkey_bytes = kp.pubkey().to_bytes();
+
+            let h = Sha512::digest(seed);
+            let mut clamped = [0u8; 32];
+            clamped.copy_from_slice(&h[..32]);
+            clamped[0] &= 248;
+            clamped[31] &= 63;
+            clamped[31] |= 64;
+            let a = Scalar::from_bytes_mod_order(clamped);
+
+            let mut r_hash = Sha512::new();
+            r_hash.update(&h[32..]);
+            r_hash.update([nonce_tag]);
+            r_hash.update(msg.as_ref());
+            let r = Scalar::from_bytes_mod_order_wide(&r_hash.finalize().into());
+
+            let r_point = (r * ED25519_BASEPOINT_POINT).compress().to_bytes();
+
+            let mut k_hash = Sha512::new();
+            k_hash.update(r_point);
+            k_hash.update(pubkey_bytes);
+            k_hash.update(msg.as_ref());
+            let k = Scalar::from_bytes_mod_order_wide(&k_hash.finalize().into());
+
+            let s = r + k * a;
+            let mut sig_bytes = [0u8; 64];
+            sig_bytes[..32].copy_from_slice(&r_point);
+            sig_bytes[32..].copy_from_slice(&s.to_bytes());
+
+            // Sanity-check that the verifier accepts this alternate-nonce signature.
+            let pk = Pubkey::try_from(kp.pubkey().address()).unwrap();
+            let sig = Signature::from_bytes(sig_bytes).unwrap();
+            pk.verify(msg.as_ref(), &sig)
+                .expect("alternate-nonce ed25519 signature must verify");
+
+            SignedTrackReceipt {
+                epoch: self.epoch,
+                group: self.group,
+                spool_index: spool_idx as u8,
+                track,
+                value_hash,
+                signature: sig_bytes,
+            }
+        }
+    }
+
+    fn seed_track(
+        ctx: &TestCtx,
+        group: GroupIndex,
+        registered_epoch: EpochNumber,
+        certified_epoch: Option<EpochNumber>,
+        n: u64,
+    ) -> (Address, Hash) {
+        let mut vh_bytes = [0u8; 32];
+        vh_bytes[..8].copy_from_slice(&n.to_le_bytes());
+        let value_hash = Hash::from(vh_bytes);
+        let track = CompressedTrack {
+            tape: Address::new_unique(),
+            tape_number: TapeNumber(1),
+            key_hash: Hash::from(vh_bytes),
+            track_number: TrackNumber(n),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: if certified_epoch.is_some() {
+                TrackState::Certified as u8
+            } else {
+                TrackState::Registered as u8
+            },
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
+            size: StorageUnits::from_bytes(1024),
+            group: VirtualGroup(group.0),
+            value_hash,
+        };
+        let addr = track.address();
+        ctx.store.put_track(addr, track).expect("put track");
+        ctx.store
+            .put_object_info(
+                addr,
+                ObjectInfo::Valid {
+                    track_address: addr,
+                    registered_epoch,
+                    certified_epoch,
+                    slot: SlotNumber(10),
+                },
+            )
+            .expect("put object info");
+        (addr, value_hash)
+    }
+
+    fn new_manager(ctx: &TestCtx) -> BlockManager<MemoryStore, MemoryApi, LiteSvmRpc> {
+        let (_tx, rx) = broadcast::channel(16);
+        BlockManager::new(Arc::clone(ctx), rx, CancellationToken::new())
+    }
+
+    // Issue 1: peer receipts for certified / prior-epoch tracks are rejected, unknown
+    // addresses stay isolated in the tiny staging buffer, and 4,096 incomplete tracks
+    // are evicted so a new track can still reach quorum and broadcast its local receipt.
+    #[tokio::test]
+    async fn cache_evicts_stale_entries() {
+        let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+        let ctx = fixture.build_node(19, MemoryApi::noop()).await;
+        let mgr = new_manager(&ctx);
+
+        // 1. Already-certified current-epoch track & prior-epoch track must be rejected.
+        let (cert_track, cert_vh) =
+            seed_track(&ctx, fixture.group, fixture.epoch, Some(fixture.epoch), 1);
+        let (old_track, old_vh) =
+            seed_track(&ctx, fixture.group, EpochNumber(4), None, 2);
+        let rejected = mgr
+            .ingest_peer_receipts(
+                Some(fixture.nodes[0]),
+                vec![
+                    fixture.sign_receipt(0, cert_track, cert_vh),
+                    fixture.sign_receipt(0, old_track, old_vh),
+                ],
+            )
+            .await;
+        assert_eq!(rejected, 0, "certified and prior-epoch receipts must be rejected");
+        assert_eq!(
+            ctx.blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .tracked_count(fixture.epoch, fixture.group),
+            0
+        );
+
+        // 2. Flood of unknown/fake track addresses must stay isolated from the main cache.
+        let unknown_batch: Vec<SignedTrackReceipt> = (0..(MAX_UNKNOWN_TRACKS_PER_GROUP + 50))
+            .map(|i| {
+                let mut vh = [0u8; 32];
+                vh[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                fixture.sign_receipt(0, Address::new_unique(), Hash::from(vh))
+            })
+            .collect();
+        let _ = mgr
+            .ingest_peer_receipts(Some(fixture.nodes[0]), unknown_batch)
+            .await;
+        {
+            let cache = ctx.blocks.cache().lock().unwrap();
+            assert_eq!(
+                cache.tracked_count(fixture.epoch, fixture.group),
+                0,
+                "unknown addresses must never consume main receipt cache slots"
+            );
+            assert_eq!(
+                cache.unknown_count(fixture.epoch, fixture.group),
+                MAX_UNKNOWN_TRACKS_PER_GROUP,
+                "unknown staging buffer must remain bounded"
+            );
+        }
+
+        // 3. Fill the main cache to capacity with 4,096 incomplete (<14) current-epoch tracks.
+        let mut partial_batch = Vec::with_capacity(MAX_TRACKS_PER_GROUP);
+        for i in 0..MAX_TRACKS_PER_GROUP {
+            let (t, vh) = seed_track(&ctx, fixture.group, fixture.epoch, None, 100 + i as u64);
+            partial_batch.push(fixture.sign_receipt(0, t, vh));
+        }
+        let accepted = mgr
+            .ingest_peer_receipts(Some(fixture.nodes[0]), partial_batch)
+            .await;
+        assert_eq!(accepted, MAX_TRACKS_PER_GROUP);
+
+        // 4. A brand-new Registered track still evicts a stale <14 entry, broadcasts its own
+        // local receipt, and reaches 14 receipts in `ready_tracks`.
+        let (fresh_track, fresh_vh) =
+            seed_track(&ctx, fixture.group, fixture.epoch, None, 999_999);
+        ctx.blocks.record_local_slice(
+            &ctx.state(),
+            fixture.epoch,
+            fresh_track,
+            VirtualGroup(fixture.group.0),
+            19,
+            fresh_vh,
+        );
+        {
+            let mut cache = ctx.blocks.cache().lock().unwrap();
+            let outbound = cache.drain_outbound();
+            assert_eq!(outbound.len(), 1);
+            assert_eq!(outbound[0].track, fresh_track);
+        }
+
+        for spool in 0..13 {
+            let r = fixture.sign_receipt(spool, fresh_track, fresh_vh);
+            assert_eq!(
+                mgr.ingest_peer_receipts(Some(fixture.nodes[spool]), vec![r])
+                    .await,
+                1
+            );
+        }
+
+        let ready = ctx
+            .blocks
+            .cache()
+            .lock()
+            .unwrap()
+            .ready_tracks(fixture.epoch, fixture.group, 14);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, fresh_track);
+        assert_eq!(ready[0].2.count(), 14);
+    }
+
+    // Issue 2: a Byzantine member sending distinct valid Ed25519 signatures (different nonces)
+    // to different peers cannot break verification of an honest leader's block, and gets
+    // quarantined from future honest signer masks.
+    #[tokio::test]
+    async fn equivocating_nonce_pulls_bundle() {
+        let fixture = GroupFixture::new(EpochNumber(3), GroupIndex(0));
+
+        let leader_idx = 1;
+        let verifier_idx = 18;
+        let leader_addr = fixture.nodes[leader_idx];
+
+        let bundles: Arc<Mutex<HashMap<Hash, Vec<SignedTrackReceipt>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let bundles_reader = Arc::clone(&bundles);
+        let api = MemoryApi::new(move |peer, req| match req {
+            PeerReq::GetBlock(req) => {
+                if peer == leader_addr {
+                    if let Some(receipts) = bundles_reader.lock().unwrap().get(&req.block_id) {
+                        return PeerRes::GetBlock(Ok(GetBlockRes {
+                            block_id: req.block_id,
+                            receipts: receipts.clone(),
+                        }));
+                    }
+                }
+                PeerRes::GetBlock(Err(ApiError::NotFound))
+            }
+            _ => PeerRes::GetBlock(Err(ApiError::Other("unexpected".into()))),
+        });
+
+        let verifier = fixture.build_node(verifier_idx, api).await;
+        let mut mgr = new_manager(&verifier);
+
+        let (track, vh) = seed_track(&verifier, fixture.group, fixture.epoch, None, 1);
+
+        // Byzantine spool 0 generates TWO distinct cryptographically valid signatures.
+        let sig_for_leader = fixture.sign_receipt_alt_nonce(0, track, vh, 1);
+        let sig_for_verifier = fixture.sign_receipt_alt_nonce(0, track, vh, 2);
+        assert_ne!(sig_for_leader.signature, sig_for_verifier.signature);
+
+        // Honest spools 1..14 sign deterministically; leader builds B with spools 0..14.
+        let mut leader_receipts = vec![sig_for_leader];
+        let mut verifier_receipts = vec![sig_for_verifier];
+        for spool in 1..14 {
+            let r = fixture.sign_receipt(spool, track, vh);
+            leader_receipts.push(r.clone());
+            verifier_receipts.push(r);
+        }
+
+        // Verifier already holds all 14 receipts locally (including spool 0's conflicting sig).
+        for r in verifier_receipts {
+            let sender = fixture.nodes[usize::from(r.spool_index)];
+            assert_eq!(mgr.ingest_peer_receipts(Some(sender), vec![r]).await, 1);
+        }
+
+        let mask = SpoolMask::first_n(14);
+        let entries = vec![BlockTrackEntry::new(track, mask)];
+        let leader_root = compute_receipts_root(&entries, |t, s| {
+            leader_receipts
+                .iter()
+                .find(|r| r.track == *t && r.spool_index == s)
+                .map(|r| r.signature.as_slice())
+        })
+        .expect("leader root");
+
+        // Confirm local fast-path root genuinely mismatches `leader_root` due to spool 0.
+        let local_root = verifier
+            .blocks
+            .cache()
+            .lock()
+            .unwrap()
+            .compute_receipts_root(fixture.epoch, fixture.group, &entries)
+            .expect("local root");
+        assert_ne!(local_root, leader_root);
+
+        let block_id = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            1,
+            leader_idx as u8,
+            &leader_addr,
+            &leader_root,
+            &[],
+            &entries,
+        );
+        bundles
+            .lock()
+            .unwrap()
+            .insert(block_id, leader_receipts.clone());
+
+        // Verifier misses fast path, pulls `leader_receipts` from leader, verifies directly,
+        // marks the block Valid, pins its bundle, and flags spool 0 as an equivocator.
+        let valid = mgr
+            .verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                block_id,
+                leader_root,
+                &entries,
+                &[leader_addr],
+            )
+            .await;
+        assert!(valid, "honest leader's block must verify despite Byzantine nonce malleability");
+
+        {
+            let cache = verifier.blocks.cache().lock().unwrap();
+            assert_eq!(
+                cache.block_verdict(fixture.epoch, fixture.group, &block_id),
+                Some(BlockVerdict::Valid)
+            );
+            assert!(cache.get_block_receipts(&block_id).is_some());
+            assert!(
+                cache.is_equivocator(fixture.epoch, fixture.group, 0),
+                "spool 0 must be quarantined as an equivocator"
+            );
+        }
+
+        // Next track with 15 signers (0..15): verifier's `ready_tracks` drops spool 0
+        // from the proposed `signer_mask` so spool 0 cannot keep forcing fallback pulls.
+        let (track2, vh2) = seed_track(&verifier, fixture.group, fixture.epoch, None, 2);
+        for spool in 0..15 {
+            let r = fixture.sign_receipt(spool, track2, vh2);
+            mgr.ingest_peer_receipts(Some(fixture.nodes[spool]), vec![r])
+                .await;
+        }
+        let ready = verifier
+            .blocks
+            .cache()
+            .lock()
+            .unwrap()
+            .ready_tracks(fixture.epoch, fixture.group, 14);
+        let (_, _, mask2) = ready
+            .iter()
+            .find(|(t, _, _)| *t == track2)
+            .expect("track2 ready");
+        assert!(
+            !mask2.contains(0),
+            "quarantined equivocator spool 0 must be excluded when >=14 honest signers exist"
+        );
+        assert_eq!(mask2.count(), 14);
+    }
+
+    // Issue 3A: a failed receipt check leaves the block Pending (not permanently false),
+    // and succeeds once the missing receipt arrives locally and tick() runs again.
+    #[tokio::test]
+    async fn pending_recovers_on_receipt() {
+        let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
+        let verifier = fixture.build_node(18, MemoryApi::noop()).await;
+        let mut mgr = new_manager(&verifier);
+
+        let (track, vh) = seed_track(&verifier, fixture.group, fixture.epoch, None, 1);
+        let all_receipts: Vec<SignedTrackReceipt> = (0..14)
+            .map(|s| fixture.sign_receipt(s, track, vh))
+            .collect();
+
+        // Verifier initially receives only 13 of the 14 receipts.
+        for r in &all_receipts[..13] {
+            let sender = fixture.nodes[usize::from(r.spool_index)];
+            mgr.ingest_peer_receipts(Some(sender), vec![r.clone()])
+                .await;
+        }
+
+        let mask = SpoolMask::first_n(14);
+        let entries = vec![BlockTrackEntry::new(track, mask)];
+        let root = compute_receipts_root(&entries, |t, s| {
+            all_receipts
+                .iter()
+                .find(|r| r.track == *t && r.spool_index == s)
+                .map(|r| r.signature.as_slice())
+        })
+        .expect("root");
+        let proposer = fixture.nodes[0];
+        let block_id = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            1,
+            0,
+            &proposer,
+            &root,
+            &[],
+            &entries,
+        );
+
+        let record = BlockRecord {
+            parents: Vec::new(),
+            leader_spool: 0,
+            leader_node: proposer,
+            turn: 1,
+            slot: SlotNumber(4),
+            seq: 0,
+            receipts_root: root,
+            tracks: entries.clone(),
+            descendant_leaders: SpoolMask::from_spool(0),
+            finalized: false,
+        };
+        TapeBlockStore::new(verifier.store.as_ref())
+            .put_block(fixture.epoch, fixture.group, block_id, &record)
+            .expect("store block");
+
+        // First tick: pull from proposer fails (noop API), so verdict must be Pending.
+        mgr.tick().await.expect("tick 1");
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &block_id),
+            Some(BlockVerdict::Pending)
+        );
+
+        // Missing 14th receipt arrives; next tick re-checks via 0-RPC fast path and flips Valid.
+        mgr.ingest_peer_receipts(Some(fixture.nodes[13]), vec![all_receipts[13].clone()])
+            .await;
+        mgr.tick().await.expect("tick 2");
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &block_id),
+            Some(BlockVerdict::Valid)
+        );
+    }
+
+    // Issue 3B (4-set withholding halt): malicious proposer M gives its receipt to honest H1
+    // only, refuses pulls from verifier V (and even sends V a conflicting valid signature).
+    // V keeps B1 Pending until H1 endorses B1 in B2, then pulls B1 from H1, verifies B1,
+    // and includes B2 in `unfinalized_tips`.
+    #[tokio::test]
+    async fn pending_recovers_via_endorser() {
+        let fixture = GroupFixture::new(EpochNumber(6), GroupIndex(0));
+
+        let malicious_spool = 0usize;
+        let endorser_spool = 1usize;
+        let verifier_spool = 18usize;
+        let malicious_addr = fixture.nodes[malicious_spool];
+        let endorser_addr = fixture.nodes[endorser_spool];
+
+        let endorser_bundles: Arc<Mutex<HashMap<Hash, Vec<SignedTrackReceipt>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let reader = Arc::clone(&endorser_bundles);
+        let api = MemoryApi::new(move |peer, req| match req {
+            PeerReq::GetBlock(req) => {
+                // Malicious proposer ALWAYS refuses pulls from V.
+                if peer == malicious_addr {
+                    return PeerRes::GetBlock(Err(ApiError::Other("withheld".into())));
+                }
+                // Honest endorser H1 serves B1's verified bundle once it endorsed B1.
+                if peer == endorser_addr {
+                    if let Some(recs) = reader.lock().unwrap().get(&req.block_id) {
+                        return PeerRes::GetBlock(Ok(GetBlockRes {
+                            block_id: req.block_id,
+                            receipts: recs.clone(),
+                        }));
+                    }
+                }
+                PeerRes::GetBlock(Err(ApiError::NotFound))
+            }
+            _ => PeerRes::GetBlock(Err(ApiError::Other("unexpected".into()))),
+        });
+
+        let verifier = fixture.build_node(verifier_spool, api).await;
+        let mut mgr = new_manager(&verifier);
+        let (track, vh) = seed_track(&verifier, fixture.group, fixture.epoch, None, 1);
+
+        // M gives `sig_for_h1` to H1 (and commits to it in B1), while withholding from V
+        // (and even handing V a conflicting valid signature `sig_for_v`).
+        let sig_for_h1 = fixture.sign_receipt_alt_nonce(malicious_spool, track, vh, 10);
+        let sig_for_v = fixture.sign_receipt_alt_nonce(malicious_spool, track, vh, 20);
+        let mut b1_bundle = vec![sig_for_h1];
+        for spool in 1..14 {
+            let r = fixture.sign_receipt(spool, track, vh);
+            b1_bundle.push(r.clone());
+            mgr.ingest_peer_receipts(Some(fixture.nodes[spool]), vec![r])
+                .await;
+        }
+        mgr.ingest_peer_receipts(Some(malicious_addr), vec![sig_for_v])
+            .await;
+
+        let mask = SpoolMask::first_n(14);
+        let entries = vec![BlockTrackEntry::new(track, mask)];
+        let b1_root = compute_receipts_root(&entries, |t, s| {
+            b1_bundle
+                .iter()
+                .find(|r| r.track == *t && r.spool_index == s)
+                .map(|r| r.signature.as_slice())
+        })
+        .expect("b1 root");
+        let b1_id = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            1,
+            malicious_spool as u8,
+            &malicious_addr,
+            &b1_root,
+            &[],
+            &entries,
+        );
+
+        let b1_record = BlockRecord {
+            parents: Vec::new(),
+            leader_spool: malicious_spool as u8,
+            leader_node: malicious_addr,
+            turn: 1,
+            slot: SlotNumber(4),
+            seq: 0,
+            receipts_root: b1_root,
+            tracks: entries.clone(),
+            descendant_leaders: SpoolMask::from_spool(malicious_spool as u8),
+            finalized: false,
+        };
+        TapeBlockStore::new(verifier.store.as_ref())
+            .put_block(fixture.epoch, fixture.group, b1_id, &b1_record)
+            .expect("put b1");
+
+        // Tick 1: M withholds -> B1 is Pending and NOT in V's valid tips.
+        mgr.tick().await.expect("tick 1");
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &b1_id),
+            Some(BlockVerdict::Pending)
+        );
+
+        // Honest H1 (which verified B1) serves B1's bundle and posts B2 -> [B1],
+        // updating B1.descendant_leaders to include `endorser_spool`.
+        endorser_bundles.lock().unwrap().insert(b1_id, b1_bundle);
+        let mut updated_b1 = b1_record.clone();
+        updated_b1.descendant_leaders.insert(endorser_spool as u8);
+        let b2_id = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            2,
+            endorser_spool as u8,
+            &endorser_addr,
+            &Hash::default(),
+            &[b1_id],
+            &[],
+        );
+        let b2_record = BlockRecord {
+            parents: vec![b1_id],
+            leader_spool: endorser_spool as u8,
+            leader_node: endorser_addr,
+            turn: 2,
+            slot: SlotNumber(8),
+            seq: 0,
+            receipts_root: Hash::default(),
+            tracks: Vec::new(),
+            descendant_leaders: SpoolMask::from_spool(endorser_spool as u8),
+            finalized: false,
+        };
+        let mut block_store = TapeBlockStore::new(verifier.store.as_ref());
+        block_store
+            .put_block(fixture.epoch, fixture.group, b1_id, &updated_b1)
+            .expect("update b1 endorsers");
+        block_store
+            .put_block(fixture.epoch, fixture.group, b2_id, &b2_record)
+            .expect("put b2");
+
+        // Tick 2: V sees H1 as a new endorser of Pending B1, pulls B1 from H1, verifies B1,
+        // and now treats both B1 and B2 as valid (tip = [B2]).
+        mgr.tick().await.expect("tick 2");
+        {
+            let cache = verifier.blocks.cache().lock().unwrap();
+            assert_eq!(
+                cache.block_verdict(fixture.epoch, fixture.group, &b1_id),
+                Some(BlockVerdict::Valid),
+                "B1 must recover to Valid once pulled from honest endorser H1"
+            );
+            assert_eq!(
+                cache.block_verdict(fixture.epoch, fixture.group, &b2_id),
+                Some(BlockVerdict::Valid)
+            );
+            assert!(cache.is_equivocator(fixture.epoch, fixture.group, malicious_spool as u8));
+        }
+
+        let tips = unfinalized_tips(
+            &TapeBlockStore::new(verifier.store.as_ref()),
+            fixture.epoch,
+            fixture.group,
+            |id, _| {
+                verifier
+                    .blocks
+                    .cache()
+                    .lock()
+                    .unwrap()
+                    .block_verdict(fixture.epoch, fixture.group, id)
+                    == Some(BlockVerdict::Valid)
+            },
+        )
+        .expect("unfinalized_tips");
+        assert_eq!(tips, vec![b2_id]);
     }
 }

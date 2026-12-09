@@ -603,7 +603,7 @@ mod tests {
     // private-read GatewayApi methods stamp x-request-id, Authorization, and x-tape-object-name,
     // while catalog/metadata/health endpoints stamp x-request-id only and never leak ReadAuth
     #[tokio::test]
-    async fn gateway_stamps_read_auth_and_object_name() {
+    async fn gateway_private_headers() {
         use std::sync::{Arc, Mutex};
 
         use axum::http::{HeaderMap, StatusCode};

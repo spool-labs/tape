@@ -341,7 +341,7 @@ mod tests {
 
     // reads route to the gateway (with ReadAuth + x-tape-object-name) while writes route direct to nodes
     #[tokio::test]
-    async fn hybrid_routes_reads_to_gateway_and_writes_direct() {
+    async fn hybrid_splits_reads_writes() {
         install_default_provider();
         let mut rng = thread_rng();
         let node_tls = EdKeypair::new(&mut rng);
@@ -475,7 +475,7 @@ mod tests {
     // direct-only HybridApi routes both reads and writes to direct storage nodes,
     // reports is_gateway() == false, and supports upgrading via with_gateway_url
     #[tokio::test]
-    async fn hybrid_direct_only_routes_all_calls_to_direct() {
+    async fn hybrid_direct_only() {
         install_default_provider();
         let mut rng = thread_rng();
         let node_tls = EdKeypair::new(&mut rng);

@@ -166,8 +166,9 @@ mod tests {
         assert!(epochs.is_empty());
     }
 
+    // Without a sync cursor, discovery starts from the first snapshot epoch.
     #[tokio::test]
-    async fn range_from_first_snapshot_when_no_cursor() {
+    async fn range_without_cursor() {
         let context = context_at(EpochNumber(4)).await;
         // prev (3) has a finalized snapshot tape, no cursor -> start = 0.
         write_snapshot_tape(&context, EpochNumber(3));
@@ -186,8 +187,9 @@ mod tests {
         );
     }
 
+    // Falls back to epoch-2 when the previous epoch snapshot is missing.
     #[tokio::test]
-    async fn falls_back_to_prev_prev_when_prev_missing() {
+    async fn fallback_to_prev_prev() {
         let context = context_at(EpochNumber(5)).await;
         // prev (4) has no snapshot tape, prev_prev (3) does.
         write_snapshot_tape(&context, EpochNumber(3));

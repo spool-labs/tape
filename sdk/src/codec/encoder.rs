@@ -324,8 +324,9 @@ mod tests {
         assert_eq!(root1, root2);
     }
 
+    // Distinct inputs produce distinct Merkle roots.
     #[test]
-    fn test_encode_different_data_different_root() {
+    fn test_encode_distinct_roots() {
         let mut encoder = test_encoder();
         let data1 = vec![0xAA; 10_000];
         let data2 = vec![0xBB; 10_000];
@@ -369,8 +370,9 @@ mod tests {
         }
     }
 
+    // Encoded slice proofs have sequential indices.
     #[test]
-    fn test_encode_with_proofs_indices_sequential() {
+    fn test_proofs_sequential_indices() {
         let mut encoder = test_encoder();
         let data = vec![0xAB; 15_000];
         let (slices_with_proofs, _) = encoder.encode_with_proofs(&data).unwrap();
@@ -381,8 +383,9 @@ mod tests {
         }
     }
 
+    // encode_with_proofs produces the same root as encode_with_root.
     #[test]
-    fn test_encode_with_proofs_root_matches() {
+    fn test_proofs_root_matches() {
         let mut encoder = test_encoder();
         let data = vec![0xCD; 20_000];
 
@@ -393,8 +396,9 @@ mod tests {
         assert_eq!(root1, root2);
     }
 
+    // Each encoded slice proof includes its leaf hash.
     #[test]
-    fn test_encode_with_proofs_has_leaf_hash() {
+    fn test_proofs_leaf_hash() {
         let mut encoder = test_encoder();
         let data = vec![0xEF; 10_000];
         let (slices_with_proofs, _) = encoder.encode_with_proofs(&data).unwrap();

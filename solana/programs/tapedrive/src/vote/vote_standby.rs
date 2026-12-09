@@ -260,8 +260,9 @@ mod tests {
         assert_eq!(env.events_of(EventType::VoteRecorded).len(), 1);
     }
 
+    // Rejects standby votes after landing, during closing, and on replay.
     #[test]
-    fn after_landing_and_closing_and_replay() {
+    fn rejects_late_and_replay() {
         let mut after = Fixture::with_groups(GroupIndex(3), 4);
         after.vote_bitmap = vec![0b0000_0111];
         let env = after.run(&[Check::success()]);

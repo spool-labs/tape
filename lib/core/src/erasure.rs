@@ -295,8 +295,9 @@ mod tests {
         );
     }
 
+    // slice_root accepts inputs up to tree capacity and rejects larger ones.
     #[test]
-    fn test_slice_root_bounded_by_tree_capacity() {
+    fn test_slice_root_capacity_bound() {
         let capacity = SUB_LEAF_BYTES << SUB_TREE_HEIGHT;
 
         assert!(slice_root(&vec![0u8; capacity]).is_some());
@@ -304,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capacity_is_one_whole_track() {
+    fn test_tree_track_capacity() {
         // The tree must hold a slice that is a whole 64 MiB track, which is what
         // Reed-Solomon at k=1 produces. This is exact, so a larger track size or
         // any padding on the RS path needs the height raised with it.

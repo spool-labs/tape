@@ -372,7 +372,7 @@ mod tests {
     // behind a trusted proxy the forwarded client is the admitted caller, so a
     // same-host proxy cannot collapse every user into one loopback bucket
     #[test]
-    fn trusted_proxy_resolves_the_forwarded_caller() {
+    fn trusted_proxy_caller() {
         let req = request("127.0.0.1", Some("198.51.100.9"));
 
         let config = AdmissionConfig {
@@ -387,7 +387,7 @@ mod tests {
 
     // an untrusted peer stays the caller even when it sends a forwarded header
     #[test]
-    fn untrusted_peer_ignores_the_forwarded_header() {
+    fn untrusted_ignores_forwarded() {
         let req = request("203.0.113.5", Some("198.51.100.9"));
 
         assert_eq!(
@@ -415,8 +415,9 @@ mod tests {
         );
     }
 
+    // Anonymous direct writes are rate-limited per IP.
     #[test]
-    fn anonymous_write_is_bucketed_per_ip() {
+    fn anonymous_write_per_ip() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let first = AdmissionCaller::Anonymous(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let second = AdmissionCaller::Anonymous(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
@@ -435,8 +436,9 @@ mod tests {
         );
     }
 
+    // Trusted metered callers are bucketed per peer address.
     #[test]
-    fn trusted_metered_bucket_is_keyed_by_peer() {
+    fn trusted_metered_per_peer() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let first = AdmissionCaller::Peer(Address::from([1u8; 32]));
         let second = AdmissionCaller::Peer(Address::from([2u8; 32]));
@@ -455,8 +457,9 @@ mod tests {
         );
     }
 
+    // Anonymous metered reads are rate-limited per IP.
     #[test]
-    fn anonymous_read_is_bucketed_per_ip() {
+    fn anonymous_read_per_ip() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let first = AdmissionCaller::Anonymous(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let second = AdmissionCaller::Anonymous(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
@@ -475,8 +478,9 @@ mod tests {
         );
     }
 
+    // Probe requests are rate-limited per caller.
     #[test]
-    fn probe_bucket_is_keyed_by_caller() {
+    fn probe_per_caller() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let anonymous = AdmissionCaller::Anonymous(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let peer = AdmissionCaller::Peer(Address::from([3u8; 32]));
@@ -495,7 +499,7 @@ mod tests {
     // a staked caller lands on the highest tier its stake reaches, and below
     // the first tier it has no tier at all
     #[test]
-    fn stake_picks_the_highest_reached_tier() {
+    fn stake_highest_tier() {
         let tiers = test_config().stake_tiers;
         let whole = |tape: u64| TAPE::from_fixed(tape, 0);
 
@@ -508,7 +512,7 @@ mod tests {
 
     // staked callers are bucketed per node at their tier's rates
     #[test]
-    fn staked_write_is_bucketed_per_node() {
+    fn staked_write_per_node() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let first = AdmissionCaller::Staked(Address::from([4u8; 32]), 0);
         let second = AdmissionCaller::Staked(Address::from([5u8; 32]), 0);
@@ -523,7 +527,7 @@ mod tests {
 
     // a second-tier caller gets the second tier's burst, not the first's
     #[test]
-    fn tier_rates_follow_the_matched_tier() {
+    fn tier_rates_match() {
         let limiter = AdmissionLimiter::new(Admission::Metered(test_config()));
         let caller = AdmissionCaller::Staked(Address::from([6u8; 32]), 1);
 

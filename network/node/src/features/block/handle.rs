@@ -33,8 +33,8 @@ pub struct BlockHandle {
 }
 
 impl BlockHandle {
-    pub fn new(node_address: Address, vote_keypair: Arc<Keypair>) -> Self {
-        let cache = BlockCertCache::new();
+    pub fn new(node_address: Address, vote_keypair: Arc<Keypair>, certify: u8) -> Self {
+        let cache = BlockCertCache::with_certify(certify);
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_RECEIPT_CHANNEL_CAPACITY);
 
         Self {
@@ -92,9 +92,13 @@ impl BlockHandle {
             signature: sig.to_bytes(),
         };
 
-        let inserted = {
+        let queued = {
             let mut cache = self.cache.lock().expect("block cert cache lock poisoned");
-            if cache.insert_receipt(receipt.clone()) {
+            let inserted = cache.insert_receipt(receipt.clone());
+            // Always broadcast our own fresh receipt even if the local receipt cache
+            // is saturated with ready tracks (deduped per `(epoch, group, track, spool)`).
+            let newly_sent = cache.mark_local_sent(epoch, live_group, track, spool_index);
+            if inserted || newly_sent {
                 cache.queue_outbound(receipt);
                 true
             } else {
@@ -102,7 +106,7 @@ impl BlockHandle {
             }
         };
 
-        if inserted {
+        if queued {
             self.outbound_notify.notify_one();
         }
     }

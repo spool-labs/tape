@@ -147,8 +147,9 @@ mod tests {
         }
     }
 
+    // Seven distinct leaders finalize a block and split score 40/60.
     #[test]
-    fn seven_distinct_leaders_finalize_and_score_40_60() {
+    fn finality_and_scoring() {
         let mut store = MemoryBlockStore::new();
         let t_a = track_entry(10);
 
@@ -188,8 +189,9 @@ mod tests {
         }
     }
 
+    // Multi-parent merge defeats fee stealing by two Byzantine leaders.
     #[test]
-    fn multi_parent_merge_defeats_two_byzantine_fee_stealing() {
+    fn multi_parent_merge_scoring() {
         let mut store = MemoryBlockStore::new();
         let t_a = track_entry(42);
 
@@ -236,8 +238,9 @@ mod tests {
         assert_eq!(score.points_by_node.get(&node_addr(1)), None); // thief L1 got 0!
     }
 
+    // An invalid branch ignored by honest nodes stalls below finality at 6.
     #[test]
-    fn invalid_branch_ignored_by_honest_nodes_dies_at_six() {
+    fn invalid_branch_ignored() {
         let mut store = MemoryBlockStore::new();
         let t_fake = track_entry(99);
 
@@ -264,8 +267,9 @@ mod tests {
         );
     }
 
+    // Same-turn equivocation keeps only the first block.
     #[test]
-    fn same_turn_equivocation_keeps_first_block_only() {
+    fn same_turn_equivocation() {
         let mut store = MemoryBlockStore::new();
         let b1 = make_block(5, 100, 3, vec![], vec![track_entry(1)]);
         let b2 = make_block(5, 101, 3, vec![], vec![track_entry(2)]);
@@ -274,8 +278,9 @@ mod tests {
         assert!(!ingest_block(&mut store, &b2, FINALITY).unwrap().accepted);
     }
 
+    // Receipts root commits to the exact ordered set of signatures.
     #[test]
-    fn receipts_root_commits_to_exact_ordered_signatures() {
+    fn receipts_root_ordering() {
         let t = track_entry(7);
         let r1 = compute_receipts_root(&[t], |_, s| Some(if s == 0 { b"sig-a" } else { b"sig-b" }));
         let r2 = compute_receipts_root(&[t], |_, s| Some(if s == 0 { b"sig-X" } else { b"sig-b" }));

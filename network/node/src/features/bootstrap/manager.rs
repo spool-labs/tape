@@ -776,8 +776,9 @@ mod tests {
         test_context_at(EpochNumber(5)).await
     }
 
+    // Start-slot override takes precedence when nothing needs replay.
     #[tokio::test]
-    async fn override_wins_when_nothing_to_replay() {
+    async fn override_without_replay() {
         let context = test_context().await;
         let mut config = NodeConfig::default();
         config.solana.start_slot = Some(SlotNumber(42));
@@ -793,8 +794,9 @@ mod tests {
         assert_eq!(context.store_epoch.current(), None);
     }
 
+    // Falls back to the stored sync cursor when there is no override or replay.
     #[tokio::test]
-    async fn sync_cursor_used_when_no_override_and_nothing_to_replay() {
+    async fn cursor_without_replay() {
         let context = test_context().await;
         let config = NodeConfig::default();
         let cancel = CancellationToken::new();
@@ -811,8 +813,9 @@ mod tests {
         assert_eq!(start, LiveStart { slot: SlotNumber(1000), parent: None });
     }
 
+    // First live epoch replays up to the checkpoint slot.
     #[tokio::test]
-    async fn first_live_epoch_replays_to_checkpoint() {
+    async fn first_epoch_checkpoint() {
         let context = test_context_at(FIRST_LIVE_EPOCH).await;
         let config = NodeConfig::default();
         let cancel = CancellationToken::new();
@@ -1061,8 +1064,9 @@ mod tests {
     }
 
 
+    // No-op bootstrap leaves the stored sync cursor untouched.
     #[tokio::test]
-    async fn no_op_path_leaves_cursor_untouched() {
+    async fn noop_keeps_cursor() {
         let context = test_context().await;
         let mut config = NodeConfig::default();
         // Avoid the chain fetch by forcing the override path.
@@ -1130,8 +1134,9 @@ mod tests {
         assert_eq!(target, Some(applied));
     }
 
+    // Advancing cursors records both bootstrap epoch and sync slot.
     #[tokio::test]
-    async fn advance_cursors_records_bootstrap_epoch_and_sync_slot() {
+    async fn advance_cursors_recorded() {
         let context = test_context().await;
         let epoch = EpochNumber(5);
         let end_slot = SlotNumber(1234);

@@ -492,8 +492,9 @@ mod tests {
         assert!(!page.is_truncated);
     }
 
+    // An object key equal to the requested prefix is returned.
     #[test]
-    fn key_equal_to_prefix_is_returned() {
+    fn key_equals_prefix() {
         let s = store();
         let b = Address::new_unique();
         put_certified(&s, b, b"photos/", entry(1));
@@ -505,7 +506,7 @@ mod tests {
     // entries without a valid ObjectInfo are left out, while registered coded
     // objects (`ObjectInfo::Valid` with `certified_epoch: None`) are listed immediately
     #[test]
-    fn lists_registered_valid_and_hides_missing_or_invalid() {
+    fn lists_valid_hides_invalid() {
         let s = store();
         let b = Address::new_unique();
         put_certified(&s, b, b"live", entry(1));

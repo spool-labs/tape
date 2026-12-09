@@ -380,8 +380,9 @@ pub fn set_last_epoch(last: LastEpoch) {
 mod tests {
     use super::*;
 
+    // Lifetime snapshot folds published epochs and live progress.
     #[test]
-    fn lifetime_folds_published_epochs_and_live_progress() {
+    fn lifetime_folds_epochs() {
         init();
         let m = tape_metrics::metrics();
 

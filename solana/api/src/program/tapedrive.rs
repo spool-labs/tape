@@ -421,8 +421,9 @@ mod tests {
         }
     }
 
+    // Track PDA derivation ignores state and group fields.
     #[test]
-    fn track_pda_ignores_state_and_group() {
+    fn track_pda_ignores_state_group() {
         let track = track();
 
         let certified = CompressedTrack { state: 1, ..track };

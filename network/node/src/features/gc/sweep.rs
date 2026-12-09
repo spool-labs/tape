@@ -983,8 +983,9 @@ mod tests {
         assert!(store.get_slice(unowned_spool, track_recent).unwrap().is_some());
     }
 
+    // Orphan slice removal is deferred when the node is not at tip.
     #[tokio::test]
-    async fn orphan_slice_deferred_when_not_at_tip() {
+    async fn orphan_slice_behind_tip() {
         let store = test_store();
         let pending = PendingTracks::new();
         let spool_id = SpoolIndex(20);
@@ -1015,8 +1016,9 @@ mod tests {
         ));
     }
 
+    // Slices are kept while their track registration is still pending.
     #[tokio::test]
-    async fn slice_kept_when_register_only_pending() {
+    async fn slice_kept_while_pending() {
         let store = test_store();
         let pending = PendingTracks::new();
         let group = VirtualGroup(1);
@@ -1063,7 +1065,7 @@ mod tests {
     // slices a challenge asks for, through its own epoch; the sweep after that
     // epoch deletes them
     #[tokio::test]
-    async fn deleted_track_bytes_go_after_its_epoch() {
+    async fn deleted_track_next_epoch() {
         let store = test_store();
         let config = test_config();
         let tape = Address::new_unique();
@@ -1104,7 +1106,7 @@ mod tests {
     // an invalidated track a round counts keeps its data and slices through
     // its own epoch too; after it they go, and the row and the record stay
     #[tokio::test]
-    async fn invalid_track_bytes_go_after_its_epoch() {
+    async fn invalid_track_next_epoch() {
         let store = test_store();
         let config = test_config();
         let tape = Address::new_unique();

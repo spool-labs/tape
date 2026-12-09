@@ -37,8 +37,9 @@ fn external_program_path(name: &str) -> PathBuf {
     workspace_root().join("test/elfs").join(format!("{name}.so"))
 }
 
+// Initializes the Tapedrive system with deployed programs on LiteSVM.
 #[tokio::test]
-async fn initialize_system_with_tapedrive_programs() {
+async fn initialize_system() {
     let rpc = LiteSvmRpc::new();
 
     // Load on-chain programs expected by tapedrive instruction flows.

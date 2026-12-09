@@ -102,8 +102,9 @@ mod tests {
         );
     }
 
+    // Creating a bootstrap epoch records the replay boundary.
     #[test]
-    fn create_bootstrap_epoch_sets_replay_boundary() {
+    fn create_bootstrap_epoch() {
         let fee_payer = Pubkey::new_unique();
         let target = EpochNumber(0);
 

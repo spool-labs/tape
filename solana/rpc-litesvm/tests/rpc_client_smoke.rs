@@ -8,8 +8,9 @@ use solana_system_interface::instruction as system_instruction;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as TapeKeypair;
 
+// RpcClient executes a basic transfer against the LiteSVM backend.
 #[tokio::test]
-async fn rpc_client_can_use_litesvm_backend_for_basic_transfer() {
+async fn basic_transfer() {
     let rpc = LiteSvmRpc::new();
     let client = RpcClient::from_rpc(rpc.clone());
 
@@ -45,8 +46,9 @@ async fn rpc_client_can_use_litesvm_backend_for_basic_transfer() {
     assert_eq!(recipient_account.lamports, 1_000_000);
 }
 
+// An undersized compute unit limit retries with the measured compute budget.
 #[tokio::test]
-async fn undersized_compute_unit_limit_resends_with_measured_budget() {
+async fn undersized_cu_limit_resends() {
     let rpc = LiteSvmRpc::new();
     let client = RpcClient::from_rpc(rpc.clone());
 

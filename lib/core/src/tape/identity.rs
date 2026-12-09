@@ -119,8 +119,9 @@ pub fn blacklist_tape_number(node: NodeId) -> TapeNumber {
 mod tests {
     use super::*;
 
+    // User tape numbers preserve the user namespace.
     #[test]
-    fn user_numbers_keep_the_user_namespace() {
+    fn user_namespace() {
         assert_eq!(user_tape_number(1), Some(TapeNumber(1)));
         assert_eq!(
             tape_namespace(user_tape_number(9).unwrap()),

@@ -296,7 +296,7 @@ mod tests {
     // a lazily streamed multi-chunk response retains ReadAuth and x-tape-object-name
     // inside every spawned chunk task even after the HTTP handler returns Response
     #[tokio::test]
-    async fn lazy_chunk_stream_preserves_read_auth_and_object_name_after_handler_returns() {
+    async fn lazy_stream_preserves_auth() {
         use std::sync::Mutex;
 
         use axum::body::{Body, Bytes, to_bytes};
@@ -371,23 +371,27 @@ mod tests {
         }
     }
 
+    // A range inside one middle chunk decodes only that chunk.
     #[test]
-    fn range_inside_one_middle_chunk_decodes_only_it() {
+    fn range_within_single_chunk() {
         assert_eq!(plan(210, 260), vec![(2, 10, 50)]);
     }
 
+    // A range spanning a chunk boundary trims head and tail.
     #[test]
-    fn range_spanning_a_boundary_trims_head_and_tail() {
+    fn range_spanning_boundary() {
         assert_eq!(plan(150, 250), vec![(1, 50, 50), (2, 0, 50)]);
     }
 
+    // A range aligned to chunk boundaries serves whole chunks.
     #[test]
-    fn range_on_exact_chunk_boundaries_serves_whole_chunks() {
+    fn range_exact_chunk_boundaries() {
         assert_eq!(plan(100, 300), vec![(1, 0, 100), (2, 0, 100)]);
     }
 
+    // A suffix range covers the shorter final chunk.
     #[test]
-    fn suffix_range_covers_the_short_last_chunk() {
+    fn range_short_last_chunk() {
         assert_eq!(plan(380, 450), vec![(3, 80, 20), (4, 0, 50)]);
     }
 
@@ -399,16 +403,18 @@ mod tests {
         );
     }
 
+    // Planned slice lengths always sum to the requested range length.
     #[test]
-    fn served_lengths_sum_to_the_range_length() {
+    fn range_served_length_sum() {
         for (start, end) in [(0, 1), (99, 101), (150, 420), (399, 450), (0, 450)] {
             let total: u64 = plan(start, end).iter().map(|(_, _, take)| take).sum();
             assert_eq!(total, end - start, "range {start}..{end}");
         }
     }
 
+    // The range plan carries full decoded chunk sizes for metering.
     #[test]
-    fn plan_carries_the_decoded_chunk_sizes_for_metering() {
+    fn range_plan_metering_sizes() {
         let charged = |start, end| -> u64 {
             chunk_range_plan(&manifest(), ByteRange { start, end })
                 .iter()

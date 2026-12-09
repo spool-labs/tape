@@ -222,7 +222,7 @@ mod tests {
 
     // delete_private_object auto-signs operator ReadAuth when reading a manifest-sized private track
     #[tokio::test]
-    async fn delete_private_manifest_auto_signs_operator_read_auth() {
+    async fn private_manifest_auth() {
         use tape_core::encoding::TAPENET_PROFILE;
         use tape_core::types::unix_now;
         use tape_core::types::{StorageUnits, TrackNumber};

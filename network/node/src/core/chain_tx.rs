@@ -373,8 +373,9 @@ mod tests {
         ));
     }
 
+    // AccountAlreadyInitialized is classified as contention.
     #[test]
-    fn account_already_initialized_is_contention() {
+    fn already_initialized_contention() {
         let err = text_error(
             "Error processing Instruction 1: instruction requires an uninitialized account",
         );
@@ -432,8 +433,9 @@ mod tests {
         ));
     }
 
+    // InvalidAccountData is classified as stale state.
     #[test]
-    fn invalid_account_data_is_stale_state() {
+    fn invalid_account_stale_state() {
         let err = text_error(
             "Error processing Instruction 1: invalid account data for instruction",
         );
@@ -447,8 +449,9 @@ mod tests {
         ));
     }
 
+    // submit_if_at_tip skips submission without polling while catching up.
     #[tokio::test]
-    async fn submit_if_at_tip_short_circuits_when_catching() {
+    async fn submit_skips_when_catching() {
         let bus = IngestBus::new();
         let polled = std::sync::atomic::AtomicBool::new(false);
 
@@ -462,8 +465,9 @@ mod tests {
         assert!(!polled.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    // submit_if_at_tip runs the transaction when at tip.
     #[tokio::test]
-    async fn submit_if_at_tip_passes_through_at_tip() {
+    async fn submit_passes_at_tip() {
         let bus = IngestBus::new();
         bus.publish(crate::core::ingest::IngestState::AtTip);
 
@@ -473,8 +477,9 @@ mod tests {
         assert!(matches!(outcome, TxOutcome::Confirmed(_)));
     }
 
+    // submit_if_at_tip classifies program errors from failed submissions.
     #[tokio::test]
-    async fn submit_if_at_tip_classifies_program_error() {
+    async fn submit_classifies_program_error() {
         let bus = IngestBus::new();
         bus.publish(crate::core::ingest::IngestState::AtTip);
 

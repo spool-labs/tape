@@ -346,8 +346,9 @@ mod tests {
         assert!(data.meta(copies(MAX_GROUP_SIZE - 1)).is_none());
     }
 
+    // verify_slice accepts only the exact stored slice at its index.
     #[test]
-    fn verify_slice_accepts_only_the_stored_slice() {
+    fn verify_slice_exact() {
         let (blob, slices) = coded_blob();
 
         for (i, slice) in slices.iter().enumerate() {
@@ -393,8 +394,9 @@ mod tests {
         assert!(!blob.verify_sub_leaf(SpoolIndex(4), 1, &proof));
     }
 
+    // Malformed sub-leaf proof paths are rejected without panicking.
     #[test]
-    fn sub_leaf_proof_rejects_malformed_paths_without_panicking() {
+    fn sub_leaf_proof_malformed_paths() {
         let (blob, slices) = coded_blob();
         let position = SpoolIndex(3);
         let proof = blob
@@ -414,8 +416,9 @@ mod tests {
         assert!(!blob.verify_sub_leaf(position, 1, &long_leaf));
     }
 
+    // prove_sub_leaf rejects an index past the end of the slice.
     #[test]
-    fn prove_sub_leaf_rejects_an_index_past_the_slice() {
+    fn prove_sub_leaf_oob() {
         let (blob, slices) = coded_blob();
         let past_end = sub_leaf_count(slices[0].len());
 

@@ -790,8 +790,9 @@ mod tests {
         .await
     }
 
+    // Anonymous user tape proof requests require stake when threshold > 0.
     #[tokio::test]
-    async fn anonymous_user_tape_proof_requires_stake_when_threshold_positive() {
+    async fn user_proof_requires_stake() {
         let ctx = test_context().await;
         set_access_threshold(&ctx);
         let track = seed_track(&ctx, false);
@@ -801,8 +802,9 @@ mod tests {
         assert!(matches!(result, Err(RouteError::Forbidden(_))));
     }
 
+    // Anonymous system tape proof requests stay allowed when stake threshold > 0.
     #[tokio::test]
-    async fn anonymous_system_tape_proof_allowed_when_threshold_positive() {
+    async fn system_proof_anonymous() {
         let ctx = test_context().await;
         set_access_threshold(&ctx);
         let track = seed_track(&ctx, true);
@@ -812,8 +814,9 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    // A staked peer can fetch user tape proofs when threshold > 0.
     #[tokio::test]
-    async fn staked_peer_can_fetch_user_tape_proof_when_threshold_positive() {
+    async fn user_proof_staked_peer() {
         let ctx = test_context().await;
         set_access_threshold(&ctx);
         let track = seed_track(&ctx, false);
@@ -1654,7 +1657,7 @@ mod tests {
 
     // find_track ignores uncertified KeyKind::Share tracks so staged keyrings stay hidden until certified
     #[tokio::test]
-    async fn find_track_ignores_uncertified_share_keyrings() {
+    async fn find_skips_uncertified_share() {
         let ctx = test_context().await;
         let (tape, tracks) = seed_tape(&ctx);
         let keyring_hash = Hash::from([0x77; 32]);

@@ -30,8 +30,9 @@ pub fn remaining_tape_epochs(
 mod tests {
     use super::*;
 
+    // Reservation cost rounds capacity up to whole megabytes.
     #[test]
-    fn reservation_cost_rounds_capacity_to_mb() {
+    fn reservation_cost_rounds_mb() {
         let price = TAPE::new(100);
         let cost = tape_reservation_cost(
             price,
@@ -55,14 +56,16 @@ mod tests {
         assert_eq!(remaining, Some(5));
     }
 
+    // Before activation, remaining epochs are counted from the tape start epoch.
     #[test]
-    fn remaining_epochs_before_activation_uses_tape_start() {
+    fn remaining_epochs_before_start() {
         let remaining = remaining_tape_epochs(EpochNumber(2), EpochNumber(4), EpochNumber(10));
         assert_eq!(remaining, Some(6));
     }
 
+    // Expired tapes have no remaining epochs.
     #[test]
-    fn remaining_epochs_returns_none_for_expired_tape() {
+    fn remaining_epochs_expired() {
         let remaining = remaining_tape_epochs(EpochNumber(10), EpochNumber(4), EpochNumber(10));
         assert_eq!(remaining, None);
     }

@@ -219,8 +219,9 @@ mod tests {
         }
     }
 
+    // Negative and partial account RPC results are not cached.
     #[test]
-    fn negative_and_partial_account_results_are_not_cacheable() {
+    fn uncacheable_account_results() {
         use serde_json::json;
 
         assert!(!is_cacheable_result("getTransaction", &Value::Null));
@@ -242,8 +243,9 @@ mod tests {
         ));
     }
 
+    // Detects minContextSlot in RPC request params.
     #[test]
-    fn detects_min_context_slot_in_params() {
+    fn detects_min_context_slot() {
         use serde_json::json;
 
         assert!(has_min_context_slot(&json!(["abc", {"minContextSlot": 42}])));

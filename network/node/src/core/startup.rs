@@ -784,8 +784,9 @@ mod tests {
         assert_eq!(node.metadata.network_tls, tls_pubkey(&tls));
     }
 
+    // Existing node registration is skipped when the TLS key matches.
     #[tokio::test]
-    async fn skips_existing_node_when_tls_matches() {
+    async fn skips_matching_tls() {
         let harness = NodeHarness::builder()
             .nodes(20)
             .epoch(EpochNumber(3))
@@ -817,8 +818,9 @@ mod tests {
             .expect("ensure_registered idempotent");
     }
 
+    // Mismatched network TLS key is auto-updated when enabled.
     #[tokio::test]
-    async fn auto_updates_network_tls_on_mismatch() {
+    async fn auto_updates_tls_mismatch() {
         let harness = NodeHarness::builder()
             .nodes(20)
             .epoch(EpochNumber(3))
@@ -855,8 +857,9 @@ mod tests {
         assert_eq!(node.metadata.network_tls, tls_pubkey(&new_tls));
     }
 
+    // Mismatched network TLS key fails startup when auto-update is disabled.
     #[tokio::test]
-    async fn rejects_tls_mismatch_when_auto_update_disabled() {
+    async fn rejects_tls_mismatch() {
         let harness = NodeHarness::builder()
             .nodes(20)
             .epoch(EpochNumber(3))

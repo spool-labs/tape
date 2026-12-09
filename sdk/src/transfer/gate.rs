@@ -160,7 +160,7 @@ mod tests {
 
     // pushes that run long halve the gate once per slow window
     #[tokio::test(start_paused = true)]
-    async fn slow_pushes_halve_once_a_window() {
+    async fn slow_pushes_halve() {
         let gate = Arc::new(PushGate::new());
         tokio::time::sleep(Duration::from_millis(5)).await;
         for _ in 0..5 {
@@ -185,7 +185,7 @@ mod tests {
 
     // a full gate holds the next push until one leaves
     #[tokio::test]
-    async fn a_full_gate_waits() {
+    async fn full_gate_waits() {
         let gate = Arc::new(PushGate::new());
         let mut passes = Vec::new();
         for _ in 0..MAX_GROUP_SIZE {

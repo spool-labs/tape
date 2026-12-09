@@ -757,8 +757,9 @@ mod tests {
         assert_eq!(action, None);
     }
 
+    // Active phase waits when next-epoch setup is missing.
     #[test]
-    fn active_waits_when_next_epoch_setup_missing() {
+    fn active_waits_for_setup() {
         let node = Address::new_unique();
         let state = state_with_phase(EpochPhase::Active);
         let mut done = HashSet::new();
@@ -788,8 +789,9 @@ mod tests {
         assert_eq!(action, Some(Action::CommitEpoch));
     }
 
+    // Closing phase waits when the assignment hash is missing.
     #[test]
-    fn closing_waits_when_assignment_hash_missing() {
+    fn closing_waits_for_hash() {
         let node = Address::new_unique();
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::zeroed(), 8, 8);
         let mut done = HashSet::new();
@@ -800,8 +802,9 @@ mod tests {
         assert_eq!(action, None);
     }
 
+    // Closing phase waits while assignment groups are incomplete.
     #[test]
-    fn closing_waits_when_assignment_groups_incomplete() {
+    fn closing_waits_for_groups() {
         let node = Address::new_unique();
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::from([7; 32]), 7, 8);
         let mut done = HashSet::new();
@@ -812,8 +815,9 @@ mod tests {
         assert_eq!(action, None);
     }
 
+    // Closing phase advances once the assignment is complete.
     #[test]
-    fn closing_advances_when_assignment_complete() {
+    fn closing_advances_complete() {
         let node = Address::new_unique();
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::from([7; 32]), 8, 8);
         let mut done = HashSet::new();
@@ -824,8 +828,9 @@ mod tests {
         assert_eq!(action, Some(Action::AdvanceEpoch));
     }
 
+    // Closing phase prepares the next epoch before advancing.
     #[test]
-    fn closing_prepares_next_epoch_before_advance() {
+    fn closing_prepares_next_epoch() {
         let node = Address::new_unique();
         let state = state_with_next_assignment(EpochPhase::Closing, Hash::from([7; 32]), 8, 8);
         let done = HashSet::new();

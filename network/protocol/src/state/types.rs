@@ -817,7 +817,7 @@ mod tests {
 
     // each epoch routes by its own group count
     #[test]
-    fn previous_epoch_folds_at_its_count() {
+    fn previous_epoch_fold() {
         let state = shrunk_state();
         let retired = VirtualGroup(7);
         let spool = retired.spool_at(4);
@@ -1337,14 +1337,16 @@ mod tests {
         assert!(!stored.contains(&VirtualGroup(1_000).spool_at(4)));
     }
 
+    // group_member_count counts unique member addresses.
     #[test]
-    fn group_member_count_counts_unique_addresses() {
+    fn group_member_count_unique() {
         let state = state_with_groups();
         assert_eq!(state.group_member_count(VirtualGroup(0)), 3);
     }
 
+    // The default zero address is not treated as a spool owner.
     #[test]
-    fn default_address_is_not_treated_as_owner() {
+    fn default_address_not_owner() {
         let epoch = EpochNumber(5);
         let state = ProtocolState {
             current: EpochBundle::new(

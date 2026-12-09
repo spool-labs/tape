@@ -456,8 +456,9 @@ mod tests {
         (base64::encode(raw), account, program)
     }
 
+    // Deserializes every wire block field read by the parser.
     #[test]
-    fn deserialises_every_field_the_parser_reads() {
+    fn deserialises_parser_fields() {
         let (_, account, program) = encoded_transaction();
         let writable = Address::from([3u8; 32]);
         let readonly = Address::from([4u8; 32]);
@@ -509,8 +510,9 @@ mod tests {
         assert!(block.transactions.expect("transactions")[0].is_failed());
     }
 
+    // Absent transactions and metadata fields deserialize cleanly.
     #[test]
-    fn absent_transactions_and_meta_are_tolerated() {
+    fn absent_transactions_and_meta() {
         let block: Block = serde_json::from_str(r#"{"blockhash":"h","parentSlot":1}"#)
             .expect("sparse block");
         assert!(block.transactions.is_none());

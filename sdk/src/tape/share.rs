@@ -1360,7 +1360,7 @@ mod tests {
 
     // list_shared & list_shared_with fan out across peers, reject fake/stale/expired grants via Solana
     #[tokio::test]
-    async fn list_shared_verifies_onchain_and_defeats_liar() {
+    async fn list_shared_verifies_onchain() {
         let cluster = Cluster::with_liar();
         let cassette = TapeKey::generate();
         let tape = make_tape(&cassette, 42, 2, 1);
@@ -1433,7 +1433,7 @@ mod tests {
 
     // decrypt_share & decrypt_shares verify keyring against live Tape and reject wrong reader / wrong signer / tampered scope
     #[tokio::test]
-    async fn decrypt_share_and_decrypt_shares_roundtrip() {
+    async fn decrypt_shares_roundtrip() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let tape = make_tape(&cassette, 7, 1, 2);
@@ -1577,7 +1577,7 @@ mod tests {
 
     // decrypt_share auto-signs ReadAuth as reader even when client.identity is None
     #[tokio::test]
-    async fn decrypt_share_auto_signs_reader_read_auth() {
+    async fn decrypt_share_auto_auth() {
         use crate::testing::GET_TRACK_DATA;
 
         let cluster = Cluster::new();
@@ -1641,7 +1641,7 @@ mod tests {
 
     // unshare_all auto-signs ReadAuth as operator when reading keyring tracks even with client.identity == None
     #[tokio::test]
-    async fn unshare_all_auto_signs_operator_read_auth() {
+    async fn unshare_all_auto_auth() {
         use crate::testing::GET_TRACK_DATA;
 
         let mut cluster = Cluster::new();
@@ -1694,7 +1694,7 @@ mod tests {
 
     // pack_close_batches splits large close sets while putting RotateTapeKey in the first batch
     #[test]
-    fn close_batches_pack_and_place_rotate_first() {
+    fn pack_close_batches_rotate_first() {
         let payer = Keypair::new(&mut rand::thread_rng());
         let op = Keypair::new(&mut rand::thread_rng());
         let tape = Address::new_unique();
@@ -1722,9 +1722,9 @@ mod tests {
         assert_eq!(total_ixs, 26);
     }
 
-    // discover_tape_shares catches active scopes and readers omitted by peers via Merkle-verified KeyKind::Share tracks
+    // discover_tape_shares catches active scopes and readers omitted by peers via Merkle-verified KeyKind::Share tracks and skips old versions
     #[tokio::test]
-    async fn discover_catches_omitted_scope_via_merkle_keyring_and_skips_old_versions() {
+    async fn discover_merkle_keyrings() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let enc = cassette.encryption_key().unwrap().unwrap();
@@ -1818,7 +1818,7 @@ mod tests {
 
     // decrypt_share refuses a keyring signed by a revoked delegate and skips an uncertified keyring from a liar
     #[tokio::test]
-    async fn decrypt_share_rejects_revoked_delegate_and_uncertified_liar() {
+    async fn decrypt_share_rejects_untrusted() {
         let cluster = Cluster::with_liar();
         let cassette = TapeKey::generate();
         let old_delegate = Keypair::new(&mut rand::thread_rng());
@@ -1903,7 +1903,7 @@ mod tests {
 
     // share() fails closed with ReaderNotRegistered (or InvalidArgument for bad key) BEFORE creating any Permission PDA
     #[tokio::test]
-    async fn share_fails_closed_without_valid_reader_before_creating_permission_pda() {
+    async fn share_requires_valid_reader() {
         let cluster = Cluster::new();
         let payer = Keypair::new(&mut rand::thread_rng());
         let cassette = TapeKey::generate();
@@ -1987,7 +1987,7 @@ mod tests {
     // share() and unshare() skip existing readers whose Reader PDA was closed, while building
     // valid hybrid PQ keyrings that decrypt cleanly through decrypt_share for surviving readers
     #[tokio::test]
-    async fn share_and_unshare_skip_closed_readers_and_pq_roundtrip() {
+    async fn share_skips_closed_readers() {
         let cluster = Cluster::new();
         let cassette = TapeKey::generate();
         let tape = make_tape(&cassette, 12, 0, 0);

@@ -706,9 +706,10 @@ mod tests {
         }
     }
 
+    // ReplayTrack with blob data round-trips via wincode.
     #[cfg(feature = "wincode")]
     #[test]
-    fn test_replay_track_with_blob_wincode_roundtrip() {
+    fn test_replay_track_blob_roundtrip() {
         let track = blob_replay_track();
         let bytes = wincode::serialize(&track).expect("serialize");
         let recovered: ReplayTrack = wincode::deserialize(&bytes).expect("deserialize");

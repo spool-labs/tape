@@ -531,7 +531,7 @@ mod tests {
     // a user coded track certified via Tapedrive block finality keeps its
     // Registered leaf on-chain, so listed_root normalizes it back to match
     #[test]
-    fn listed_root_normalizes_certified_coded_tracks() {
+    fn listed_root_coded_certified() {
         let mut archive = TrackArchive::zeroed();
         let onchain_coded = CompressedTrack {
             value_kind: ValueKind::Coded as u8,

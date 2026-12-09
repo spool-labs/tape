@@ -1038,8 +1038,9 @@ mod tests {
         (addr, handle)
     }
 
+    // Resolves peers added to PeerManager after HttpApi construction.
     #[test]
-    fn resolves_peers_added_after_api_construction() {
+    fn resolves_later_peers() {
         install_default_provider();
         let peer_manager = Arc::new(PeerManager::new());
         let api = HttpApi::with_default_timeouts(peer_manager.clone());
@@ -1055,16 +1056,18 @@ mod tests {
         assert_eq!(peer.node, node);
     }
 
+    // HttpApi::with_default_timeouts constructs a working client.
     #[test]
-    fn default_timeout_builder_constructs_http_api() {
+    fn default_timeout_builder() {
         install_default_provider();
         let peer_manager = Arc::new(PeerManager::new());
         let api = HttpApi::with_default_timeouts(peer_manager.clone());
         assert!(Arc::ptr_eq(&api.peer_manager, &peer_manager));
     }
 
+    // https_base_url formats both IP and domain authorities.
     #[test]
-    fn https_base_url_uses_address_authority() {
+    fn https_base_url_authority() {
         let ipv4 = NetworkAddress::new_ipv4([127, 0, 0, 1], 3430);
         let domain = NetworkAddress::new_domain("node07.devnet.tape.network", 3430)
             .expect("domain");
@@ -1079,8 +1082,9 @@ mod tests {
         );
     }
 
+    // HTTP 410 on put_slice maps to ApiError::UploadWindowExpired.
     #[tokio::test]
-    async fn put_slice_410_maps_to_upload_window_expired() {
+    async fn put_slice_410_expired() {
         install_default_provider();
         let mut rng = thread_rng();
         let tls = EdKeypair::new(&mut rng);
@@ -1108,8 +1112,9 @@ mod tests {
         assert!(matches!(err, ApiError::UploadWindowExpired));
     }
 
+    // Rebuilds the pinned TLS client when a peer rotates its TLS key.
     #[tokio::test]
-    async fn rebuilds_client_when_peer_rotates_tls_key() {
+    async fn rebuilds_on_tls_rotation() {
         install_default_provider();
         let mut rng = thread_rng();
         let original_tls = EdKeypair::new(&mut rng);
@@ -1520,7 +1525,7 @@ mod tests {
     // read auth and object name are stamped on private reads, while non-private endpoints
     // (health, catalog) carry x-request-id only and never leak Authorization or x-tape-object-name
     #[tokio::test]
-    async fn stamps_read_auth_and_object_name_headers() {
+    async fn stamps_private_headers() {
         use axum::http::HeaderMap;
         use axum::routing::get;
         use tape_protocol::api::ReadAuth;

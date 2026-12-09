@@ -185,8 +185,9 @@ mod tests {
         TapeStore::new(MemoryStore::new())
     }
 
+    // Gateway store persists all raw tracks regardless of spool ownership.
     #[test]
-    fn persists_all_raw_tracks_without_spool_ownership() {
+    fn persists_raw_tracks() {
         let store = test_store();
         let first = Address::new_unique();
         let second = Address::new_unique();

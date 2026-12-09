@@ -173,8 +173,9 @@ mod tests {
         wincode::deserialize(&bytes).expect("decode list shares")
     }
 
+    // Lists active shares filtered by tape and by reader.
     #[tokio::test]
-    async fn lists_active_shares_by_tape_and_reader() {
+    async fn lists_active_shares() {
         let ctx = test_context().await;
         let app = AppState { context: ctx.clone() };
         let now = unix_now();

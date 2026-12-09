@@ -1139,7 +1139,7 @@ mod tests {
     // forward secrecy across encryption_index bumps: revoked Alice cannot decrypt
     // K1 or index-1 files, while remaining Bob reads both index-0 and index-1 files
     #[test]
-    fn forward_secrecy_encryption_index_rotation() {
+    fn forward_secrecy_key_rotation() {
         let tape = Address::new_unique();
         let authority = kp(1);
         let alice = kp(10);
@@ -1267,7 +1267,7 @@ mod tests {
 
     // forward secrecy across tape_number and tape_rewind_count changes (rewind/renew/re-reserve)
     #[test]
-    fn forward_secrecy_rewind_count_and_tape_number() {
+    fn forward_secrecy_tape_reset() {
         let tape = Address::new_unique();
         let authority = kp(1);
         let alice = kp(10);

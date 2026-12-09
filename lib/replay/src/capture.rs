@@ -1095,8 +1095,9 @@ mod tests {
         assert_eq!(captured.next_epoch, EpochNumber(1));
     }
 
+    // StartNetwork is a no-op after genesis.
     #[test]
-    fn start_network_is_noop_after_genesis() {
+    fn start_network_after_genesis() {
         let tape = Address::new_unique();
         let captured = capture(
             EpochNumber(1),
@@ -1240,8 +1241,9 @@ mod tests {
         assert!(matches!(result, Err(ParseError::EventMismatch(_))));
     }
 
+    // Captures blacklist additions as raw tracks.
     #[test]
-    fn captures_blacklist_add_as_raw_track() {
+    fn captures_blacklist_raw_track() {
         let node = Address::new_unique();
         let tape = Address::new_unique();
         let entry = BlacklistEntry::tape(Address::new_unique());
@@ -1501,8 +1503,9 @@ mod tests {
         }
     }
 
+    // Snapshot finalization buckets events under the current epoch.
     #[test]
-    fn snapshot_finalization_buckets_by_current_epoch() {
+    fn snapshot_finalization_bucket() {
         let old_epoch = EpochNumber(7);
         let new_epoch = EpochNumber(8);
         let snapshot_epoch = old_epoch;

@@ -699,8 +699,9 @@ mod tests {
         );
     }
 
+    // SetNetworkAddress decodes a domain network address.
     #[test]
-    fn set_network_address_decodes_domain_address() {
+    fn set_network_address_domain() {
         let network_address = NetworkAddress::new_domain("node07.devnet.tape.network", 3430)
             .expect("domain");
         let ix = build_set_network_address_ix(

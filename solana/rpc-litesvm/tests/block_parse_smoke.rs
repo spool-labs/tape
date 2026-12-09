@@ -22,8 +22,9 @@ const MINT_SIZE: usize = 82;
 /// Where a mint account holds its initialized flag
 const MINT_INITIALIZED_OFFSET: usize = 45;
 
+// A block fetched from LiteSVM parses cleanly through tape-replay.
 #[tokio::test]
-async fn fetched_block_is_parseable_by_tape_replay() {
+async fn fetched_block_parses() {
     let rpc = LiteSvmRpc::new();
     let payer = Keypair::new();
     let recipient = Pubkey::new_unique();

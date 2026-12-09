@@ -258,7 +258,7 @@ mod tests {
 
     // register_reader, get_reader, idempotent re-register, and close_reader work end-to-end on LiteSVM
     #[tokio::test]
-    async fn register_get_and_close_reader_lifecycle() {
+    async fn reader_lifecycle() {
         let cluster = Cluster::new();
         let rpc = cluster.client.rpc().rpc();
         rpc.add_program_from_file(tapedrive::ID, tapedrive_so_path())
@@ -388,7 +388,7 @@ mod tests {
 
     // get_reader rejects wrong-reader data and treats wrong-owner accounts as None
     #[tokio::test]
-    async fn get_reader_validates_owner_and_reader() {
+    async fn get_reader_validation() {
         let cluster = Cluster::new();
         let alice = Keypair::new(&mut rand::thread_rng());
         let bob = Keypair::new(&mut rand::thread_rng());
@@ -422,7 +422,7 @@ mod tests {
 
     // fetch_verified_readers chunks across >100 readers and filters out missing/corrupt/bad-alg/bad-owner keys
     #[tokio::test]
-    async fn fetch_verified_readers_filters_and_chunks() {
+    async fn fetch_verified_readers_batch() {
         let cluster = Cluster::new();
 
         // 105 valid readers (> MAX_ACCOUNTS_PER_CALL = 100)

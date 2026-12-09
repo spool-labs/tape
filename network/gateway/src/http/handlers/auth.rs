@@ -572,7 +572,7 @@ mod tests {
     // authority and delegate can read any private track (including Value/System) and queued object,
     // forward the exact client ReadAuth verbatim, and NEVER attach object_name (even when a name or header is present)
     #[test]
-    fn operator_reads_any_private_track_and_forwards_read_auth_verbatim() {
+    fn operator_private_read_auth() {
         let env = Env::new();
         let info = tape_row(TapeFlags::PRIVATE);
 
@@ -652,7 +652,7 @@ mod tests {
 
     // a reader with an active share reads a queued private object and is refused for other names
     #[test]
-    fn queued_private_signed_and_other_key() {
+    fn queued_private_signed() {
         let env = Env::new();
         let info = tape_row(TapeFlags::PRIVATE);
         let reader_addr = reader().pubkey().address();
@@ -757,7 +757,7 @@ mod tests {
     // folder shares resolve KeyKind::Name via URL or ObjectMetadataCol/PendingTracks (zero header!),
     // KeyKind::Chunk via x-tape-object-name, and forward both ReadAuth and object_name upstream
     #[test]
-    fn folder_share_by_name_metadata_and_header() {
+    fn folder_share_resolution() {
         let env = Env::new();
         let info = tape_row(TapeFlags::PRIVATE);
         let reader_addr = reader().pubkey().address();
@@ -907,7 +907,7 @@ mod tests {
 
     // KeyKind::Share keyring matches ONLY current tape.encryption_index (and rejects stale, staged, or child keyrings)
     #[test]
-    fn keyring_share_matches_current_encryption_index_only() {
+    fn keyring_current_encryption_index() {
         let env = Env::new();
         let info = tape_row(TapeFlags::PRIVATE); // encryption_index = 2
         let reader_addr = reader().pubkey().address();
@@ -946,7 +946,7 @@ mod tests {
 
     // expired, wrong-rewind-count, wrong-tape-number, rolled-back pending, invalidated, and rewound tracks are refused
     #[test]
-    fn rejects_stale_expired_invalidated_and_left() {
+    fn rejects_invalid_shares() {
         let env = Env::new();
         let mut info = tape_row(TapeFlags::PRIVATE);
         info.tree_start = TrackNumber(2);

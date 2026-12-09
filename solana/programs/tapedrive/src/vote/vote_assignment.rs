@@ -333,8 +333,9 @@ mod tests {
         oob.run(&[Check::err(TapeError::BadMember.into())]);
     }
 
+    // Rejects mismatched root, zero root, and invalid settings.
     #[test]
-    fn bad_root_and_zero_root_and_bad_settings() {
+    fn rejects_bad_root_and_settings() {
         let mut fixture = Fixture::new(permissionless_system());
         fixture.root = Hash::new_unique();
         fixture.run(&[Check::err(TapeError::BadVoteHash.into())]);
@@ -391,8 +392,9 @@ mod tests {
         ]);
     }
 
+    // Rejects duplicate member votes, wrong signer, and wrong epoch phase.
     #[test]
-    fn duplicate_member_and_wrong_signer_and_wrong_phase() {
+    fn rejects_invalid_voter_and_phase() {
         let mut replay = Fixture::new(permissionless_system());
         replay.signer_idx = 0; // already in pre_members
         replay.run(&[Check::err(TapeError::AlreadySigned.into())]);

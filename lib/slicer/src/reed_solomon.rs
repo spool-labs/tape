@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_slice_lengths_are_rejected() {
+    fn rejects_mismatched_slice_lengths() {
         let coder = test_coder();
         let data = make_data(10_000);
         let chunks = coder.encode(&data).expect("encode");
@@ -196,8 +196,9 @@ mod tests {
         assert!(matches!(coder.decode(&kept), Err(DecodeError::InvalidLayout)));
     }
 
+    // Rejects a slice index outside the group width.
     #[test]
-    fn an_index_outside_the_group_is_rejected() {
+    fn rejects_out_of_range_index() {
         let coder = test_coder();
         let data = make_data(10_000);
         let chunks = coder.encode(&data).expect("encode");

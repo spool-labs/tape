@@ -114,8 +114,9 @@ pub const fn snapshot_max_segment_bytes(total_groups: usize) -> usize {
 mod tests {
     use super::*;
 
+    // Snapshot chunk keys distinguish epoch, group, and chunk number.
     #[test]
-    fn chunk_key_distinguishes_epoch_group_chunk() {
+    fn chunk_key_uniqueness() {
         let base = snapshot_chunk_key(EpochNumber(9), VirtualGroup(3), ChunkNumber(0));
         assert_ne!(base, snapshot_chunk_key(EpochNumber(10), VirtualGroup(3), ChunkNumber(0)));
         assert_ne!(base, snapshot_chunk_key(EpochNumber(9), VirtualGroup(4), ChunkNumber(0)));
@@ -139,8 +140,9 @@ mod tests {
         assert!(matches!(err, SnapshotError::ChunkPayloadTooShort(4)));
     }
 
+    // Segment pack/unpack round-trips and strips trailing padding.
     #[test]
-    fn segment_round_trips_and_strips_padding() {
+    fn segment_round_trip() {
         let segment = b"hello";
         let mut padded = pack_segment(segment);
         assert_eq!(unpack_segment(&padded).unwrap(), segment);
@@ -156,8 +158,9 @@ mod tests {
         assert!(unpack_segment(&bad).is_err());
     }
 
+    // snapshot_outer_k scales with the active group count.
     #[test]
-    fn snapshot_outer_k_scales_with_group_count() {
+    fn snapshot_outer_k_scaling() {
         assert_eq!(snapshot_outer_k(0), 0);
         assert_eq!(snapshot_outer_k(1), 1);
         assert_eq!(snapshot_outer_k(3), 1);

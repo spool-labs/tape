@@ -450,8 +450,9 @@ mod tests {
         assert_eq!(parsed.transactions[0].tx_id, Some(Txid::from(signature)));
     }
 
+    // Merging transactions preserves transaction boundaries for optional events.
     #[test]
-    fn test_merge_transactions_keeps_transaction_boundaries_for_optional_events() {
+    fn merge_optional_event_boundaries() {
         use crate::event::TapedriveEvent;
         use tape_api::event::TrackWritten;
 
@@ -521,8 +522,9 @@ mod tests {
         }
     }
 
+    // Merging transactions preserves instruction order.
     #[test]
-    fn test_merge_transactions_preserves_instruction_order() {
+    fn merge_instruction_order() {
         let sync_node = Address::new_unique();
         let tx1 = ParsedTransaction {
             tx_id: None,
@@ -740,8 +742,9 @@ mod tests {
         }
     }
 
+    // Parsing interleaves inner instructions by outer instruction index.
     #[test]
-    fn test_parse_transaction_interleaves_inner_instructions_by_outer_index() {
+    fn parse_inner_instruction_order() {
         let accounts = WriteAccounts::new();
         let inner_data = b"inner raw";
         let outer_data = b"outer raw";
@@ -1175,8 +1178,9 @@ mod tests {
         }
     }
 
+    // Typed block conversion rejects malformed account keys.
     #[test]
-    fn typed_conversion_rejects_malformed_account_keys() {
+    fn typed_malformed_account_keys() {
         let valid_key = Pubkey::new_unique();
         let mut message = raw_message(
             &[valid_key],
@@ -1257,8 +1261,9 @@ mod tests {
         }
     }
 
+    // Typed block conversion rejects malformed loaded addresses.
     #[test]
-    fn typed_conversion_rejects_malformed_loaded_addresses() {
+    fn typed_malformed_loaded_addresses() {
         let valid_key = Pubkey::new_unique();
         let mut meta = typed_meta();
         meta.loaded_addresses = OptionSerializer::Some(UiLoadedAddresses {
@@ -1270,8 +1275,9 @@ mod tests {
         assert!(wire::Block::try_from(block).is_err());
     }
 
+    // Typed block conversion rejects out-of-range account and program indices.
     #[test]
-    fn typed_conversion_rejects_out_of_range_indices() {
+    fn typed_out_of_range_indices() {
         let valid_key = Pubkey::new_unique();
         let program_out_of_range = typed_block(
             raw_message(
@@ -1304,8 +1310,9 @@ mod tests {
         assert!(wire::Block::try_from(account_out_of_range).is_err());
     }
 
+    // Typed block conversion rejects malformed signatures and instruction data.
     #[test]
-    fn typed_conversion_rejects_malformed_signature_and_instruction_data() {
+    fn typed_malformed_sig_and_data() {
         let valid_key = Pubkey::new_unique();
         let malformed_signature = typed_block(
             raw_message(&[valid_key], vec![]),

@@ -384,8 +384,9 @@ mod tests {
         assert_eq!(peer.node, node);
     }
 
+    // peers_for_tls_pubkey resolves the registered peer.
     #[test]
-    fn peers_for_tls_pubkey_returns_peer() {
+    fn tls_pubkey_lookup() {
         let pm = PeerManager::new();
         let node = address(8);
         let peer = make_peer(node, 8008);

@@ -101,8 +101,9 @@ mod tests {
         assert!(matches!(err, RpcError::Deserialization(_)));
     }
 
+    // Missing snapshot tape propagates AccountNotFound.
     #[tokio::test]
-    async fn missing_snapshot_tape_propagates_account_not_found() {
+    async fn missing_snapshot_tape() {
         let client = client();
         let err = client
             .get_snapshot_tape(EpochNumber(99))

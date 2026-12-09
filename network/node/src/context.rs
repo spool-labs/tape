@@ -338,6 +338,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
         let blocks = Arc::new(BlockHandle::new(
             node_address,
             Arc::clone(&vote_keypair),
+            params.thresholds.certify as u8,
         ));
 
         Ok(Arc::new(NodeContext {

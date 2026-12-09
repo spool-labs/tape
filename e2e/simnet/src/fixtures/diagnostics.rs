@@ -691,8 +691,9 @@ mod tests {
         }
     }
 
+    // Missing baseline items mark the diagnostics diff unclean.
     #[test]
-    fn missing_baseline_items_make_diff_unclean() {
+    fn missing_baseline_diff_unclean() {
         let tape = Address::new_unique();
         let track = Address::new_unique();
 

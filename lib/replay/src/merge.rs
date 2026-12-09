@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_start_network_consumes_no_event() {
+    fn merge_start_network() {
         // StartNetwork emits no event, and the advance after it keeps its own.
         let instructions = vec![
             emitted(RawInstruction::StartNetwork, vec![]),
@@ -945,8 +945,9 @@ mod tests {
         }
     }
 
+    // Merging an eviction proposal rejects a mismatched target.
     #[test]
-    fn merge_eviction_proposal_rejects_wrong_target() {
+    fn eviction_proposal_wrong_target() {
         let node = Address::new_unique();
         let proposed = VoteProposed {
             kind: VoteKind::Eviction as u64,
@@ -965,8 +966,9 @@ mod tests {
         assert!(merged.is_err());
     }
 
+    // A landing eviction vote merges into a NodeEvicted event.
     #[test]
-    fn merge_eviction_landing_emits_node_evicted() {
+    fn eviction_landing() {
         let node = Address::new_unique();
         let evicted = NodeEvicted {
             node,
@@ -992,8 +994,9 @@ mod tests {
         }
     }
 
+    // A non-landing eviction vote produces no output event.
     #[test]
-    fn merge_eviction_non_landing_vote_produces_nothing() {
+    fn eviction_non_landing_vote() {
         let node = Address::new_unique();
 
         let merged = merge(vec![emitted(
@@ -1629,8 +1632,9 @@ mod tests {
         }
     }
 
+    // All instructions with required events reject a mismatched event type.
     #[test]
-    fn merge_required_events_wrong_event_type_all() {
+    fn merge_required_wrong_event_type() {
         for raw in required_events_missing_cases() {
             let result = merge(vec![emitted(raw, vec![required_event_mismatch_case()])]);
             assert!(matches!(result, Err(ParseError::EventMismatch(_))));
@@ -1929,8 +1933,9 @@ mod tests {
         }
     }
 
+    // Merges vote invalidation and handles zero-event member votes.
     #[test]
-    fn merge_vote_invalidation_and_zero_event_member_votes() {
+    fn merge_vote_invalidation() {
         let track = Address::new_unique();
         // Individual votes below threshold emit zero events and merge cleanly to empty.
         let skipped = merge(vec![

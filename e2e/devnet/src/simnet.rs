@@ -695,8 +695,9 @@ fn upload_retry_delay(attempt: u32) -> Duration {
 mod tests {
     use super::*;
 
+    // Reserving a tape succeeds after chain initialization.
     #[test]
-    fn reserve_tape_succeeds_after_chain_init() {
+    fn reserve_tape_after_init() {
         let handle = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(|| {

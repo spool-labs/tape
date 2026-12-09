@@ -279,7 +279,7 @@ mod tests {
     // A payload that is inline unnamed but not with its name must take the
     // coded path, and its etag must be the coded commitment.
     #[tokio::test]
-    async fn named_etag_follows_the_trailer_budget() {
+    async fn named_etag_trailer_budget() {
         let name = b"obj-23-4643.txt";
         let data = blob(MAX_INLINE_WRITE);
         let key_input = to_key_input(name, ContentType::Unknown, StorageUnits::zero());

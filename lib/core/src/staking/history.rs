@@ -97,8 +97,9 @@ mod tests {
         EpochNumber(n)
     }
 
+    // RateSpan contains its start epoch and excludes its end epoch.
     #[test]
-    fn span_contains_start_and_excludes_end() {
+    fn span_half_open_bounds() {
         let span = RateSpan::new(
             Address::from([7; 32]),
             epoch(10),

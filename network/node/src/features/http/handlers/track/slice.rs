@@ -227,22 +227,25 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     }
 
     // Idempotent check BEFORE closed-epoch lockout: a retry for a slice we
-    // already hold returns 200 OK even after the epoch turns, and re-ensures
-    // our deterministic receipt is recorded for the current epoch.
+    // already hold returns 200 OK even after the epoch turns, but only signs
+    // and broadcasts a receipt while the track is still `Registered` in the
+    // current epoch (never for already-certified or prior-epoch tracks).
     if state
         .context
         .store
         .has_slice(spool_id, track_key)
         .map_err(store_error)?
     {
-        state.context.blocks.record_local_slice(
-            &protocol_state,
-            epoch,
-            track_key,
-            track.group,
-            leaf_pos,
-            track.value_hash,
-        );
+        if is_track_certifiable_in_epoch(&state, epoch, track_key, &track)? {
+            state.context.blocks.record_local_slice(
+                &protocol_state,
+                epoch,
+                track_key,
+                track.group,
+                leaf_pos,
+                track.value_hash,
+            );
+        }
         return Ok(StatusCode::OK);
     }
 
@@ -300,18 +303,46 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
         .await
         .map_err(store_error)?;
     state.context.metrics.add_uploaded(data_len);
-    state.context.blocks.record_local_slice(
-        &protocol_state,
-        epoch,
-        track_key,
-        track.group,
-        leaf_pos,
-        track.value_hash,
-    );
+    if is_track_certifiable_in_epoch(&state, epoch, track_key, &track)? {
+        state.context.blocks.record_local_slice(
+            &protocol_state,
+            epoch,
+            track_key,
+            track.group,
+            leaf_pos,
+            track.value_hash,
+        );
+    }
 
     debug!(track_id = %track_id, spool_id = %spool_id, "http put_slice success");
 
     Ok(StatusCode::OK)
+}
+
+fn is_track_certifiable_in_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    state: &AppState<Db, Cluster, Blockchain>,
+    current_epoch: tape_core::types::EpochNumber,
+    track_key: Address,
+    track: &tape_core::track::types::CompressedTrack,
+) -> Result<bool, RouteError> {
+    if !track.is_coded() || !track.is_registered() {
+        return Ok(false);
+    }
+
+    match state
+        .context
+        .store
+        .get_object_info(track_key)
+        .map_err(store_error)?
+    {
+        Some(ObjectInfo::Valid {
+            registered_epoch,
+            certified_epoch: None,
+            ..
+        }) => Ok(registered_epoch == current_epoch),
+        Some(_) => Ok(false),
+        None => Ok(state.context.pending.apply_to_track(track_key, None).is_some()),
+    }
 }
 
 fn is_upload_window_expired<Db: Store, Cluster: Api, Blockchain: Rpc>(
@@ -1205,7 +1236,7 @@ mod tests {
         }
 
         // AdvanceEpoch: an idempotent retry for an already-held slice MUST still
-        // return 200 OK (checked before 410)!
+        // return 200 OK (checked before 410), and MUST NOT sign a receipt for the new epoch!
         let mut next_state = (*ctx.state()).clone();
         next_state.current.epoch.id = epoch.next();
         ctx.set_state(next_state).expect("advance state epoch");
@@ -1218,6 +1249,15 @@ mod tests {
         .expect("idempotent retry after epoch advance")
         .into_response();
         assert_eq!(retry.status(), StatusCode::OK);
+        {
+            let cache = ctx.blocks.cache().lock().unwrap();
+            assert!(
+                cache
+                    .get_sig(epoch.next(), live_group, &track_address, leaf_pos as u8)
+                    .is_none(),
+                "prior-epoch held slice must not sign a receipt for the new epoch"
+            );
+        }
 
         // Drop the local slice on the previous-epoch track: now upload MUST return 410 Gone.
         ctx.store
@@ -1334,6 +1374,62 @@ mod tests {
 
         assert!(matches!(result, Err(RouteError::BadRequest(_))));
         assert!(!is_polled, "the body was read for a raw track");
+    }
+
+    // An empty idempotent PUT for an already-certified held slice returns 200 OK
+    // without signing or queueing a receipt (blocks the 4,096 old-track cache-fill DoS).
+    #[tokio::test]
+    async fn put_slice_certified_skips_receipt() {
+        let ctx = test_context().await;
+        let epoch = ctx.state().epoch();
+        let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
+
+        // Pre-seed the slice on disk and mark the track already Certified in this epoch.
+        ctx.store
+            .put_slice(owned_spool, track_address, payload.data.clone())
+            .expect("seed held slice");
+        let mut track_row = ctx.store.get_track(track_address).unwrap().unwrap();
+        let leaf_pos = track_row.group.position_of(owned_spool).unwrap();
+        let live_group = GroupFold::new(ctx.state().current.epoch.total_groups)
+            .unwrap()
+            .live_group(track_row.group);
+        track_row.state = TrackState::Certified as u8;
+        ctx.store
+            .put_track(track_address, track_row)
+            .expect("mark track certified");
+        ctx.store
+            .put_object_info(
+                track_address,
+                ObjectInfo::Valid {
+                    track_address,
+                    registered_epoch: epoch,
+                    certified_epoch: Some(epoch),
+                    slot: SlotNumber(10),
+                },
+            )
+            .expect("mark object certified");
+
+        let response = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::empty()),
+        )
+        .await
+        .expect("idempotent PUT on certified held slice")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut cache = ctx.blocks.cache().lock().unwrap();
+        assert!(
+            cache
+                .get_sig(epoch, live_group, &track_address, leaf_pos as u8)
+                .is_none(),
+            "certified track must not enter receipt cache"
+        );
+        assert!(
+            cache.drain_outbound().is_empty(),
+            "certified track must not queue an outbound peer receipt"
+        );
     }
 
     // a writable track does read the body, and an oversized one still hits the limit

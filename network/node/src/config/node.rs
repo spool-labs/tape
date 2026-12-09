@@ -887,8 +887,9 @@ recovery:
         assert_eq!(GenesisPreset::Mainnet.config(&tapenet), Ok(GenesisConfig::mainnet()));
     }
 
+    // Default config path points to node.yaml.
     #[test]
-    fn default_config_path_points_to_node_yaml() {
+    fn default_config_path_name() {
         let path = default_config_path();
         assert!(path.to_string_lossy().contains("node.yaml"));
     }

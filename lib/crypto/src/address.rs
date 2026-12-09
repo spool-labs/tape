@@ -248,8 +248,9 @@ mod tests {
         assert_eq!(address.to_bytes(), pubkey.to_bytes());
     }
 
+    // Valid Ed25519 address bytes convert to a Solana Pubkey.
     #[test]
-    fn address_converts_to_pubkey_for_valid_ed25519_bytes() {
+    fn address_to_pubkey_valid() {
         let mut rng = rand::thread_rng();
         let keypair = Keypair::new(&mut rng);
         let address = keypair.address();
@@ -258,8 +259,9 @@ mod tests {
         assert_eq!(recovered, keypair.pubkey());
     }
 
+    // Invalid Ed25519 address bytes fail conversion to a Solana Pubkey.
     #[test]
-    fn address_conversion_to_pubkey_fails_for_invalid_ed25519_bytes() {
+    fn address_to_pubkey_invalid() {
         let program_id = Address::from([9u8; Address::LEN]);
         let (address, _) = Address::find_program_address(&[b"invalid-ed25519"], &program_id);
 

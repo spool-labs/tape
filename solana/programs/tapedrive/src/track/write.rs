@@ -267,9 +267,9 @@ mod tests {
         key_case(KeyInput::Chunk(GIVEN), BlobData::Coded(blob), KeyKind::Chunk, GIVEN);
     }
 
-    // a keyring track (`KeyKind::Share`) succeeds when marked private via track flags or tape flags
+    // a keyring track (`KeyKind::Share`) requires private flags (track or tape) and a non-zero hash
     #[test]
-    fn share_key_requires_private_and_nonzero_hash() {
+    fn share_key() {
         let inline = BlobData::Inline(PAYLOAD.to_vec());
         let coded = BlobData::Coded(blob_of(MAX_GROUP_SIZE, TAPENET_PROFILE));
 

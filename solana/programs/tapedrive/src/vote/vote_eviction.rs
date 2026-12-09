@@ -342,8 +342,9 @@ mod tests {
         ]);
     }
 
+    // Rejects eviction votes in the wrong phase or replayed by the same signer.
     #[test]
-    fn vote_eviction_wrong_phase_and_replay() {
+    fn eviction_wrong_phase_replay() {
         let mut closing = Fixture::new();
         closing.phase = EpochPhase::Closing as u64;
         closing.run(&[Check::err(TapeError::BadEpochState.into())]);
@@ -353,8 +354,9 @@ mod tests {
         replay.run(&[Check::err(TapeError::AlreadySigned.into())]);
     }
 
+    // Eviction lands under trusted and group supermajority thresholds.
     #[test]
-    fn vote_eviction_trusted_and_group_supermajority() {
+    fn eviction_supermajority() {
         let narrow = Fixture::narrow();
         narrow.run(&[
             Check::success(),

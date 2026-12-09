@@ -89,6 +89,8 @@ tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_support
 [dev-dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+curve25519-dalek = { workspace = true }
+sha2 = { workspace = true }
 tempfile = "3"
 solana-keypair = { workspace = true }
 solana-signature = { workspace = true }

@@ -215,8 +215,9 @@ mod tests {
         assert_eq!(queue.len(), 1);
     }
 
+    // An unmatched parent returns Broken without appending the block.
     #[test]
-    fn unmatched_parent_returns_broken_without_appending() {
+    fn unmatched_parent_broken() {
         let mut queue = PendingBlocks::new(None);
         let h0 = Hash::new_unique();
         queue.append(block(10, h0, Hash::new_unique()));

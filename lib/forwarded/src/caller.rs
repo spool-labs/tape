@@ -60,7 +60,7 @@ mod tests {
 
     // behind a trusted proxy the forwarded client becomes the caller
     #[test]
-    fn trusted_peer_yields_the_forwarded_client() {
+    fn trusted_peer_forwarded() {
         let trusted = [block("10.0.0.1")];
         let headers = forwarded("198.51.100.9");
 
@@ -97,7 +97,7 @@ mod tests {
 
     // an unparseable chain falls back to the peer rather than dropping the caller
     #[test]
-    fn garbage_forwarded_header_falls_back_to_peer() {
+    fn garbage_header_fallback() {
         let trusted = [block("10.0.0.1")];
         let headers = forwarded("not-an-ip");
 

@@ -269,8 +269,9 @@ mod tests {
         );
     }
 
+    // delete_snapshot_epochs_except preserves the kept epoch.
     #[test]
-    fn delete_snapshot_epochs_except_keeps_one() {
+    fn delete_epochs_except_one() {
         let store = test_store();
         let keep = EpochNumber(20);
         let group = VirtualGroup(0);

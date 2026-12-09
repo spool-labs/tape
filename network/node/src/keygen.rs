@@ -179,8 +179,9 @@ mod tests {
         assert!(dir.path().join("node.yaml").exists());
     }
 
+    // Generated YAML parses cleanly as NodeConfig.
     #[test]
-    fn generated_yaml_parses_as_node_config() {
+    fn generated_node_yaml() {
         let dir = TempDir::new().unwrap();
         generate_bundle(dir.path(), "test-node", None).unwrap();
 

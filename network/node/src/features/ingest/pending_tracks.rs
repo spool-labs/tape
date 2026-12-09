@@ -974,8 +974,9 @@ mod tests {
         assert_eq!(pending_view, Some(state));
     }
 
+    // Certifying a registered pending track marks it certified.
     #[test]
-    fn certify_after_register_returns_certified() {
+    fn certify_after_register() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -1008,8 +1009,9 @@ mod tests {
         assert_eq!(pending_view.tape, in_store.tape);
     }
 
+    // Certifying a track absent from disk and pending state is a no-op.
     #[test]
-    fn certify_without_disk_or_register_does_nothing() {
+    fn certify_unknown_noop() {
         let pending = PendingTracks::new();
         let track = Address::new_unique();
 
@@ -1032,8 +1034,9 @@ mod tests {
         assert!(pending.is_empty());
     }
 
+    // Dropping one slot keeps pending updates from other slots for the same track.
     #[test]
-    fn drop_slot_keeps_other_slots_for_same_track() {
+    fn drop_slot_keeps_siblings() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -1103,8 +1106,9 @@ mod tests {
         );
     }
 
+    // track_data returns None after its slot is dropped.
     #[test]
-    fn track_data_returns_none_after_drop() {
+    fn track_data_after_drop() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -1121,8 +1125,9 @@ mod tests {
         assert!(pending.track_data(track).is_none());
     }
 
+    // registered_tracks_by_tape returns only pending uncertified tracks.
     #[test]
-    fn registered_tracks_by_tape_returns_pending_only() {
+    fn registered_tracks_pending_only() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let other_tape = Address::new_unique();
@@ -1155,8 +1160,9 @@ mod tests {
         }
     }
 
+    // A named object becomes readable on registration and disappears on rollback.
     #[test]
-    fn named_object_is_readable_on_registration_and_rolls_back_with_it() {
+    fn named_object_pending_rollback() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -1184,8 +1190,9 @@ mod tests {
         assert!(pending.named_object(tape, b"index.html").is_none());
     }
 
+    // Named object lookup returns the newest readable track and reverts on rollback.
     #[test]
-    fn named_object_uses_newest_readable_track_and_reverts_on_rollback() {
+    fn named_object_overwrite_rollback() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let first_track = Address::new_unique();
@@ -1225,8 +1232,9 @@ mod tests {
         assert_eq!(reverted.size, 10);
     }
 
+    // A certified inline named object is immediately visible.
     #[test]
-    fn certified_inline_named_object_is_immediately_visible() {
+    fn certified_inline_visible() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let track = Address::new_unique();
@@ -1525,7 +1533,7 @@ mod tests {
 
     // RotateKey and SetDelegate fold on top of already-finalized tapes and roll back on drop_slot
     #[test]
-    fn pending_advance_encryption_index_and_set_delegate_on_finalized_tape() {
+    fn pending_rotate_and_delegate() {
         let pending = PendingTracks::new();
         let tape = Address::new_unique();
         let delegate = Address::new_unique();
@@ -1560,7 +1568,7 @@ mod tests {
 
     // Pending share overlay merges with TapeStore, filters inactive rows, and rolls back on drop_slot
     #[test]
-    fn pending_shares_merge_filter_and_rollback() {
+    fn pending_shares_overlay() {
         use tape_store_memory::MemoryStore;
 
         let store = TapeStore::new(MemoryStore::new());

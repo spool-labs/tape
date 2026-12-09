@@ -989,8 +989,9 @@ mod tests {
         assert_eq!(tree.root, root_new2);
     }
 
+    // root_from_leaf_hashes matches building the tree with add_leaf.
     #[test]
-    fn root_from_leaf_hashes_matches_add_leaf() {
+    fn root_from_hashes_matches_insert() {
         let data: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 100]).collect();
 
         // Build tree via add_leaf (hashes raw data)
@@ -1092,8 +1093,9 @@ mod tests {
         assert!(tree.proof_at_n::<2>(0).is_ok());
     }
 
+    // create_proof_from_leaf_hashes matches MerkleTree::create_proof.
     #[test]
-    fn create_proof_from_leaf_hashes_matches_create_proof() {
+    fn proof_from_hashes_matches_tree() {
         let data = [
             b"hello".to_vec(),
             b"world".to_vec(),
@@ -1151,8 +1153,9 @@ mod tests {
         );
     }
 
+    // update_leaf_hash matches update_leaf.
     #[test]
-    fn update_leaf_hash_matches_update_leaf() {
+    fn update_hash_matches_update() {
         let data = [
             b"hello".to_vec(),
             b"world".to_vec(),
@@ -1186,8 +1189,9 @@ mod tests {
         assert_eq!(raw_tree, hash_tree);
     }
 
+    // remove_leaf_hash matches remove_leaf.
     #[test]
-    fn remove_leaf_hash_matches_remove_leaf() {
+    fn remove_hash_matches_remove() {
         let data = [
             b"hello".to_vec(),
             b"world".to_vec(),
