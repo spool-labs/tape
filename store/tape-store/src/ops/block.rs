@@ -1,5 +1,7 @@
 //! Block certification store operations and `tape_blocks::BlockStore` adapter.
 
+use std::collections::HashMap;
+
 use tape_blocks::{BlockRecord, BlockStore};
 use tape_core::spooler::GroupIndex;
 use tape_core::types::EpochNumber;
@@ -243,6 +245,123 @@ impl<S: Store> BlockStore for TapeBlockStore<'_, S> {
     }
 }
 
+/// Write-buffered `BlockStore` adapter that stages `BlockCol` and `BlockTurnCol`
+/// updates in memory until [`Self::commit`] flushes them in one atomic `WriteBatch`.
+///
+/// Callers can run `ingest_block` against `StagedBlockStore`, apply idempotent
+/// side effects (such as `set_certified`) first, and commit the block rows last so
+/// a mid-slot crash never leaves a finalized block recorded without its tracks
+/// marked `Certified`.
+pub struct StagedBlockStore<'a, S: Store> {
+    store: &'a TapeStore<S>,
+    blocks: HashMap<(EpochNumber, GroupIndex, Hash), BlockRecord>,
+    turns: HashMap<(EpochNumber, GroupIndex, u64), Hash>,
+}
+
+impl<'a, S: Store> StagedBlockStore<'a, S> {
+    pub fn new(store: &'a TapeStore<S>) -> Self {
+        Self {
+            store,
+            blocks: HashMap::new(),
+            turns: HashMap::new(),
+        }
+    }
+
+    /// Atomically commit all staged `BlockCol` and `BlockTurnCol` writes.
+    pub fn commit(self) -> Result<()> {
+        if self.blocks.is_empty() && self.turns.is_empty() {
+            return Ok(());
+        }
+
+        let mut batch = WriteBatch::new();
+        for ((epoch, group, block_id), record) in self.blocks {
+            let key = wincode::serialize(&BlockKey::new(epoch, group, block_id))
+                .map_err(|e| TapeStoreError::Serialization(format!("block_proposal key: {e}")))?;
+            let val = wincode::serialize(&record)
+                .map_err(|e| TapeStoreError::Serialization(format!("block_proposal value: {e}")))?;
+            batch.put_owned(BlockCol::CF_NAME, key, val);
+        }
+        for ((epoch, group, turn), block_id) in self.turns {
+            let key = wincode::serialize(&BlockTurnKey::new(epoch, group, turn))
+                .map_err(|e| TapeStoreError::Serialization(format!("block_turn key: {e}")))?;
+            let val = wincode::serialize(&block_id)
+                .map_err(|e| TapeStoreError::Serialization(format!("block_turn value: {e}")))?;
+            batch.put_owned(BlockTurnCol::CF_NAME, key, val);
+        }
+
+        self.store.inner().inner().write_batch(batch)?;
+        Ok(())
+    }
+}
+
+impl<S: Store> BlockStore for StagedBlockStore<'_, S> {
+    type Error = TapeStoreError;
+
+    fn get_block(
+        &self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        block_id: &Hash,
+    ) -> Result<Option<BlockRecord>> {
+        if let Some(rec) = self.blocks.get(&(epoch, group, *block_id)) {
+            return Ok(Some(rec.clone()));
+        }
+        self.store.get_block_proposal(epoch, group, block_id)
+    }
+
+    fn put_block(
+        &mut self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        block_id: Hash,
+        record: &BlockRecord,
+    ) -> Result<()> {
+        self.blocks.insert((epoch, group, block_id), record.clone());
+        Ok(())
+    }
+
+    fn get_turn_block(
+        &self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        turn: u64,
+    ) -> Result<Option<Hash>> {
+        if let Some(&id) = self.turns.get(&(epoch, group, turn)) {
+            return Ok(Some(id));
+        }
+        self.store.get_block_turn(epoch, group, turn)
+    }
+
+    fn put_turn_block(
+        &mut self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        turn: u64,
+        block_id: Hash,
+    ) -> Result<()> {
+        self.turns.insert((epoch, group, turn), block_id);
+        Ok(())
+    }
+
+    fn iter_group_blocks(
+        &self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+    ) -> Result<Vec<(Hash, BlockRecord)>> {
+        let mut merged: HashMap<Hash, BlockRecord> = self
+            .store
+            .iter_group_blocks(epoch, group)?
+            .into_iter()
+            .collect();
+        for (&(e, g, id), rec) in &self.blocks {
+            if e == epoch && g == group {
+                merged.insert(id, rec.clone());
+            }
+        }
+        Ok(merged.into_iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +460,63 @@ mod tests {
         assert!(store.iter_group_blocks(e1, g0).unwrap().is_empty());
         assert!(store.get_block_turn(e1, g0, 10).unwrap().is_none());
         assert_eq!(store.iter_group_blocks(e2, g0).unwrap().len(), 1);
+    }
+
+    // StagedBlockStore holds writes in memory until commit() flushes them atomically,
+    // so an uncommitted crash leaves underlying store untouched for idempotent replay.
+    #[test]
+    fn staged_block_commit() {
+        let store = test_store();
+        let epoch = EpochNumber(1);
+        let group = GroupIndex(0);
+        let track = Address::new([0x55; 32]);
+        let receipts = Hash::from([0xBB; 32]);
+        let entries = vec![BlockTrackEntry::new(track, SpoolMask::first_n(14))];
+        let leader_node = Address::new([0x01; 32]);
+        let block_id = compute_block_id(
+            epoch,
+            group,
+            1,
+            0,
+            &leader_node,
+            &receipts,
+            &[],
+            &entries,
+        );
+        let input = BlockInput {
+            block_id,
+            epoch,
+            group,
+            turn: 1,
+            slot: SlotNumber(10),
+            seq: 0,
+            leader_spool: 0,
+            leader_node,
+            receipts_root: receipts,
+            parents: vec![],
+            tracks: entries,
+        };
+
+        // Drop without commit -> simulates a crash before block rows commit.
+        {
+            let mut staged = StagedBlockStore::new(&store);
+            let out = ingest_block(&mut staged, &input, 1).unwrap();
+            assert!(out.accepted);
+            assert_eq!(out.certified_tracks, vec![track]);
+            // Visible inside the staged overlay, invisible in the underlying store.
+            assert!(staged.get_block(epoch, group, &block_id).unwrap().is_some());
+            assert!(store.get_block_proposal(epoch, group, &block_id).unwrap().is_none());
+            assert!(store.get_block_turn(epoch, group, 1).unwrap().is_none());
+        }
+
+        // Replaying the same block after the simulated crash succeeds and re-emits certified_tracks.
+        let mut staged = StagedBlockStore::new(&store);
+        let out = ingest_block(&mut staged, &input, 1).unwrap();
+        assert!(out.accepted);
+        assert_eq!(out.certified_tracks, vec![track]);
+        staged.commit().unwrap();
+
+        assert!(store.get_block_proposal(epoch, group, &block_id).unwrap().is_some());
+        assert_eq!(store.get_block_turn(epoch, group, 1).unwrap(), Some(block_id));
     }
 }

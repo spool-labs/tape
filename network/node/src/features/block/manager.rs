@@ -385,7 +385,7 @@ where
             return Ok(());
         }
 
-        let Some(curr_slot) = self
+        let Some(sync_slot) = self
             .context
             .store
             .get_sync_cursor()
@@ -393,6 +393,11 @@ where
         else {
             return Ok(());
         };
+
+        // Skipped Solana slots do not dispatch a block batch to StoreManager, so
+        // `sync_cursor` stays at the last produced slot. Advance `curr_slot` with
+        // live ingest progress when at tip so leader turns never freeze on skips.
+        let curr_slot = effective_turn_slot(sync_slot, &self.context.ingest.progress());
 
         let state = self.context.state();
         let current_epoch = state.current.epoch.id;
@@ -1194,6 +1199,16 @@ fn effective_leader_window(raw: u64) -> u64 {
     }
 }
 
+fn effective_turn_slot(
+    sync_slot: SlotNumber,
+    progress: &crate::core::ingest::IngestProgress,
+) -> SlotNumber {
+    let progress_slot = progress
+        .last_dispatched_slot()
+        .max(progress.known_tip().unwrap_or(0));
+    SlotNumber(sync_slot.0.max(progress_slot))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1931,5 +1946,36 @@ mod tests {
         )
         .expect("unfinalized_tips");
         assert_eq!(tips, vec![b2_id]);
+    }
+
+    // Skipped Solana slots freeze `sync_cursor`; `effective_turn_slot` advances
+    // with ingest progress (`last_dispatched_slot` / `known_tip`) so leader turns
+    // do not stall behind chain tip.
+    #[test]
+    fn skipped_slot_turn() {
+        let bus = crate::core::ingest::IngestBus::new();
+        let progress = bus.progress();
+        // Before live progress arrives, falls back to sync_cursor.
+        assert_eq!(
+            effective_turn_slot(SlotNumber(100), &progress),
+            SlotNumber(100)
+        );
+        // Catch-up skipped window advances last_dispatched_slot.
+        progress.record_dispatched(125);
+        assert_eq!(
+            effective_turn_slot(SlotNumber(100), &progress),
+            SlotNumber(125)
+        );
+        // Near-tip skipped slot advances known_tip beyond last_dispatched_slot.
+        progress.record_tip(132);
+        assert_eq!(
+            effective_turn_slot(SlotNumber(100), &progress),
+            SlotNumber(132)
+        );
+        // Never moves backwards below sync_cursor.
+        assert_eq!(
+            effective_turn_slot(SlotNumber(200), &progress),
+            SlotNumber(200)
+        );
     }
 }

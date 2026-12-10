@@ -278,6 +278,42 @@ mod tests {
         assert!(!ingest_block(&mut store, &b2, FINALITY).unwrap().accepted);
     }
 
+    // Recycling an already-certified track must not wake the active-tail rule,
+    // while packing a mix containing at least one uncertified track still must.
+    #[test]
+    fn recycled_track_idle() {
+        let mut store = MemoryBlockStore::new();
+        let t_cert = track_entry(1);
+        let t_new = track_entry(2);
+
+        // Finalize block 1 containing `t_cert` across 7 distinct leaders.
+        let mut prev = None;
+        for s in 0..7u8 {
+            let parents = prev.into_iter().collect();
+            let tracks = if s == 0 { vec![t_cert] } else { vec![] };
+            let b = make_block(1 + u64::from(s), 100 + u64::from(s) * 10, s, parents, tracks);
+            ingest_block(&mut store, &b, FINALITY).unwrap();
+            prev = Some(b.block_id);
+        }
+        assert!(!has_unfinalized_tracks(&store, EPOCH, GROUP, |_, _| true).unwrap());
+
+        // Byzantine leader recycles already-certified `t_cert` during quiet idle.
+        let b_recycle = make_block(20, 300, 8, vec![prev.unwrap()], vec![t_cert]);
+        ingest_block(&mut store, &b_recycle, FINALITY).unwrap();
+        assert!(
+            !has_unfinalized_tracks(&store, EPOCH, GROUP, |_, _| true).unwrap(),
+            "recycled certified track must not trigger empty confirmation blocks"
+        );
+
+        // A block containing a genuinely uncertified track alongside `t_cert` still wakes confirmers.
+        let b_mixed = make_block(21, 310, 9, vec![b_recycle.block_id], vec![t_cert, t_new]);
+        ingest_block(&mut store, &b_mixed, FINALITY).unwrap();
+        assert!(
+            has_unfinalized_tracks(&store, EPOCH, GROUP, |_, _| true).unwrap(),
+            "uncertified track must still wake confirming leaders"
+        );
+    }
+
     // Receipts root commits to the exact ordered set of signatures.
     #[test]
     fn receipts_root_ordering() {

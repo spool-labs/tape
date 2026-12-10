@@ -48,7 +48,7 @@ mod track_scan;
 pub use audit_log::AuditOps;
 pub use auth_state::AuthStateOps;
 pub use credential::CredentialOps;
-pub use block::{BlockOps, TapeBlockStore};
+pub use block::{BlockOps, StagedBlockStore, TapeBlockStore};
 pub use event_log::EventLogOps;
 pub use ledger::{LedgerOps, ReserveOutcome, ReserveRequest};
 pub use meta::MetaOps;

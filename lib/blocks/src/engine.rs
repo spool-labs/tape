@@ -213,10 +213,12 @@ pub fn unfinalized_tips<S: BlockStore>(
 }
 
 /// Active-tail rule: returns `true` iff there exists at least one locally valid,
-/// unfinalized block in `(epoch, group)` that contains at least one track.
+/// unfinalized block in `(epoch, group)` that contains at least one track not yet
+/// certified by any finalized block in `(epoch, group)`.
 ///
-/// Prevents empty-block farming during idle periods while ensuring quiet tracks
-/// wake up confirming leaders until depth `finality_leaders` is reached.
+/// Prevents both empty-block farming and certified-track recycling during idle
+/// periods while ensuring quiet uncertified tracks wake up confirming leaders
+/// until depth `finality_leaders` is reached.
 pub fn has_unfinalized_tracks<S: BlockStore>(
     store: &S,
     epoch: EpochNumber,
@@ -224,10 +226,19 @@ pub fn has_unfinalized_tracks<S: BlockStore>(
     is_locally_valid: impl Fn(&Hash, &BlockRecord) -> bool,
 ) -> Result<bool, S::Error> {
     let (by_id, valid_ids) = valid_block_map(store, epoch, group, is_locally_valid)?;
+    let already_certified: HashSet<Address> = by_id
+        .values()
+        .filter(|rec| rec.finalized)
+        .flat_map(|rec| rec.tracks.iter().map(|entry| entry.track))
+        .collect();
     Ok(valid_ids.iter().any(|id| {
-        by_id
-            .get(id)
-            .is_some_and(|rec| !rec.finalized && !rec.tracks.is_empty())
+        by_id.get(id).is_some_and(|rec| {
+            !rec.finalized
+                && rec
+                    .tracks
+                    .iter()
+                    .any(|entry| !already_certified.contains(&entry.track))
+        })
     }))
 }
 

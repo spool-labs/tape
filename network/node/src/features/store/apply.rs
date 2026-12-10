@@ -18,7 +18,7 @@ use tape_crypto::Hash;
 use tape_blocks::{ingest_block, BlockInput};
 use tape_store::ops::{
     track_has_left, ObjectInfoOps, ObjectListOps, ObjectMetadataOps, PendingOverwriteOps,
-    RemovalOps, ShareOps, TapeBlockStore, TapeOps, TrackDataOps, TrackOps,
+    RemovalOps, ShareOps, StagedBlockStore, TapeOps, TrackDataOps, TrackOps,
 };
 use tape_store::types::{
     CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, PendingObjectOverwrite, ShareKey,
@@ -570,12 +570,19 @@ fn apply_block_proposed<Db: Store>(
         tracks: tracks.to_vec(),
     };
 
-    let outcome = ingest_block(&mut TapeBlockStore::new(store), &input, params.finality_leaders)
+    // Stage block DAG updates in memory, certify newly finalized tracks first
+    // (idempotent), then commit BlockCol + BlockTurnCol atomically. A mid-slot
+    // crash therefore never leaves a finalized block persisted whose tracks
+    // remain `Registered` on restart replay.
+    let mut staged = StagedBlockStore::new(store);
+    let outcome = ingest_block(&mut staged, &input, params.finality_leaders)
         .map_err(store_error)?;
 
     for track in outcome.certified_tracks {
         set_certified(store, track, epoch, params.profile)?;
     }
+
+    staged.commit().map_err(store_error)?;
 
     Ok(())
 }

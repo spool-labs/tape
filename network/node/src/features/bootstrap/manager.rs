@@ -286,6 +286,7 @@ where
             context,
             &mut replay,
             BootstrapReplayPhase::SnapshotReplay { epoch },
+            current_epoch,
             &mut scores,
             cancel,
         )
@@ -293,15 +294,17 @@ where
     }
 
     let parent = match last_snapshot {
-        // The snapshot's last block can also hold the advance and the next
-        // epoch's first events. The replay starts on that block, and the
-        // engine leaves out what the snapshot already applied.
-        Some((epoch, end_slot)) => {
+        // Close-out blocks for `epoch` can land after `AdvanceEpoch(epoch -> epoch+1)`,
+        // pushing `end_slot` past `Epoch(epoch+1).start_slot`. Start block replay at
+        // `handoff_slot = min(end_slot, Epoch(epoch+1).start_slot)` so `AdvanceEpoch`
+        // and early `epoch+1` events are never skipped; `replay.snapshot_epoch` leaves
+        // out events `<= epoch` already applied from the snapshot.
+        Some((epoch, handoff_slot)) => {
             execute_block_phase(
                 context,
                 &mut replay,
                 BootstrapReplayPhase::BlockReplay {
-                    start_slot: end_slot,
+                    start_slot: handoff_slot,
                     end_slot: checkpoint.slot,
                     start_epoch: epoch,
                 },
@@ -372,27 +375,32 @@ where
     info!(applied = applied.0, cursor = cursor.0, "bootstrap: resuming snapshot replay");
     replay.set_snapshot_epoch(Some(applied));
 
+    let current_epoch = checkpoint.state.epoch();
     let snapshot_epochs =
-        discovery::discover_missing_epochs(context.as_ref(), checkpoint.state.epoch()).await?;
-    let mut last_snapshot = (applied, cursor.next());
+        discovery::discover_missing_epochs(context.as_ref(), current_epoch).await?;
+    let mut last_snapshot = (
+        applied,
+        post_snapshot_start_slot(context.as_ref(), applied, current_epoch, cursor.next()).await?,
+    );
     let mut scores = ReaderScores::default();
     for epoch in snapshot_epochs {
         last_snapshot = execute_snapshot_phase(
             context,
             replay,
             BootstrapReplayPhase::SnapshotReplay { epoch },
+            current_epoch,
             &mut scores,
             cancel,
         )
         .await?;
     }
 
-    let (epoch, end_slot) = last_snapshot;
+    let (epoch, handoff_slot) = last_snapshot;
     let parent = execute_block_phase(
         context,
         replay,
         BootstrapReplayPhase::BlockReplay {
-            start_slot: end_slot,
+            start_slot: handoff_slot,
             end_slot: checkpoint.slot,
             start_epoch: epoch,
         },
@@ -556,6 +564,7 @@ async fn execute_snapshot_phase<Db, Cluster, Blockchain>(
     context: &Arc<NodeContext<Db, Cluster, Blockchain>>,
     replay: &mut ReplayEngine<'_, Db>,
     phase: BootstrapReplayPhase,
+    current_epoch: EpochNumber,
     scores: &mut ReaderScores,
     cancel: &CancellationToken,
 ) -> Result<(EpochNumber, SlotNumber), NodeError>
@@ -576,17 +585,51 @@ where
     let decoded = fetch::fetch_and_decode_epoch(context, epoch, scores, cancel).await?;
     replay.apply_snapshot_log(&decoded.log)?;
     fetch::persist_snapshot_metadata(context.store.as_ref(), epoch, &decoded)?;
-    advance_cursors(context, epoch, decoded.log.end_slot)?;
+    let handoff_slot =
+        post_snapshot_start_slot(context.as_ref(), epoch, current_epoch, decoded.log.end_slot)
+            .await?;
+    advance_cursors(context, epoch, handoff_slot)?;
 
     info!(
         epoch = epoch.0,
         entries = decoded.log.entries.len(),
         end_slot = decoded.log.end_slot.0,
+        handoff_slot = handoff_slot.0,
         tracks = decoded.tracks.len(),
         "bootstrap: snapshot replayed"
     );
 
-    Ok((epoch, decoded.log.end_slot))
+    Ok((epoch, handoff_slot))
+}
+
+/// First slot to replay after applying `snapshot_epoch`'s snapshot.
+///
+/// Close-out `BlockProposed` events for `snapshot_epoch` can land after
+/// `AdvanceEpoch(snapshot_epoch -> next_epoch)`, pushing `snapshot_end_slot`
+/// past `Epoch(next_epoch).start_slot`. Rewinding the tail start to
+/// `min(snapshot_end_slot, Epoch(next_epoch).start_slot)` ensures `AdvanceEpoch`
+/// and early `next_epoch` events are never skipped, while `snapshot_epoch`
+/// filtering in `capture_block` skips events `<= snapshot_epoch` already applied.
+async fn post_snapshot_start_slot<Db, Cluster, Blockchain>(
+    context: &NodeContext<Db, Cluster, Blockchain>,
+    snapshot_epoch: EpochNumber,
+    current_epoch: EpochNumber,
+    snapshot_end_slot: SlotNumber,
+) -> Result<SlotNumber, NodeError>
+where
+    Db: Store,
+    Cluster: Api,
+    Blockchain: Rpc,
+{
+    let next_epoch = snapshot_epoch.next();
+    if next_epoch > current_epoch {
+        return Ok(snapshot_end_slot);
+    }
+    let next = context
+        .rpc
+        .get_epoch_with_commitment(next_epoch, CommitmentLevel::Finalized, None)
+        .await?;
+    Ok(snapshot_end_slot.min(next.start_slot))
 }
 
 async fn fetch_protocol_checkpoint<Db, Cluster, Blockchain>(
@@ -1149,5 +1192,43 @@ mod tests {
         );
         // the snapshot's last block is still to be replayed
         assert_eq!(context.store.get_sync_cursor().unwrap(), end_slot.checked_prev());
+    }
+
+    // When a snapshot's end_slot extends past Epoch(E+1).start_slot due to
+    // close-out blocks, post_snapshot_start_slot rewinds to Epoch(E+1).start_slot
+    // so AdvanceEpoch and early E+1 events are never skipped.
+    #[tokio::test]
+    async fn closeout_handoff_slot() {
+        let context = test_context().await; // seeded at Epoch 5
+        let epoch4 = context
+            .rpc
+            .get_epoch_with_commitment(EpochNumber(4), super::CommitmentLevel::Finalized, None)
+            .await
+            .expect("epoch 4");
+
+        // Snapshot for epoch 3 had a close-out block 25 slots after epoch 4 started.
+        let closeout_end = SlotNumber(epoch4.start_slot.0 + 25);
+        let handoff = super::post_snapshot_start_slot(
+            context.as_ref(),
+            EpochNumber(3),
+            EpochNumber(5),
+            closeout_end,
+        )
+        .await
+        .expect("handoff slot");
+        assert_eq!(handoff, epoch4.start_slot);
+
+        // When no close-out block crossed into epoch 4, end_slot is preserved as-is.
+        if let Some(before_epoch4) = epoch4.start_slot.checked_prev() {
+            let unchanged = super::post_snapshot_start_slot(
+                context.as_ref(),
+                EpochNumber(3),
+                EpochNumber(5),
+                before_epoch4,
+            )
+            .await
+            .expect("handoff slot");
+            assert_eq!(unchanged, before_epoch4);
+        }
     }
 }
