@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "explorer",
+  "explorer/api",
   "dashboard",
   "dashboard/api",
   "solana/api",
@@ -161,6 +162,7 @@ tape-chain-harness = { version = "0.6.0", path = "./test/harness" }
 tape-metrics = { version = "0.6.0", path = "./lib/metrics" }
 tape-observe-api = { version = "0.6.0", path = "./network/observe-api" }
 tape-dashboard-api = { version = "0.6.0", path = "./dashboard/api" }
+tape-explorer-api = { version = "0.6.0", path = "./explorer/api" }
 tape-gateway = { version = "0.6.0", path = "./network/gateway" }
 tape-node = { version = "0.6.0", path = "./network/node" }
 tape-peer-manager = { version = "0.6.0", path = "./network/peer-manager" }

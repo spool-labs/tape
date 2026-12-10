@@ -7,7 +7,9 @@
 #   make migrate      - Build tape-migrate, the offline store migration tool, on RocksDB
 #   make rocks-check  - Test and compile the RocksDB store, which no other target builds
 #   make privacy-check - Build tape-privacy for the browser, which no other target does
-#   make explorer     - Build and test the separate explorer workspace
+#   make explorer     - Run tests for the explorer API and server crates
+#   make explorer-check - Check explorer server, browser wasm, and dependency firewall
+#   make explorer-dev - Run the live explorer with dx serve (hot reload)
 #   make localnet      - Build the localnet orchestrator release binary
 #   make reset        - Remove local validator ledger + localnet state
 #   make run-solana   - Start the local solana-test-validator with programs loaded
@@ -30,7 +32,7 @@
 #   make migrate-linux - Same, for tape-migrate
 #   make cache-linux  - Same, for rpc-cache
 #   make gateway-linux - Same, for tape-gateway on RocksDB
-#   make explorer-linux - Same, for tapedrive-explorer
+#   make explorer-linux - The live explorer: server and browser app, by dx
 #   make dashboard-linux - The live dashboard: server and browser app, by dx
 #   make moderation-linux - Same, for tape-moderation
 #   make linux-binaries - All five Linux deploy binaries
@@ -78,7 +80,7 @@ EXPLORER_RPC ?= http://$(CACHE_BIND)?api=$(CACHE_API_KEY)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
+.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer explorer-check explorer-dev cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
 
 programs:
 	$(MAKE) -C $(PROGRAMS_DIR) build
@@ -113,10 +115,26 @@ rocks-check:
 privacy-check:
 	RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build -p tape-privacy --features wasm-js --target wasm32-unknown-unknown
 
-# Separate workspace (own Cargo.lock); build and test from within explorer/.
 explorer:
-	cargo build -p tapedrive-explorer
-	cargo test -p tapedrive-explorer
+	cargo test -p tape-explorer-api
+	cargo test -p tapedrive-explorer --features server
+
+# The live explorer's two builds, and the rule that its browser build never
+# pulls in the chain, SDK, or SQLite stack.
+EXPLORER_WEB := -p tapedrive-explorer --no-default-features --features web --target wasm32-unknown-unknown
+explorer-check:
+	cargo check -p tapedrive-explorer --features server
+	cargo check $(EXPLORER_WEB)
+	@if cargo tree $(EXPLORER_WEB) -e normal --prefix none | grep -E '^(tape-core|tape-crypto|tape-protocol|tape-sdk|rusqlite|solana-)'; then \
+		echo "the explorer's browser build pulls in the crates above"; exit 1; \
+	fi
+	@echo "the explorer's browser build is clear of the chain, SDK, and SQLite stack"
+
+# The live explorer and its browser app, rebuilt on change. Needs dioxus-cli
+# 0.7.9 (`dx`). Defaults EXPLORER_RPC/EXPLORER_DB to the local cache + sqlite.
+explorer-dev:
+	cd explorer && EXPLORER_DB="$(EXPLORER_DB)" EXPLORER_RPC="$(EXPLORER_RPC)" \
+		dx serve --fullstack --package tapedrive-explorer
 
 cache:
 	cargo build --release -p rpc-cache --bin rpc-cache
@@ -164,11 +182,11 @@ run-cache:
 	CACHE_BIND="$(CACHE_BIND)" CACHE_UPSTREAM="$(CACHE_UPSTREAM)" CACHE_API_KEY="$(CACHE_API_KEY)" CACHE_STORE="$(CACHE_STORE)" \
 		cargo run --release -p rpc-cache --bin rpc-cache -- --config $(CACHE_CONFIG)
 
-# Serve the explorer through the rpc-cache (see EXPLORER_RPC above). Separate
-# workspace, so cd in; override EXPLORER_RPC to point at a different chain.
+# Serve the explorer through the rpc-cache (see EXPLORER_RPC above). Built with
+# `dx` so the server binary sits next to its hashed `public/` WASM + asset bundle.
 run-explorer:
-	cd explorer && cargo run --release -- \
-		serve \
+	cd explorer && dx build --package tapedrive-explorer --fullstack --release --debug-symbols false
+	./target/dx/tapedrive-explorer/release/web/server serve \
 		--bind $(EXPLORER_BIND) \
 		--db $(EXPLORER_DB) \
 		--rpc $(EXPLORER_RPC)
@@ -265,8 +283,36 @@ cache-linux:
 gateway-linux:
 	$(call linux-cargo,.,--features "metrics rocks" -p tape-gateway,tape-gateway)
 
+# The live explorer for x86_64 Linux: its server and browser app, built
+# together by dx, mirroring dashboard-linux. The server and its public/ land
+# together in target/x86_64-unknown-linux-gnu/release/explorer/, where
+# `tape-network explorer deploy` reads them.
+EXPLORER_DX := dx build --package tapedrive-explorer --fullstack --release --debug-symbols false \
+	@server --platform server --package tapedrive-explorer --release --debug-symbols false --target $(LINUX_TRIPLE)
+EXPLORER_OUT := target/$(LINUX_TRIPLE)/release/explorer
+ifeq ($(UNAME_S),Linux)
 explorer-linux:
-	$(call linux-cargo,.,-p tapedrive-explorer,tapedrive-explorer)
+	cd explorer && $(EXPLORER_DX)
+	rm -rf $(EXPLORER_OUT) && mkdir -p $(EXPLORER_OUT)
+	cp -R target/dx/tapedrive-explorer/release/web/. $(EXPLORER_OUT)/
+	@echo "explorer: $(EXPLORER_OUT)"
+else
+explorer-linux:
+	docker build -q --platform $(DOCKER_PLATFORM) -t tape-dashboard-builder -f deploy/Dockerfile.dashboard-builder deploy
+	docker run --rm --platform $(DOCKER_PLATFORM) \
+		-v $(CURDIR):/src -w /src/explorer \
+		-v tape-cargo-registry:/usr/local/cargo/registry \
+		-v $(HOME)/.cargo/git:/usr/local/cargo/git \
+		-e CARGO_TARGET_DIR=/src/target/linux \
+		-e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+		-e CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+		-e CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+		tape-dashboard-builder \
+		$(EXPLORER_DX)
+	rm -rf $(EXPLORER_OUT) && mkdir -p $(EXPLORER_OUT)
+	cp -R target/linux/dx/tapedrive-explorer/release/web/. $(EXPLORER_OUT)/
+	@echo "explorer: $(EXPLORER_OUT)"
+endif
 
 # The live dashboard for x86_64 Linux: its server and browser app, built
 # together by dx, since dx writes the hashed asset names into the server after

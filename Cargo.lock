@@ -10496,6 +10496,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tape-explorer-api"
+version = "0.6.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "tape-forwarded"
 version = "0.6.0"
 dependencies = [
@@ -11354,10 +11363,13 @@ dependencies = [
  "bytemuck",
  "chrono",
  "dioxus",
- "dioxus-ssr",
  "futures",
+ "gloo-net",
+ "gloo-timers",
+ "js-sys",
  "openssl",
  "peer-memory",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -11367,6 +11379,7 @@ dependencies = [
  "tape-blocks",
  "tape-core",
  "tape-crypto",
+ "tape-explorer-api",
  "tape-peer-http",
  "tape-peer-manager",
  "tape-protocol",
@@ -11385,6 +11398,9 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wincode 0.1.2",
 ]
 
