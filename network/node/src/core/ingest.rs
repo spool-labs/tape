@@ -65,6 +65,7 @@ pub struct IngestProgress {
     last_attempt_ms: AtomicU64,
     last_dispatch_ms: AtomicU64,
     last_dispatched_slot: AtomicU64,
+    last_produced_dispatched_slot: AtomicU64,
     last_known_tip: AtomicU64,
     last_fetch_slot: AtomicU64,
     chain_time: AtomicI64,
@@ -91,6 +92,7 @@ impl IngestProgress {
             last_attempt_ms: AtomicU64::new(u64::MAX),
             last_dispatch_ms: AtomicU64::new(0),
             last_dispatched_slot: AtomicU64::new(0),
+            last_produced_dispatched_slot: AtomicU64::new(0),
             last_known_tip: AtomicU64::new(u64::MAX),
             last_fetch_slot: AtomicU64::new(0),
             chain_time: AtomicI64::new(CHAIN_TIME_UNSET),
@@ -105,7 +107,7 @@ impl IngestProgress {
     /// Seed the cursors at the bootstrap handoff and start the dispatch clock,
     /// so a long bootstrap does not count against the stall window
     pub fn start_live(&self, last_dispatched_slot: u64) {
-        self.last_dispatched_slot.store(last_dispatched_slot, Ordering::Relaxed);
+        self.last_dispatched_slot.store(last_dispatched_slot, Ordering::Release);
         self.last_fetch_slot.store(last_dispatched_slot, Ordering::Relaxed);
         self.last_dispatch_ms.store(self.elapsed_ms(), Ordering::Relaxed);
     }
@@ -130,8 +132,12 @@ impl IngestProgress {
         self.record_attempt();
     }
 
+    pub fn record_produced_dispatched(&self, slot: u64) {
+        self.last_produced_dispatched_slot.store(slot, Ordering::Release);
+    }
+
     pub fn record_dispatched(&self, slot: u64) {
-        self.last_dispatched_slot.store(slot, Ordering::Relaxed);
+        self.last_dispatched_slot.store(slot, Ordering::Release);
         self.last_dispatch_ms
             .store(self.elapsed_ms(), Ordering::Relaxed);
         self.record_attempt();
@@ -188,7 +194,11 @@ impl IngestProgress {
     }
 
     pub fn last_dispatched_slot(&self) -> u64 {
-        self.last_dispatched_slot.load(Ordering::Relaxed)
+        self.last_dispatched_slot.load(Ordering::Acquire)
+    }
+
+    pub fn last_produced_dispatched_slot(&self) -> u64 {
+        self.last_produced_dispatched_slot.load(Ordering::Acquire)
     }
 
     pub fn last_known_tip(&self) -> u64 {
@@ -319,6 +329,28 @@ impl Default for IngestBus {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Skipped-slot-safe durable store horizon.
+///
+/// Captures `scanned_edge` (`Acquire`) before reading `sync_cursor` from the
+/// store, then checks `last_produced_dispatched_slot` (`Acquire`) after.
+/// Returns `(sync_slot, caught_up_slot)`.
+pub fn store_caught_up_slot<E>(
+    progress: &IngestProgress,
+    read_sync_cursor: impl FnOnce() -> Result<Option<SlotNumber>, E>,
+) -> Result<Option<(SlotNumber, SlotNumber)>, E> {
+    let scanned_edge = progress.last_dispatched_slot();
+    let Some(sync_slot) = read_sync_cursor()? else {
+        return Ok(None);
+    };
+    let last_produced = progress.last_produced_dispatched_slot();
+    let caught_up = if sync_slot.0 >= last_produced {
+        SlotNumber(sync_slot.0.max(scanned_edge))
+    } else {
+        sync_slot
+    };
+    Ok(Some((sync_slot, caught_up)))
 }
 
 #[cfg(test)]
@@ -477,5 +509,34 @@ mod tests {
 
         assert_eq!(progress.last_dispatched_slot(), 900);
         assert!(matches!(bus.compute(), IngestState::Catching { lag_slots: 100 }));
+    }
+
+    #[test]
+    fn skipped_slot_barrier() {
+        let bus = IngestBus::new();
+        let progress = bus.progress();
+
+        progress.record_produced_dispatched(100);
+        progress.record_dispatched(100);
+        progress.record_dispatched(125);
+
+        let behind = store_caught_up_slot(&progress, || Ok::<_, ()>(Some(SlotNumber(99))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(behind, (SlotNumber(99), SlotNumber(99)));
+
+        let caught_up = store_caught_up_slot(&progress, || Ok::<_, ()>(Some(SlotNumber(100))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(caught_up, (SlotNumber(100), SlotNumber(125)));
+
+        progress.record_produced_dispatched(126);
+        let in_flight = store_caught_up_slot(&progress, || Ok::<_, ()>(Some(SlotNumber(100))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(in_flight, (SlotNumber(100), SlotNumber(100)));
+
+        let none = store_caught_up_slot(&progress, || Ok::<_, ()>(None)).unwrap();
+        assert_eq!(none, None);
     }
 }

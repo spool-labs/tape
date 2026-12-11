@@ -15,10 +15,11 @@ use tape_core::track::types::{CompressedTrack, KeyKind, TrackState};
 use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTime};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
-use tape_blocks::{ingest_block, BlockInput};
+use tape_blocks::{ingest_block, seal_epoch_lineage, BlockInput, EpochLineage};
 use tape_store::ops::{
-    track_has_left, ObjectInfoOps, ObjectListOps, ObjectMetadataOps, PendingOverwriteOps,
-    RemovalOps, ShareOps, StagedBlockStore, TapeOps, TrackDataOps, TrackOps,
+    track_has_left, BlockOps, MetaOps, ObjectInfoOps, ObjectListOps, ObjectMetadataOps,
+    PendingOverwriteOps, RemovalOps, ShareOps, StagedBlockStore, TapeBlockStore, TapeOps,
+    TrackDataOps, TrackOps,
 };
 use tape_store::types::{
     CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, PendingObjectOverwrite, ShareKey,
@@ -320,9 +321,30 @@ pub fn apply_event_with_seq<Db: Store>(
                     },
                 )
                 .map_err(store_error)?;
+
+            if epoch.0 >= 1 {
+                ensure_epoch_lineage_sealed(store, *epoch)?;
+                store.prune_block_epoch(*epoch).map_err(store_error)?;
+            }
+        }
+        ReplayableEvent::AssignmentFinalized {
+            epoch,
+            total_groups,
+            ..
+        } => {
+            if *total_groups > 0 {
+                let prev = store
+                    .get_epoch_group_count(*epoch)
+                    .map_err(store_error)?
+                    .unwrap_or(0);
+                if *total_groups > prev {
+                    store
+                        .set_epoch_group_count(*epoch, *total_groups)
+                        .map_err(store_error)?;
+                }
+            }
         }
         ReplayableEvent::AdvanceEpoch { .. }
-        | ReplayableEvent::AssignmentFinalized { .. }
         | ReplayableEvent::SyncSpool { .. }
         | ReplayableEvent::JoinCommittee { .. }
         | ReplayableEvent::NodeEvicted { .. }
@@ -536,6 +558,68 @@ fn put_track_object<Db: Store>(
     Ok(())
 }
 
+pub fn ensure_epoch_lineage_sealed<Db: Store>(
+    store: &TapeStore<Db>,
+    epoch: EpochNumber,
+) -> Result<EpochLineage, NodeError> {
+    if epoch.is_zero() {
+        return Ok(EpochLineage::default());
+    }
+    if let Some(existing) = store.get_epoch_lineage(epoch).map_err(store_error)? {
+        return Ok(existing);
+    }
+
+    let mut anchor = epoch.prev();
+    let mut prev_lineage = None;
+    while !anchor.is_zero() {
+        if let Some(sealed) = store.get_epoch_lineage(anchor).map_err(store_error)? {
+            prev_lineage = Some(sealed);
+            break;
+        }
+        anchor = anchor.prev();
+    }
+
+    let mut cur = anchor.next();
+    let mut lineage = EpochLineage::default();
+    while cur <= epoch {
+        let group_count = resolve_epoch_group_count(store, cur)?;
+        lineage = seal_epoch_lineage(
+            &TapeBlockStore::new(store),
+            cur,
+            group_count,
+            prev_lineage.as_ref(),
+        )
+        .map_err(store_error)?;
+        store.set_epoch_lineage(cur, &lineage).map_err(store_error)?;
+        prev_lineage = Some(lineage.clone());
+        cur = cur.next();
+    }
+
+    Ok(lineage)
+}
+
+fn resolve_epoch_group_count<Db: Store>(
+    store: &TapeStore<Db>,
+    epoch: EpochNumber,
+) -> Result<u64, NodeError> {
+    let max_group_plus_one = store
+        .iter_epoch_blocks(epoch)
+        .map_err(store_error)?
+        .into_iter()
+        .map(|(g, _, _)| g.0.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let base = if epoch.0 == 1 {
+        1
+    } else {
+        store
+            .get_epoch_group_count(epoch)
+            .map_err(store_error)?
+            .unwrap_or(0)
+    };
+    Ok(base.max(max_group_plus_one).max(1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_block_proposed<Db: Store>(
     store: &TapeStore<Db>,
@@ -554,6 +638,10 @@ fn apply_block_proposed<Db: Store>(
 ) -> Result<(), NodeError> {
     if usize::from(leader_spool) >= usize::from(params.profile.n()) {
         return Ok(());
+    }
+
+    if epoch.0 > 1 {
+        ensure_epoch_lineage_sealed(store, epoch.prev())?;
     }
 
     let input = BlockInput {
@@ -1054,7 +1142,7 @@ mod tests {
     use super::{apply_slot, set_certified, ApplyParams, DeletePolicy};
     use tape_core::block::{compute_block_id, BlockTrackEntry};
     use tape_core::types::SpoolMask;
-    use tape_store::ops::{BlockOps, PendingOverwriteOps};
+    use tape_store::ops::{BlockOps, MetaOps, PendingOverwriteOps};
 
     /// Spools in a tapenet group.
     const WIDTH: usize = TAPENET_PROFILE.n() as usize;
@@ -2562,5 +2650,60 @@ mod tests {
         set_certified(&store, a2, epoch, TAPENET_PROFILE).unwrap();
         assert_eq!(store.get_object_entry(tape, &name).unwrap().unwrap().track, a2);
         assert!(store.get_pending_object_overwrite(a2).unwrap().is_none());
+    }
+
+    #[test]
+    fn epoch_lineage_fold() {
+        let store = test_store();
+        let params = ApplyParams {
+            profile: TAPENET_PROFILE,
+            finality_leaders: 1,
+        };
+
+        let (e1_b1, e1_ev1) = block_proposal_event(EpochNumber(1), GroupIndex(0), 1, 0, vec![], vec![]);
+        let (e1_b2, e1_ev2) = block_proposal_event(EpochNumber(1), GroupIndex(0), 2, 1, vec![e1_b1], vec![]);
+        apply_slot(&store, SlotNumber(10), None, &[e1_ev1], params, DeletePolicy::AtOnce).unwrap();
+        apply_slot(&store, SlotNumber(20), None, &[e1_ev2], params, DeletePolicy::AtOnce).unwrap();
+
+        let assign_e2 = ReplayableEvent::AssignmentFinalized {
+            epoch: EpochNumber(2),
+            hash: Hash::from([2; 32]),
+            group: GroupIndex(0),
+            group_account: Address::new_unique(),
+            size: StorageUnits(0),
+            total_groups: 2,
+            total_assigned: StorageUnits(0),
+        };
+        apply_slot(&store, SlotNumber(30), None, &[assign_e2], params, DeletePolicy::AtOnce).unwrap();
+        assert_eq!(store.get_epoch_group_count(EpochNumber(2)).unwrap(), Some(2));
+
+        let (_, e2_ev) = block_proposal_event(EpochNumber(2), GroupIndex(0), 1, 0, vec![e1_b2], vec![]);
+        apply_slot(&store, SlotNumber(100), None, &[e2_ev], params, DeletePolicy::AtOnce).unwrap();
+
+        let e1_lineage = store.get_epoch_lineage(EpochNumber(1)).unwrap().expect("e1 sealed");
+        assert_eq!(e1_lineage.group_count, 1);
+        assert_eq!(e1_lineage.group_tips, vec![vec![e1_b2]]);
+
+        let snap_e1 = ReplayableEvent::SnapshotFinalized {
+            epoch: EpochNumber(1),
+            hash: Hash::from([1; 32]),
+            snapshot_tape: Address::new_unique(),
+        };
+        apply_slot(&store, SlotNumber(110), None, &[snap_e1], params, DeletePolicy::AtOnce).unwrap();
+        assert!(store.iter_epoch_blocks(EpochNumber(1)).unwrap().is_empty());
+        assert_eq!(store.get_epoch_lineage(EpochNumber(1)).unwrap(), Some(e1_lineage));
+
+        let snap_e2 = ReplayableEvent::SnapshotFinalized {
+            epoch: EpochNumber(2),
+            hash: Hash::from([2; 32]),
+            snapshot_tape: Address::new_unique(),
+        };
+        apply_slot(&store, SlotNumber(200), None, &[snap_e2], params, DeletePolicy::AtOnce).unwrap();
+        assert!(store.iter_epoch_blocks(EpochNumber(2)).unwrap().is_empty());
+
+        let e2_lineage = store.get_epoch_lineage(EpochNumber(2)).unwrap().expect("e2 sealed");
+        assert_eq!(e2_lineage.group_count, 2);
+        assert_eq!(e2_lineage.group_tips[0].len(), 1);
+        assert_eq!(e2_lineage.group_tips[1], vec![e1_b2]);
     }
 }

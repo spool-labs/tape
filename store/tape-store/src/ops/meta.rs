@@ -12,6 +12,7 @@
 use crate::columns::{GcCol, MetaCol, SyncCursor, SyncCursorCol};
 use crate::error::{Result, TapeStoreError};
 use crate::TapeStore;
+use tape_blocks::EpochLineage;
 use tape_store_api::{Column, Store, WriteBatch};
 use tape_core::types::{EpochNumber, NodeId, SlotNumber};
 use tape_crypto::address::Address;
@@ -27,6 +28,8 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 const SNAPSHOT_BOOTSTRAP_TARGET_EPOCH_KEY: &str = "snapshot_bootstrap_target_epoch";
 const OBSERVE_LAST_EPOCH_KEY: &str = "observe_last_epoch";
 const OBSERVE_LIFETIME_KEY: &str = "observe_lifetime";
+const EPOCH_GROUP_COUNT_PREFIX: &str = "epoch_group_count:";
+const EPOCH_LINEAGE_PREFIX: &str = "epoch_lineage:";
 
 // GC keys
 const GC_STARTED_KEY: &str = "started";
@@ -74,6 +77,11 @@ pub trait MetaOps {
     fn set_epoch_nonce(&self, epoch: EpochNumber, nonce: Hash) -> Result<()>;
     fn get_epoch_start_ts(&self, epoch: EpochNumber) -> Result<Option<i64>>;
     fn set_epoch_start_ts(&self, epoch: EpochNumber, ts: i64) -> Result<()>;
+
+    fn get_epoch_group_count(&self, epoch: EpochNumber) -> Result<Option<u64>>;
+    fn set_epoch_group_count(&self, epoch: EpochNumber, count: u64) -> Result<()>;
+    fn get_epoch_lineage(&self, epoch: EpochNumber) -> Result<Option<EpochLineage>>;
+    fn set_epoch_lineage(&self, epoch: EpochNumber, lineage: &EpochLineage) -> Result<()>;
 
     // Schema version, none on a store written before versions were kept
     fn get_schema_version(&self) -> Result<Option<u64>>;
@@ -288,6 +296,52 @@ impl<S: Store> MetaOps for TapeStore<S> {
         Ok(())
     }
 
+    fn get_epoch_group_count(&self, epoch: EpochNumber) -> Result<Option<u64>> {
+        let key = format!("{EPOCH_GROUP_COUNT_PREFIX}{}", epoch.as_u64());
+        match self.get::<MetaCol>(&key)? {
+            Some(bytes) => {
+                if bytes.len() != 8 {
+                    return Err(TapeStoreError::InvalidDataLength {
+                        expected: 8,
+                        actual: bytes.len(),
+                    });
+                }
+                let mut count_bytes = [0u8; 8];
+                count_bytes.copy_from_slice(&bytes);
+                Ok(Some(u64::from_le_bytes(count_bytes)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn set_epoch_group_count(&self, epoch: EpochNumber, count: u64) -> Result<()> {
+        let key = format!("{EPOCH_GROUP_COUNT_PREFIX}{}", epoch.as_u64());
+        self.put::<MetaCol>(&key, &count.to_le_bytes().to_vec())?;
+        Ok(())
+    }
+
+    fn get_epoch_lineage(&self, epoch: EpochNumber) -> Result<Option<EpochLineage>> {
+        let key = format!("{EPOCH_LINEAGE_PREFIX}{}", epoch.as_u64());
+        match self.get::<MetaCol>(&key)? {
+            Some(bytes) => {
+                let lineage = wincode::deserialize(&bytes).map_err(|error| {
+                    TapeStoreError::Serialization(format!("epoch_lineage value: {error}"))
+                })?;
+                Ok(Some(lineage))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn set_epoch_lineage(&self, epoch: EpochNumber, lineage: &EpochLineage) -> Result<()> {
+        let key = format!("{EPOCH_LINEAGE_PREFIX}{}", epoch.as_u64());
+        let bytes = wincode::serialize(lineage).map_err(|error| {
+            TapeStoreError::Serialization(format!("epoch_lineage value: {error}"))
+        })?;
+        self.put::<MetaCol>(&key, &bytes)?;
+        Ok(())
+    }
+
     fn get_schema_version(&self) -> Result<Option<u64>> {
         let key = SCHEMA_VERSION_KEY.to_string();
         match self.get::<MetaCol>(&key)? {
@@ -456,6 +510,27 @@ mod tests {
         assert!(store.get_epoch_start_ts(epoch).unwrap().is_none());
         store.set_epoch_start_ts(epoch, 1_700_000_000).unwrap();
         assert_eq!(store.get_epoch_start_ts(epoch).unwrap(), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn epoch_lineage_meta() {
+        let store = test_store();
+        let epoch = EpochNumber(5);
+        let lineage = EpochLineage {
+            group_count: 2,
+            group_tips: vec![vec![Hash::from([1; 32])], vec![Hash::from([2; 32]), Hash::from([3; 32])]],
+        };
+
+        assert!(store.get_epoch_group_count(epoch).unwrap().is_none());
+        assert!(store.get_epoch_lineage(epoch).unwrap().is_none());
+
+        store.set_epoch_group_count(epoch, 2).unwrap();
+        store.set_epoch_lineage(epoch, &lineage).unwrap();
+
+        assert_eq!(store.get_epoch_group_count(epoch).unwrap(), Some(2));
+        assert_eq!(store.get_epoch_lineage(epoch).unwrap(), Some(lineage));
+        assert!(store.get_epoch_group_count(EpochNumber(6)).unwrap().is_none());
+        assert!(store.get_epoch_lineage(EpochNumber(6)).unwrap().is_none());
     }
 
     // a store with no version key reads as none, then as the version written

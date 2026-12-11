@@ -37,7 +37,8 @@ use std::time::{Duration, Instant};
 use futures::future::join_all;
 use tape_api::errors::TapeError;
 use tape_blocks::{
-    compute_receipts_root, has_unfinalized_tracks, tracks_in_ancestors, unfinalized_tips,
+    compute_receipts_root, fold_cross_epoch_parents, has_unfinalized_tracks, seal_epoch_lineage,
+    tracks_in_ancestors, unfinalized_tips, EpochLineage,
 };
 use tape_core::block::{
     compute_block_id, receipt_message, scheduled_leader, BlockTrackEntry,
@@ -48,7 +49,7 @@ use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::ed25519::{Pubkey, Signature};
 use tape_crypto::{Address, Hash};
 use tape_protocol::api::{GetBlockReq, SignedTrackReceipt, SubmitBlockReceiptsReq};
-use tape_protocol::{Api, EpochBundle};
+use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tape_replay::ParsedInstruction;
 use tape_rpc::Rpc;
 use tape_store::ops::{BlockOps, MetaOps, ObjectInfoOps, TapeBlockStore, TrackOps};
@@ -63,6 +64,7 @@ use crate::chain::submit_propose_block;
 use crate::context::NodeContext;
 use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::core::error::NodeError;
+use crate::core::ingest::store_caught_up_slot;
 use crate::features::block::cache::BlockVerdict;
 use crate::features::block::handle::IncomingReceipts;
 use crate::features::ingest::ingestor::ParsedBlock;
@@ -316,21 +318,34 @@ where
 
             self.promote_unknown_receipts(event.epoch, event.group);
 
-            let candidates = if event.node != Address::default() && event.node != me {
-                vec![event.node]
-            } else {
-                Vec::new()
-            };
-            let _ = self
-                .verify_block_receipts(
-                    event.epoch,
-                    event.group,
-                    event.block_id,
-                    event.receipts_root,
-                    tracks,
-                    &candidates,
+            let needs_verify = {
+                let cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                matches!(
+                    cache.block_verdict(event.epoch, event.group, &event.block_id),
+                    None | Some(BlockVerdict::Pending)
                 )
-                .await;
+            };
+            if needs_verify {
+                let candidates = if event.node != Address::default() && event.node != me {
+                    vec![event.node]
+                } else {
+                    Vec::new()
+                };
+                let _ = self
+                    .verify_block_receipts(
+                        event.epoch,
+                        event.group,
+                        event.block_id,
+                        event.turn,
+                        block.slot,
+                        parents,
+                        event.receipts_root,
+                        tracks,
+                        &candidates,
+                        None,
+                    )
+                    .await;
+            }
 
             // If this new block endorses any parent that is still Pending locally,
             // immediately try pulling the parent's receipt bundle from this new endorser.
@@ -369,9 +384,13 @@ where
                                 event.epoch,
                                 event.group,
                                 parent_id,
+                                parent_rec.turn,
+                                parent_rec.slot,
+                                &parent_rec.parents,
                                 parent_rec.receipts_root,
                                 &parent_rec.tracks,
                                 &parent_candidates,
+                                None,
                             )
                             .await;
                     }
@@ -385,11 +404,13 @@ where
             return Ok(());
         }
 
-        let Some(sync_slot) = self
-            .context
-            .store
-            .get_sync_cursor()
-            .map_err(|e| NodeError::Store(format!("get_sync_cursor: {e}")))?
+        let progress = self.context.ingest.progress();
+        let Some((sync_slot, caught_up_slot)) = store_caught_up_slot(&progress, || {
+            self.context
+                .store
+                .get_sync_cursor()
+                .map_err(|e| NodeError::Store(format!("get_sync_cursor: {e}")))
+        })?
         else {
             return Ok(());
         };
@@ -397,7 +418,7 @@ where
         // Skipped Solana slots do not dispatch a block batch to StoreManager, so
         // `sync_cursor` stays at the last produced slot. Advance `curr_slot` with
         // live ingest progress when at tip so leader turns never freeze on skips.
-        let curr_slot = effective_turn_slot(sync_slot, &self.context.ingest.progress());
+        let curr_slot = effective_turn_slot(sync_slot, &progress);
 
         let state = self.context.state();
         let current_epoch = state.current.epoch.id;
@@ -420,34 +441,49 @@ where
             cache.prune_before_epoch(min_retained_epoch);
         }
 
+        let grace_end = state
+            .current
+            .epoch
+            .start_slot
+            .0
+            .saturating_add(close_grace);
+
         // Previous epoch close-out grace: keep packing any remaining ready previous-epoch
         // tracks and confirming unfinalized tips until grace ends.
         if let Some(prev) = state.previous.as_ref() {
-            let grace_end = state
-                .current
-                .epoch
-                .start_slot
-                .0
-                .saturating_add(close_grace);
             if !prev.epoch.id.is_zero() && curr_slot.0 <= grace_end {
-                self.process_epoch_turn(current_epoch, prev, curr_slot)
+                self.process_epoch_turn(&state, prev, curr_slot, caught_up_slot, true)
                     .await?;
             }
         }
 
-        // Current epoch: pack ready tracks + merge valid tips (or empty confirms on active tail).
-        self.process_epoch_turn(current_epoch, &state.current, curr_slot)
+        // Current epoch: gate Epoch > 1 proposals until close-out grace has passed and
+        // the durable store has caught up through `grace_end`.
+        let can_propose_current =
+            current_epoch.0 <= 1 || (curr_slot.0 > grace_end && caught_up_slot.0 >= grace_end);
+        if current_epoch.0 <= 1 || caught_up_slot.0 >= grace_end {
+            self.process_epoch_turn(
+                &state,
+                &state.current,
+                curr_slot,
+                caught_up_slot,
+                can_propose_current,
+            )
             .await?;
+        }
 
         Ok(())
     }
 
     async fn process_epoch_turn(
         &mut self,
-        current_epoch: EpochNumber,
+        state: &ProtocolState,
         bundle: &EpochBundle,
         curr_slot: SlotNumber,
+        caught_up_slot: SlotNumber,
+        can_propose: bool,
     ) -> Result<(), NodeError> {
+        let current_epoch = state.current.epoch.id;
         let epoch = bundle.epoch.id;
         let width = self.context.params().n();
         let certify = self.context.params().thresholds.certify as u32;
@@ -495,12 +531,20 @@ where
                             epoch,
                             group.id,
                             *block_id,
+                            record.turn,
+                            record.slot,
+                            &record.parents,
                             record.receipts_root,
                             &record.tracks,
                             &candidates,
+                            Some(caught_up_slot),
                         )
                         .await;
                 }
+            }
+
+            if !can_propose {
+                continue;
             }
 
             let leader_spool = scheduled_leader(&bundle.epoch.nonce, group.id, turn, width as u8);
@@ -541,8 +585,14 @@ where
             };
 
             let block_store = TapeBlockStore::new(self.context.store.as_ref());
-            let parents = unfinalized_tips(&block_store, epoch, group.id, is_valid)
+            let same_epoch_tips = unfinalized_tips(&block_store, epoch, group.id, is_valid)
                 .map_err(|e| NodeError::Store(format!("unfinalized_tips: {e}")))?;
+            let next_live = effective_total_groups(bundle);
+            let parents = if same_epoch_tips.is_empty() && epoch.0 > 1 {
+                self.expected_cross_epoch_parents(state, epoch, group.id, next_live)?
+            } else {
+                same_epoch_tips
+            };
             let active_tail = has_unfinalized_tracks(&block_store, epoch, group.id, is_valid)
                 .map_err(|e| NodeError::Store(format!("has_unfinalized_tracks: {e}")))?;
 
@@ -691,25 +741,267 @@ where
         Ok(())
     }
 
+    fn read_or_compute_epoch_lineage(
+        &self,
+        epoch: EpochNumber,
+        prev_live: u64,
+    ) -> Result<EpochLineage, NodeError> {
+        if epoch.is_zero() {
+            return Ok(EpochLineage::default());
+        }
+        if let Some(sealed) = self
+            .context
+            .store
+            .get_epoch_lineage(epoch)
+            .map_err(|e| NodeError::Store(format!("get_epoch_lineage: {e}")))?
+        {
+            return Ok(sealed);
+        }
+
+        let mut anchor = epoch.prev();
+        let mut prev_lineage = None;
+        while !anchor.is_zero() {
+            if let Some(sealed) = self
+                .context
+                .store
+                .get_epoch_lineage(anchor)
+                .map_err(|e| NodeError::Store(format!("get_epoch_lineage: {e}")))?
+            {
+                prev_lineage = Some(sealed);
+                break;
+            }
+            anchor = anchor.prev();
+        }
+
+        let mut cur = anchor.next();
+        let mut lineage = EpochLineage::default();
+        while cur <= epoch {
+            if let Some(sealed) = self
+                .context
+                .store
+                .get_epoch_lineage(cur)
+                .map_err(|e| NodeError::Store(format!("get_epoch_lineage: {e}")))?
+            {
+                lineage = sealed;
+                prev_lineage = Some(lineage.clone());
+                cur = cur.next();
+                continue;
+            }
+
+            let max_group_plus_one = self
+                .context
+                .store
+                .iter_epoch_blocks(cur)
+                .map_err(|e| NodeError::Store(format!("iter_epoch_blocks: {e}")))?
+                .into_iter()
+                .map(|(g, _, _)| g.0.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            let hint = if cur == epoch { prev_live } else { 0 };
+            let base = if cur.0 == 1 {
+                1
+            } else {
+                self.context
+                    .store
+                    .get_epoch_group_count(cur)
+                    .map_err(|e| NodeError::Store(format!("get_epoch_group_count: {e}")))?
+                    .unwrap_or(0)
+                    .max(hint)
+            };
+            let group_count = base.max(max_group_plus_one).max(1);
+            let computed = seal_epoch_lineage(
+                &TapeBlockStore::new(self.context.store.as_ref()),
+                cur,
+                group_count,
+                prev_lineage.as_ref(),
+            )
+            .map_err(|e| NodeError::Store(format!("seal_epoch_lineage: {e}")))?;
+
+            lineage = match self
+                .context
+                .store
+                .get_epoch_lineage(cur)
+                .map_err(|e| NodeError::Store(format!("get_epoch_lineage: {e}")))?
+            {
+                Some(sealed) => sealed,
+                None => computed,
+            };
+            prev_lineage = Some(lineage.clone());
+            cur = cur.next();
+        }
+
+        Ok(lineage)
+    }
+
+    fn expected_cross_epoch_parents(
+        &self,
+        state: &ProtocolState,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        next_live: u64,
+    ) -> Result<Vec<Hash>, NodeError> {
+        if epoch.0 <= 1 {
+            return Ok(Vec::new());
+        }
+        let prev_epoch = epoch.prev();
+        let prev_live = if let Some(prev) =
+            state.previous.as_ref().filter(|p| p.epoch.id == prev_epoch)
+        {
+            effective_total_groups(prev)
+        } else if prev_epoch.0 == 1 {
+            1
+        } else {
+            self.context
+                .store
+                .get_epoch_group_count(prev_epoch)
+                .map_err(|e| NodeError::Store(format!("get_epoch_group_count: {e}")))?
+                .unwrap_or(1)
+                .max(1)
+        };
+        let prev_lineage = self.read_or_compute_epoch_lineage(prev_epoch, prev_live)?;
+        Ok(fold_cross_epoch_parents(Some(&prev_lineage), next_live, group))
+    }
+
+    fn verify_block_parents(
+        &self,
+        block_epoch: EpochNumber,
+        block_group: GroupIndex,
+        block_turn: u64,
+        block_slot: SlotNumber,
+        parents: &[Hash],
+        caught_up_slot_override: Option<SlotNumber>,
+    ) -> ParentCheck {
+        let state = self.context.state();
+        let Some(bundle) = bundle_for_epoch(&state, block_epoch) else {
+            return ParentCheck::Pending;
+        };
+        let close_grace = state.system.effective_close_grace_slots();
+        let block_grace_end = bundle.epoch.start_slot.0.saturating_add(close_grace);
+
+        let caught_up_slot = match caught_up_slot_override {
+            Some(slot) => slot,
+            None => match store_caught_up_slot(&self.context.ingest.progress(), || {
+                self.context.store.get_sync_cursor()
+            }) {
+                Ok(Some((_, caught_up))) => caught_up,
+                Ok(None) | Err(_) => return ParentCheck::Pending,
+            },
+        };
+
+        if caught_up_slot < block_slot
+            || (block_epoch.0 > 1 && caught_up_slot.0 < block_grace_end)
+        {
+            return ParentCheck::Pending;
+        }
+
+        let zero = Hash::default();
+        let mut seen = HashSet::with_capacity(parents.len());
+        for &p in parents {
+            if p == zero || !seen.insert(p) {
+                return ParentCheck::Invalid;
+            }
+        }
+
+        let next_live = effective_total_groups(bundle);
+        let expected = if block_epoch.0 <= 1 {
+            Vec::new()
+        } else {
+            match self.expected_cross_epoch_parents(&state, block_epoch, block_group, next_live) {
+                Ok(exp) => exp,
+                Err(error) => {
+                    warn!(
+                        epoch = block_epoch.0,
+                        group = block_group.0,
+                        %error,
+                        "failed to resolve expected cross-epoch parents"
+                    );
+                    return ParentCheck::Pending;
+                }
+            }
+        };
+
+        let mut same_count = 0usize;
+        let mut cross_count = 0usize;
+        for &p in parents {
+            let is_same_epoch = match self
+                .context
+                .store
+                .get_block_proposal(block_epoch, block_group, &p)
+            {
+                Ok(Some(p_rec)) => p_rec.turn < block_turn && p_rec.slot <= block_slot,
+                Ok(None) => false,
+                Err(_) => return ParentCheck::Pending,
+            };
+            let is_expected_cross = expected.contains(&p);
+            if is_same_epoch {
+                same_count += 1;
+            } else if is_expected_cross {
+                cross_count += 1;
+            } else {
+                return ParentCheck::Invalid;
+            }
+        }
+
+        let ok = if same_count == 0 {
+            cross_count == expected.len()
+        } else {
+            cross_count == 0
+        };
+        if ok {
+            ParentCheck::Valid
+        } else {
+            ParentCheck::Invalid
+        }
+    }
+
     /// Enforce the core verification invariant for `block_id`:
     ///
-    /// 1. Structural on-chain checks (permanent `Invalid` on failure, `Pending` if a track's
+    /// 1. Parent lineage checks (same-epoch causality and cross-epoch `GroupFold` root links).
+    /// 2. Structural on-chain checks (permanent `Invalid` on failure, `Pending` if a track's
     ///    registration hasn't reached local ingest yet).
-    /// 2. 0-RPC fast path using local `TrackReceiptBook` (only returns `Valid` on exact
-    ///    `receipts_root` match; missing receipts OR root mismatch fall through to Step 3).
-    /// 3. Fallback pull `GET /v1/blocks/{block_id}` from the proposer and endorsing peers
+    /// 3. 0-RPC fast path using local `TrackReceiptBook` (only returns `Valid` on exact
+    ///    `receipts_root` match; missing receipts OR root mismatch fall through to Step 4).
+    /// 4. Fallback pull `GET /v1/blocks/{block_id}` from the proposer and endorsing peers
     ///    (subject to per-`(block_id, peer)` cooldown), verifying each returned bundle directly
     ///    against `receipts_root` rather than routing through `TrackReceiptBook`'s single-slot
     ///    cache.
+    #[allow(clippy::too_many_arguments)]
     async fn verify_block_receipts(
         &mut self,
         epoch: EpochNumber,
         group: GroupIndex,
         block_id: Hash,
+        block_turn: u64,
+        block_slot: SlotNumber,
+        parents: &[Hash],
         receipts_root: Hash,
         tracks: &[BlockTrackEntry],
         candidate_peers: &[Address],
+        caught_up_slot: Option<SlotNumber>,
     ) -> bool {
+        match self.verify_block_parents(
+            epoch,
+            group,
+            block_turn,
+            block_slot,
+            parents,
+            caught_up_slot,
+        ) {
+            ParentCheck::Valid => {}
+            ParentCheck::Pending => {
+                let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Pending);
+                return false;
+            }
+            ParentCheck::Invalid => {
+                let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
+                cache.set_block_verdict(epoch, group, block_id, BlockVerdict::Invalid);
+                drop(cache);
+                self.clear_pull_attempts(block_id);
+                return false;
+            }
+        }
+
         if tracks.is_empty() {
             let valid = receipts_root == Hash::default();
             let mut cache = self.context.blocks.cache().lock().expect("block cert cache lock");
@@ -1125,6 +1417,12 @@ where
     }
 }
 
+enum ParentCheck {
+    Valid,
+    Pending,
+    Invalid,
+}
+
 enum TrackAdmission {
     CurrentRegistered,
     UnknownYet,
@@ -1189,6 +1487,14 @@ fn bundle_for_epoch(state: &tape_protocol::ProtocolState, epoch: EpochNumber) ->
         .previous
         .as_ref()
         .filter(|prev| prev.epoch.id == epoch)
+}
+
+fn effective_total_groups(bundle: &EpochBundle) -> u64 {
+    if bundle.epoch.total_groups > 0 {
+        bundle.epoch.total_groups
+    } else {
+        (bundle.groups().len() as u64).max(1)
+    }
 }
 
 fn effective_leader_window(raw: u64) -> u64 {
@@ -1646,9 +1952,13 @@ mod tests {
                 fixture.epoch,
                 fixture.group,
                 block_id,
+                1,
+                SlotNumber(50),
+                &[],
                 leader_root,
                 &entries,
                 &[leader_addr],
+                None,
             )
             .await;
         assert!(valid, "honest leader's block must verify despite Byzantine nonce malleability");
@@ -1976,6 +2286,265 @@ mod tests {
         assert_eq!(
             effective_turn_slot(SlotNumber(200), &progress),
             SlotNumber(200)
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_zero_omission() {
+        let fixture = GroupFixture::new(EpochNumber(3), GroupIndex(0));
+        let verifier = fixture.build_node(18, MemoryApi::noop()).await;
+        let mut mgr = new_manager(&verifier);
+
+        let prev_epoch = EpochNumber(2);
+        let e_last = Hash::from([0xE2; 32]);
+        let prev_rec = BlockRecord {
+            parents: Vec::new(),
+            leader_spool: 0,
+            leader_node: fixture.nodes[0],
+            turn: 10,
+            slot: SlotNumber(40),
+            seq: 0,
+            receipts_root: Hash::default(),
+            tracks: Vec::new(),
+            descendant_leaders: SpoolMask::from_spool(0),
+            finalized: true,
+        };
+        TapeBlockStore::new(verifier.store.as_ref())
+            .put_block(prev_epoch, GroupIndex(0), e_last, &prev_rec)
+            .expect("put prev finalized block");
+
+        let omitted_id = Hash::from([0x11; 32]);
+        assert!(
+            !mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                omitted_id,
+                1,
+                SlotNumber(60),
+                &[],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &omitted_id),
+            Some(BlockVerdict::Invalid)
+        );
+
+        let root_id = Hash::from([0x22; 32]);
+        assert!(
+            mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                root_id,
+                1,
+                SlotNumber(60),
+                &[e_last],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &root_id),
+            Some(BlockVerdict::Valid)
+        );
+
+        let root_rec = BlockRecord {
+            parents: vec![e_last],
+            leader_spool: 0,
+            leader_node: fixture.nodes[0],
+            turn: 1,
+            slot: SlotNumber(60),
+            seq: 0,
+            receipts_root: Hash::default(),
+            tracks: Vec::new(),
+            descendant_leaders: SpoolMask::from_spool(0),
+            finalized: false,
+        };
+        TapeBlockStore::new(verifier.store.as_ref())
+            .put_block(fixture.epoch, fixture.group, root_id, &root_rec)
+            .expect("put root");
+
+        let repeat_id = Hash::from([0x33; 32]);
+        assert!(
+            !mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                repeat_id,
+                2,
+                SlotNumber(64),
+                &[root_id, e_last],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &repeat_id),
+            Some(BlockVerdict::Invalid)
+        );
+
+        let bogus_id = Hash::from([0x44; 32]);
+        assert!(
+            !mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                bogus_id,
+                2,
+                SlotNumber(64),
+                &[Hash::from([0xFF; 32])],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &bogus_id),
+            Some(BlockVerdict::Invalid)
+        );
+
+        let child_id = Hash::from([0x55; 32]);
+        assert!(
+            mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                child_id,
+                2,
+                SlotNumber(64),
+                &[root_id],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(fixture.epoch, fixture.group, &child_id),
+            Some(BlockVerdict::Valid)
+        );
+    }
+
+    #[tokio::test]
+    async fn closeout_grace_verify() {
+        let curr_fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+        let verifier = curr_fixture.build_node(18, MemoryApi::noop()).await;
+
+        let mut state = (*verifier.state()).clone();
+        state.current.epoch.start_slot = SlotNumber(500);
+        let mut prev_epoch = state.current.epoch;
+        prev_epoch.id = EpochNumber(4);
+        prev_epoch.start_slot = SlotNumber(100);
+        let mut prev_groups = state.current.groups().to_vec();
+        prev_groups[0].epoch = EpochNumber(4);
+        state.previous = Some(EpochBundle::new(prev_epoch, prev_groups));
+        verifier.set_state(state).expect("set state");
+
+        let e3_last = Hash::from([0xE3; 32]);
+        verifier
+            .store
+            .set_epoch_lineage(
+                EpochNumber(3),
+                &EpochLineage {
+                    group_count: 1,
+                    group_tips: vec![vec![e3_last]],
+                },
+            )
+            .expect("seed e3 lineage");
+
+        // Caught up to 510: past Epoch 4's grace_end (148), inside Epoch 5's grace_end (548).
+        verifier
+            .store
+            .set_sync_cursor(SlotNumber(510), None)
+            .expect("set sync cursor");
+
+        let mut mgr = new_manager(&verifier);
+
+        let closeout_id = Hash::from([0xC4; 32]);
+        assert!(
+            mgr.verify_block_receipts(
+                EpochNumber(4),
+                GroupIndex(0),
+                closeout_id,
+                1,
+                SlotNumber(505),
+                &[e3_last],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(EpochNumber(4), GroupIndex(0), &closeout_id),
+            Some(BlockVerdict::Valid)
+        );
+
+        let early_e5_id = Hash::from([0xC5; 32]);
+        assert!(
+            !mgr.verify_block_receipts(
+                EpochNumber(5),
+                GroupIndex(0),
+                early_e5_id,
+                1,
+                SlotNumber(510),
+                &[],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(EpochNumber(5), GroupIndex(0), &early_e5_id),
+            Some(BlockVerdict::Pending)
         );
     }
 }

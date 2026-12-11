@@ -35,11 +35,16 @@
 //!    - Off-turn `ProposeBlockHeader` is rejected on-chain.
 //!    - Same-turn equivocation (two distinct proposals for the same `(epoch, group, turn)`)
 //!      retains only the first block on replay and ignores the duplicate.
+//! 7. `cross_epoch_lineage`:
+//!    - Verifies Option A close-out grace gating (`TooSoon`), Byzantine Turn-0 root omission
+//!      rejection, and continuous `parents[]` lineage across active and idle epochs back to Genesis.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bytemuck::Zeroable;
 use reqwest::StatusCode;
+use tape_api::errors::TapeError;
 use tape_api::instruction::{ProposeBlockHeader, build_propose_block_ix};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
@@ -49,13 +54,15 @@ use tape_core::block::{
 use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex, StorageUnits};
 use tape_crypto::{Address, Hash};
-use tape_blocks::{CONFIRMER_POINTS, PROPOSER_POINTS, score_group_epoch};
+use tape_blocks::{
+    CONFIRMER_POINTS, EpochLineage, PROPOSER_POINTS, finalized_dag_tips, score_group_epoch,
+};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestNode, run_simnet_test,
 };
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::transfer::uploader::SliceWithProof;
-use tape_store::ops::{BlockOps, TapeBlockStore, TrackOps};
+use tape_store::ops::{BlockOps, MetaOps, TapeBlockStore, TrackOps};
 
 const NODE_COUNT: usize = TAPENET_GROUP_SIZE;
 const LEADER_WINDOW: u64 = SIMNET_LEADER_WINDOW_SLOTS;
@@ -90,6 +97,11 @@ fn epoch_closeout_grace_and_group_resize() {
 #[test]
 fn equivocation_and_off_turn_rejected() {
     run_simnet_test(equivocation_and_off_turn_rejected_inner);
+}
+
+#[test]
+fn cross_epoch_lineage() {
+    run_simnet_test(cross_epoch_lineage_inner);
 }
 
 async fn quiet_idle_and_block_finality_inner() {
@@ -1067,6 +1079,444 @@ async fn equivocation_and_off_turn_rejected_inner() {
     }
 
     harness.stop_all().await.expect("stop runtimes");
+}
+
+async fn cross_epoch_lineage_inner() {
+    let grace_slots = LEADER_WINDOW * 24;
+
+    let mut harness = SimnetBuilder::new()
+        .node_count(NODE_COUNT)
+        .runtime_mode(NodeRuntimeMode::Full)
+        .leader_window_slots(LEADER_WINDOW)
+        .close_grace_slots(grace_slots)
+        .file_log(true)
+        .build()
+        .expect("build harness");
+
+    let all: Vec<usize> = (0..NODE_COUNT).collect();
+    let health_timeout = Duration::from_secs(30);
+    let active_timeout = Duration::from_secs(60);
+    let epoch_timeout = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
+
+    harness
+        .bootstrap_nodes(BasisPoints(100), 1_000, health_timeout)
+        .await
+        .expect("bootstrap simnet");
+
+    let scenario = harness.scenario();
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 1");
+
+    let sdk = scenario.sdk(harness.admin());
+    let tape_key = TapeKey::generate();
+    sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
+        .await
+        .expect("reserve tape");
+
+    let mut lineage_graph: HashMap<Hash, Vec<Hash>> = HashMap::new();
+
+    // Epoch 1: certify track and record finalized tip walking to Genesis.
+    let data_e1 = patterned_bytes(PAYLOAD_BYTES, 0x11);
+    let track_e1 = sdk
+        .write_track(&tape_key, &data_e1)
+        .await
+        .expect("write epoch 1 track");
+    let cert_e1 = scenario
+        .wait_for_certified_track(&track_e1.address(), Duration::from_secs(45))
+        .await
+        .expect("epoch 1 track certified");
+    assert!(cert_e1.is_certified());
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 1 blocks");
+
+    record_epoch_blocks(&harness, EpochNumber(1), GroupIndex(0), &mut lineage_graph);
+    let e1_tips = finalized_dag_tips(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(1),
+        GroupIndex(0),
+    )
+    .expect("epoch 1 finalized_dag_tips");
+    assert!(!e1_tips.is_empty(), "epoch 1 should have finalized tip(s)");
+    let e1_tip = e1_tips[0];
+    let e1_ancestors = walk_to_genesis(&lineage_graph, e1_tip);
+    assert!(e1_ancestors.contains(&e1_tip));
+
+    // Epoch 2 Option A gate: reject ProposeBlock during close_grace_slots (`TooSoon`).
+    let ep2_num = scenario
+        .wait_epoch_change(1, epoch_timeout)
+        .await
+        .expect("epoch 1 -> 2 change");
+    assert_eq!(ep2_num, 2);
+
+    record_epoch_blocks(&harness, EpochNumber(1), GroupIndex(0), &mut lineage_graph);
+
+    let epoch2 = scenario.read_epoch().await.expect("read epoch 2");
+    let group2 = scenario
+        .read_group(EpochNumber(2), GroupIndex(0))
+        .await
+        .expect("read ep2 group 0");
+    let cur_slot = harness.chain().current_slot().await.expect("current slot");
+    let cutoff = epoch2.start_slot.0.saturating_add(grace_slots);
+    assert!(
+        cur_slot < cutoff,
+        "expected Epoch 2 inside close_grace_slots (cur={cur_slot}, cutoff={cutoff})"
+    );
+
+    let early_turn = (cur_slot + 1) / LEADER_WINDOW;
+    let early_spool = scheduled_leader(&epoch2.nonce, GroupIndex(0), early_turn, NODE_COUNT as u8);
+    let early_leader = find_node_by_address(&harness, group2.spools[early_spool as usize].node);
+    let early_header = ProposeBlockHeader {
+        epoch: EpochNumber(2),
+        group: GroupIndex(0),
+        turn: early_turn,
+        receipts_root: Hash::default(),
+        parent_count: 1,
+        track_count: 0,
+    };
+    let early_ix = build_propose_block_ix(
+        early_leader.vote_authority().into(),
+        EpochNumber(2),
+        early_header,
+        &[e1_tip],
+        &[],
+    )
+    .expect("build early epoch 2 ix");
+    let early_err = harness
+        .chain()
+        .send_instructions_and_advance(early_leader.vote_keypair(), vec![early_ix], 0)
+        .await
+        .expect_err("Epoch 2 ProposeBlock during close_grace_slots must fail with TooSoon");
+    let err_text = format!("{early_err:?}");
+    let too_soon_hex = format!("0x{:x}", TapeError::TooSoon as u32);
+    let too_soon_custom = format!("Custom({})", TapeError::TooSoon as u32);
+    assert!(
+        err_text.contains(&too_soon_hex) || err_text.contains(&too_soon_custom),
+        "expected TooSoon ({too_soon_hex}/{too_soon_custom}), got: {err_text}"
+    );
+
+    scenario
+        .wait_phase("Active", epoch_timeout)
+        .await
+        .expect("epoch 2 active");
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 2");
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest SnapshotFinalized(1)");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let expected_e1_lineage = EpochLineage {
+        group_count: 1,
+        group_tips: vec![e1_tips.clone()],
+    };
+    for node in harness.nodes() {
+        let sealed = node
+            .context()
+            .store
+            .get_epoch_lineage(EpochNumber(1))
+            .expect("get_epoch_lineage(1)");
+        assert_eq!(
+            sealed.as_ref(),
+            Some(&expected_e1_lineage),
+            "node {} must seal Epoch 1 lineage",
+            node.id()
+        );
+    }
+
+    // Byzantine Epoch 2 Turn-0 root omitting e1_tip (`parents = []`).
+    let mut byz_turn = None;
+    for attempt in 0..6u64 {
+        let slot_now = harness.chain().current_slot().await.expect("slot");
+        let target_turn = slot_now.max(cutoff + 1) / LEADER_WINDOW + 1 + attempt;
+        let target_slot = target_turn * LEADER_WINDOW;
+        if slot_now < target_slot {
+            harness
+                .chain()
+                .rpc()
+                .warp_to_slot(target_slot)
+                .expect("warp to byzantine root slot");
+        }
+        let spool = scheduled_leader(&epoch2.nonce, GroupIndex(0), target_turn, NODE_COUNT as u8);
+        let leader = find_node_by_address(&harness, group2.spools[spool as usize].node);
+        let header = ProposeBlockHeader {
+            epoch: EpochNumber(2),
+            group: GroupIndex(0),
+            turn: target_turn,
+            receipts_root: Hash::default(),
+            parent_count: 0,
+            track_count: 0,
+        };
+        let ix = build_propose_block_ix(
+            leader.vote_authority().into(),
+            EpochNumber(2),
+            header,
+            &[],
+            &[],
+        )
+        .expect("build byzantine root ix");
+        if harness
+            .chain()
+            .send_instructions_and_advance(leader.vote_keypair(), vec![ix], 1)
+            .await
+            .is_ok()
+        {
+            byz_turn = Some(target_turn);
+            break;
+        }
+    }
+    let byz_turn = byz_turn.expect("submit Byzantine Epoch 2 root omitting e1_tip");
+
+    scenario
+        .wait_for_blocks(EpochNumber(2), GroupIndex(0), 1, Duration::from_secs(15))
+        .await
+        .expect("Byzantine root ingested");
+    let byz_block_id = harness.nodes()[0]
+        .context()
+        .store
+        .get_block_turn(EpochNumber(2), GroupIndex(0), byz_turn)
+        .expect("get_block_turn")
+        .expect("Byzantine block recorded");
+
+    let data_e2 = patterned_bytes(PAYLOAD_BYTES, 0x22);
+    let track_e2 = sdk
+        .write_track(&tape_key, &data_e2)
+        .await
+        .expect("write epoch 2 track");
+    let cert_e2 = scenario
+        .wait_for_certified_track(&track_e2.address(), Duration::from_secs(45))
+        .await
+        .expect("epoch 2 track certified");
+    assert!(cert_e2.is_certified());
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 2 blocks");
+
+    let e2_blocks = harness.nodes()[0]
+        .context()
+        .store
+        .iter_group_blocks(EpochNumber(2), GroupIndex(0))
+        .expect("iter epoch 2 blocks");
+    let e2_ids: HashSet<Hash> = e2_blocks.iter().map(|(id, _)| *id).collect();
+    for (bid, rec) in &e2_blocks {
+        if *bid == byz_block_id {
+            assert!(
+                !rec.finalized && rec.leader_count() == 1,
+                "Byzantine root omitting e1_tip must stay unfinalized (depth={}, finalized={})",
+                rec.leader_count(),
+                rec.finalized
+            );
+        } else {
+            assert!(
+                !rec.parents.contains(&byz_block_id),
+                "honest Epoch 2 block at turn {} must not cite Byzantine root {byz_block_id}",
+                rec.turn
+            );
+            if rec.finalized && rec.parents.iter().all(|p| !e2_ids.contains(p)) {
+                assert_eq!(
+                    rec.parents, e1_tips,
+                    "honest Epoch 2 root block must cite sealed Epoch 1 tips"
+                );
+            }
+        }
+        lineage_graph.insert(*bid, rec.parents.clone());
+    }
+
+    let e2_tips = finalized_dag_tips(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(2),
+        GroupIndex(0),
+    )
+    .expect("epoch 2 finalized_dag_tips");
+    assert!(!e2_tips.is_empty(), "epoch 2 should have finalized tip(s)");
+    let e2_tip = e2_tips[0];
+    let e2_ancestors = walk_to_genesis(&lineage_graph, e2_tip);
+    assert!(
+        e2_ancestors.contains(&e1_tip),
+        "Epoch 2 lineage must walk back through e1_tip to Genesis"
+    );
+
+    // Idle Epoch 3 -> Active Epoch 4 carry-forward.
+    let ep3_num = scenario
+        .wait_epoch_change(2, epoch_timeout)
+        .await
+        .expect("epoch 2 -> 3 change");
+    assert_eq!(ep3_num, 3);
+    record_epoch_blocks(&harness, EpochNumber(2), GroupIndex(0), &mut lineage_graph);
+
+    scenario
+        .wait_phase("Active", epoch_timeout)
+        .await
+        .expect("epoch 3 active");
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 3");
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 3 active");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let expected_e2_lineage = EpochLineage {
+        group_count: 1,
+        group_tips: vec![e2_tips.clone()],
+    };
+    assert_eq!(
+        harness.nodes()[0]
+            .context()
+            .store
+            .get_epoch_lineage(EpochNumber(2))
+            .expect("get_epoch_lineage(2)"),
+        Some(expected_e2_lineage.clone())
+    );
+
+    let ep4_num = scenario
+        .wait_epoch_change(3, epoch_timeout)
+        .await
+        .expect("epoch 3 -> 4 change");
+    assert_eq!(ep4_num, 4);
+    for node in harness.nodes() {
+        let ep3_blocks = node
+            .context()
+            .store
+            .iter_group_blocks(EpochNumber(3), GroupIndex(0))
+            .expect("iter epoch 3 blocks");
+        assert!(
+            ep3_blocks.is_empty(),
+            "node {} must emit 0 blocks during idle Epoch 3",
+            node.id()
+        );
+    }
+
+    scenario
+        .wait_phase("Active", epoch_timeout)
+        .await
+        .expect("epoch 4 active");
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 4");
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest SnapshotFinalized(3)");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    for node in harness.nodes() {
+        assert_eq!(
+            node.context()
+                .store
+                .get_epoch_lineage(EpochNumber(3))
+                .expect("get_epoch_lineage(3)"),
+            Some(expected_e2_lineage.clone()),
+            "node {} must carry forward e2_tip across idle Epoch 3",
+            node.id()
+        );
+    }
+
+    let data_e4 = patterned_bytes(PAYLOAD_BYTES, 0x44);
+    let track_e4 = sdk
+        .write_track(&tape_key, &data_e4)
+        .await
+        .expect("write epoch 4 track");
+    let cert_e4 = scenario
+        .wait_for_certified_track(&track_e4.address(), Duration::from_secs(45))
+        .await
+        .expect("epoch 4 track certified");
+    assert!(cert_e4.is_certified());
+
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 4 blocks");
+    record_epoch_blocks(&harness, EpochNumber(4), GroupIndex(0), &mut lineage_graph);
+
+    let e4_tips = finalized_dag_tips(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(4),
+        GroupIndex(0),
+    )
+    .expect("epoch 4 finalized_dag_tips");
+    assert!(!e4_tips.is_empty(), "epoch 4 should have finalized tip(s)");
+    let e4_tip = e4_tips[0];
+
+    for node in &harness.nodes()[1..] {
+        let tips = finalized_dag_tips(
+            &TapeBlockStore::new(&node.context().store),
+            EpochNumber(4),
+            GroupIndex(0),
+        )
+        .expect("peer epoch 4 finalized_dag_tips");
+        assert_eq!(
+            tips, e4_tips,
+            "node {} finalized Epoch 4 tips must match node 0",
+            node.id()
+        );
+    }
+
+    let e4_ancestors = walk_to_genesis(&lineage_graph, e4_tip);
+    assert!(
+        e4_ancestors.contains(&e2_tip),
+        "Epoch 4 lineage must bridge idle Epoch 3 to e2_tip"
+    );
+    assert!(
+        e4_ancestors.contains(&e1_tip),
+        "Epoch 4 lineage must walk through e2_tip to e1_tip and Genesis"
+    );
+
+    harness.stop_all().await.expect("stop runtimes");
+}
+
+fn record_epoch_blocks(
+    harness: &SimnetHarness,
+    epoch: EpochNumber,
+    group: GroupIndex,
+    graph: &mut HashMap<Hash, Vec<Hash>>,
+) {
+    let blocks = harness.nodes()[0]
+        .context()
+        .store
+        .iter_group_blocks(epoch, group)
+        .expect("iter_group_blocks");
+    for (id, rec) in blocks {
+        graph.insert(id, rec.parents);
+    }
+}
+
+fn walk_to_genesis(graph: &HashMap<Hash, Vec<Hash>>, start: Hash) -> HashSet<Hash> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start];
+    let mut reached_genesis = false;
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let parents = graph
+            .get(&id)
+            .unwrap_or_else(|| panic!("missing ancestor block {id} in lineage graph"));
+        if parents.is_empty() {
+            reached_genesis = true;
+        } else {
+            for &parent in parents {
+                assert_ne!(parent, id, "self-parent cycle at {id}");
+                stack.push(parent);
+            }
+        }
+    }
+    assert!(reached_genesis, "lineage walk from {start} never reached Genesis");
+    visited
 }
 
 fn patterned_bytes(len: usize, seed: u8) -> Vec<u8> {

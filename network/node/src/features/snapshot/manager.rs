@@ -10,7 +10,7 @@ use tape_core::system::{EpochPhase, VoteKind};
 use tape_core::types::{EpochNumber, SlotNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_protocol::{Api, ProtocolState, ReaderScores};
-use tape_store::ops::{BlockOps, EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
+use tape_store::ops::{EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -268,10 +268,6 @@ where
             .store
             .delete_snapshot_epoch(epoch)
             .map_err(|e| NodeError::Store(format!("delete_snapshot_epoch: {e}")))?;
-        self.context
-            .store
-            .prune_block_epoch(epoch)
-            .map_err(|e| NodeError::Store(format!("prune_block_epoch: {e}")))?;
 
         debug!(epoch = epoch.0, "snapshot: finalized local cleanup complete");
         Ok(())

@@ -94,7 +94,7 @@ mod tests {
 
     use crate::{
         compute_receipts_root, has_unfinalized_tracks, ingest_block, score_group_epoch,
-        tracks_in_ancestors, unfinalized_tips, BlockInput, MemoryBlockStore,
+        tracks_in_ancestors, unfinalized_tips, BlockInput, BlockStore, MemoryBlockStore,
     };
 
     const EPOCH: EpochNumber = EpochNumber(1);
@@ -312,6 +312,54 @@ mod tests {
             has_unfinalized_tracks(&store, EPOCH, GROUP, |_, _| true).unwrap(),
             "uncertified track must still wake confirming leaders"
         );
+    }
+
+    #[test]
+    fn future_parent_ignored() {
+        let mut store = MemoryBlockStore::new();
+        let t_a = track_entry(55);
+
+        let b2 = make_block(2, 110, 1, vec![], vec![t_a]);
+        let b1 = make_block(1, 100, 0, vec![b2.block_id], vec![]);
+
+        assert!(ingest_block(&mut store, &b1, 2).unwrap().accepted);
+        assert!(ingest_block(&mut store, &b2, 2).unwrap().accepted);
+
+        let b1_rec = store.get_block(EPOCH, GROUP, &b1.block_id).unwrap().unwrap();
+        assert_eq!(b1_rec.parents, vec![b2.block_id]);
+
+        assert_eq!(
+            unfinalized_tips(&store, EPOCH, GROUP, |_, _| true).unwrap(),
+            vec![b1.block_id, b2.block_id]
+        );
+        assert_eq!(
+            unfinalized_tips(&store, EPOCH, GROUP, |id, _| *id != b2.block_id).unwrap(),
+            vec![b1.block_id]
+        );
+        assert!(!tracks_in_ancestors(&store, EPOCH, GROUP, &[b1.block_id])
+            .unwrap()
+            .contains(&t_a.track));
+
+        let b3 = make_block(3, 120, 2, vec![b1.block_id], vec![]);
+        let out3 = ingest_block(&mut store, &b3, 2).unwrap();
+        assert_eq!(out3.finalized_blocks, vec![b1.block_id]);
+        assert!(out3.certified_tracks.is_empty());
+
+        let b2_rec = store.get_block(EPOCH, GROUP, &b2.block_id).unwrap().unwrap();
+        assert!(!b2_rec.finalized);
+        assert_eq!(b2_rec.leader_count(), 1);
+
+        let b4 = make_block(4, 130, 3, vec![b2.block_id], vec![]);
+        let out4 = ingest_block(&mut store, &b4, 2).unwrap();
+        assert_eq!(out4.finalized_blocks, vec![b2.block_id]);
+        assert_eq!(out4.certified_tracks, vec![t_a.track]);
+
+        let score = score_group_epoch(&store, EPOCH, GROUP).unwrap();
+        assert_eq!(score.certified_tracks, 1);
+        assert_eq!(score.points_by_node.get(&node_addr(1)), Some(&4));
+        assert_eq!(score.points_by_node.get(&node_addr(3)), Some(&1));
+        assert_eq!(score.points_by_node.get(&node_addr(0)), None);
+        assert_eq!(score.points_by_node.get(&node_addr(2)), None);
     }
 
     // Receipts root commits to the exact ordered set of signatures.

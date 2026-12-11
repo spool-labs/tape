@@ -152,6 +152,26 @@ async fn private_listing_inner() {
         .wait_healthy(GATEWAY_HEALTH_TIMEOUT)
         .await
         .expect("gateway healthy");
+    {
+        use tape_crypto::Address;
+        use tape_store::ops::PolicyOps;
+        use tape_store::types::{PolicyAction, PolicyEffect, PolicyRule, PolicyRuleKey};
+
+        gateway
+            .context()
+            .store
+            .put_policy_rule(
+                PolicyRuleKey::new(1, 1),
+                &PolicyRule {
+                    principal: Some(Address::default()),
+                    bucket: None,
+                    action: PolicyAction::Read,
+                    effect: PolicyEffect::Allow,
+                    reason: "simnet bootstrap read".to_string(),
+                },
+            )
+            .expect("seed bootstrap read policy");
+    }
 
     let s3_base = gateway.s3_base_url();
     let host = s3_base.trim_start_matches("http://").to_string();

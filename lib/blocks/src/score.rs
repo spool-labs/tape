@@ -4,6 +4,7 @@ use tape_core::spooler::GroupIndex;
 use tape_core::types::{EpochNumber, SpoolMask};
 use tape_crypto::{Address, Hash};
 
+use crate::engine::is_causal_parent;
 use crate::types::{BlockRecord, BlockStore};
 
 /// Points awarded to a certified track's canonical (earliest-slot) finalized proposer.
@@ -51,8 +52,15 @@ pub fn score_group_epoch<S: BlockStore>(
     // are credited as confirming descendants of the finalized block they confirmed.
     let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
     for (id, rec) in &all_blocks {
+        let mut seen_parents: HashSet<Hash> = HashSet::with_capacity(rec.parents.len());
         for &parent in &rec.parents {
-            if by_id.contains_key(&parent) {
+            if !seen_parents.insert(parent) {
+                continue;
+            }
+            if by_id
+                .get(&parent)
+                .is_some_and(|p_rec| is_causal_parent(rec, p_rec))
+            {
                 children.entry(parent).or_default().push(*id);
             }
         }

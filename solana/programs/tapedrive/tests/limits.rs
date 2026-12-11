@@ -120,7 +120,11 @@ fn limits() {
     rows.extend(measure_flat(&mut env, &joined.map(advance_epoch)));
     rows.extend(measure_flat(&mut env, &joined.map(advance_pool)));
     rows.push(measure(&mut env, &set_vote_authority()));
-    rows.push(measure(&mut env, &propose_block()));
+    let saved_slot = env.slot();
+    let propose_slot = tape_core::block::DEFAULT_CLOSE_GRACE_SLOTS + 1;
+    env.set_slot(propose_slot);
+    rows.push(measure(&mut env, &propose_block(propose_slot)));
+    env.set_slot(saved_slot);
     rows.push(measure(&mut env, &stage_genesis_node()));
     rows.push(measure(&mut env, &start_network()));
     rows.push(measure(&mut env, &create_permission_new(now)));
@@ -897,7 +901,7 @@ fn set_vote_authority() -> Case {
     }
 }
 
-fn propose_block() -> Case {
+fn propose_block(slot: u64) -> Case {
     use tape_core::block::{
         scheduled_leader, BlockTrackEntry, DEFAULT_LEADER_WINDOW_SLOTS,
         MAX_BLOCK_PARENTS, MAX_TRACKS_PER_BLOCK,
@@ -916,8 +920,7 @@ fn propose_block() -> Case {
     };
     epoch.preferences.leader_window_slots = DEFAULT_LEADER_WINDOW_SLOTS;
 
-    // measuring_env starts at clock.slot = 0 -> turn = 0.
-    let turn = 0u64;
+    let turn = slot / DEFAULT_LEADER_WINDOW_SLOTS;
     let leader = scheduled_leader(&NONCE, LAST_GROUP, turn, WIDTH as u8) as usize;
     let signer = keys.into_iter().nth(leader).expect("leader signer");
 

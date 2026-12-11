@@ -118,6 +118,7 @@ where
     Blockchain: Rpc + 'static,
 {
     publish_protocol_checkpoint(context, checkpoint).await?;
+    seed_epoch_group_counts(context.store.as_ref(), &checkpoint.state)?;
     let checkpoint_ms = began.elapsed().as_millis();
     debug!(node_id = context.node_id().0, checkpoint_ms, "bootstrap: checkpoint fetched");
 
@@ -151,6 +152,8 @@ where
         replay_state_blocks(context, checkpoint.floor, start.slot, cancel).await?;
         context.store_epoch.reach(context.state().epoch());
     }
+
+    seed_epoch_group_counts(context.store.as_ref(), &context.state())?;
 
     let validate_began = Instant::now();
     validate::validate_bootstrap_store(context.store.as_ref())?;
@@ -689,6 +692,31 @@ where
         }
     }
 
+    Ok(())
+}
+
+fn seed_epoch_group_counts<Db: Store>(
+    store: &tape_store::TapeStore<Db>,
+    state: &ProtocolState,
+) -> Result<(), NodeError> {
+    let epochs = [
+        state.previous.as_ref().map(|b| &b.epoch),
+        Some(&state.current.epoch),
+        state.next_epoch.as_ref(),
+    ];
+    for epoch in epochs.into_iter().flatten() {
+        if !epoch.id.is_zero() && epoch.total_groups > 0 {
+            let prev = store
+                .get_epoch_group_count(epoch.id)
+                .map_err(|error| NodeError::Store(format!("get_epoch_group_count: {error}")))?
+                .unwrap_or(0);
+            if epoch.total_groups > prev {
+                store
+                    .set_epoch_group_count(epoch.id, epoch.total_groups)
+                    .map_err(|error| NodeError::Store(format!("set_epoch_group_count: {error}")))?;
+            }
+        }
+    }
     Ok(())
 }
 

@@ -14,7 +14,7 @@ use crate::types::{BlockInput, BlockRecord, BlockStore, IngestOutcome};
 /// Rules:
 /// - Idempotent on duplicate `block_id`.
 /// - First-block-per-`(epoch, group, turn)` wins (same-turn equivocation ignored).
-/// - Unknown parent hashes are silently filtered out.
+/// - Raw `block.parents` are preserved; non-causal or external parents are skipped during traversal.
 /// - Ancestor traversal stops at already-finalized blocks (O(1) bounded work).
 pub fn ingest_block<S: BlockStore>(
     store: &mut S,
@@ -41,23 +41,11 @@ pub fn ingest_block<S: BlockStore>(
         return Ok(IngestOutcome::ignored(block.block_id));
     }
 
-    // Keep only parents that exist in this `(epoch, group)`, preserving order & deduping.
-    let mut valid_parents = Vec::with_capacity(block.parents.len());
-    let mut seen_parents = HashSet::with_capacity(block.parents.len());
-    for &parent in &block.parents {
-        if !seen_parents.insert(parent) {
-            continue;
-        }
-        if store.get_block(block.epoch, block.group, &parent)?.is_some() {
-            valid_parents.push(parent);
-        }
-    }
-
     let threshold = finality_leaders.max(1);
     let self_finalized = 1 >= threshold;
 
     let record = BlockRecord {
-        parents: valid_parents.clone(),
+        parents: block.parents.clone(),
         leader_spool: block.leader_spool,
         leader_node: block.leader_node,
         turn: block.turn,
@@ -86,8 +74,19 @@ pub fn ingest_block<S: BlockStore>(
         }
     }
 
-    // Walk unfinalized ancestors upward, adding `leader_bit` to their masks.
-    let mut queue: VecDeque<Hash> = valid_parents.into_iter().collect();
+    // Walk unfinalized causal ancestors upward, adding `leader_bit` to their masks.
+    let mut queue: VecDeque<Hash> = VecDeque::new();
+    let mut seen_parents: HashSet<Hash> = HashSet::with_capacity(record.parents.len());
+    for &p in &record.parents {
+        if !seen_parents.insert(p) {
+            continue;
+        }
+        if let Some(p_rec) = store.get_block(block.epoch, block.group, &p)? {
+            if is_causal_parent(&record, &p_rec) {
+                queue.push_back(p);
+            }
+        }
+    }
     let mut visited: HashSet<Hash> = HashSet::new();
 
     while let Some(anc_id) = queue.pop_front() {
@@ -119,12 +118,17 @@ pub fn ingest_block<S: BlockStore>(
                 .or_insert(depth);
         }
 
-        let anc_parents = anc.parents.clone();
         store.put_block(block.epoch, block.group, anc_id, &anc)?;
 
-        for p in anc_parents {
-            if !visited.contains(&p) {
-                queue.push_back(p);
+        let mut seen_anc_parents: HashSet<Hash> = HashSet::with_capacity(anc.parents.len());
+        for &p in &anc.parents {
+            if visited.contains(&p) || !seen_anc_parents.insert(p) {
+                continue;
+            }
+            if let Some(p_rec) = store.get_block(block.epoch, block.group, &p)? {
+                if is_causal_parent(&anc, &p_rec) {
+                    queue.push_back(p);
+                }
             }
         }
     }
@@ -136,6 +140,13 @@ pub fn ingest_block<S: BlockStore>(
         finalized_blocks,
         certified_tracks,
     })
+}
+
+/// Return true iff parent is a causal ancestor of child 
+/// (i.e. parent precedes child in turn, slot, and seq).
+#[inline]
+pub(crate) fn is_causal_parent(child: &BlockRecord, parent: &BlockRecord) -> bool {
+    parent.turn < child.turn && (parent.slot.0, parent.seq) < (child.slot.0, child.seq)
 }
 
 /// Compute the set of locally valid blocks whose entire unfinalized ancestor
@@ -156,10 +167,10 @@ fn valid_block_map<S: BlockStore>(
     // Topological order is guaranteed by `(slot, seq)` since parents always land earlier.
     for (id, rec) in blocks {
         let self_ok = rec.finalized || is_locally_valid(&id, &rec);
-        let parents_ok = rec
-            .parents
-            .iter()
-            .all(|p| !by_id.contains_key(p) || valid_ids.contains(p));
+        let parents_ok = rec.parents.iter().all(|p| {
+            !by_id.get(p).is_some_and(|p_rec| is_causal_parent(&rec, p_rec))
+                || valid_ids.contains(p)
+        });
         if self_ok && parents_ok {
             valid_ids.insert(id);
         }
@@ -186,7 +197,12 @@ pub fn unfinalized_tips<S: BlockStore>(
     for id in &valid_ids {
         if let Some(rec) = by_id.get(id) {
             for &p in &rec.parents {
-                has_valid_child.insert(p);
+                if by_id
+                    .get(&p)
+                    .is_some_and(|p_rec| is_causal_parent(rec, p_rec))
+                {
+                    has_valid_child.insert(p);
+                }
             }
         }
     }
@@ -267,9 +283,15 @@ pub fn tracks_in_ancestors<S: BlockStore>(
         for entry in &rec.tracks {
             tracks.insert(entry.track);
         }
-        for p in rec.parents {
-            if !visited.contains(&p) {
-                queue.push_back(p);
+        let mut seen_parents: HashSet<Hash> = HashSet::with_capacity(rec.parents.len());
+        for &p in &rec.parents {
+            if visited.contains(&p) || !seen_parents.insert(p) {
+                continue;
+            }
+            if let Some(p_rec) = store.get_block(epoch, group, &p)? {
+                if is_causal_parent(&rec, &p_rec) {
+                    queue.push_back(p);
+                }
             }
         }
     }

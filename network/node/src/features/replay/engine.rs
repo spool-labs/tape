@@ -2,14 +2,16 @@ use tape_store_api::Store;
 use tape_replay::capture_block;
 use tape_core::snapshot::replay::SnapshotLog;
 use tape_core::types::EpochNumber;
-use tape_store::ops::EventLogOps;
+use tape_store::ops::{BlockOps, EventLogOps};
 use tape_store::TapeStore;
 use tracing::debug;
 
 use crate::core::error::NodeError;
 use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::replay::types::ReplayBatch;
-use crate::features::store::apply::{apply_event_with_seq, ApplyParams, DeletePolicy};
+use crate::features::store::apply::{
+    apply_event_with_seq, ensure_epoch_lineage_sealed, ApplyParams, DeletePolicy,
+};
 use crate::features::store::manager::persist_batch;
 
 pub type ReplayPersistFn<Db> =
@@ -122,6 +124,13 @@ impl<'a, Db: Store> ReplayEngine<'a, Db> {
                     DeletePolicy::AtOnce,
                 )?;
             }
+        }
+
+        if log.epoch.0 >= 1 {
+            ensure_epoch_lineage_sealed(self.store, log.epoch)?;
+            self.store
+                .prune_block_epoch(log.epoch)
+                .map_err(store_error)?;
         }
 
         self.current_epoch = log.epoch;

@@ -1011,15 +1011,15 @@ async fn scenario_delegate_rotation_and_revocation(
         item
     );
 
-    // Re-signing the active keyring via delegate B (by adding Bob to `docs/`) preserves Alice's
-    // Permission PDA untouched on Solana and restores Alice's keyring verification
+    // Delegate B grants Bob access to `docs/` and re-signs the keyring; Alice's old
+    // Permission PDA (signed by replaced delegate A) stays inactive on storage nodes.
     let del_b_op = paying_operator(scenario, &del_b);
     let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
     del_b_op
         .register_reader(&bob)
         .await
         .expect("register delegate-B Bob PQ key");
-    del_b_op
+    let bob_share = del_b_op
         .share(&del_b, b"docs/", bob.pubkey().address(), SHARE_TTL)
         .await
         .expect("delegate B updates docs/ keyring");
@@ -1037,16 +1037,21 @@ async fn scenario_delegate_rotation_and_revocation(
         alice_pda_after.data, alice_pda_before.data,
         "Alice's Permission PDA must remain untouched across delegate rotation"
     );
-    let alice_key_resigned = alice_client
-        .decrypt_share(&alice_share, &alice)
+    assert!(
+        alice_client.decrypt_share(&alice_share, &alice).await.is_err(),
+        "share created by replaced delegate A must remain inactive"
+    );
+    let bob_client = scenario.reader_sdk(bob.clone()).expect("bob sdk");
+    let bob_key = bob_client
+        .decrypt_share(&bob_share, &bob)
         .await
-        .expect("Alice decrypts re-signed keyring after delegate rotation");
+        .expect("Bob decrypts share signed by active delegate B");
     assert_eq!(
-        read_private(&alice_client, &alice_key_resigned, "docs/item.txt").await.unwrap().1,
+        read_private(&bob_client, &bob_key, "docs/item.txt").await.unwrap().1,
         item
     );
 
-    // `revoke_tape_delegate` immediately cuts off delegate B (mTLS, ReadAuth, and K signed by B)
+    // `revoke_tape_delegate` immediately cuts off delegate B (mTLS, ReadAuth, and shares signed by B)
     owner
         .revoke_tape_delegate(&tape_key)
         .await
@@ -1066,8 +1071,8 @@ async fn scenario_delegate_rotation_and_revocation(
         "ReadAuth signed by revoked delegate B must be refused immediately"
     );
     assert!(
-        alice_client.decrypt_share(&alice_share, &alice).await.is_err(),
-        "keyring signed by revoked delegate B must fail signer verification"
+        bob_client.decrypt_share(&bob_share, &bob).await.is_err(),
+        "share signed by revoked delegate B must fail immediately"
     );
 
     // Authority direct mTLS remains unaffected

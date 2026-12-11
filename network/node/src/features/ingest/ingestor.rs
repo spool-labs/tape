@@ -297,6 +297,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc>
         let progress = self.context.ingest.progress();
 
         while let Some(block) = self.queue.pop_front() {
+            progress.record_produced_dispatched(block.slot.0);
             self.fanout(&block).await?;
             self.context.metrics.inc_blocks_processed();
             progress.record_dispatched(block.slot.0);
