@@ -11,15 +11,6 @@ pub const MLKEM768_EK_BYTES: usize = 1184;
 /// Algorithm identifier for ML-KEM-768 reader encapsulation keys.
 pub const READER_ALG_MLKEM768: u64 = 1;
 
-/// Return the exact expected encapsulation key byte length for a supported algorithm.
-#[inline(always)]
-pub const fn reader_key_len_for_alg(alg: u64) -> Option<usize> {
-    match alg {
-        READER_ALG_MLKEM768 => Some(MLKEM768_EK_BYTES),
-        _ => None,
-    }
-}
-
 /// On-chain post-quantum encapsulation key registered by a reader.
 ///
 /// The variable-length encapsulation key bytes live in the trailing `[u8]`
@@ -53,6 +44,16 @@ impl DynamicState for Reader {
         &mut self.key
     }
 }
+
+/// Return the exact expected encapsulation key byte length for a supported algorithm.
+#[inline(always)]
+pub const fn reader_key_len_for_alg(alg: u64) -> Option<usize> {
+    match alg {
+        READER_ALG_MLKEM768 => Some(MLKEM768_EK_BYTES),
+        _ => None,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
