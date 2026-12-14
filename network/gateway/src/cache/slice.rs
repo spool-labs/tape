@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use super::error::GatewayCacheError;
-use super::inflight::InflightFetches;
+use super::inflight::{InflightFetches, InflightSlot};
 use super::state::{CacheRead, CacheSource, CacheState, CacheStats, SliceCacheKey};
 use crate::blacklist::denials::GatewayBlacklists;
 
@@ -114,11 +114,14 @@ impl<Db: Store> GatewaySliceCache<Db> {
                 });
             }
 
-            if let Some(wait) = self.inflight.join_or_start_fetch(key).map_err(E::from)? {
-                waited = true;
-                wait.notified().await;
-                continue;
-            }
+            let guard = match self.inflight.join_or_start_fetch(key).map_err(E::from)? {
+                InflightSlot::Waiter(mut wait) => {
+                    waited = true;
+                    let _ = wait.changed().await;
+                    continue;
+                }
+                InflightSlot::Leader(guard) => guard,
+            };
 
             let result = match fetch.take() {
                 Some(fetch) => {
@@ -138,7 +141,7 @@ impl<Db: Store> GatewaySliceCache<Db> {
                 None => Err(GatewayCacheError::State("missing cache fetcher".into()).into()),
             };
 
-            self.inflight.finish_fetch(key);
+            drop(guard);
             if result.is_ok() {
                 crate::metrics::inc_cache("miss");
             }
@@ -702,5 +705,114 @@ mod tests {
         assert!(matches!(read, Err(GatewayCacheError::Removed)));
         assert!(matches!(again, Err(GatewayCacheError::Removed)));
         assert!(store.get_slice(spool, track).expect("read store").is_none());
+    }
+
+    // dropping a leader future mid-fetch clears the in-flight slot and wakes waiters
+    #[tokio::test]
+    async fn cancelled_leader_does_not_poison_inflight_and_wakes_waiter() {
+        let store = test_store();
+        let cache = Arc::new(GatewaySliceCache::new(store, cache_config(1024), blacklists()).unwrap());
+        let track = Address::new_unique();
+        let spool = SpoolIndex(13);
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+
+        let leader_cache = cache.clone();
+        let started_signal = leader_started.clone();
+        let leader = tokio::spawn(async move {
+            let _ = leader_cache
+                .get_or_insert_with(spool, track, test_tape(), || async move {
+                    started_signal.notify_one();
+                    std::future::pending::<Result<Bytes, GatewayCacheError>>().await
+                })
+                .await;
+        });
+
+        leader_started.notified().await;
+        assert_eq!(cache.stats().unwrap().inflight, 1);
+
+        let waiter_cache = cache.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_cache
+                .get_or_insert_with(spool, track, test_tape(), || async {
+                    Ok::<_, GatewayCacheError>(Bytes::from_static(b"recovered"))
+                })
+                .await
+        });
+
+        // Give the waiter a chance to join the in-flight slot.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Cancel the leader mid-fetch (e.g. Tower timeout, client disconnect, or hedge drop).
+        leader.abort();
+        let _ = leader.await;
+
+        let read = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must not hang after leader cancellation")
+            .expect("waiter join")
+            .expect("waiter fetch");
+
+        assert_eq!(read.source, CacheSource::Miss);
+        assert_eq!(read.data, Bytes::from_static(b"recovered"));
+        assert_eq!(cache.stats().unwrap().inflight, 0);
+
+        let follow_up = cache
+            .get_or_insert_with::<_, _, GatewayCacheError>(spool, track, test_tape(), || async {
+                panic!("subsequent read should hit cache");
+            })
+            .await
+            .expect("cached hit");
+        assert_eq!(follow_up.source, CacheSource::Hit);
+        assert_eq!(follow_up.data, Bytes::from_static(b"recovered"));
+    }
+
+    // a leader error wakes waiters so they can retry and succeed
+    #[tokio::test]
+    async fn failed_leader_wakes_waiter_to_retry() {
+        let store = test_store();
+        let cache = Arc::new(GatewaySliceCache::new(store, cache_config(1024), blacklists()).unwrap());
+        let track = Address::new_unique();
+        let spool = SpoolIndex(14);
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let release_leader = Arc::new(tokio::sync::Notify::new());
+
+        let leader_cache = cache.clone();
+        let started_signal = leader_started.clone();
+        let release_signal = release_leader.clone();
+        let leader = tokio::spawn(async move {
+            leader_cache
+                .get_or_insert_with(spool, track, test_tape(), || async move {
+                    started_signal.notify_one();
+                    release_signal.notified().await;
+                    Err::<Bytes, GatewayCacheError>(GatewayCacheError::Store("upstream failed".into()))
+                })
+                .await
+        });
+
+        leader_started.notified().await;
+
+        let waiter_cache = cache.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_cache
+                .get_or_insert_with(spool, track, test_tape(), || async {
+                    Ok::<_, GatewayCacheError>(Bytes::from_static(b"retried"))
+                })
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        release_leader.notify_one();
+
+        let leader_res = leader.await.expect("leader join");
+        assert!(matches!(leader_res, Err(GatewayCacheError::Store(_))));
+
+        let waiter_res = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake after leader error")
+            .expect("waiter join")
+            .expect("waiter retry");
+        assert_eq!(waiter_res.source, CacheSource::Miss);
+        assert_eq!(waiter_res.data, Bytes::from_static(b"retried"));
+        assert_eq!(cache.stats().unwrap().inflight, 0);
     }
 }

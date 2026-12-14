@@ -28,7 +28,7 @@ use tape_protocol::api::SignedTrackReceipt;
 pub const MAX_TRACKS_PER_GROUP: usize = 4_096;
 pub const MAX_UNKNOWN_TRACKS_PER_GROUP: usize = 256;
 const MAX_BLOCK_RECEIPTS: usize = 512;
-const MAX_OUTBOUND_QUEUE: usize = 4_096;
+pub const MAX_OUTBOUND_QUEUE: usize = 4_096;
 const DEFAULT_CERTIFY_THRESHOLD: u8 = 14;
 
 /// Local receipt-verification verdict for a proposed block.
@@ -494,6 +494,10 @@ impl BlockCertCache {
         if self.outbound.len() < MAX_OUTBOUND_QUEUE {
             self.outbound.push(receipt);
         }
+    }
+
+    pub fn outbound_len(&self) -> usize {
+        self.outbound.len()
     }
 
     pub fn drain_outbound(&mut self) -> Vec<SignedTrackReceipt> {

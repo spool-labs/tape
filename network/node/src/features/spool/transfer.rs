@@ -75,8 +75,9 @@ fn build_transfer_request(req: &FetchReq) -> SyncSlicesReq {
     }
 }
 
-/// A slice passes when it matches our position's leaf in the encoding. The
-/// holder doesn't have an asked track that the answer leaves out.
+/// A slice passes when it matches our position's leaf in the encoding.
+/// Explicit `missing` entries are not held; omitted tracks past the peer's
+/// byte budget stay untouched unless the peer answered nothing at all.
 fn check_slices(req: &FetchReq, response: SyncSlicesRes) -> ReceivedSlices {
     let position = leaf_position(req.spool);
     let mut slices = ReceivedSlices::default();
@@ -94,14 +95,12 @@ fn check_slices(req: &FetchReq, response: SyncSlicesRes) -> ReceivedSlices {
         slices.good.push(entry);
     }
     for address in response.missing {
-        if req.get_track(address).is_some() {
+        if req.get_track(address).is_some() && !slices.has_answer(address) {
             slices.not_held.push(address);
         }
     }
-    for address in req.get_addresses() {
-        if !slices.has_answer(address) {
-            slices.not_held.push(address);
-        }
+    if slices.is_empty_answer() {
+        slices.not_held = req.get_addresses();
     }
     slices
 }
@@ -169,6 +168,11 @@ impl ReceivedSlices {
         }
         self.wrong.contains(&address) || self.not_held.contains(&address)
     }
+
+    /// Whether the answer addressed none of the asked tracks at all
+    fn is_empty_answer(&self) -> bool {
+        self.good.is_empty() && self.wrong.is_empty() && self.not_held.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -220,23 +224,42 @@ mod tests {
         SyncSliceEntry { track_address, slice_data }
     }
 
-    // the holder doesn't have an asked track that the answer leaves out, and
-    // the check skips entries for tracks nobody asked for
+    // unasked entries and missing addresses are ignored, explicit missing
+    // asked tracks are not held, and budget-truncated tracks stay untouched
     #[test]
-    fn partial_answer() {
-        let (asked, left_out, unasked) = (track(1), track(2), track(3));
-        let req = request(&[&asked, &left_out]);
-        let entries = vec![entry(&asked, OURS), entry(&unasked, OURS)];
-        let missing = vec![unasked.track.address()];
+    fn budget_truncated_tracks_not_marked_not_held() {
+        let (served, explicitly_missing, truncated, unasked) =
+            (track(1), track(2), track(3), track(4));
+        let req = request(&[&served, &explicitly_missing, &truncated]);
+        let entries = vec![entry(&served, OURS), entry(&unasked, OURS)];
+        let missing = vec![explicitly_missing.track.address(), unasked.track.address()];
         let response = SyncSlicesRes { entries, missing };
 
         let slices = check_slices(&req, response);
 
         assert_eq!(slices.good.len(), 1);
         assert!(slices.wrong.is_empty());
-        assert_eq!(slices.not_held, vec![left_out.track.address()]);
-        let size = asked.slices[OURS].len() as u64;
+        assert_eq!(slices.not_held, vec![explicitly_missing.track.address()]);
+        let size = served.slices[OURS].len() as u64;
         assert_eq!(slices.bytes, StorageUnits(size));
+    }
+
+    // when entries and missing are both empty, anti-wedge marks every asked
+    // track not held
+    #[test]
+    fn completely_empty_response_marks_not_held() {
+        let (first, second) = (track(1), track(2));
+        let req = request(&[&first, &second]);
+        let response = SyncSlicesRes { entries: Vec::new(), missing: Vec::new() };
+
+        let slices = check_slices(&req, response);
+
+        assert!(slices.good.is_empty());
+        assert!(slices.wrong.is_empty());
+        assert_eq!(
+            slices.not_held,
+            vec![first.track.address(), second.track.address()],
+        );
     }
 
     // a track sent twice, once right and once with another position's slice,

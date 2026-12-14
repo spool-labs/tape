@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tape_metrics::prometheus::proto::MetricFamily;
 use tape_observe_api::{
     Counters, Gauges, Hello, Tick, BACKFILL_SPAN_MS, BACKFILL_STEP_MS, BOARD_PERIOD_MS,
-    EVENT_BACKFILL, EVENT_BOARD, EVENT_HELLO, EVENT_TICK, EVENT_TOPOLOGY,
+    EVENT_BACKFILL, EVENT_BOARD, EVENT_HELLO, EVENT_SPOOL_PROGRESS, EVENT_TICK, EVENT_TOPOLOGY,
     SPOOL_OPS,
     TOPOLOGY_PERIOD_MS,
     STREAM_PROTOCOL, TICK_PERIOD_MS,
@@ -77,6 +77,7 @@ struct Replay {
     hello: Option<Frame>,
     topology: Option<Frame>,
     board: Option<Frame>,
+    spool_progress: Option<Frame>,
     history: std::collections::VecDeque<Tick>,
 }
 
@@ -115,6 +116,7 @@ impl StreamHub {
                 EVENT_HELLO => replay.hello = Some(frame.clone()),
                 EVENT_TOPOLOGY => replay.topology = Some(frame.clone()),
                 EVENT_BOARD => replay.board = Some(frame.clone()),
+                EVENT_SPOOL_PROGRESS => replay.spool_progress = Some(frame.clone()),
                 _ => {}
             }
         }
@@ -133,6 +135,7 @@ impl StreamHub {
             frames.extend(replay.hello.clone());
             frames.extend(replay.topology.clone());
             frames.extend(replay.board.clone());
+            frames.extend(replay.spool_progress.clone());
             // Sampling stops once nobody has watched for a while, so anything
             // older than the span would draw as if it were current
             let now_ms = SystemTime::now()
@@ -396,6 +399,11 @@ where
                         if let Some(frame) = Frame::new(EVENT_BOARD, &board::build(&self.context)) {
                             hub.publish(frame);
                         }
+                        if let Some(progress) = self.context.spool_progress() {
+                            if let Some(frame) = Frame::new(EVENT_SPOOL_PROGRESS, &progress) {
+                                hub.publish(frame);
+                            }
+                        }
                         // The shape moves at an epoch boundary, but the peer
                         // stats inside the frame move with every aggregator
                         // probe, so the topology also repeats on its own clock.
@@ -443,5 +451,40 @@ impl StreamHub {
         if let Some(frame) = Frame::new(EVENT_HELLO, &hello) {
             self.publish(frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_observe_api::{SpoolProgress, EVENT_SPOOL_PROGRESS};
+
+    use super::{Frame, StreamHub};
+
+    #[test]
+    fn spool_progress_frame_encodes_and_replays() {
+        let hub = StreamHub::new();
+        let progress = SpoolProgress {
+            owned_spools: 3,
+            ready_spools: 1,
+            scanning_spools: 1,
+            missing_tracks: 42,
+            missing_handover_tracks: 30,
+            missing_bytes: 512_000,
+            listed_missing_bytes: 128_000,
+            truncated: false,
+        };
+
+        let frame = Frame::new(EVENT_SPOOL_PROGRESS, &progress).expect("encode spool_progress");
+        hub.publish(frame);
+
+        let (replay, _rx) = hub.subscribe();
+        let replayed = replay
+            .iter()
+            .find(|f| f.event == EVENT_SPOOL_PROGRESS)
+            .expect("spool_progress frame cached in replay");
+
+        let raw = base64::decode(replayed.data.as_ref()).expect("base64 decode");
+        let decoded: SpoolProgress = wincode::deserialize(&raw).expect("wincode decode");
+        assert_eq!(decoded, progress);
     }
 }

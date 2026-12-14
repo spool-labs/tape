@@ -126,6 +126,16 @@ pub struct NodeStats {
     pub fee_payer_lamports: Option<u64>,
     #[serde(default)]
     pub restarts: u64,
+    #[serde(default)]
+    pub missing_tracks: Option<u64>,
+    #[serde(default)]
+    pub missing_handover_tracks: Option<u64>,
+    #[serde(default)]
+    pub missing_bytes: Option<u64>,
+    #[serde(default)]
+    pub scanning_spools: Option<u64>,
+    #[serde(default)]
+    pub ready_spools: Option<u64>,
 }
 
 /// Project the wire stats onto the dashboard's per-node stats.
@@ -158,6 +168,11 @@ impl From<&NodeStats> for tape_observe_api::NodeStats {
             recover_bytes: s.recover_bytes_fetched,
             upload_bytes: s.bytes_uploaded,
             restarts: s.restarts,
+            missing_tracks: s.missing_tracks,
+            missing_handover_tracks: s.missing_handover_tracks,
+            missing_bytes: s.missing_bytes,
+            scanning_spools: s.scanning_spools,
+            ready_spools: s.ready_spools,
         }
     }
 }
@@ -614,6 +629,32 @@ mod tests {
         assert_eq!(stats.repair_bytes, 22);
         assert_eq!(stats.recover_bytes, 33);
         assert_eq!(stats.upload_bytes, 44);
+    }
+
+    #[test]
+    fn spool_progress_fields_projected() {
+        let empty = NodeStats::default();
+        let projected_empty = tape_observe_api::NodeStats::from(&empty);
+        assert_eq!(projected_empty.missing_tracks, None);
+        assert_eq!(projected_empty.missing_handover_tracks, None);
+        assert_eq!(projected_empty.missing_bytes, None);
+        assert_eq!(projected_empty.scanning_spools, None);
+        assert_eq!(projected_empty.ready_spools, None);
+
+        let wire = NodeStats {
+            missing_tracks: Some(10),
+            missing_handover_tracks: Some(7),
+            missing_bytes: Some(4096),
+            scanning_spools: Some(1),
+            ready_spools: Some(3),
+            ..NodeStats::default()
+        };
+        let stats = tape_observe_api::NodeStats::from(&wire);
+        assert_eq!(stats.missing_tracks, Some(10));
+        assert_eq!(stats.missing_handover_tracks, Some(7));
+        assert_eq!(stats.missing_bytes, Some(4096));
+        assert_eq!(stats.scanning_spools, Some(1));
+        assert_eq!(stats.ready_spools, Some(3));
     }
 
 

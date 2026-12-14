@@ -22,8 +22,9 @@ use std::time::Duration;
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::GroupFold;
 use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
+use tape_crypto::address::Address;
 use tape_peer::limits::PeerLimits;
-use tape_peer::score::PeerScores;
+use tape_peer::score::{PeerOutcome, PeerScores};
 use tape_protocol::{Api, ProtocolState};
 use tape_recover::attempt::{AttemptFailure, Method};
 use tape_recover::fetch::{FetchPool, FetchRes, FetchTrack};
@@ -173,8 +174,11 @@ where
             Err(error) => error.id(),
         };
         if let Some(req) = self.fetch_pool.remove(id) {
+            let mut finished = HashSet::with_capacity(req.peers.len());
             for peer in &req.peers {
-                self.peer_scores.finish_fetch(peer.peer);
+                if finished.insert(peer.peer) {
+                    self.peer_scores.finish_fetch(peer.peer);
+                }
             }
         }
         match joined {
@@ -186,8 +190,17 @@ where
     /// Update each peer's score, then each track's missing track
     pub fn record_fetch_result(&mut self, res: FetchRes) {
         let now = WallTime::now();
+        let mut outcomes: HashMap<Address, PeerOutcome> = HashMap::new();
         for (peer, outcome) in &res.peers {
-            self.peer_scores.record_peer_outcome(*peer, *outcome, now);
+            outcomes
+                .entry(*peer)
+                .and_modify(|current| {
+                    *current = merge_peer_outcome(*current, *outcome);
+                })
+                .or_insert(*outcome);
+        }
+        for (peer, outcome) in outcomes {
+            self.peer_scores.record_peer_outcome(peer, outcome, now);
         }
         let method = res.req.method;
         for (address, outcome) in &res.tracks {
@@ -348,6 +361,41 @@ pub fn get_upload_wait<Db: Store, Cluster: Api, Blockchain: Rpc>(
 /// The upload's grace slots at a slot length
 fn get_grace_wait(slot_ms: u64) -> Duration {
     Duration::from_millis(REPAIR_GRACE_SLOTS.0.saturating_mul(slot_ms))
+}
+
+/// Merge multiple outcomes for the same peer within one multi-wave fetch so a
+/// failure is not erased by a `Worked` call and `Worked` calls combine bytes
+fn merge_peer_outcome(current: PeerOutcome, next: PeerOutcome) -> PeerOutcome {
+    match (current, next) {
+        (
+            PeerOutcome::Worked { bytes: a_bytes, elapsed: a_elapsed },
+            PeerOutcome::Worked { bytes: b_bytes, elapsed: b_elapsed },
+        ) => PeerOutcome::Worked {
+            bytes: a_bytes.saturating_add(b_bytes),
+            elapsed: a_elapsed.saturating_add(b_elapsed),
+        },
+        (
+            PeerOutcome::Refused { wait: a },
+            PeerOutcome::Refused { wait: b },
+        ) => PeerOutcome::Refused { wait: a.max(b) },
+        (left, right) => {
+            if outcome_severity(right) > outcome_severity(left) {
+                right
+            } else {
+                left
+            }
+        }
+    }
+}
+
+fn outcome_severity(outcome: PeerOutcome) -> u8 {
+    match outcome {
+        PeerOutcome::Worked { .. } => 0,
+        PeerOutcome::Refused { .. } => 1,
+        PeerOutcome::TooSlow => 2,
+        PeerOutcome::Down => 3,
+        PeerOutcome::WrongData => 4,
+    }
 }
 
 #[cfg(test)]
@@ -933,5 +981,69 @@ mod tests {
             .expect("read")
             .expect("closed owners");
         assert_eq!(closed_owners[evicted_position], STANDBY);
+    }
+
+    // duplicate peer addresses in req.peers charge fetches_running once on
+    // start and return it to zero on finish
+    #[tokio::test]
+    async fn start_and_finish_fetch_balanced_with_shared_peer() {
+        use tape_core::types::StorageUnits;
+        use tape_recover::fetch::FetchReq;
+        use tape_recover::history::PositionPeer;
+
+        let lacking = lacking(Peers::Serve).await;
+        let mut config = RecoveryConfig::default();
+        config.max_peer_fetches = 2;
+        let mut manager = SpoolManager::new(
+            Arc::clone(&lacking.ctx),
+            config,
+            CancellationToken::new(),
+        );
+
+        let shared = lacking.harness.ctx_for(1).node_address();
+        let ours = leaf_position(lacking.spool).as_usize();
+        let mut peers = Vec::new();
+        let mut positions = Vec::new();
+        for position in 0..usize::from(TAPENET_PROFILE.n()) {
+            if position != ours {
+                positions.push(position);
+            }
+        }
+        // `shared` appears at two different positions in the same recover fetch
+        peers.push(PositionPeer { position: positions[0], peer: shared });
+        peers.push(PositionPeer { position: positions[1], peer: shared });
+        for offset in 2..7 {
+            let peer = lacking.harness.ctx_for(offset).node_address();
+            peers.push(PositionPeer { position: positions[offset], peer });
+        }
+
+        let now = WallTime::now();
+        let missing_track =
+            MissingTrack::new_handover(lacking.stored(), lacking.address, now);
+        let track = FetchTrack {
+            missing_track,
+            track: lacking.track.track,
+            encoding: Some(lacking.track.blob.clone()),
+            holder_epoch: EpochNumber(0),
+        };
+        let mut req = FetchReq::new(Method::Recover, lacking.spool, 1, peers);
+        req.add_track(track, StorageUnits(10_000));
+
+        assert!(manager.start_fetch_req(req, now));
+        // Deduplicated: fetches_running == 1 (< max_peer_fetches == 2), so still Free
+        assert!(manager.peer_scores.get_peer_status(shared, now).is_free());
+        manager.peer_scores.start_fetch(shared);
+        assert_eq!(manager.peer_scores.get_peer_status(shared, now), PeerStatus::Busy);
+        manager.peer_scores.finish_fetch(shared);
+
+        settle(&mut manager).await;
+
+        // Back to 0: adding one fetch leaves it Free, adding a second makes it Busy
+        let after = WallTime::now();
+        manager.peer_scores.start_fetch(shared);
+        assert!(manager.peer_scores.get_peer_status(shared, after).is_free());
+        manager.peer_scores.start_fetch(shared);
+        assert_eq!(manager.peer_scores.get_peer_status(shared, after), PeerStatus::Busy);
+        assert!(lacking.has_slice());
     }
 }

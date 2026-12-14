@@ -110,5 +110,10 @@ pub async fn stats<Db: Store + 'static, Cluster: Api, Blockchain: Rpc>(
         bootstrap_target_slot: bootstrap.target_slot,
         fee_payer_lamports: state.context.fee_payer_balance().map(|b| b.0),
         restarts: tape_node::core::restarts::count(),
+        missing_tracks: None,
+        missing_handover_tracks: None,
+        missing_bytes: None,
+        scanning_spools: None,
+        ready_spools: None,
     }))
 }

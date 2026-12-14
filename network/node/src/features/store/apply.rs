@@ -352,6 +352,13 @@ pub fn apply_event_with_seq<Db: Store>(
         | ReplayableEvent::StakeDeposited { .. }
         | ReplayableEvent::StakeUnlockRequested { .. }
         | ReplayableEvent::StakeWithdrawn { .. }
+        | ReplayableEvent::SetNodeName { .. }
+        | ReplayableEvent::SetNodeNetworkAddress { .. }
+        | ReplayableEvent::SetNodeNetworkTls { .. }
+        | ReplayableEvent::SetNodeVoteAuthority { .. }
+        | ReplayableEvent::SetNodeAuthority { .. }
+        | ReplayableEvent::SetNodeCommissionRate { .. }
+        | ReplayableEvent::SetNodePreference { .. }
         | ReplayableEvent::VoteProposed { .. }
         | ReplayableEvent::VoteRecorded { .. } => {}
     }

@@ -164,9 +164,10 @@ pub fn can_transfer(
     Some(NextAttempt::Busy)
 }
 
-/// Rebuild our slice from d helpers at other positions, while repairs
-/// haven't failed for too long; nothing means recovery may start. Each
-/// failure of the track moves it on to the next helpers in speed order.
+/// Rebuild our slice from at least d helpers at other positions, while
+/// repairs haven't failed for too long; nothing means recovery may start.
+/// Returns all free primary and secondary peers in speed order, rotated
+/// per track failure.
 pub fn can_repair(
     missing: &MissingTrack,
     group_peers: &[PositionPeer],
@@ -185,9 +186,9 @@ pub fn can_repair(
         return None;
     }
     let start = usize::from(missing.failures);
-    let mut free = get_free_helpers(group_peers, scores, now, start);
-    if free.len() >= helpers {
-        free.truncate(helpers);
+    let (free, free_positions) =
+        get_free_helpers(group_peers, scores, now, start);
+    if free_positions >= helpers {
         return Some(NextAttempt::Repair { helpers: free });
     }
     let awake = get_positions(group_peers, scores, now, is_awake);
@@ -197,8 +198,8 @@ pub fn can_repair(
     Some(NextAttempt::NotNow)
 }
 
-/// Get k whole slices from k positions. Each failure of the track moves it
-/// on to the next peers in speed order.
+/// Get k whole slices from at least k positions, returning all free primary
+/// and secondary peers in speed order, rotated per track failure.
 pub fn can_recover(
     missing: &MissingTrack,
     group_peers: &[PositionPeer],
@@ -212,9 +213,9 @@ pub fn can_recover(
         return NextAttempt::NotNow;
     }
     let start = usize::from(missing.failures);
-    let mut free = get_free_helpers(group_peers, scores, now, start);
-    if free.len() >= k {
-        free.truncate(k);
+    let (free, free_positions) =
+        get_free_helpers(group_peers, scores, now, start);
+    if free_positions >= k {
         return NextAttempt::Recover { peers: free };
     }
     let awake = get_positions(group_peers, scores, now, is_awake);
@@ -368,24 +369,30 @@ fn is_awake(status: PeerStatus) -> bool {
     matches!(status, PeerStatus::Free { .. } | PeerStatus::Busy)
 }
 
-/// One free peer for each position that has one. The walk goes through the
-/// free peers in speed order from the `start`-th on, wrapping round, and
-/// takes the first peer it meets at each position.
+/// Free peers for every position that has one: one primary peer per unique
+/// position first, then the remaining secondary peers at already-covered
+/// positions. Both groups follow speed order rotated from `start`, and the
+/// returned count is the number of distinct free positions.
 fn get_free_helpers(
     group_peers: &[PositionPeer],
     scores: &PeerScores,
     now: WallTime,
     start: usize,
-) -> Vec<PositionPeer> {
+) -> (Vec<PositionPeer>, usize) {
     let free = scores.rank_peers(group_peers, now);
-    let mut helpers: Vec<PositionPeer> = Vec::new();
+    let mut primary: Vec<PositionPeer> = Vec::new();
+    let mut secondary: Vec<PositionPeer> = Vec::new();
     for offset in 0..free.len() {
         let helper = free[(start + offset) % free.len()];
-        if !has_position(&helpers, helper.position) {
-            helpers.push(helper);
+        if !has_position(&primary, helper.position) {
+            primary.push(helper);
+        } else if !primary.contains(&helper) && !secondary.contains(&helper) {
+            secondary.push(helper);
         }
     }
-    helpers
+    let positions = primary.len();
+    primary.extend(secondary);
+    (primary, positions)
 }
 
 fn has_position(helpers: &[PositionPeer], position: usize) -> bool {
@@ -684,8 +691,9 @@ mod tests {
         assert_eq!(after_wrong, None);
     }
 
-    // repair takes d helpers, waits while they serve or rest, and gives way
-    // when fewer than d positions are usable or the code has no repair
+    // repair keeps all free positions once at least d are free, waits while
+    // they serve or rest, and gives way when fewer than d positions are usable
+    // or the code has no repair
     #[test]
     fn repair_helpers() {
         let group = group(19);
@@ -707,17 +715,16 @@ mod tests {
         let limits = limits();
         let off_clay = can_repair(&fresh(), &group, &scores, SMALL, secs(NOW), &limits);
 
-        let d = usize::from(TAPENET_PROFILE.d().expect("clay"));
-        assert_eq!(get_helpers(free).len(), d);
+        assert_eq!(get_helpers(free).len(), group.len());
         assert_eq!(busy, Some(NextAttempt::Busy));
         assert_eq!(resting, Some(NextAttempt::NotNow));
         assert_eq!(few, None);
         assert_eq!(off_clay, None);
     }
 
-    // repair takes only the d fastest free positions, so a slow one sits out
+    // repair returns all free positions in speed order with the slowest last
     #[test]
-    fn repair_skips_slow() {
+    fn repair_orders_by_speed() {
         let group = group(17);
         let mut scores = PeerScores::default();
         measure(&mut scores, group[0].peer, 1);
@@ -727,12 +734,13 @@ mod tests {
 
         let choice = can_repair_now(&fresh(), &group, &scores, NOW);
 
-        let expected: Vec<usize> = (1..17).collect();
+        let mut expected: Vec<usize> = (1..17).collect();
+        expected.push(0);
         assert_eq!(positions(&get_helpers(choice)), expected);
     }
 
-    // recovery takes the k fastest free positions, waits on busy ones, and
-    // can't go with fewer than k usable
+    // recovery returns all free positions in speed order, waits on busy ones,
+    // and can't go with fewer than k usable
     #[test]
     fn recovery_peers() {
         let mut scores = PeerScores::default();
@@ -755,7 +763,7 @@ mod tests {
         lose(&mut scores, fastest[3].peer);
         let short = recover(&fastest, &scores);
 
-        let expected = vec![fastest[1], fastest[2], fastest[3]];
+        let expected = vec![fastest[1], fastest[2], fastest[3], fastest[0]];
         assert_eq!(quick, NextAttempt::Recover { peers: expected });
         assert_eq!(busy, NextAttempt::Busy);
         assert_eq!(short, NextAttempt::NotNow);
@@ -888,8 +896,8 @@ mod tests {
         assert_ne!(early, late);
     }
 
-    // a sync_peer that answers with nothing ranks first, since it was never
-    // measured, but the track moves on to the next peer
+    // a measured sync_peer ranks ahead of an empty one, and after a failure
+    // the track falls back to the empty peer
     #[test]
     fn empty_sync_peer_passed() {
         let mut scores = PeerScores::default();
@@ -909,12 +917,12 @@ mod tests {
         missing.record_failure(Method::Sync, not_held, none, gone_after(), now);
         let next = pick_sync_peer(&missing, &[served, empty], &scores, now);
 
-        assert_eq!(first, NextAttempt::Sync { peer: empty });
-        assert_eq!(next, NextAttempt::Sync { peer: served });
+        assert_eq!(first, NextAttempt::Sync { peer: served });
+        assert_eq!(next, NextAttempt::Sync { peer: empty });
     }
 
     // each failure of a track moves its recovery on through the free peers
-    // in speed order, so a position's second peer gets its turn
+    // in speed order while keeping secondary peers after the primaries
     #[test]
     fn recovery_moves_on() {
         let scores = PeerScores::default();
@@ -929,9 +937,123 @@ mod tests {
         missing.failures = 1;
         let next = can_recover(&missing, &peers, &scores, SMALL, now);
 
-        let owner = vec![peers[0], peers[2], peers[3]];
+        let owner = vec![peers[0], peers[2], peers[3], peers[1]];
         assert_eq!(first, NextAttempt::Recover { peers: owner });
-        let holder = vec![peers[1], peers[2], peers[3]];
+        let holder = vec![peers[1], peers[2], peers[3], peers[0]];
         assert_eq!(next, NextAttempt::Recover { peers: holder });
+    }
+
+    // repair keeps all free positions plus past holders without truncating to
+    // d, checks distinct free positions against d, and yields when usable < d
+    #[test]
+    fn repair_past_holders() {
+        let mut peers = group(19);
+        let past_zero = PositionPeer { position: 0, peer: address(100) };
+        let past_one = PositionPeer { position: 1, peer: address(101) };
+        peers.push(past_zero);
+        peers.push(past_one);
+        let mut scores = PeerScores::default();
+
+        let full = can_repair_now(&fresh(), &peers, &scores, NOW);
+        for helper in &peers[2..6] {
+            occupy(&mut scores, helper.peer);
+        }
+        let busy = can_repair_now(&fresh(), &peers, &scores, NOW);
+        for helper in &peers[2..6] {
+            lose(&mut scores, helper.peer);
+        }
+        let gone = can_repair_now(&fresh(), &peers, &scores, NOW);
+
+        let helpers = get_helpers(full);
+        let expected: Vec<usize> = (0..19).collect();
+        assert_eq!(helpers.len(), 21);
+        assert_eq!(positions(&helpers[..19]), expected);
+        assert_eq!(&helpers[19..], &[past_zero, past_one]);
+        assert_eq!(busy, Some(NextAttempt::Busy));
+        assert_eq!(gone, None);
+    }
+
+    // recovery keeps all free positions plus past holders without truncating
+    // to k, checks distinct free positions against k, and handles busy/usable
+    #[test]
+    fn recover_past_holders() {
+        let at = |position: usize, byte: u8| {
+            PositionPeer { position, peer: address(byte) }
+        };
+        let peers = [
+            at(0, 1),
+            at(0, 2),
+            at(1, 3),
+            at(1, 4),
+            at(2, 5),
+            at(3, 6),
+        ];
+        let mut scores = PeerScores::default();
+        let now = secs(NOW);
+
+        let full = can_recover(&fresh(), &peers, &scores, SMALL, now);
+        occupy(&mut scores, address(5));
+        occupy(&mut scores, address(6));
+        let busy = can_recover(&fresh(), &peers, &scores, SMALL, now);
+        lose(&mut scores, address(5));
+        lose(&mut scores, address(6));
+        let short = can_recover(&fresh(), &peers, &scores, SMALL, now);
+
+        let expected = vec![peers[0], peers[2], peers[4], peers[5], peers[1], peers[3]];
+        assert_eq!(full, NextAttempt::Recover { peers: expected });
+        assert_eq!(busy, NextAttempt::Busy);
+        assert_eq!(short, NextAttempt::NotNow);
+    }
+
+    // choose_attempt strictly preserves Transfer > Repair > Recover priority
+    #[test]
+    fn waterfall_priority() {
+        let holders = [holder(99, 9)];
+        let mut group = group(19);
+        let past = PositionPeer { position: 0, peer: address(100) };
+        group.push(past);
+        let mut scores = PeerScores::default();
+        let now = secs(NOW);
+
+        let transfer = choose_attempt(
+            &fresh(),
+            &holders,
+            &group,
+            &scores,
+            TAPENET_PROFILE,
+            now,
+            &limits(),
+        );
+        let mut after_holder = fresh();
+        after_holder.owner_epoch_tried = EpochNumber(9);
+        let repair = choose_attempt(
+            &after_holder,
+            &holders,
+            &group,
+            &scores,
+            TAPENET_PROFILE,
+            now,
+            &limits(),
+        );
+        for helper in &group[1..5] {
+            lose(&mut scores, helper.peer);
+        }
+        let recover = choose_attempt(
+            &after_holder,
+            &holders,
+            &group,
+            &scores,
+            TAPENET_PROFILE,
+            now,
+            &limits(),
+        );
+
+        assert_eq!(transfer, NextAttempt::Transfer { holder: holders[0] });
+        assert_eq!(get_helpers(Some(repair)).len(), 20);
+        let NextAttempt::Recover { peers } = recover else {
+            assert!(matches!(recover, NextAttempt::Recover { .. }));
+            return;
+        };
+        assert_eq!(peers.len(), 16);
     }
 }

@@ -15,9 +15,11 @@ use crate::system::NodePreferences;
 use crate::track::blob::BlobEncoding;
 use crate::track::types::CompressedTrack;
 use crate::types::coin::{Coin, TAPE};
+use crate::types::network::NetworkAddress;
+use crate::types::tls::NetworkTlsPubkey;
 use crate::types::{
-    ContentType, EpochNumber, NodeId, SlotNumber, SpoolIndex, StorageUnits,
-    TapeNumber, TrackNumber,
+    BasisPoints, ContentType, EpochDuration, EpochNumber, NodeId, SlotNumber, SpoolIndex,
+    StorageUnits, TapeNumber, TrackNumber,
 };
 use tape_crypto::address::Address;
 use tape_crypto::hash::Hash;
@@ -259,6 +261,66 @@ pub enum ReplayableEvent {
         tape: Address,
         encryption_index: u16,
     },
+
+    /// Node's display name was updated.
+    SetNodeName {
+        node: Address,
+        name: [u8; 32],
+    },
+
+    /// Node's network address was updated.
+    SetNodeNetworkAddress {
+        node: Address,
+        network_address: NetworkAddress,
+    },
+
+    /// Node's TLS public key was updated.
+    SetNodeNetworkTls {
+        node: Address,
+        network_tls: NetworkTlsPubkey,
+    },
+
+    /// Node's vote authority was updated.
+    SetNodeVoteAuthority {
+        node: Address,
+        vote_authority: Address,
+    },
+
+    /// Node's controlling authority was transferred.
+    SetNodeAuthority {
+        node: Address,
+        authority: Address,
+    },
+
+    /// Node's staking pool commission rate change was scheduled.
+    SetNodeCommissionRate {
+        node: Address,
+        commission_rate: BasisPoints,
+    },
+
+    /// One of a node's protocol preference settings was updated.
+    SetNodePreference {
+        node: Address,
+        preference: NodePreferenceChange,
+    },
+}
+
+/// Which node preference field was changed by a `Set*` instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
+pub enum NodePreferenceChange {
+    StoragePrice(Coin<TAPE>),
+    BurnFeeBps(BasisPoints),
+    SubsidyDecayBps(BasisPoints),
+    NetworkCapacity(StorageUnits),
+    AccessThreshold(Coin<TAPE>),
+    CommitteeSize(u64),
+    SpoolGroups(u64),
+    EpochDuration(EpochDuration),
+    SpoolSize(StorageUnits),
+    MaxReservationEpochs(u64),
+    ChallengeCadence(u64),
+    LeaderWindowSlots(u64),
 }
 
 /// Replayable on-chain permission grant payload for `ReplayableEvent::PermissionCreated`.
@@ -836,6 +898,34 @@ mod tests {
             ReplayableEvent::TapeKeyRotated {
                 tape: Address::from([0x21; 32]),
                 encryption_index: 7,
+            },
+            ReplayableEvent::SetNodeName {
+                node: Address::from([0x22; 32]),
+                name: *b"alpha-west-01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            },
+            ReplayableEvent::SetNodeNetworkAddress {
+                node: Address::from([0x22; 32]),
+                network_address: NetworkAddress::new_ipv4([10, 0, 0, 1], 8443),
+            },
+            ReplayableEvent::SetNodeNetworkTls {
+                node: Address::from([0x22; 32]),
+                network_tls: NetworkTlsPubkey::from([0x33; 32]),
+            },
+            ReplayableEvent::SetNodeVoteAuthority {
+                node: Address::from([0x22; 32]),
+                vote_authority: Address::from([0x24; 32]),
+            },
+            ReplayableEvent::SetNodeAuthority {
+                node: Address::from([0x22; 32]),
+                authority: Address::from([0x25; 32]),
+            },
+            ReplayableEvent::SetNodeCommissionRate {
+                node: Address::from([0x22; 32]),
+                commission_rate: BasisPoints::new(500),
+            },
+            ReplayableEvent::SetNodePreference {
+                node: Address::from([0x22; 32]),
+                preference: NodePreferenceChange::EpochDuration(EpochDuration(120)),
             },
         ];
 

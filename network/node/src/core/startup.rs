@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tape_peer_http::HttpApi;
 use tape_peer_manager::PeerManager;
@@ -238,17 +238,33 @@ fn build_rpc_client(config: &NodeConfig) -> Result<RpcClient<SolanaRpc>, NodeErr
     RpcClient::new(rpc_config).map_err(NodeError::from)
 }
 
+/// Bounds a single gateway upstream slice fetch so primary + previous-holder
+/// fallback fit inside the gateway's HTTP request timeout while still giving
+/// large slices room to stream on slower links.
+fn gateway_get_slice_timeout(http_timeout_secs: u64) -> Duration {
+    let bounded = (http_timeout_secs.saturating_sub(2) / 2)
+        .clamp(5, 25)
+        .min(http_timeout_secs.max(1));
+    Duration::from_secs(bounded)
+}
+
 fn build_peer_api(
-    #[cfg_attr(not(feature = "metrics"), allow(unused))]
     config: &NodeConfig,
+    kind: NodeKind,
     peer_manager: Arc<PeerManager>,
     tls_identity: Arc<Keypair>,
 ) -> Result<Arc<HttpApi>, NodeError> {
-    // Recovery is the node's only slice fetch, and it gives up once a holder
-    // goes quiet, so a slow holder that keeps sending finishes
+    // Storage nodes fetch slices only for recovery, where a slow holder that
+    // keeps sending finishes (while `transfer_idle` stops stalled sockets).
+    // Gateways serve bounded HTTP requests and may fall back to a previous
+    // holder, so each upstream slice attempt stays well inside `http.timeout_secs`.
+    let get_slice_timeout = match kind {
+        NodeKind::Storage => tape_peer_http::TRANSFER_CEILING,
+        NodeKind::Gateway => gateway_get_slice_timeout(config.http.timeout_secs),
+    };
     let builder = tape_peer_http::HttpApiBuilder::new()
         .local_identity(tls_identity)
-        .get_slice_timeout(tape_peer_http::TRANSFER_CEILING);
+        .get_slice_timeout(get_slice_timeout);
 
     #[cfg(feature = "metrics")]
     if config.metrics.enabled {
@@ -309,7 +325,7 @@ pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppCon
     let peer_manager = Arc::new(PeerManager::new());
     let tls_identity = Arc::new(tls_keypair);
 
-    let api = build_peer_api(config, peer_manager.clone(), tls_identity.clone())?;
+    let api = build_peer_api(config, kind, peer_manager.clone(), tls_identity.clone())?;
 
     NodeContextBuilder::new(
         config.clone(),
@@ -980,5 +996,37 @@ mod tests {
             NodeError::Config(msg) => assert!(msg.contains("network address")),
             other => panic!("expected Config error, got: {other}"),
         }
+    }
+
+    #[test]
+    fn build_peer_api_bounds_gateway_slice_timeout() {
+        let mut rng = rand::thread_rng();
+        let tls = std::sync::Arc::new(Keypair::new(&mut rng));
+        let peers = std::sync::Arc::new(tape_peer_manager::PeerManager::new());
+
+        let mut config = NodeConfig::default();
+        config.http.timeout_secs = 30;
+        let storage_api = super::build_peer_api(&config, NodeKind::Storage, peers.clone(), tls.clone())
+            .expect("storage api");
+        assert_eq!(storage_api.get_slice_timeout, tape_peer_http::TRANSFER_CEILING);
+
+        let gateway_30 = super::build_peer_api(&config, NodeKind::Gateway, peers.clone(), tls.clone())
+            .expect("gateway api 30s");
+        assert_eq!(gateway_30.get_slice_timeout, std::time::Duration::from_secs(14));
+
+        config.http.timeout_secs = 60;
+        let gateway_60 = super::build_peer_api(&config, NodeKind::Gateway, peers.clone(), tls.clone())
+            .expect("gateway api 60s");
+        assert_eq!(gateway_60.get_slice_timeout, std::time::Duration::from_secs(25));
+
+        config.http.timeout_secs = 10;
+        let gateway_10 = super::build_peer_api(&config, NodeKind::Gateway, peers.clone(), tls.clone())
+            .expect("gateway api 10s");
+        assert_eq!(gateway_10.get_slice_timeout, std::time::Duration::from_secs(5));
+
+        config.http.timeout_secs = 3;
+        let gateway_3 = super::build_peer_api(&config, NodeKind::Gateway, peers, tls)
+            .expect("gateway api 3s");
+        assert_eq!(gateway_3.get_slice_timeout, std::time::Duration::from_secs(3));
     }
 }

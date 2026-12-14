@@ -185,6 +185,7 @@ pub async fn stats<Db: Store + 'static, Cluster: Api, Blockchain: Rpc>(
     let ingest_state = state.context.ingest_state().label().to_string();
     let bootstrap = state.context.bootstrap.snapshot();
     let totals = store_totals(store).await.map_err(store_error)?;
+    let spool_progress = state.context.spool_progress();
 
     let stats = NodeStats {
         version: crate::VERSION.to_string(),
@@ -219,6 +220,11 @@ pub async fn stats<Db: Store + 'static, Cluster: Api, Blockchain: Rpc>(
         bootstrap_target_slot: bootstrap.target_slot,
         fee_payer_lamports: state.context.fee_payer_balance().map(|b| b.0),
         restarts: crate::core::restarts::count(),
+        missing_tracks: spool_progress.map(|p| p.missing_tracks),
+        missing_handover_tracks: spool_progress.map(|p| p.missing_handover_tracks),
+        missing_bytes: spool_progress.map(|p| p.missing_bytes),
+        scanning_spools: spool_progress.map(|p| p.scanning_spools),
+        ready_spools: spool_progress.map(|p| p.ready_spools),
     };
 
     debug!(

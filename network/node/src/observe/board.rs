@@ -410,6 +410,7 @@ where
     // The reel presents one volume tagged Bulk, so reading that volume's usage
     // as the slice payload would count every other family as slices too.
     let (slices_stored, slice_payload_bytes) = stored_slices(context);
+    let spool_progress = context.spool_progress();
 
     NodeStats {
         version: crate::VERSION.to_string(),
@@ -438,6 +439,11 @@ where
         recover_bytes: metrics.recover_bytes_fetched,
         upload_bytes: metrics.bytes_uploaded,
         restarts: restarts::count(),
+        missing_tracks: spool_progress.map(|p| p.missing_tracks),
+        missing_handover_tracks: spool_progress.map(|p| p.missing_handover_tracks),
+        missing_bytes: spool_progress.map(|p| p.missing_bytes),
+        scanning_spools: spool_progress.map(|p| p.scanning_spools),
+        ready_spools: spool_progress.map(|p| p.ready_spools),
     }
 }
 

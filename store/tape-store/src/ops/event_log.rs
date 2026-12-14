@@ -46,6 +46,12 @@ pub trait EventLogOps {
     /// Read all records for an epoch, grouped by slot and ordered by (slot, seq).
     fn get_epoch_events(&self, epoch: EpochNumber) -> Result<Vec<SnapshotEntry>>;
 
+    /// Stream replay records for an epoch in `(slot, seq)` order without
+    /// buffering the entire epoch in memory. Returning `Ok(false)` stops early.
+    fn for_each_epoch_event<F>(&self, epoch: EpochNumber, visit: F) -> Result<()>
+    where
+        F: FnMut(&ReplayRecord) -> Result<bool>;
+
     /// Delete all events for an epoch (GC after snapshot built).
     fn delete_epoch_events(&self, epoch: EpochNumber) -> Result<()>;
 
@@ -113,6 +119,27 @@ impl<S: Store> EventLogOps for TapeStore<S> {
             .collect();
 
         Ok(entries)
+    }
+
+    fn for_each_epoch_event<F>(&self, epoch: EpochNumber, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&ReplayRecord) -> Result<bool>,
+    {
+        let prefix = EventLogKey::epoch_prefix(epoch.0);
+        let iter = self
+            .inner()
+            .inner()
+            .iter_prefix(EventLogCol::CF_NAME, &prefix)?;
+
+        for (_, value_bytes) in iter {
+            let value: EventLogValue = wincode::deserialize(&value_bytes)
+                .map_err(|e| TapeStoreError::Serialization(format!("event value: {}", e)))?;
+            if !visit(&value.record)? {
+                break;
+            }
+        }
+
+        Ok(())
     }
 
     fn delete_epoch_events(&self, epoch: EpochNumber) -> Result<()> {
@@ -404,5 +431,42 @@ mod tests {
         let store = test_store();
         let entries = store.get_epoch_events(EpochNumber(999)).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn test_for_each_epoch_event_streams_and_stops_early() {
+        let store = test_store();
+        let epoch = EpochNumber(4);
+        let other = EpochNumber(3);
+
+        let sync = |i: u8, ep: EpochNumber| {
+            record(ReplayableEvent::SyncSpool {
+                node: [i; 32].into(),
+                epoch: ep,
+                group: GroupIndex::containing(SpoolIndex(i as u64)),
+                spool: SpoolIndex(i as u64),
+            })
+        };
+
+        let old_rec = sync(99, other);
+        store
+            .journal_slot(SlotNumber(5), None, &[(other, &old_rec)])
+            .unwrap();
+
+        let recs: Vec<_> = (1..=4u8).map(|i| sync(i, epoch)).collect();
+        let rows: Vec<_> = recs.iter().map(|r| (epoch, r)).collect();
+        store.journal_slot(SlotNumber(20), None, &rows).unwrap();
+
+        let mut seen = Vec::new();
+        store
+            .for_each_epoch_event(epoch, |rec| {
+                if let ReplayableEvent::SyncSpool { node, .. } = rec.event {
+                    seen.push(node.to_bytes()[0]);
+                }
+                Ok(seen.len() < 2)
+            })
+            .unwrap();
+
+        assert_eq!(seen, vec![1, 2]);
     }
 }

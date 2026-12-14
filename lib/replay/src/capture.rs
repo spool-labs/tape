@@ -509,15 +509,105 @@ fn capture_instruction(
             profile,
         )?,
 
+        ParsedInstruction::SetName { node, name } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeName {
+                    node: *node,
+                    name: *name,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetNetworkAddress {
+            node,
+            network_address,
+        } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeNetworkAddress {
+                    node: *node,
+                    network_address: *network_address,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetNetworkTls { node, network_tls } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeNetworkTls {
+                    node: *node,
+                    network_tls: *network_tls,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetVoteAuthority {
+            node,
+            vote_authority,
+        } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeVoteAuthority {
+                    node: *node,
+                    vote_authority: *vote_authority,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetAuthority { node, authority } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeAuthority {
+                    node: *node,
+                    authority: *authority,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetCommissionRate {
+            node,
+            commission_rate,
+        } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodeCommissionRate {
+                    node: *node,
+                    commission_rate: *commission_rate,
+                },
+            ),
+            raw_track: None,
+        },
+        ParsedInstruction::SetPreference { node, preference } => Captured {
+            event: captured_event(
+                *current_epoch,
+                tx_id,
+                actor,
+                ReplayableEvent::SetNodePreference {
+                    node: *node,
+                    preference: *preference,
+                },
+            ),
+            raw_track: None,
+        },
+
         // No corresponding ReplayableEvent variant yet — silently drop.
         // These can be added when a use case appears.
         ParsedInstruction::ClaimCommission { .. }
         | ParsedInstruction::CommitEpoch { .. }
-        | ParsedInstruction::CreateEpoch { .. }
-        | ParsedInstruction::SetName { .. }
-        | ParsedInstruction::SetNetworkAddress { .. }
-        | ParsedInstruction::SetNetworkTls { .. }
-        | ParsedInstruction::SetVoteAuthority { .. } => return Ok(None),
+        | ParsedInstruction::CreateEpoch { .. } => return Ok(None),
     };
 
     Ok(Some(captured))
@@ -721,6 +811,9 @@ fn actor_for(instruction: &ParsedInstruction) -> Option<Address> {
         | ParsedInstruction::SetNetworkAddress { .. }
         | ParsedInstruction::SetNetworkTls { .. }
         | ParsedInstruction::SetVoteAuthority { .. }
+        | ParsedInstruction::SetAuthority { .. }
+        | ParsedInstruction::SetCommissionRate { .. }
+        | ParsedInstruction::SetPreference { .. }
         | ParsedInstruction::SetTapeDelegate { .. }
         | ParsedInstruction::StartNetwork => None,
     }
@@ -1582,6 +1675,92 @@ mod tests {
                 spool,
                 epoch,
             }
+        );
+    }
+
+    #[test]
+    fn node_setters_captured_into_replayable_events() {
+        use tape_core::snapshot::replay::NodePreferenceChange;
+        use tape_core::types::network::NetworkAddress;
+        use tape_core::types::tls::NetworkTlsPubkey;
+        use tape_core::types::{BasisPoints, EpochDuration};
+
+        let node = Address::new_unique();
+        let mut name = [0u8; 32];
+        name[..12].copy_from_slice(b"renamed-node");
+        let net = NetworkAddress::new_ipv4([10, 0, 0, 1], 8443);
+        let tls = NetworkTlsPubkey::from([0x33; 32]);
+        let vote_auth = Address::new_unique();
+        let new_auth = Address::new_unique();
+        let rate = BasisPoints::new(500);
+        let pref = NodePreferenceChange::EpochDuration(EpochDuration(180));
+
+        let captured = capture(
+            EpochNumber(3),
+            SlotNumber(99),
+            vec![
+                ParsedInstruction::SetName { node, name },
+                ParsedInstruction::SetNetworkAddress {
+                    node,
+                    network_address: net,
+                },
+                ParsedInstruction::SetNetworkTls {
+                    node,
+                    network_tls: tls,
+                },
+                ParsedInstruction::SetVoteAuthority {
+                    node,
+                    vote_authority: vote_auth,
+                },
+                ParsedInstruction::SetAuthority {
+                    node,
+                    authority: new_auth,
+                },
+                ParsedInstruction::SetCommissionRate {
+                    node,
+                    commission_rate: rate,
+                },
+                ParsedInstruction::SetPreference {
+                    node,
+                    preference: pref,
+                },
+            ],
+        );
+
+        let events: Vec<ReplayableEvent> = captured
+            .events
+            .into_iter()
+            .map(|e| e.record.event)
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                ReplayableEvent::SetNodeName { node, name },
+                ReplayableEvent::SetNodeNetworkAddress {
+                    node,
+                    network_address: net,
+                },
+                ReplayableEvent::SetNodeNetworkTls {
+                    node,
+                    network_tls: tls,
+                },
+                ReplayableEvent::SetNodeVoteAuthority {
+                    node,
+                    vote_authority: vote_auth,
+                },
+                ReplayableEvent::SetNodeAuthority {
+                    node,
+                    authority: new_auth,
+                },
+                ReplayableEvent::SetNodeCommissionRate {
+                    node,
+                    commission_rate: rate,
+                },
+                ReplayableEvent::SetNodePreference {
+                    node,
+                    preference: pref,
+                },
+            ]
         );
     }
 }

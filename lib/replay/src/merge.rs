@@ -557,7 +557,7 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
                 ParsedInstruction::RenewTape { authority, tape, event }
             }
 
-            // The metadata setters emit no events; the parsed args are the payload.
+            // The node setters emit no events; the parsed args are the payload.
             RawInstruction::SetName { node, name } => ParsedInstruction::SetName { node, name },
             RawInstruction::SetNetworkAddress { node, network_address } => {
                 ParsedInstruction::SetNetworkAddress { node, network_address }
@@ -567,6 +567,15 @@ pub fn merge(instructions: Vec<EmittedInstruction>) -> Result<Vec<ParsedInstruct
             }
             RawInstruction::SetVoteAuthority { node, vote_authority } => {
                 ParsedInstruction::SetVoteAuthority { node, vote_authority }
+            }
+            RawInstruction::SetAuthority { node, authority } => {
+                ParsedInstruction::SetAuthority { node, authority }
+            }
+            RawInstruction::SetCommissionRate { node, commission_rate } => {
+                ParsedInstruction::SetCommissionRate { node, commission_rate }
+            }
+            RawInstruction::SetPreference { node, preference } => {
+                ParsedInstruction::SetPreference { node, preference }
             }
 
             RawInstruction::JoinCommittee { node } => {

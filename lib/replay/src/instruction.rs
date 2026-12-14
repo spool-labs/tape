@@ -13,7 +13,7 @@ use tape_api::program::tapedrive::{TrackAddress, ID as TAPE_PROGRAM_ID};
 use tape_core::block::BlockTrackEntry;
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::GroupIndex;
-use tape_core::snapshot::replay::ReplayTrackObject;
+use tape_core::snapshot::replay::{NodePreferenceChange, ReplayTrackObject};
 use tape_core::staking::RateSpan;
 use tape_core::system::{BlacklistEntry, NodePreferences};
 use tape_core::track::data::{get_key_hash, BlobData, KeyInputSlice};
@@ -21,7 +21,7 @@ use tape_core::track::types::{CompressedTrackProof, KeyKind};
 use tape_core::types::coin::{Coin, TAPE};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_core::types::{EpochNumber, SpoolIndex};
+use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex};
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 
@@ -192,6 +192,18 @@ pub enum RawInstruction {
     SetVoteAuthority {
         node: Address,
         vote_authority: Address,
+    },
+    SetAuthority {
+        node: Address,
+        authority: Address,
+    },
+    SetCommissionRate {
+        node: Address,
+        commission_rate: BasisPoints,
+    },
+    SetPreference {
+        node: Address,
+        preference: NodePreferenceChange,
     },
     JoinCommittee {
         node: Address,
@@ -398,6 +410,18 @@ pub enum ParsedInstruction {
     SetVoteAuthority {
         node: Address,
         vote_authority: Address,
+    },
+    SetAuthority {
+        node: Address,
+        authority: Address,
+    },
+    SetCommissionRate {
+        node: Address,
+        commission_rate: BasisPoints,
+    },
+    SetPreference {
+        node: Address,
+        preference: NodePreferenceChange,
     },
     JoinCommittee {
         node: Address,
@@ -771,6 +795,137 @@ pub fn parse_raw_instruction(
             }))
         }
 
+        TapeInstruction::SetAuthority => {
+            let _args = ix::SetAuthority::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_authority: {e:?}")))?;
+            Ok(Some(RawInstruction::SetAuthority {
+                authority: get_account(2)?,
+                node: get_account(3)?,
+            }))
+        }
+
+        TapeInstruction::SetCommissionRate => {
+            let args = ix::SetCommissionRate::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_commission_rate: {e:?}")))?;
+            Ok(Some(RawInstruction::SetCommissionRate {
+                node: get_account(2)?,
+                commission_rate: args.commission_rate,
+            }))
+        }
+
+        TapeInstruction::SetStoragePrice => {
+            let args = ix::SetStoragePrice::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_storage_price: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::StoragePrice(args.price),
+            }))
+        }
+
+        TapeInstruction::SetBurnFeeBps => {
+            let args = ix::SetBurnFeeBps::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_burn_fee_bps: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::BurnFeeBps(args.burn_fee_bps),
+            }))
+        }
+
+        TapeInstruction::SetSubsidyDecayBps => {
+            let args = ix::SetSubsidyDecayBps::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_subsidy_decay_bps: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::SubsidyDecayBps(args.subsidy_decay_bps),
+            }))
+        }
+
+        TapeInstruction::SetNetworkCapacity => {
+            let args = ix::SetNetworkCapacity::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_network_capacity: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::NetworkCapacity(args.capacity),
+            }))
+        }
+
+        TapeInstruction::SetAccessThreshold => {
+            let args = ix::SetAccessThreshold::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_access_threshold: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::AccessThreshold(args.access_threshold),
+            }))
+        }
+
+        TapeInstruction::SetCommitteeSize => {
+            let args = ix::SetCommitteeSize::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_committee_size: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::CommitteeSize(args.committee_size),
+            }))
+        }
+
+        TapeInstruction::SetSpoolGroups => {
+            let args = ix::SetSpoolGroups::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_spool_groups: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::SpoolGroups(args.spool_groups),
+            }))
+        }
+
+        TapeInstruction::SetEpochDuration => {
+            let args = ix::SetEpochDuration::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_epoch_duration: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::EpochDuration(args.epoch_duration),
+            }))
+        }
+
+        TapeInstruction::SetSpoolSize => {
+            let args = ix::SetSpoolSize::try_from_bytes(&ix_data[1..])
+                .map_err(|e| ParseError::Deserialization(format!("set_spool_size: {e:?}")))?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::SpoolSize(args.spool_size),
+            }))
+        }
+
+        TapeInstruction::SetMaxReservationEpochs => {
+            let args = ix::SetMaxReservationEpochs::try_from_bytes(&ix_data[1..]).map_err(|e| {
+                ParseError::Deserialization(format!("set_max_reservation_epochs: {e:?}"))
+            })?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::MaxReservationEpochs(
+                    args.max_reservation_epochs,
+                ),
+            }))
+        }
+
+        TapeInstruction::SetChallengeCadence => {
+            let args = ix::SetChallengeCadence::try_from_bytes(&ix_data[1..]).map_err(|e| {
+                ParseError::Deserialization(format!("set_challenge_cadence: {e:?}"))
+            })?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::ChallengeCadence(args.challenge_cadence),
+            }))
+        }
+
+        TapeInstruction::SetLeaderWindowSlots => {
+            let args = ix::SetLeaderWindowSlots::try_from_bytes(&ix_data[1..]).map_err(|e| {
+                ParseError::Deserialization(format!("set_leader_window_slots: {e:?}"))
+            })?;
+            Ok(Some(RawInstruction::SetPreference {
+                node: get_account(2)?,
+                preference: NodePreferenceChange::LeaderWindowSlots(args.leader_window_slots),
+            }))
+        }
+
         TapeInstruction::JoinCommittee => {
             let node = get_account(5)?;
             Ok(Some(RawInstruction::JoinCommittee { node }))
@@ -844,20 +999,6 @@ pub fn parse_raw_instruction(
         TapeInstruction::Unknown
         | TapeInstruction::CreateSystem
         | TapeInstruction::CreateArchive
-        | TapeInstruction::SetAuthority
-        | TapeInstruction::SetCommissionRate
-        | TapeInstruction::SetStoragePrice
-        | TapeInstruction::SetBurnFeeBps
-        | TapeInstruction::SetSubsidyDecayBps
-        | TapeInstruction::SetNetworkCapacity
-        | TapeInstruction::SetAccessThreshold
-        | TapeInstruction::SetCommitteeSize
-        | TapeInstruction::SetSpoolGroups
-        | TapeInstruction::SetEpochDuration
-        | TapeInstruction::SetSpoolSize
-        | TapeInstruction::SetMaxReservationEpochs
-        | TapeInstruction::SetChallengeCadence
-        | TapeInstruction::SetLeaderWindowSlots
         | TapeInstruction::SplitPoolStake
         | TapeInstruction::MergePoolStake
         | TapeInstruction::RegisterReader
@@ -896,6 +1037,7 @@ mod tests {
         build_propose_standby_ix, build_register_node_ix, build_remove_from_blacklist_ix,
         build_renew_tape_ix, build_request_stake_unlock_ix, build_reserve_tape_ix,
         build_revoke_tape_delegate_ix, build_rewind_tape_ix, build_rotate_tape_key_ix,
+        build_set_authority_ix, build_set_commission_ix, build_set_epoch_duration_ix,
         build_set_name_ix, build_set_network_address_ix, build_set_network_tls_ix,
         build_set_tape_delegate_ix, build_set_vote_authority_ix, build_stage_genesis_node_ix,
         build_stake_with_pool_ix, build_sync_spool_ix, build_track_write_ix,
@@ -1102,6 +1244,58 @@ mod tests {
                 assert_eq!(value, vote_authority);
             }
             other => panic!("expected RawInstruction::SetVoteAuthority, got {other:?}"),
+        }
+
+        let new_authority = Address::new_unique();
+        let (ix, keys) = compiled_instruction(&build_set_authority_ix(
+            Address::new_unique(),
+            authority,
+            node,
+            new_authority,
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::SetAuthority {
+                node: parsed,
+                authority: value,
+            }) => {
+                assert_eq!(parsed, node);
+                assert_eq!(value, new_authority);
+            }
+            other => panic!("expected RawInstruction::SetAuthority, got {other:?}"),
+        }
+
+        let (ix, keys) = compiled_instruction(&build_set_commission_ix(
+            Address::new_unique(),
+            authority,
+            node,
+            BasisPoints::new(750),
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::SetCommissionRate {
+                node: parsed,
+                commission_rate,
+            }) => {
+                assert_eq!(parsed, node);
+                assert_eq!(commission_rate, BasisPoints::new(750));
+            }
+            other => panic!("expected RawInstruction::SetCommissionRate, got {other:?}"),
+        }
+
+        let (ix, keys) = compiled_instruction(&build_set_epoch_duration_ix(
+            Address::new_unique(),
+            authority,
+            node,
+            tape_core::types::EpochDuration(180),
+        ));
+        match parse_raw_instruction(&ix, &keys, TAPENET_PROFILE).unwrap() {
+            Some(RawInstruction::SetPreference {
+                node: parsed,
+                preference: NodePreferenceChange::EpochDuration(dur),
+            }) => {
+                assert_eq!(parsed, node);
+                assert_eq!(dur, tape_core::types::EpochDuration(180));
+            }
+            other => panic!("expected RawInstruction::SetPreference, got {other:?}"),
         }
     }
 

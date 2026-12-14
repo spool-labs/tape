@@ -340,7 +340,7 @@ where
 
     /// Start a fetch_req when the fetch_pool can start it; one it can't is
     /// dropped, and its missing tracks wait for a later turn
-    fn start_fetch_req(&mut self, req: FetchReq, now: WallTime) -> bool {
+    pub fn start_fetch_req(&mut self, req: FetchReq, now: WallTime) -> bool {
         let pool = &self.fetch_pool;
         if !pool.can_start(&req, &self.peer_scores, now, &self.limits) {
             return false;
@@ -348,8 +348,11 @@ where
         let context = Arc::clone(&self.context);
         let tasks = &mut self.tasks;
         let id = start_fetch(tasks, context, req.clone(), &self.limits);
+        let mut started = HashSet::with_capacity(req.peers.len());
         for peer in &req.peers {
-            self.peer_scores.start_fetch(peer.peer);
+            if started.insert(peer.peer) {
+                self.peer_scores.start_fetch(peer.peer);
+            }
         }
         if req.method == Method::Recover {
             self.count_repair_handovers(&req);

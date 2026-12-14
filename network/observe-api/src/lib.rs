@@ -33,6 +33,8 @@ pub const EVENT_BOARD: &str = "board";
 pub const EVENT_TOPOLOGY: &str = "topology";
 /// One frame of recent history, so a chart opens full
 pub const EVENT_BACKFILL: &str = "backfill";
+/// Per-node spool sync/repair progress across owned live spools
+pub const EVENT_SPOOL_PROGRESS: &str = "spool_progress";
 
 /// How often the node samples counters into a tick
 pub const TICK_PERIOD_MS: u64 = 250;
@@ -192,6 +194,24 @@ pub struct NodeStats {
     #[serde(default)] pub recover_bytes: u64,
     #[serde(default)] pub upload_bytes: u64,
     #[serde(default)] pub restarts: u64,
+    #[serde(default)] pub missing_tracks: Option<u64>,
+    #[serde(default)] pub missing_handover_tracks: Option<u64>,
+    #[serde(default)] pub missing_bytes: Option<u64>,
+    #[serde(default)] pub scanning_spools: Option<u64>,
+    #[serde(default)] pub ready_spools: Option<u64>,
+}
+
+/// Progress across owned live spools: readiness, scanning state, and missing work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+pub struct SpoolProgress {
+    pub owned_spools: u64,
+    pub ready_spools: u64,
+    pub scanning_spools: u64,
+    pub missing_tracks: u64,
+    pub missing_handover_tracks: u64,
+    pub missing_bytes: u64,
+    pub listed_missing_bytes: u64,
+    pub truncated: bool,
 }
 
 /// One committee member, as seen on-chain and optionally enriched with liveness
@@ -1039,5 +1059,21 @@ mod tests {
         let bytes = wincode::serialize(&board).expect("encode board");
         let back: Board = wincode::deserialize(&bytes).expect("decode board");
         assert_eq!(board, back);
+
+        let progress = SpoolProgress {
+            owned_spools: 4,
+            ready_spools: 2,
+            scanning_spools: 1,
+            missing_tracks: 120,
+            missing_handover_tracks: 95,
+            missing_bytes: 987_654,
+            listed_missing_bytes: 123_456,
+            truncated: true,
+        };
+        let bytes = wincode::serialize(&progress).expect("encode spool progress");
+        let back: SpoolProgress = wincode::deserialize(&bytes).expect("decode spool progress");
+        assert_eq!(progress, back);
+        let text = serde_json::to_string(&progress).expect("json encode spool progress");
+        assert_eq!(serde_json::from_str::<SpoolProgress>(&text).expect("json decode"), progress);
     }
 }

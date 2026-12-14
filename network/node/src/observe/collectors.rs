@@ -31,6 +31,11 @@ const GROUPS_TOTAL: (&str, &str) = ("tape_node_groups_total", "Spool groups in t
 const PEERS_TOTAL: (&str, &str) = ("tape_node_peers_total", "Known peers in the directory");
 const EPOCH_SYNCED: (&str, &str) = ("tape_node_epoch_synced_groups", "Groups past the sync threshold this epoch");
 const FEE_PAYER_BALANCE: (&str, &str) = ("tape_node_fee_payer_lamports", "Fee payer balance sampled by the balance monitor");
+const MISSING_TRACKS: (&str, &str) = ("tape_node_missing_tracks", "Missing tracks listed across owned live spools");
+const MISSING_HANDOVER_TRACKS: (&str, &str) = ("tape_node_missing_handover_tracks", "Handover missing tracks listed across owned live spools");
+const MISSING_BYTES: (&str, &str) = ("tape_node_missing_bytes", "Estimated missing bytes remaining across owned live spools");
+const SCANNING_SPOOLS: (&str, &str) = ("tape_node_scanning_spools", "Owned live spools still scanning for missing tracks");
+const READY_SPOOLS: (&str, &str) = ("tape_node_ready_spools", "Owned live spools scanned with no handover tracks remaining");
 
 fn int_gauge((name, help): (&str, &str)) -> IntGauge {
     IntGauge::new(name, help).expect("int gauge")
@@ -115,6 +120,11 @@ pub struct NodeStatusCollector<Db: Store, Cluster: Api, Blockchain: Rpc> {
     peers: IntGauge,
     synced: IntGauge,
     fee_payer: IntGauge,
+    missing_tracks: IntGauge,
+    missing_handover_tracks: IntGauge,
+    missing_bytes: IntGauge,
+    scanning_spools: IntGauge,
+    ready_spools: IntGauge,
 }
 
 impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeStatusCollector<Db, Cluster, Blockchain> {
@@ -132,6 +142,11 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeStatusCollector<Db, Cluster, 
             peers: int_gauge(PEERS_TOTAL),
             synced: int_gauge(EPOCH_SYNCED),
             fee_payer: int_gauge(FEE_PAYER_BALANCE),
+            missing_tracks: int_gauge(MISSING_TRACKS),
+            missing_handover_tracks: int_gauge(MISSING_HANDOVER_TRACKS),
+            missing_bytes: int_gauge(MISSING_BYTES),
+            scanning_spools: int_gauge(SCANNING_SPOOLS),
+            ready_spools: int_gauge(READY_SPOOLS),
         }
     }
 
@@ -161,7 +176,14 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static> Col
         // node with no money.
         self.gauges()
             .into_iter()
-            .chain([&self.fee_payer])
+            .chain([
+                &self.fee_payer,
+                &self.missing_tracks,
+                &self.missing_handover_tracks,
+                &self.missing_bytes,
+                &self.scanning_spools,
+                &self.ready_spools,
+            ])
             .flat_map(|g| g.desc())
             .collect()
     }
@@ -199,6 +221,19 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static> Col
             families.extend(self.fee_payer.collect());
         }
 
+        if let Some(progress) = self.context.spool_progress() {
+            self.missing_tracks.set(progress.missing_tracks as i64);
+            self.missing_handover_tracks.set(progress.missing_handover_tracks as i64);
+            self.missing_bytes.set(progress.missing_bytes as i64);
+            self.scanning_spools.set(progress.scanning_spools as i64);
+            self.ready_spools.set(progress.ready_spools as i64);
+            families.extend(self.missing_tracks.collect());
+            families.extend(self.missing_handover_tracks.collect());
+            families.extend(self.missing_bytes.collect());
+            families.extend(self.scanning_spools.collect());
+            families.extend(self.ready_spools.collect());
+        }
+
         families
     }
 }
@@ -221,4 +256,66 @@ fn note_first_active(node_id: u64) {
     }
     let since_start = PROCESS_START.get().map(|t| t.elapsed().as_millis()).unwrap_or_default();
     tracing::info!(node_id, active_after_ms = since_start, "node: active in committee");
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_metrics::prometheus::core::Collector;
+    use tape_observe_api::SpoolProgress;
+
+    use super::NodeStatusCollector;
+    use crate::harness::NodeHarness;
+
+    #[tokio::test]
+    async fn spool_progress_gauges_only_emitted_after_sample() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .no_prev_snapshot_tape()
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(0);
+        let collector = NodeStatusCollector::new(ctx.clone());
+
+        let before = collector.collect();
+        for name in [
+            "tape_node_missing_tracks",
+            "tape_node_missing_handover_tracks",
+            "tape_node_missing_bytes",
+            "tape_node_scanning_spools",
+            "tape_node_ready_spools",
+        ] {
+            assert!(
+                !before.iter().any(|f| f.name() == name),
+                "{name} should not be emitted before first sample"
+            );
+        }
+
+        ctx.set_spool_progress(SpoolProgress {
+            owned_spools: 2,
+            ready_spools: 1,
+            scanning_spools: 1,
+            missing_tracks: 15,
+            missing_handover_tracks: 9,
+            missing_bytes: 123_456,
+            listed_missing_bytes: 50_000,
+            truncated: false,
+        });
+
+        let after = collector.collect();
+        let gauge_val = |name: &str| -> i64 {
+            after
+                .iter()
+                .find(|f| f.name() == name)
+                .expect("gauge present")
+                .get_metric()[0]
+                .get_gauge()
+                .value() as i64
+        };
+        assert_eq!(gauge_val("tape_node_missing_tracks"), 15);
+        assert_eq!(gauge_val("tape_node_missing_handover_tracks"), 9);
+        assert_eq!(gauge_val("tape_node_missing_bytes"), 123_456);
+        assert_eq!(gauge_val("tape_node_scanning_spools"), 1);
+        assert_eq!(gauge_val("tape_node_ready_spools"), 1);
+    }
 }

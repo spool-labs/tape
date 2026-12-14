@@ -312,6 +312,50 @@ impl AsMut<[u8]> for NetworkAddress {
     fn as_mut(&mut self) -> &mut [u8] { &mut self.data }
 }
 
+#[cfg(feature = "wincode")]
+impl serde::Serialize for NetworkAddress {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.data)
+    }
+}
+
+#[cfg(feature = "wincode")]
+impl<'de> serde::Deserialize<'de> for NetworkAddress {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NetworkAddressVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for NetworkAddressVisitor {
+            type Value = NetworkAddress;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("64 bytes of NetworkAddress")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let data: [u8; 64] = value
+                    .try_into()
+                    .map_err(|_| E::invalid_length(value.len(), &self))?;
+                Ok(NetworkAddress { data })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut data = [0u8; 64];
+                for (i, slot) in data.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(NetworkAddress { data })
+            }
+        }
+
+        deserializer.deserialize_bytes(NetworkAddressVisitor)
+    }
+}
+
 #[inline]
 fn is_domain_len(len: usize) -> bool { (1..=MAX_DOMAIN_LEN).contains(&len) }
 

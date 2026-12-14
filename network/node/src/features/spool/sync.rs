@@ -73,8 +73,9 @@ fn build_sync_request(req: &FetchReq) -> SyncTrackDataReq {
     }
 }
 
-/// A payload passes when it hashes to the track's value hash. The peer
-/// doesn't have an asked track that the answer leaves out.
+/// A payload passes when it hashes to the track's value hash. Explicit
+/// `missing` entries are not held; omitted tracks past the peer's byte
+/// budget stay untouched unless the peer answered nothing at all.
 fn check_payloads(
     req: &FetchReq,
     response: SyncTrackDataRes,
@@ -93,14 +94,12 @@ fn check_payloads(
         payloads.good.push(entry);
     }
     for address in response.missing {
-        if req.get_track(address).is_some() {
+        if req.get_track(address).is_some() && !payloads.has_answer(address) {
             payloads.not_held.push(address);
         }
     }
-    for address in req.get_addresses() {
-        if !payloads.has_answer(address) {
-            payloads.not_held.push(address);
-        }
+    if payloads.is_empty_answer() {
+        payloads.not_held = req.get_addresses();
     }
     payloads
 }
@@ -171,6 +170,11 @@ impl ReceivedPayloads {
         }
         self.wrong.contains(&address) || self.not_held.contains(&address)
     }
+
+    /// Whether the answer addressed none of the asked tracks at all
+    fn is_empty_answer(&self) -> bool {
+        self.good.is_empty() && self.wrong.is_empty() && self.not_held.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -235,12 +239,37 @@ mod tests {
         assert_eq!(payloads.bytes, StorageUnits(8));
     }
 
-    // an empty answer means the peer has none of the asked tracks
+    // tracks omitted past the byte budget are not marked not held when entries
+    // is non-empty
     #[test]
-    fn empty_sync_answer() {
+    fn budget_truncated_tracks_not_marked_not_held() {
+        let spool = VirtualGroup(0).spool_at(0);
+        let mut req = FetchReq::new(Method::Sync, spool, 1, Vec::new());
+        for (byte, payload) in [(1, b"good"), (2, b"miss"), (3, b"skip")] {
+            req.add_track(inline(byte, payload), StorageUnits(4));
+        }
+        let entries = vec![SyncTrackDataEntry {
+            track: Address::new([1; 32]),
+            payload: b"good".to_vec(),
+        }];
+        let missing = vec![Address::new([2; 32])];
+
+        let response = SyncTrackDataRes { entries, missing };
+        let payloads = check_payloads(&req, response);
+
+        assert_eq!(payloads.good.len(), 1);
+        assert!(payloads.wrong.is_empty());
+        assert_eq!(payloads.not_held, vec![Address::new([2; 32])]);
+    }
+
+    // when entries and missing are both empty, anti-wedge marks every asked
+    // track not held
+    #[test]
+    fn completely_empty_response_marks_not_held() {
         let spool = VirtualGroup(0).spool_at(0);
         let mut req = FetchReq::new(Method::Sync, spool, 1, Vec::new());
         req.add_track(inline(1, b"good"), StorageUnits(4));
+        req.add_track(inline(2, b"more"), StorageUnits(4));
         let (entries, missing) = (Vec::new(), Vec::new());
 
         let response = SyncTrackDataRes { entries, missing };
@@ -248,6 +277,9 @@ mod tests {
 
         assert!(payloads.good.is_empty());
         assert!(payloads.wrong.is_empty());
-        assert_eq!(payloads.not_held, vec![Address::new([1; 32])]);
+        assert_eq!(
+            payloads.not_held,
+            vec![Address::new([1; 32]), Address::new([2; 32])],
+        );
     }
 }

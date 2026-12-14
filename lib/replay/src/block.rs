@@ -1030,7 +1030,7 @@ mod tests {
         let event = written_event(accounts.tape, 1);
         let passed_over = Instruction::new_with_bytes(
             tapedrive::ID,
-            &[TapeInstruction::SetCommissionRate as u8],
+            &[TapeInstruction::RegisterReader as u8],
             vec![],
         );
         let tx = accounts.transaction(

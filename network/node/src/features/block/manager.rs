@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use tape_api::errors::TapeError;
+use tape_api::program::TrackAddress;
 use tape_blocks::{
     compute_receipts_root, fold_cross_epoch_parents, has_unfinalized_tracks, seal_epoch_lineage,
     tracks_in_ancestors, unfinalized_tips, EpochLineage,
@@ -44,7 +45,8 @@ use tape_core::block::{
     compute_block_id, receipt_message, scheduled_leader, BlockTrackEntry,
     DEFAULT_LEADER_WINDOW_SLOTS, MAX_TRACKS_PER_BLOCK,
 };
-use tape_core::spooler::GroupIndex;
+use tape_core::snapshot::replay::ReplayableEvent;
+use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::ed25519::{Pubkey, Signature};
 use tape_crypto::{Address, Hash};
@@ -52,7 +54,7 @@ use tape_protocol::api::{GetBlockReq, SignedTrackReceipt, SubmitBlockReceiptsReq
 use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tape_replay::ParsedInstruction;
 use tape_rpc::Rpc;
-use tape_store::ops::{BlockOps, MetaOps, ObjectInfoOps, TapeBlockStore, TrackOps};
+use tape_store::ops::{BlockOps, EventLogOps, MetaOps, ObjectInfoOps, SliceOps, TapeBlockStore, TrackOps};
 use tape_store::types::ObjectInfo;
 use tape_store_api::Store;
 use tokio::sync::{broadcast, mpsc};
@@ -65,7 +67,7 @@ use crate::context::NodeContext;
 use crate::core::chain_tx::{submit_if_at_tip, TxOutcome, TxRejectionKind};
 use crate::core::error::NodeError;
 use crate::core::ingest::store_caught_up_slot;
-use crate::features::block::cache::BlockVerdict;
+use crate::features::block::cache::{BlockVerdict, MAX_OUTBOUND_QUEUE, MAX_TRACKS_PER_GROUP};
 use crate::features::block::handle::IncomingReceipts;
 use crate::features::ingest::ingestor::ParsedBlock;
 
@@ -80,6 +82,7 @@ pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     cancel: CancellationToken,
     submitted_turns: HashSet<(EpochNumber, GroupIndex, u64)>,
     pull_attempts: HashMap<(EpochNumber, Hash, Address), Instant>,
+    reseeded_local_receipts: bool,
 }
 
 impl<Db, Cluster, Blockchain> BlockManager<Db, Cluster, Blockchain>
@@ -101,6 +104,7 @@ where
             cancel,
             submitted_turns: HashSet::new(),
             pull_attempts: HashMap::new(),
+            reseeded_local_receipts: false,
         }
     }
 
@@ -424,6 +428,15 @@ where
         let current_epoch = state.current.epoch.id;
         if current_epoch.is_zero() {
             return Ok(());
+        }
+
+        // Once after startup catch-up (when the durable store has caught up to all
+        // produced blocks dispatched by ingest), re-seed in-memory receipts for any
+        // uncertified `Registered` tracks whose local slice is already persisted on disk.
+        if !self.reseeded_local_receipts && sync_slot.0 >= progress.last_produced_dispatched_slot()
+        {
+            self.reseed_local_receipts(&state, curr_slot)?;
+            self.reseeded_local_receipts = true;
         }
 
         let close_grace = state.system.effective_close_grace_slots();
@@ -1415,6 +1428,186 @@ where
 
         Ok(TrackPackability::NotReadyYet)
     }
+
+    /// Re-sign and enqueue local slice receipts for `Registered` coded tracks whose
+    /// local slice is already persisted on disk, recovering from restarts that wipe
+    /// the in-memory [`BlockCertCache`].
+    ///
+    /// Scans only the per-epoch `event_log` prefix for the current epoch (plus the
+    /// previous epoch while its close-out grace window is active), avoiding any scan
+    /// of historical tracks or slices from earlier epochs.
+    pub(crate) fn reseed_local_receipts(
+        &self,
+        state: &ProtocolState,
+        curr_slot: SlotNumber,
+    ) -> Result<usize, NodeError> {
+        let outbound_len = self
+            .context
+            .blocks
+            .cache()
+            .lock()
+            .expect("block cert cache lock")
+            .outbound_len();
+        let mut remaining_outbound = MAX_OUTBOUND_QUEUE.saturating_sub(outbound_len);
+        if remaining_outbound == 0 {
+            return Ok(0);
+        }
+
+        let mut reseeded = 0usize;
+        let close_grace = state.system.effective_close_grace_slots();
+        let grace_end = state
+            .current
+            .epoch
+            .start_slot
+            .0
+            .saturating_add(close_grace);
+
+        // Prioritise an active previous-epoch close-out window because its grace
+        // deadline is short; skip once grace has ended.
+        if let Some(prev) = state.previous.as_ref() {
+            if !prev.epoch.id.is_zero() && curr_slot.0 <= grace_end {
+                reseeded += self.reseed_epoch_receipts(prev, &mut remaining_outbound)?;
+            }
+        }
+
+        if remaining_outbound > 0 && !state.current.epoch.id.is_zero() {
+            reseeded += self.reseed_epoch_receipts(&state.current, &mut remaining_outbound)?;
+        }
+
+        if reseeded > 0 {
+            info!(
+                epoch = state.current.epoch.id.0,
+                reseeded,
+                "re-seeded local receipts for stored uncertified tracks"
+            );
+        } else {
+            debug!(
+                epoch = state.current.epoch.id.0,
+                "startup receipt re-seed found no stored uncertified tracks"
+            );
+        }
+
+        Ok(reseeded)
+    }
+
+    fn reseed_epoch_receipts(
+        &self,
+        bundle: &EpochBundle,
+        remaining_outbound: &mut usize,
+    ) -> Result<usize, NodeError> {
+        if *remaining_outbound == 0 {
+            return Ok(0);
+        }
+
+        let epoch = bundle.epoch.id;
+        if epoch.is_zero() {
+            return Ok(0);
+        }
+        let Some(fold) = GroupFold::new(bundle.epoch.total_groups) else {
+            return Ok(0);
+        };
+
+        let width = self.context.params().n();
+        let me = self.context.node_address();
+        let mut owned_positions: HashMap<GroupIndex, Vec<usize>> = HashMap::new();
+        for group in bundle.groups() {
+            let positions: Vec<usize> = group
+                .spools
+                .iter()
+                .take(width)
+                .enumerate()
+                .filter_map(|(pos, spool)| (spool.node == me).then_some(pos))
+                .collect();
+            if !positions.is_empty() {
+                owned_positions.insert(group.id, positions);
+            }
+        }
+        if owned_positions.is_empty() {
+            return Ok(0);
+        }
+
+        let mut group_tracks: HashMap<GroupIndex, usize> =
+            HashMap::with_capacity(owned_positions.len());
+        let mut active_groups = owned_positions.len();
+        let mut emitted = 0usize;
+
+        self.context
+            .store
+            .for_each_epoch_event(epoch, |record| {
+                let ReplayableEvent::Track(replay) = &record.event else {
+                    return Ok(true);
+                };
+                if replay.epoch != epoch
+                    || !replay.state.is_coded()
+                    || !replay.state.is_registered()
+                {
+                    return Ok(true);
+                }
+
+                let live_group = fold.live_group(replay.state.group);
+                let Some(positions) = owned_positions.get(&live_group) else {
+                    return Ok(true);
+                };
+                if group_tracks.get(&live_group).copied().unwrap_or(0) >= MAX_TRACKS_PER_GROUP {
+                    return Ok(true);
+                }
+
+                let track_addr = replay.state.address();
+                let Some(current_track) = self.context.store.get_track(track_addr)? else {
+                    return Ok(true);
+                };
+                if !current_track.is_coded() || !current_track.is_registered() {
+                    return Ok(true);
+                }
+
+                let is_registered_in_epoch = matches!(
+                    self.context.store.get_object_info(track_addr)?,
+                    Some(ObjectInfo::Valid {
+                        registered_epoch,
+                        certified_epoch: None,
+                        ..
+                    }) if registered_epoch == epoch
+                );
+                if !is_registered_in_epoch {
+                    return Ok(true);
+                }
+
+                let mut emitted_for_track = false;
+                for &leaf_pos in positions {
+                    if *remaining_outbound == 0 {
+                        break;
+                    }
+                    let stored_spool = current_track.group.spool_at(leaf_pos);
+                    if !self.context.store.has_slice(stored_spool, track_addr)? {
+                        continue;
+                    }
+                    if self.context.blocks.record_local_slice_for_bundle(
+                        bundle,
+                        track_addr,
+                        current_track.group,
+                        leaf_pos,
+                        current_track.value_hash,
+                    ) {
+                        emitted += 1;
+                        *remaining_outbound = remaining_outbound.saturating_sub(1);
+                        emitted_for_track = true;
+                    }
+                }
+
+                if emitted_for_track {
+                    let count = group_tracks.entry(live_group).or_insert(0);
+                    *count += 1;
+                    if *count >= MAX_TRACKS_PER_GROUP {
+                        active_groups = active_groups.saturating_sub(1);
+                    }
+                }
+
+                Ok(*remaining_outbound > 0 && active_groups > 0)
+            })
+            .map_err(|e| NodeError::Store(format!("for_each_epoch_event: {e}")))?;
+
+        Ok(emitted)
+    }
 }
 
 enum ParentCheck {
@@ -1525,7 +1718,6 @@ mod tests {
     use curve25519_dalek::scalar::Scalar;
     use peer_memory::MemoryApi;
     use sha2::{Digest, Sha512};
-    use tape_api::program::TrackAddress;
     use tape_api::state::{Epoch, Group, System};
     use tape_blocks::{BlockRecord, BlockStore};
     use tape_core::erasure::MAX_GROUP_SIZE;
@@ -1540,7 +1732,7 @@ mod tests {
     use rpc_litesvm::LiteSvmRpc;
 
     use crate::core::ingest::IngestState;
-    use crate::features::block::cache::{MAX_TRACKS_PER_GROUP, MAX_UNKNOWN_TRACKS_PER_GROUP};
+    use crate::features::block::cache::MAX_UNKNOWN_TRACKS_PER_GROUP;
     use crate::harness::{NodeHarness, TestContext};
 
     type TestCtx = TestContext;
@@ -2546,5 +2738,417 @@ mod tests {
                 .block_verdict(EpochNumber(5), GroupIndex(0), &early_e5_id),
             Some(BlockVerdict::Pending)
         );
+    }
+
+    fn journal_track_event(
+        ctx: &TestCtx,
+        epoch: EpochNumber,
+        slot: SlotNumber,
+        track: CompressedTrack,
+    ) {
+        use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack};
+        use tape_crypto::tx::Txid;
+
+        let record = ReplayRecord {
+            tx_id: Txid::default(),
+            actor: None,
+            event: ReplayableEvent::Track(ReplayTrack {
+                state: track,
+                epoch,
+                blob: None,
+                object: None,
+            }),
+        };
+        ctx.store
+            .journal_slot(slot, None, &[(epoch, &record)])
+            .expect("journal track");
+    }
+
+    fn make_coded_track(vgroup: VirtualGroup, state: TrackState, n: u64) -> CompressedTrack {
+        let mut vh_bytes = [0u8; 32];
+        vh_bytes[..8].copy_from_slice(&n.to_le_bytes());
+        let value_hash = Hash::from(vh_bytes);
+        CompressedTrack {
+            tape: Address::new_unique(),
+            tape_number: TapeNumber(1),
+            key_hash: value_hash,
+            track_number: TrackNumber(n),
+            key_kind: KeyKind::Name as u8,
+            value_kind: ValueKind::Coded as u8,
+            state: state as u8,
+            flags: TrackFlags::NONE as u8,
+            reserved: [0; 4],
+            size: StorageUnits::from_bytes(1024),
+            group: vgroup,
+            value_hash,
+        }
+    }
+
+    #[tokio::test]
+    async fn reseed_emits_stored_current_epoch_registered_track_once() {
+        let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
+        let my_leaf_pos = 18usize;
+        let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
+
+        // Use a folded virtual group (VirtualGroup(5) folds to live GroupIndex(0) when
+        // total_groups == 1) to verify slice lookup uses `track.group.spool_at(leaf_pos)`.
+        let vgroup = VirtualGroup(5);
+        let track = make_coded_track(vgroup, TrackState::Registered, 42);
+        let track_addr = track.address();
+
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(20), track);
+        ctx.store.put_track(track_addr, track).expect("put track");
+        ctx.store
+            .put_object_info(
+                track_addr,
+                ObjectInfo::Valid {
+                    track_address: track_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(20),
+                },
+            )
+            .expect("put object info");
+        ctx.store
+            .put_slice(vgroup.spool_at(my_leaf_pos), track_addr, vec![0xAB; 64])
+            .expect("put local slice");
+
+        // Fresh BlockManager simulates restart with an empty in-memory BlockCertCache.
+        let mut mgr = new_manager(&ctx);
+        assert_eq!(
+            ctx.blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .tracked_count(fixture.epoch, fixture.group),
+            0
+        );
+
+        mgr.tick().await.expect("first tick reseeds");
+
+        let outbound = {
+            let mut cache = ctx.blocks.cache().lock().unwrap();
+            assert_eq!(cache.tracked_count(fixture.epoch, fixture.group), 1);
+            assert!(cache
+                .get_sig(fixture.epoch, fixture.group, &track_addr, my_leaf_pos as u8)
+                .is_some());
+            cache.drain_outbound()
+        };
+        assert_eq!(outbound.len(), 1);
+        let receipt = &outbound[0];
+        assert_eq!(receipt.epoch, fixture.epoch);
+        assert_eq!(receipt.group, fixture.group);
+        assert_eq!(receipt.spool_index, my_leaf_pos as u8);
+        assert_eq!(receipt.track, track_addr);
+        assert_eq!(receipt.value_hash, track.value_hash);
+
+        // Verify the emitted signature cryptographically against this node's vote_authority.
+        let pk = Pubkey::try_from(ctx.vote_keypair().pubkey().address()).expect("pk");
+        let sig = Signature::from_bytes(receipt.signature).expect("sig");
+        let msg = receipt_message(fixture.epoch, fixture.group, &track_addr);
+        pk.verify(msg.as_ref(), &sig)
+            .expect("re-seeded receipt signature must verify");
+
+        // Subsequent ticks must not re-scan or re-emit.
+        mgr.tick().await.expect("second tick is no-op");
+        assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reseed_skips_certified_invalidated_deleted_raw_past_and_missing_slice() {
+        use tape_store::types::SystemObjectKind;
+
+        let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+        let my_leaf_pos = 18usize;
+        let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
+        let vgroup = VirtualGroup(0);
+        let my_spool = vgroup.spool_at(my_leaf_pos);
+
+        // 1. Valid current-epoch Registered coded track WITH local slice (SHOULD emit).
+        let good = make_coded_track(vgroup, TrackState::Registered, 1);
+        let good_addr = good.address();
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(10), good);
+        ctx.store.put_track(good_addr, good).expect("put good");
+        ctx.store
+            .put_object_info(
+                good_addr,
+                ObjectInfo::Valid {
+                    track_address: good_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(10),
+                },
+            )
+            .expect("put good info");
+        ctx.store
+            .put_slice(my_spool, good_addr, vec![1u8; 32])
+            .expect("put good slice");
+
+        // 2. Certified coded track WITH local slice (must NOT emit).
+        let cert_journal = make_coded_track(vgroup, TrackState::Registered, 2);
+        let cert_addr = cert_journal.address();
+        let mut cert_stored = cert_journal;
+        cert_stored.state = TrackState::Certified as u8;
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(11), cert_journal);
+        ctx.store
+            .put_track(cert_addr, cert_stored)
+            .expect("put cert");
+        ctx.store
+            .put_object_info(
+                cert_addr,
+                ObjectInfo::Valid {
+                    track_address: cert_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: Some(fixture.epoch),
+                    slot: SlotNumber(11),
+                },
+            )
+            .expect("put cert info");
+        ctx.store
+            .put_slice(my_spool, cert_addr, vec![2u8; 32])
+            .expect("put cert slice");
+
+        // 3. Invalidated track WITH local slice (must NOT emit).
+        let inv_journal = make_coded_track(vgroup, TrackState::Registered, 3);
+        let inv_addr = inv_journal.address();
+        let mut inv_stored = inv_journal;
+        inv_stored.state = TrackState::Invalidated as u8;
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(12), inv_journal);
+        ctx.store.put_track(inv_addr, inv_stored).expect("put inv");
+        ctx.store
+            .put_object_info(
+                inv_addr,
+                ObjectInfo::Invalid {
+                    epoch: fixture.epoch,
+                    slot: SlotNumber(12),
+                    counted: None,
+                },
+            )
+            .expect("put inv info");
+        ctx.store
+            .put_slice(my_spool, inv_addr, vec![3u8; 32])
+            .expect("put inv slice");
+
+        // 4. Deleted track (absent from TrackCol, ObjectInfo::Deleted) WITH local slice (must NOT emit).
+        let del = make_coded_track(vgroup, TrackState::Registered, 4);
+        let del_addr = del.address();
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(13), del);
+        ctx.store
+            .put_object_info(
+                del_addr,
+                ObjectInfo::Deleted {
+                    kind: None,
+                    track_address: del_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: fixture.epoch,
+                    deleted_epoch: fixture.epoch,
+                },
+            )
+            .expect("put del info");
+        ctx.store
+            .put_slice(my_spool, del_addr, vec![4u8; 32])
+            .expect("put del slice");
+
+        // 5. Current-epoch Registered coded track WITHOUT local slice (only peer spool has slice) (must NOT emit).
+        let no_slice = make_coded_track(vgroup, TrackState::Registered, 5);
+        let no_slice_addr = no_slice.address();
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(14), no_slice);
+        ctx.store
+            .put_track(no_slice_addr, no_slice)
+            .expect("put no_slice");
+        ctx.store
+            .put_object_info(
+                no_slice_addr,
+                ObjectInfo::Valid {
+                    track_address: no_slice_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(14),
+                },
+            )
+            .expect("put no_slice info");
+        ctx.store
+            .put_slice(vgroup.spool_at(0), no_slice_addr, vec![5u8; 32])
+            .expect("put peer slice only");
+
+        // 6. System track WITH local slice (must NOT emit).
+        let sys_track = make_coded_track(vgroup, TrackState::Registered, 6);
+        let sys_addr = sys_track.address();
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(15), sys_track);
+        ctx.store
+            .put_track(sys_addr, sys_track)
+            .expect("put sys");
+        ctx.store
+            .put_object_info(
+                sys_addr,
+                ObjectInfo::System {
+                    kind: SystemObjectKind::History,
+                    track_address: sys_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(15),
+                },
+            )
+            .expect("put sys info");
+        ctx.store
+            .put_slice(my_spool, sys_addr, vec![6u8; 32])
+            .expect("put sys slice");
+
+        // 7. Inline (raw) track (must NOT emit).
+        let mut raw_track = make_coded_track(vgroup, TrackState::Registered, 7);
+        raw_track.value_kind = ValueKind::Inline as u8;
+        let raw_addr = raw_track.address();
+        journal_track_event(&ctx, fixture.epoch, SlotNumber(16), raw_track);
+        ctx.store.put_track(raw_addr, raw_track).expect("put raw");
+        ctx.store
+            .put_object_info(
+                raw_addr,
+                ObjectInfo::Valid {
+                    track_address: raw_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(16),
+                },
+            )
+            .expect("put raw info");
+        ctx.store
+            .put_slice(my_spool, raw_addr, vec![7u8; 32])
+            .expect("put raw slice");
+
+        // 8. Past-epoch (non-closeout, epoch 3) Registered track WITH local slice (must NOT emit).
+        let old = make_coded_track(vgroup, TrackState::Registered, 8);
+        let old_addr = old.address();
+        journal_track_event(&ctx, EpochNumber(3), SlotNumber(5), old);
+        ctx.store.put_track(old_addr, old).expect("put old");
+        ctx.store
+            .put_object_info(
+                old_addr,
+                ObjectInfo::Valid {
+                    track_address: old_addr,
+                    registered_epoch: EpochNumber(3),
+                    certified_epoch: None,
+                    slot: SlotNumber(5),
+                },
+            )
+            .expect("put old info");
+        ctx.store
+            .put_slice(my_spool, old_addr, vec![8u8; 32])
+            .expect("put old slice");
+
+        let mut mgr = new_manager(&ctx);
+        mgr.tick().await.expect("tick");
+
+        let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(outbound.len(), 1, "only the single valid stored track should be re-emitted");
+        assert_eq!(outbound[0].track, good_addr);
+        assert_eq!(outbound[0].epoch, fixture.epoch);
+    }
+
+    #[tokio::test]
+    async fn reseed_previous_epoch_respects_closeout_grace_window() {
+        let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+        let my_leaf_pos = 18usize;
+        let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
+
+        let mut state = (*ctx.state()).clone();
+        state.current.epoch.start_slot = SlotNumber(500);
+        let mut prev_epoch = state.current.epoch;
+        prev_epoch.id = EpochNumber(4);
+        prev_epoch.start_slot = SlotNumber(100);
+        let mut prev_groups = state.current.groups().to_vec();
+        prev_groups[0].epoch = EpochNumber(4);
+        state.previous = Some(EpochBundle::new(prev_epoch, prev_groups));
+        ctx.set_state(state.clone()).expect("set state");
+
+        let vgroup = VirtualGroup(0);
+        let prev_track = make_coded_track(vgroup, TrackState::Registered, 99);
+        let prev_addr = prev_track.address();
+        journal_track_event(&ctx, EpochNumber(4), SlotNumber(495), prev_track);
+        ctx.store
+            .put_track(prev_addr, prev_track)
+            .expect("put prev track");
+        ctx.store
+            .put_object_info(
+                prev_addr,
+                ObjectInfo::Valid {
+                    track_address: prev_addr,
+                    registered_epoch: EpochNumber(4),
+                    certified_epoch: None,
+                    slot: SlotNumber(495),
+                },
+            )
+            .expect("put prev info");
+        ctx.store
+            .put_slice(vgroup.spool_at(my_leaf_pos), prev_addr, vec![0xCC; 32])
+            .expect("put prev slice");
+
+        // Outside close-out grace (`curr_slot = 560 > grace_end = 548`): must NOT re-emit Epoch 4.
+        let mgr_past = new_manager(&ctx);
+        let emitted_past = mgr_past
+            .reseed_local_receipts(&state, SlotNumber(560))
+            .expect("reseed past grace");
+        assert_eq!(emitted_past, 0);
+        assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
+
+        // Inside close-out grace (`curr_slot = 520 <= grace_end = 548`): MUST re-emit Epoch 4.
+        let mgr_in = new_manager(&ctx);
+        let emitted_in = mgr_in
+            .reseed_local_receipts(&state, SlotNumber(520))
+            .expect("reseed inside grace");
+        assert_eq!(emitted_in, 1);
+        let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].epoch, EpochNumber(4));
+        assert_eq!(outbound[0].track, prev_addr);
+    }
+
+    #[tokio::test]
+    async fn reseed_respects_outbound_queue_bound() {
+        let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
+        let my_leaf_pos = 18usize;
+        let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
+        let vgroup = VirtualGroup(0);
+        let my_spool = vgroup.spool_at(my_leaf_pos);
+
+        // Pre-fill outbound queue to leave room for only 1 more receipt.
+        {
+            let mut cache = ctx.blocks.cache().lock().unwrap();
+            for i in 0..(MAX_OUTBOUND_QUEUE - 1) {
+                let mut vh = [0u8; 32];
+                vh[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                cache.queue_outbound(fixture.sign_receipt(0, Address::new_unique(), Hash::from(vh)));
+            }
+            assert_eq!(cache.outbound_len(), MAX_OUTBOUND_QUEUE - 1);
+        }
+
+        for n in 1..=3u64 {
+            let track = make_coded_track(vgroup, TrackState::Registered, n);
+            let addr = track.address();
+            journal_track_event(&ctx, fixture.epoch, SlotNumber(20 + n), track);
+            ctx.store.put_track(addr, track).expect("put track");
+            ctx.store
+                .put_object_info(
+                    addr,
+                    ObjectInfo::Valid {
+                        track_address: addr,
+                        registered_epoch: fixture.epoch,
+                        certified_epoch: None,
+                        slot: SlotNumber(20 + n),
+                    },
+                )
+                .expect("put info");
+            ctx.store
+                .put_slice(my_spool, addr, vec![n as u8; 32])
+                .expect("put slice");
+        }
+
+        let mgr = new_manager(&ctx);
+        let emitted = mgr
+            .reseed_local_receipts(&ctx.state(), SlotNumber(100))
+            .expect("reseed bounded");
+        assert_eq!(emitted, 1);
+
+        let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(outbound.len(), MAX_OUTBOUND_QUEUE);
     }
 }

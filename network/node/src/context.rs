@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch::Receiver;
@@ -21,6 +21,7 @@ use tape_core::types::coin::SOL;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::prelude::{Address, Keypair, Signature};
 use tape_crypto::ed25519::Pubkey;
+use tape_observe_api::SpoolProgress;
 use tape_protocol::{Api, ProtocolState};
 use tape_store::{TapeStore, ops::MetaOps};
 
@@ -73,6 +74,7 @@ pub struct NodeContext<Db: Store, Cluster: Api, Blockchain: Rpc> {
     tls_keypair: Arc<Keypair>,
     reclaim_pending: AtomicBool,
     fee_payer_balance: AtomicU64,
+    spool_progress: RwLock<Option<SpoolProgress>>,
 }
 
 /// Sentinel for a balance the monitor has not sampled yet
@@ -226,6 +228,17 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         self.fee_payer_balance.store(balance.0, Ordering::Relaxed);
     }
 
+    /// Last sampled spool sync/repair progress across owned live spools
+    pub fn spool_progress(&self) -> Option<SpoolProgress> {
+        *self.spool_progress.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record a fresh sample from the spool progress sampler
+    pub fn set_spool_progress(&self, progress: SpoolProgress) {
+        *self.spool_progress.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(progress);
+    }
+
     /// Whether new uploads should be rejected because a volume is low on space.
     ///
     /// Disabled (always false) unless a free-space floor is configured.
@@ -365,6 +378,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             metrics: NodeMetrics,
             reclaim_pending: AtomicBool::new(false),
             fee_payer_balance: AtomicU64::new(UNSAMPLED_BALANCE),
+            spool_progress: RwLock::new(None),
         }))
     }
 }

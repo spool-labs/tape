@@ -1,5 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 #[cfg(feature = "wincode")]
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
 /// The length of a node's TLS public key
@@ -8,7 +10,7 @@ pub const NETWORK_TLS_PUBKEY_LEN: usize = 32;
 /// A node's TLS public key, stored on-chain as raw Ed25519 public key bytes.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "wincode", derive(SchemaRead, SchemaWrite))]
+#[cfg_attr(feature = "wincode", derive(Serialize, Deserialize, SchemaRead, SchemaWrite))]
 pub struct NetworkTlsPubkey {
     data: [u8; NETWORK_TLS_PUBKEY_LEN],
 }

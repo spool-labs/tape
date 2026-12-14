@@ -9,7 +9,7 @@ use tape_core::types::EpochNumber;
 use tape_crypto::ed25519::Keypair;
 use tape_crypto::{Address, Hash};
 use tape_protocol::api::SignedTrackReceipt;
-use tape_protocol::ProtocolState;
+use tape_protocol::{EpochBundle, ProtocolState};
 use tokio::sync::{mpsc, Notify};
 
 use crate::features::block::cache::BlockCertCache;
@@ -64,19 +64,45 @@ impl BlockHandle {
         if epoch.is_zero() || state.current.epoch.id != epoch {
             return;
         }
-        let Some(fold) = GroupFold::new(state.current.epoch.total_groups) else {
-            return;
+        let _ = self.record_local_slice_for_bundle(
+            &state.current,
+            track,
+            virtual_group,
+            leaf_pos,
+            value_hash,
+        );
+    }
+
+    /// Deterministically sign a receipt (with `vote_authority`) for a slice durably
+    /// persisted on disk under `bundle`'s epoch and group assignment, store it locally,
+    /// and queue it for batched push to group peers.
+    ///
+    /// Returns `true` if a new local receipt was inserted or queued for outbound broadcast.
+    /// No-op (`false`) if `bundle.epoch.id` is zero or this node does not own `(live_group, leaf_pos)`.
+    pub(crate) fn record_local_slice_for_bundle(
+        &self,
+        bundle: &EpochBundle,
+        track: Address,
+        virtual_group: VirtualGroup,
+        leaf_pos: usize,
+        value_hash: Hash,
+    ) -> bool {
+        let epoch = bundle.epoch.id;
+        if epoch.is_zero() {
+            return false;
+        }
+        let Some(fold) = GroupFold::new(bundle.epoch.total_groups) else {
+            return false;
         };
         let live_group = fold.live_group(virtual_group);
-        let owns_spool = state
-            .current
+        let owns_spool = bundle
             .groups()
             .iter()
             .find(|g| g.id == live_group)
             .and_then(|g| g.spools.get(leaf_pos))
             .is_some_and(|s| s.node == self.node_address);
         if !owns_spool {
-            return;
+            return false;
         }
 
         let spool_index = leaf_pos as u8;
@@ -109,6 +135,7 @@ impl BlockHandle {
         if queued {
             self.outbound_notify.notify_one();
         }
+        queued
     }
 
     /// Enqueue a batch of peer receipts received on `POST /v1/blocks/receipts`.

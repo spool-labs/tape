@@ -19,8 +19,8 @@ use crate::http_util::{
 };
 use crate::metrics::ApiMetrics;
 use crate::body::{
-    get_object_list_limit, get_track_list_limit, read_body, touched_body,
-    watched_body, BLOCK_ANSWER_LIMIT, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT,
+    get_object_list_limit, get_track_list_limit, read_body, read_slice_body,
+    touched_body, BLOCK_ANSWER_LIMIT, SHARE_LIST_ANSWER_LIMIT, SLICE_ANSWER_LIMIT,
     SMALL_ANSWER_LIMIT, SYNC_ANSWER_LIMIT,
 };
 use crate::watch::{Watch, current_slice_watch, paced_body, silence};
@@ -40,6 +40,14 @@ pub const TRANSFER_IDLE: Duration = Duration::from_secs(30);
 /// Receive windows wide enough for a whole slice body in one round trip.
 const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+
+/// TCP keepalive idle time so dead sockets are detected even on quiet links.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// HTTP/2 PING cadence and ACK deadline; `while_idle` ensures restarted peers
+/// are detected and recycled before the next request lands on a dead socket.
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The clients pinned to one peer's TLS public key. Cached on the `HttpApi` and
 /// invalidated when PeerManager observes a change to the peer's on-chain
@@ -200,6 +208,10 @@ impl HttpApi {
         let builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
             .timeout(self.request_timeout)
+            .tcp_keepalive(TCP_KEEPALIVE)
+            .http2_keep_alive_interval(H2_KEEPALIVE_INTERVAL)
+            .http2_keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
             .http2_initial_stream_window_size(H2_STREAM_WINDOW)
             .http2_initial_connection_window_size(H2_CONNECTION_WINDOW);
         let builder = match &self.local_identity {
@@ -325,17 +337,24 @@ impl Api for HttpApi {
         let track_id = req.track.to_string();
         let url = format!("{base}{}", slice_url(&track_id, req.spool));
 
+        let watch = Watch::new();
+        let slice_watch = current_slice_watch();
         let start = Instant::now();
-        let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
-            .send()
-            .await
-            .map_err(map_reqwest)?;
-
-        self.record(node, "get_slice", &resp, start, 0);
-        let resp = check_status(resp).await?;
-        let bytes = match current_slice_watch() {
-            Some(watch) => watched_body(resp, SLICE_ANSWER_LIMIT, &watch).await?,
-            None => read_body(resp, SLICE_ANSWER_LIMIT).await?,
+        // A slow holder keeps touching the watch as chunks arrive; a stalled or
+        // half-open socket gives up once `transfer_idle` elapses without progress.
+        let exchange = async {
+            let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
+                .send()
+                .await
+                .map_err(map_reqwest)?;
+            watch.touch();
+            self.record(node, "get_slice", &resp, start, 0);
+            let resp = check_status(resp).await?;
+            read_slice_body(resp, SLICE_ANSWER_LIMIT, &watch, slice_watch.as_ref()).await
+        };
+        let bytes = tokio::select! {
+            bytes = exchange => bytes?,
+            () = silence(&watch, self.transfer_idle) => return Err(ApiError::Timeout),
         };
         self.record_rx(node, "get_slice", bytes.len() as u64);
         Ok(GetSliceRes { data: bytes })
@@ -350,15 +369,22 @@ impl Api for HttpApi {
         let track_id = req.track.to_string();
         let url = format!("{base}{}", slice_window_url(&track_id, req.spool, req.offset, req.len));
 
+        let watch = Watch::new();
         let start = Instant::now();
-        let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
-            .send()
-            .await
-            .map_err(map_reqwest)?;
-
-        self.record(node, "get_slice_window", &resp, start, 0);
-        let resp = check_status(resp).await?;
-        let bytes = read_body(resp, SLICE_ANSWER_LIMIT).await?;
+        let exchange = async {
+            let resp = stamp_private_read_headers(client.get(&url).timeout(self.get_slice_timeout))
+                .send()
+                .await
+                .map_err(map_reqwest)?;
+            watch.touch();
+            self.record(node, "get_slice_window", &resp, start, 0);
+            let resp = check_status(resp).await?;
+            touched_body(resp, SLICE_ANSWER_LIMIT, &watch).await
+        };
+        let bytes = tokio::select! {
+            bytes = exchange => bytes?,
+            () = silence(&watch, self.transfer_idle) => return Err(ApiError::Timeout),
+        };
         self.record_rx(node, "get_slice_window", bytes.len() as u64);
         let (sidecar, data) = decode_slice_window(bytes)?;
         Ok(GetSliceWindowRes { sidecar, data })
@@ -1667,6 +1693,130 @@ mod tests {
                 other => panic!("unexpected tag {other}"),
             }
         }
+    }
+
+    /// Answer any GET with `body` split into one piece per pause, each sent after its pause.
+    async fn serve_paced_get(tls_keypair: EdKeypair, body: Vec<u8>, pauses: Vec<Duration>) -> SocketAddr {
+        use futures::StreamExt;
+
+        let piece = body.len().div_ceil(pauses.len());
+        let router = Router::new().fallback(move || {
+            let pieces: Vec<(Bytes, Duration)> = body
+                .chunks(piece)
+                .map(Bytes::copy_from_slice)
+                .zip(pauses.clone())
+                .collect();
+            async move {
+                let stream = futures::stream::iter(pieces).then(|(piece, pause)| async move {
+                    tokio::time::sleep(pause).await;
+                    Ok::<Bytes, std::io::Error>(piece)
+                });
+                axum::body::Body::from_stream(stream)
+            }
+        });
+        serve_tls(tls_keypair, router).await.0
+    }
+
+    // a slow slice fetch that keeps moving outlasts request_timeout and arrives whole
+    #[tokio::test]
+    async fn slow_get_slice_arrives() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let body = vec![0x42u8; 64 * 1024];
+        let addr = serve_paced_get(tls, body.clone(), vec![Duration::from_millis(100); 6]).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(address(7), addr.port(), tls_pubkey));
+        let api = HttpApiBuilder::new()
+            .request_timeout(Duration::from_millis(250))
+            .get_slice_timeout(TRANSFER_CEILING)
+            .transfer_idle(Duration::from_secs(2))
+            .build(peer_manager)
+            .expect("api");
+
+        let res = api
+            .get_slice(address(7), &GetSliceReq { track: address(9), spool: SpoolIndex(0) })
+            .await
+            .expect("slow slice");
+
+        assert_eq!(res.data, body);
+    }
+
+    // a slice fetch that stalls mid-body gives up after transfer_idle even under TRANSFER_CEILING
+    #[tokio::test]
+    async fn quiet_get_slice_times_out() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let body = vec![0x42u8; 64 * 1024];
+        let addr = serve_paced_get(tls, body, vec![Duration::ZERO, Duration::from_secs(30)]).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(address(7), addr.port(), tls_pubkey));
+        let api = HttpApiBuilder::new()
+            .get_slice_timeout(TRANSFER_CEILING)
+            .transfer_idle(Duration::from_millis(300))
+            .build(peer_manager)
+            .expect("api");
+
+        let res = api
+            .get_slice(address(7), &GetSliceReq { track: address(9), spool: SpoolIndex(0) })
+            .await;
+
+        assert!(matches!(res, Err(ApiError::Timeout)), "{res:?}");
+    }
+
+    // a trickling slice fetch still hits the bounded get_slice_timeout ceiling
+    #[tokio::test]
+    async fn trickling_get_slice_hits_ceiling() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let body = vec![0x42u8; 64 * 1024];
+        let addr = serve_paced_get(tls, body, vec![Duration::from_millis(120); 10]).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(address(7), addr.port(), tls_pubkey));
+        let api = HttpApiBuilder::new()
+            .get_slice_timeout(Duration::from_millis(350))
+            .transfer_idle(Duration::from_secs(2))
+            .build(peer_manager)
+            .expect("api");
+
+        let res = api
+            .get_slice(address(7), &GetSliceReq { track: address(9), spool: SpoolIndex(0) })
+            .await;
+
+        assert!(matches!(res, Err(ApiError::Timeout)), "{res:?}");
+    }
+
+    // a slice window fetch that stalls gives up after transfer_idle
+    #[tokio::test]
+    async fn quiet_get_slice_window_times_out() {
+        install_default_provider();
+        let tls = EdKeypair::new(&mut thread_rng());
+        let tls_pubkey = pubkey_of(&tls);
+        let body = vec![0x42u8; 4096];
+        let addr = serve_paced_get(tls, body, vec![Duration::ZERO, Duration::from_secs(30)]).await;
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(make_peer(address(7), addr.port(), tls_pubkey));
+        let api = HttpApiBuilder::new()
+            .get_slice_timeout(TRANSFER_CEILING)
+            .transfer_idle(Duration::from_millis(300))
+            .build(peer_manager)
+            .expect("api");
+
+        let res = api
+            .get_slice_window(
+                address(7),
+                &GetSliceWindowReq {
+                    track: address(9),
+                    spool: SpoolIndex(0),
+                    offset: StorageUnits::from_bytes(0),
+                    len: StorageUnits::from_bytes(1024),
+                },
+            )
+            .await;
+
+        assert!(matches!(res, Err(ApiError::Timeout)), "{res:?}");
     }
 
     // Plain-TcpListener warning suppression — tokio's import can otherwise go

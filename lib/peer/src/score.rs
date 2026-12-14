@@ -32,7 +32,7 @@ pub trait Candidate: Copy {
 /// A peer as the caller sees it right now
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerStatus {
-    /// Not resting, and serving fewer of our fetches than it may
+    /// Not resting, and serving fewer of our fetches than it may.
     Free { speed: Option<u64> },
     /// Serving as many of our fetches as it may
     Busy,
@@ -79,9 +79,9 @@ impl PeerScores {
         }
     }
 
-    /// The candidates worth calling now, best first: free ones only, one
-    /// never measured first so it gets a try, then the fastest. Candidates
-    /// of equal rank keep the order given.
+    /// The candidates worth calling now, best first: free ones only, unseen
+    /// ones first so they get a try, then the fastest measured, then peers
+    /// that answered empty. Candidates of equal rank keep the order given.
     pub fn rank_peers<C: Candidate>(&self, candidates: &[C], now: WallTime) -> Vec<C> {
         let mut free = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -168,8 +168,8 @@ impl PeerStatus {
         matches!(self, Self::Gone { can_probe: true })
     }
 
-    /// The speed a free peer ranks by; one never measured counts as
-    /// fastest, so it gets a try
+    /// The speed a free peer ranks by: unseen counts as fastest so it gets a
+    /// try, measured peers rank by speed, and empty peers rank behind them at 0
     pub fn get_speed_rank(self) -> u64 {
         match self {
             Self::Free { speed: Some(speed) } => speed,
@@ -179,10 +179,21 @@ impl PeerStatus {
     }
 }
 
+/// What we have measured of a peer's speed
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerSpeed {
+    /// Never tried yet
+    Unseen,
+    /// Answered with zero bytes while unseen
+    Empty,
+    /// Measured at least one non-zero answer, in bytes per second
+    Measured(u64),
+}
+
 /// What we know about one peer
 #[derive(Clone, Copy, Debug)]
 struct PeerScore {
-    speed: Option<u64>,
+    speed: PeerSpeed,
     resting_until: WallTime,
     failing_since: Option<WallTime>,
     failures_in_a_row: u32,
@@ -193,7 +204,7 @@ impl PeerScore {
     /// A peer that hasn't served us yet
     fn new() -> Self {
         Self {
-            speed: None,
+            speed: PeerSpeed::Unseen,
             resting_until: WallTime(0),
             failing_since: None,
             failures_in_a_row: 0,
@@ -213,7 +224,12 @@ impl PeerScore {
         if self.fetches_running >= limits.max_fetches {
             return PeerStatus::Busy;
         }
-        PeerStatus::Free { speed: self.speed }
+        let speed = match self.speed {
+            PeerSpeed::Unseen => None,
+            PeerSpeed::Empty => Some(0),
+            PeerSpeed::Measured(rate) => Some(rate),
+        };
+        PeerStatus::Free { speed }
     }
 
     fn is_gone(&self, now: WallTime, limits: &PeerLimits) -> bool {
@@ -229,7 +245,11 @@ impl PeerScore {
         elapsed: Duration,
         now: WallTime,
     ) {
-        if !bytes.is_zero() {
+        if bytes.is_zero() {
+            if self.speed == PeerSpeed::Unseen {
+                self.speed = PeerSpeed::Empty;
+            }
+        } else {
             self.record_speed(bytes, elapsed);
         }
         self.failures_in_a_row = 0;
@@ -240,12 +260,12 @@ impl PeerScore {
     fn record_speed(&mut self, bytes: StorageUnits, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let rate = bytes.as_u64().saturating_mul(MILLIS_PER_SECOND);
-        let rate = rate / millis.max(1);
+        let rate = (rate / millis.max(1)).clamp(1, u64::MAX - 1);
         let speed = match self.speed {
-            Some(old) => get_speed_average(old, rate),
-            None => rate,
+            PeerSpeed::Measured(old) => get_speed_average(old, rate),
+            PeerSpeed::Unseen | PeerSpeed::Empty => rate,
         };
-        self.speed = Some(speed);
+        self.speed = PeerSpeed::Measured(speed);
     }
 
     fn record_failed(
@@ -408,5 +428,41 @@ mod tests {
         let peers = [address(3), address(1), address(2)];
 
         assert_eq!(scores.rank_peers(&peers, secs(0)), peers.to_vec());
+    }
+
+    // unseen ranks first, then measured fastest to slowest, then empty last,
+    // and all of them remain free
+    #[test]
+    fn empty_peer_ranks_after_measured() {
+        let mut scores = PeerScores::default();
+        let (unseen, fast, slow, empty) =
+            (address(1), address(2), address(3), address(4));
+        scores.record_peer_outcome(fast, worked(9_000), secs(0));
+        scores.record_peer_outcome(slow, worked(1_000), secs(0));
+        scores.record_peer_outcome(empty, worked(0), secs(0));
+
+        let ranked = scores.rank_peers(&[empty, slow, fast, unseen], secs(0));
+
+        assert_eq!(ranked, vec![unseen, fast, slow, empty]);
+        for peer in [unseen, fast, slow, empty] {
+            let status = scores.get_peer_status(peer, secs(0));
+            assert!(status.is_free());
+            assert!(!status.is_resting());
+            assert!(!status.is_gone());
+        }
+        assert_eq!(scores.get_peer_status(empty, secs(0)), PeerStatus::Free { speed: Some(0) });
+    }
+
+    // an empty peer that later serves data gets its full rate without blending with zero
+    #[test]
+    fn empty_peer_recovers_full_rate() {
+        let mut scores = PeerScores::default();
+        let peer = address(1);
+        scores.record_peer_outcome(peer, worked(0), secs(0));
+
+        scores.record_peer_outcome(peer, worked(5_000), secs(1));
+
+        let status = scores.get_peer_status(peer, secs(1));
+        assert_eq!(status, PeerStatus::Free { speed: Some(5_000) });
     }
 }

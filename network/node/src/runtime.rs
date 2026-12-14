@@ -31,6 +31,7 @@ use crate::features::lifecycle::manager::LifecycleManager;
 use crate::features::replay::manager::ReplayManager;
 use crate::features::snapshot::manager::SnapshotManager;
 use crate::features::spool::manager::SpoolManager;
+use crate::features::spool::progress::run_spool_progress_sampler;
 use crate::features::store::manager::StoreManager;
 use crate::features::state::manager::StateManager;
 #[cfg(feature = "metrics")]
@@ -317,6 +318,11 @@ where
             cancel.clone(),
         )
         .run(),
+    );
+
+    supervisor.spawn(
+        ServiceName::SpoolProgress,
+        run_spool_progress_sampler(context.clone(), cancel.clone()),
     );
 
     supervisor.spawn(

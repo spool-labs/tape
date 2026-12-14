@@ -81,16 +81,22 @@ pub(crate) async fn touched_body(
     read_pieces(resp, limit, touch).await
 }
 
-/// Read an answer's body up to `limit` bytes, telling `watch` how much has
-/// arrived after each piece
-pub(crate) async fn watched_body(
+/// Read a slice answer's body up to `limit` bytes, touching `watch` as each
+/// piece arrives and telling `slice_watch` how much has arrived when present
+pub(crate) async fn read_slice_body(
     resp: reqwest::Response,
     limit: usize,
-    watch: &SliceWatch,
+    watch: &Watch,
+    slice_watch: Option<&SliceWatch>,
 ) -> Result<Bytes, ApiError> {
     let size = StorageUnits::from_bytes(resp.content_length().unwrap_or_default());
-    let tell = |arrived: usize| watch(StorageUnits::from_bytes(arrived as u64), size);
-    read_pieces(resp, limit, tell).await
+    read_pieces(resp, limit, |arrived| {
+        watch.touch();
+        if let Some(slice_watch) = slice_watch {
+            slice_watch(StorageUnits::from_bytes(arrived as u64), size);
+        }
+    })
+    .await
 }
 
 /// Read an error answer's text up to `SMALL_ANSWER_LIMIT` bytes, empty when

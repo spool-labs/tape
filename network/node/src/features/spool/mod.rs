@@ -5,6 +5,7 @@ pub mod fetch;
 pub mod fixture;
 pub mod history;
 pub mod manager;
+pub mod progress;
 pub mod recover;
 pub mod repair;
 pub mod scan;

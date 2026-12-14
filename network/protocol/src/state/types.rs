@@ -454,7 +454,14 @@ impl ProtocolState {
             | ReplayableEvent::RenewTape { .. }
             | ReplayableEvent::PermissionCreated(_)
             | ReplayableEvent::PermissionClosed(_)
-            | ReplayableEvent::TapeKeyRotated { .. } => {}
+            | ReplayableEvent::TapeKeyRotated { .. }
+            | ReplayableEvent::SetNodeName { .. }
+            | ReplayableEvent::SetNodeNetworkAddress { .. }
+            | ReplayableEvent::SetNodeNetworkTls { .. }
+            | ReplayableEvent::SetNodeVoteAuthority { .. }
+            | ReplayableEvent::SetNodeAuthority { .. }
+            | ReplayableEvent::SetNodeCommissionRate { .. }
+            | ReplayableEvent::SetNodePreference { .. } => {}
         }
     }
 
