@@ -4,15 +4,22 @@
 //! spool tallies off the request path so `/v1/stats`, `/v1/observe/board`,
 //! `/v1/observe/stream`, and `/v1/metrics` never scan RocksDB/reel inline.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tape_core::spooler::GroupIndex;
+use tape_core::track::types::CompressedTrack;
+use tape_core::types::EpochNumber;
+use tape_crypto::address::Address;
 use tape_observe_api::SpoolProgress;
 use tape_protocol::Api;
 use tape_recover::track::{MissingTrack, TrackOrigin};
 use tape_rpc::Rpc;
-use tape_store::ops::{SliceOps, SpoolOps, TrackOps};
+use tape_store::ops::{
+    track_has_left, ObjectInfoOps, SliceOps, SpoolOps, TapeOps, TrackOps,
+};
+use tape_store::types::{ObjectInfo, TapeInfo};
 use tape_store_api::Store;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -53,6 +60,35 @@ pub fn sample_spool_progress<Db: Store, Cluster: Api, Blockchain: Rpc>(
     sample_spool_progress_with_limit(context, MAX_SAMPLE_ROWS)
 }
 
+/// Whether a missing-track row represents a certified, live track that the node
+/// is responsible for holding.
+///
+/// Uncertified (`Registered`) uploads, invalidated/deleted/blacklisted tracks,
+/// and tracks whose tape is closed, rewound, renewed, or expired are excluded.
+fn is_track_certified_live(
+    track: &CompressedTrack,
+    object_info: Option<&ObjectInfo>,
+    tape: Option<&TapeInfo>,
+    current_epoch: EpochNumber,
+) -> bool {
+    if !track.is_certified() {
+        return false;
+    }
+    if matches!(
+        object_info,
+        Some(ObjectInfo::Deleted { .. } | ObjectInfo::Invalid { .. } | ObjectInfo::Blacklisted)
+    ) {
+        return false;
+    }
+    let Some(tape) = tape else {
+        return false;
+    };
+    if track_has_left(Some(tape), track) {
+        return false;
+    }
+    tape.end_epoch > current_epoch
+}
+
 fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
     context: &NodeContext<Db, Cluster, Blockchain>,
     max_rows: u64,
@@ -67,6 +103,7 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return SpoolProgress::default();
     };
 
+    let current_epoch = state.epoch();
     let store = &context.store;
     let k = u64::from(context.params().profile.k()).max(1);
     let mut progress = SpoolProgress {
@@ -74,6 +111,7 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
         ..SpoolProgress::default()
     };
     let mut sampled_rows: u64 = 0;
+    let mut tape_cache: HashMap<Address, Option<TapeInfo>> = HashMap::new();
 
     for spool in owned {
         let group_id = GroupIndex::containing(spool);
@@ -92,27 +130,36 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
         if is_scanning {
             progress.scanning_spools += 1;
-        } else {
-            match store.has_handover_tracks(spool, fold) {
-                Ok(false) => progress.ready_spools += 1,
-                Ok(true) => {}
-                Err(error) => {
-                    warn!(%spool, %error, "spool progress: failed to check handover tracks");
-                }
-            }
         }
 
         let mut spool_listed_bytes: u64 = 0;
-        if !progress.truncated {
+        let mut spool_missing_tracks: u64 = 0;
+        let mut spool_truncated = false;
+        let mut spool_read_error = false;
+
+        if progress.truncated {
+            match store.get_missing_tracks(spool, fold, None, 1) {
+                Ok(peek) if peek.is_empty() => {}
+                Ok(_) => spool_truncated = true,
+                Err(error) => {
+                    warn!(%spool, %error, "spool progress: failed to peek missing tracks");
+                    spool_read_error = true;
+                }
+            }
+        } else {
             let mut cursor: Option<MissingTrack> = None;
             loop {
                 let remaining = max_rows.saturating_sub(sampled_rows) as usize;
                 if remaining == 0 {
                     match store.get_missing_tracks(spool, fold, cursor.as_ref(), 1) {
-                        Ok(peek) if !peek.is_empty() => progress.truncated = true,
+                        Ok(peek) if !peek.is_empty() => {
+                            progress.truncated = true;
+                            spool_truncated = true;
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             warn!(%spool, %error, "spool progress: failed to peek missing tracks");
+                            spool_read_error = true;
                         }
                     }
                     break;
@@ -123,6 +170,7 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
                     Ok(page) => page,
                     Err(error) => {
                         warn!(%spool, %error, "spool progress: failed to page missing tracks");
+                        spool_read_error = true;
                         break;
                     }
                 };
@@ -132,30 +180,99 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
 
                 let page_len = page.len();
                 let last = *page.last().expect("non-empty page");
-                let mut addrs = Vec::with_capacity(page_len);
-                for entry in &page {
-                    progress.missing_tracks += 1;
-                    if entry.origin == TrackOrigin::Handover {
-                        progress.missing_handover_tracks += 1;
-                    }
-                    addrs.push(entry.track);
-                }
 
-                for chunk in addrs.chunks(TRACK_BATCH_SIZE) {
-                    match store.get_tracks(chunk) {
-                        Ok(tracks) => {
-                            for track in tracks.into_iter().flatten() {
-                                let bytes = if track.is_inline() {
-                                    track.size.as_u64()
-                                } else {
-                                    track.size.as_u64().div_ceil(k)
-                                };
-                                spool_listed_bytes = spool_listed_bytes.saturating_add(bytes);
-                            }
-                        }
+                for chunk in page.chunks(TRACK_BATCH_SIZE) {
+                    let addrs: Vec<Address> = chunk.iter().map(|entry| entry.track).collect();
+                    let tracks = match store.get_tracks(&addrs) {
+                        Ok(tracks) => tracks,
                         Err(error) => {
                             warn!(%spool, %error, "spool progress: failed to batch-read tracks");
+                            spool_read_error = true;
+                            continue;
                         }
+                    };
+
+                    // Filter to tracks present in TrackCol and certified before
+                    // doing ObjectInfoCol / TapeCol lookups.
+                    let mut certified: Vec<(&MissingTrack, CompressedTrack)> = Vec::new();
+                    let mut certified_addrs: Vec<Address> = Vec::new();
+                    for (entry, track) in chunk.iter().zip(tracks) {
+                        let Some(track) = track else {
+                            continue;
+                        };
+                        if !track.is_certified() {
+                            continue;
+                        }
+                        certified_addrs.push(entry.track);
+                        certified.push((entry, track));
+                    }
+
+                    if certified.is_empty() {
+                        continue;
+                    }
+
+                    let object_infos = match store.get_object_infos(&certified_addrs) {
+                        Ok(infos) => infos,
+                        Err(error) => {
+                            warn!(%spool, %error, "spool progress: failed to batch-read object infos");
+                            spool_read_error = true;
+                            continue;
+                        }
+                    };
+
+                    let mut uncached_tapes: Vec<Address> = Vec::new();
+                    let mut seen_uncached: HashSet<Address> = HashSet::new();
+                    for ((_, track), info) in certified.iter().zip(&object_infos) {
+                        if matches!(
+                            info,
+                            Some(
+                                ObjectInfo::Deleted { .. }
+                                    | ObjectInfo::Invalid { .. }
+                                    | ObjectInfo::Blacklisted
+                            )
+                        ) {
+                            continue;
+                        }
+                        if !tape_cache.contains_key(&track.tape)
+                            && seen_uncached.insert(track.tape)
+                        {
+                            uncached_tapes.push(track.tape);
+                        }
+                    }
+
+                    if !uncached_tapes.is_empty() {
+                        match store.get_tapes(&uncached_tapes) {
+                            Ok(tapes) => {
+                                for (tape_addr, tape_info) in
+                                    uncached_tapes.into_iter().zip(tapes)
+                                {
+                                    tape_cache.insert(tape_addr, tape_info);
+                                }
+                            }
+                            Err(error) => {
+                                warn!(%spool, %error, "spool progress: failed to batch-read tapes");
+                                spool_read_error = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    for ((entry, track), info) in certified.into_iter().zip(object_infos) {
+                        let tape = tape_cache.get(&track.tape).and_then(|t| t.as_ref());
+                        if !is_track_certified_live(&track, info.as_ref(), tape, current_epoch) {
+                            continue;
+                        }
+                        spool_missing_tracks += 1;
+                        progress.missing_tracks += 1;
+                        if entry.origin == TrackOrigin::Handover {
+                            progress.missing_handover_tracks += 1;
+                        }
+                        let bytes = if track.is_inline() {
+                            track.size.as_u64()
+                        } else {
+                            track.size.as_u64().div_ceil(k)
+                        };
+                        spool_listed_bytes = spool_listed_bytes.saturating_add(bytes);
                     }
                 }
 
@@ -163,10 +280,14 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 if sampled_rows >= max_rows {
                     if page_len == limit {
                         match store.get_missing_tracks(spool, fold, Some(&last), 1) {
-                            Ok(more) if !more.is_empty() => progress.truncated = true,
+                            Ok(more) if !more.is_empty() => {
+                                progress.truncated = true;
+                                spool_truncated = true;
+                            }
                             Ok(_) => {}
                             Err(error) => {
                                 warn!(%spool, %error, "spool progress: failed to check truncation");
+                                spool_read_error = true;
                             }
                         }
                     }
@@ -177,6 +298,10 @@ fn sample_spool_progress_with_limit<Db: Store, Cluster: Api, Blockchain: Rpc>(
                 }
                 cursor = Some(last);
             }
+        }
+
+        if !is_scanning && !spool_truncated && !spool_read_error && spool_missing_tracks == 0 {
+            progress.ready_spools += 1;
         }
 
         progress.listed_missing_bytes =
@@ -378,14 +503,271 @@ mod tests {
         assert_eq!(progress.listed_missing_bytes, expected_bytes);
         assert!(!progress.truncated);
 
-        // Removing the handover row leaves only Upload missing: spool is now ready.
+        // Removing the handover row still leaves a certified live Upload missing:
+        // spool stays unready until the certified upload is repaired too.
         ctx.store.delete_missing_track(&handover).expect("delete handover");
         let progress_after = sample_spool_progress(&ctx);
-        assert_eq!(progress_after.ready_spools, 1);
+        assert_eq!(progress_after.ready_spools, 0);
         assert_eq!(progress_after.missing_tracks, 1);
         assert_eq!(progress_after.missing_handover_tracks, 0);
         assert_eq!(progress_after.missing_bytes, expected_inline_bytes);
         assert_eq!(progress_after.listed_missing_bytes, expected_inline_bytes);
+
+        // Once the certified Upload row is repaired, the spool is ready.
+        ctx.store.delete_missing_track(&upload).expect("delete upload");
+        let progress_repaired = sample_spool_progress(&ctx);
+        assert_eq!(progress_repaired.ready_spools, 1);
+        assert_eq!(progress_repaired.missing_tracks, 0);
+        assert_eq!(progress_repaired.missing_handover_tracks, 0);
+        assert_eq!(progress_repaired.missing_bytes, 0);
+        assert_eq!(progress_repaired.listed_missing_bytes, 0);
+    }
+
+    // An uncertified Registered Upload missing row is excluded from missing_tracks,
+    // missing_bytes, and ready_spools, and starts counting once the track is Certified.
+    #[tokio::test]
+    async fn uncertified_registered_upload_excluded_until_certified() {
+        let (_harness, ctx, spool) = setup_single_spool().await;
+        put_tape(&ctx.store, SEED, EpochNumber(1_000), TrackNumber(0));
+        let position = leaf_position(spool).as_usize();
+        let stored_spool = VirtualGroup(0).spool_at(position);
+
+        // Build a coded track in TrackState::Registered (simulating an abandoned upload).
+        let data = payload(SEED, 0, 40_003);
+        let mut reg_coded = coded(TAPENET_PROFILE, SEED, 0, VirtualGroup(0), &data);
+        reg_coded.track.state = TrackState::Registered as u8;
+        write_coded(&ctx.store, &reg_coded, EpochNumber(1));
+        let addr = reg_coded.track.address();
+        ctx.store.delete_slice(stored_spool, addr).expect("drop slice");
+
+        let done = SpoolState { is_scanning: false, ..SpoolState::new_scanning() };
+        mark_all_carried_states(&ctx, spool, done);
+
+        let upload = MissingTrack::new_upload(stored_spool, addr, WallTime(1));
+        ctx.store.put_missing_track(&upload).expect("put registered upload missing");
+
+        // While Registered (uncertified): excluded from counts/bytes and spool is ready.
+        let progress_registered = sample_spool_progress(&ctx);
+        assert_eq!(progress_registered.owned_spools, 1);
+        assert_eq!(progress_registered.ready_spools, 1);
+        assert_eq!(progress_registered.scanning_spools, 0);
+        assert_eq!(progress_registered.missing_tracks, 0);
+        assert_eq!(progress_registered.missing_handover_tracks, 0);
+        assert_eq!(progress_registered.missing_bytes, 0);
+        assert_eq!(progress_registered.listed_missing_bytes, 0);
+
+        // While scanning with group.size == 0, the Registered upload also does not inflate estimates.
+        let group_id = GroupIndex::containing(spool);
+        let mut state = (*ctx.state()).clone();
+        let mut groups = state.current.groups().to_vec();
+        for group in &mut groups {
+            if group.id == group_id {
+                group.size = StorageUnits::zero();
+            }
+        }
+        state.current = EpochBundle::new(state.current.epoch, groups);
+        ctx.set_state(state).expect("publish zero group.size");
+
+        mark_all_carried_states(&ctx, spool, SpoolState::new_scanning());
+        let progress_scanning = sample_spool_progress(&ctx);
+        assert_eq!(progress_scanning.scanning_spools, 1);
+        assert_eq!(progress_scanning.ready_spools, 0);
+        assert_eq!(progress_scanning.missing_tracks, 0);
+        assert_eq!(progress_scanning.missing_bytes, 0);
+        assert_eq!(progress_scanning.listed_missing_bytes, 0);
+
+        // Transition the track to Certified (e.g., group certified while this node missed its slice).
+        mark_all_carried_states(&ctx, spool, done);
+        let mut certified_track = reg_coded.track;
+        certified_track.state = TrackState::Certified as u8;
+        ctx.store.put_track(addr, certified_track).expect("certify track");
+
+        let k = u64::from(ctx.params().profile.k());
+        let expected_bytes = certified_track.size.as_u64().div_ceil(k);
+
+        let progress_certified = sample_spool_progress(&ctx);
+        assert_eq!(progress_certified.owned_spools, 1);
+        assert_eq!(progress_certified.ready_spools, 0);
+        assert_eq!(progress_certified.scanning_spools, 0);
+        assert_eq!(progress_certified.missing_tracks, 1);
+        assert_eq!(progress_certified.missing_handover_tracks, 0);
+        assert_eq!(progress_certified.missing_bytes, expected_bytes);
+        assert_eq!(progress_certified.listed_missing_bytes, expected_bytes);
+
+        // Once repaired (missing row deleted), spool becomes ready again.
+        ctx.store.delete_missing_track(&upload).expect("delete repaired upload");
+        let progress_repaired = sample_spool_progress(&ctx);
+        assert_eq!(progress_repaired.ready_spools, 1);
+        assert_eq!(progress_repaired.missing_tracks, 0);
+        assert_eq!(progress_repaired.missing_bytes, 0);
+    }
+
+    // Deleted, deferred-deleted, invalidated, blacklisted, closed-tape, rewound-tape,
+    // and expired-tape tracks are excluded even if stale spool_missing_track rows exist.
+    #[tokio::test]
+    async fn non_live_tracks_excluded_even_with_stale_missing_rows() {
+        use tape_core::types::SlotNumber;
+
+        let (_harness, ctx, spool) = setup_single_spool().await;
+        let current_epoch = ctx.state().epoch();
+        let position = leaf_position(spool).as_usize();
+        let stored_spool = VirtualGroup(0).spool_at(position);
+
+        let done = SpoolState { is_scanning: false, ..SpoolState::new_scanning() };
+        mark_all_carried_states(&ctx, spool, done);
+
+        // Live tape for deleted / invalidated / blacklisted cases.
+        put_tape(&ctx.store, SEED, EpochNumber(current_epoch.0 + 100), TrackNumber(0));
+
+        // 1. Track deleted completely from TrackCol (stale Handover row).
+        let ghost_addr = Address::from([0xAA; 32]);
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(stored_spool, ghost_addr, WallTime(1)))
+            .expect("put ghost missing");
+
+        // 2. Deferred-deleted track (TrackCol still Certified, ObjectInfo::Deleted).
+        let deferred = write_inline(
+            &ctx.store,
+            SEED,
+            0,
+            VirtualGroup(0),
+            TrackState::Certified,
+            EpochNumber(1),
+        );
+        ctx.store
+            .put_object_info(
+                deferred.address,
+                ObjectInfo::Deleted {
+                    kind: None,
+                    track_address: deferred.address,
+                    registered_epoch: EpochNumber(1),
+                    certified_epoch: EpochNumber(1),
+                    deleted_epoch: current_epoch,
+                },
+            )
+            .expect("mark deferred deleted");
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(
+                stored_spool,
+                deferred.address,
+                WallTime(2),
+            ))
+            .expect("put deferred deleted missing");
+
+        // 3. Invalidated track (TrackState::Invalidated + ObjectInfo::Invalid).
+        let invalidated = write_inline(
+            &ctx.store,
+            SEED,
+            1,
+            VirtualGroup(0),
+            TrackState::Invalidated,
+            EpochNumber(1),
+        );
+        ctx.store
+            .put_object_info(
+                invalidated.address,
+                ObjectInfo::Invalid {
+                    epoch: current_epoch,
+                    slot: SlotNumber(10),
+                    counted: None,
+                },
+            )
+            .expect("mark invalid");
+        ctx.store
+            .put_missing_track(&MissingTrack::new_upload(
+                stored_spool,
+                invalidated.address,
+                WallTime(3),
+            ))
+            .expect("put invalidated missing");
+
+        // 4. Blacklisted track (TrackCol Certified, ObjectInfo::Blacklisted).
+        let blacklisted = write_inline(
+            &ctx.store,
+            SEED,
+            2,
+            VirtualGroup(0),
+            TrackState::Certified,
+            EpochNumber(1),
+        );
+        ctx.store
+            .put_object_info(blacklisted.address, ObjectInfo::Blacklisted)
+            .expect("mark blacklisted");
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(
+                stored_spool,
+                blacklisted.address,
+                WallTime(4),
+            ))
+            .expect("put blacklisted missing");
+
+        // 5. Closed tape (tape row deleted from TapeCol).
+        let closed_seed = SEED + 1;
+        let closed_tape = put_tape(&ctx.store, closed_seed, EpochNumber(current_epoch.0 + 100), TrackNumber(0));
+        let on_closed = write_inline(
+            &ctx.store,
+            closed_seed,
+            0,
+            VirtualGroup(0),
+            TrackState::Certified,
+            EpochNumber(1),
+        );
+        ctx.store.delete_tape(closed_tape).expect("close tape");
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(
+                stored_spool,
+                on_closed.address,
+                WallTime(5),
+            ))
+            .expect("put closed-tape missing");
+
+        // 6. Rewound tape (track_number < tape.tree_start).
+        let rewound_seed = SEED + 2;
+        put_tape(&ctx.store, rewound_seed, EpochNumber(current_epoch.0 + 100), TrackNumber(5));
+        let on_rewound = write_inline(
+            &ctx.store,
+            rewound_seed,
+            2,
+            VirtualGroup(0),
+            TrackState::Certified,
+            EpochNumber(1),
+        );
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(
+                stored_spool,
+                on_rewound.address,
+                WallTime(6),
+            ))
+            .expect("put rewound-tape missing");
+
+        // 7. Expired tape (tape.end_epoch == current_epoch, i.e. end_epoch <= current_epoch).
+        let expired_seed = SEED + 3;
+        put_tape(&ctx.store, expired_seed, current_epoch, TrackNumber(0));
+        let on_expired = write_inline(
+            &ctx.store,
+            expired_seed,
+            0,
+            VirtualGroup(0),
+            TrackState::Certified,
+            EpochNumber(1),
+        );
+        ctx.store
+            .put_missing_track(&MissingTrack::new_handover(
+                stored_spool,
+                on_expired.address,
+                WallTime(7),
+            ))
+            .expect("put expired-tape missing");
+
+        let progress = sample_spool_progress(&ctx);
+        assert_eq!(progress.owned_spools, 1);
+        assert_eq!(progress.ready_spools, 1);
+        assert_eq!(progress.scanning_spools, 0);
+        assert_eq!(progress.missing_tracks, 0);
+        assert_eq!(progress.missing_handover_tracks, 0);
+        assert_eq!(progress.missing_bytes, 0);
+        assert_eq!(progress.listed_missing_bytes, 0);
+        assert!(!progress.truncated);
     }
 
     // A scanning spool with group.size > held reports scanning_spools == 1, ready_spools == 0,

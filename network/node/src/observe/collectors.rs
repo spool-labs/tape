@@ -31,11 +31,11 @@ const GROUPS_TOTAL: (&str, &str) = ("tape_node_groups_total", "Spool groups in t
 const PEERS_TOTAL: (&str, &str) = ("tape_node_peers_total", "Known peers in the directory");
 const EPOCH_SYNCED: (&str, &str) = ("tape_node_epoch_synced_groups", "Groups past the sync threshold this epoch");
 const FEE_PAYER_BALANCE: (&str, &str) = ("tape_node_fee_payer_lamports", "Fee payer balance sampled by the balance monitor");
-const MISSING_TRACKS: (&str, &str) = ("tape_node_missing_tracks", "Missing tracks listed across owned live spools");
-const MISSING_HANDOVER_TRACKS: (&str, &str) = ("tape_node_missing_handover_tracks", "Handover missing tracks listed across owned live spools");
+const MISSING_TRACKS: (&str, &str) = ("tape_node_missing_tracks", "Certified live missing tracks across owned live spools");
+const MISSING_HANDOVER_TRACKS: (&str, &str) = ("tape_node_missing_handover_tracks", "Certified live handover missing tracks across owned live spools");
 const MISSING_BYTES: (&str, &str) = ("tape_node_missing_bytes", "Estimated missing bytes remaining across owned live spools");
 const SCANNING_SPOOLS: (&str, &str) = ("tape_node_scanning_spools", "Owned live spools still scanning for missing tracks");
-const READY_SPOOLS: (&str, &str) = ("tape_node_ready_spools", "Owned live spools scanned with no handover tracks remaining");
+const READY_SPOOLS: (&str, &str) = ("tape_node_ready_spools", "Owned live spools scanned with no certified live missing tracks remaining");
 
 fn int_gauge((name, help): (&str, &str)) -> IntGauge {
     IntGauge::new(name, help).expect("int gauge")
