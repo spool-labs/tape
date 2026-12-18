@@ -32,6 +32,7 @@ pub mod skip;
 // Core exports
 pub use error::{RpcError, looks_like_transaction_error};
 pub use rpc::{BlockWindow, LatestBlockhash, Rpc, SentTransaction, SimulationResult};
+pub use tape_tx_v2::WireTransaction;
 
 // Re-export async_trait for implementors
 pub use async_trait::async_trait;

@@ -202,10 +202,9 @@ impl SimnetScenario<'_> {
         Ok(())
     }
 
-    /// Submit one group's eviction votes against the node, each signed directly
-    /// by a group holder's `vote_keypair`, until the eviction threshold is met.
+    /// Submit one group's eviction votes against the node, each paid and signed
+    /// solely by a group holder's `vote_keypair`, until the eviction threshold is met.
     pub async fn vote_eviction(&self, node_index: usize, group: GroupIndex) -> Result<()> {
-        let payer = self.harness.admin();
         let system = self.read_system().await?;
         let voting_epoch = system.current_epoch;
         let threshold = system
@@ -231,9 +230,10 @@ impl SimnetScenario<'_> {
                 continue;
             };
 
+            let vote_authority: Address = node.vote_authority().into();
             let ix = build_vote_eviction_ix(
-                payer.pubkey().into(),
-                node.vote_authority().into(),
+                vote_authority,
+                vote_authority,
                 voting_epoch,
                 target,
                 group,
@@ -241,11 +241,10 @@ impl SimnetScenario<'_> {
             );
             self.harness
                 .chain()
-                .send_capped_with_signers_and_advance(
-                    payer,
+                .send_capped_and_advance(
+                    node.vote_keypair(),
                     VOTE_EVICTION_CU,
                     vec![ix],
-                    &[node.vote_keypair()],
                     self.harness.config().slot_advance_per_tx,
                 )
                 .await
@@ -318,15 +317,14 @@ impl SimnetScenario<'_> {
         Ok(())
     }
 
-    /// Submit one group's standby votes for a node on a live spool, each signed
-    /// directly by a group holder's `vote_keypair`, until the standby threshold is met.
+    /// Submit one group's standby votes for a node on a live spool, each paid
+    /// and signed solely by a group holder's `vote_keypair`, until the standby threshold is met.
     pub async fn vote_standby(
         &self,
         standby_index: usize,
         spool: SpoolIndex,
         group: GroupIndex,
     ) -> Result<()> {
-        let payer = self.harness.admin();
         let system = self.read_system().await?;
         let voting_epoch = system.current_epoch;
         let threshold = system
@@ -352,9 +350,10 @@ impl SimnetScenario<'_> {
                 continue;
             };
 
+            let vote_authority: Address = node.vote_authority().into();
             let ix = build_vote_standby_ix(
-                payer.pubkey().into(),
-                node.vote_authority().into(),
+                vote_authority,
+                vote_authority,
                 voting_epoch,
                 standby,
                 spool,
@@ -363,11 +362,10 @@ impl SimnetScenario<'_> {
             );
             self.harness
                 .chain()
-                .send_capped_with_signers_and_advance(
-                    payer,
+                .send_capped_and_advance(
+                    node.vote_keypair(),
                     VOTE_STANDBY_CU,
                     vec![ix],
-                    &[node.vote_keypair()],
                     self.harness.config().slot_advance_per_tx,
                 )
                 .await
@@ -436,9 +434,10 @@ impl SimnetScenario<'_> {
                 continue;
             };
 
+            let vote_authority: Address = node.vote_authority().into();
             let ix = build_vote_invalidation_ix(
-                payer.pubkey().into(),
-                node.vote_authority().into(),
+                vote_authority,
+                vote_authority,
                 voting_epoch,
                 live_group,
                 position as u64,
@@ -446,11 +445,10 @@ impl SimnetScenario<'_> {
             );
             self.harness
                 .chain()
-                .send_capped_with_signers_and_advance(
-                    payer,
+                .send_capped_and_advance(
+                    node.vote_keypair(),
                     VOTE_INVALIDATION_CU,
                     vec![ix],
-                    &[node.vote_keypair()],
                     self.harness.config().slot_advance_per_tx,
                 )
                 .await

@@ -4,13 +4,16 @@
 //! See `docs/public-rpc.md`.
 
 use serde_json::Value;
-use solana_message::VersionedMessage;
 use solana_transaction_status::{EncodedTransaction, TransactionBinaryEncoding};
 
 use tape_api::program::tapedrive::{
     ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID, PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
 };
 use tape_crypto::address::Address;
+use tape_tx_v2::WireTransaction;
+
+/// Ceiling on one decoded transaction, with headroom above SIMD-0742's 8,192 B limit
+const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// Agave's own cap on one `getMultipleAccounts`
 const MAX_ACCOUNTS: usize = 100;
@@ -131,10 +134,8 @@ impl Gate {
             Some("base58") => TransactionBinaryEncoding::Base58,
             Some(_) | None => return Err(Refusal::Undecodable),
         };
-        let transaction = EncodedTransaction::Binary(blob.to_string(), encoding)
-            .decode()
-            .ok_or(Refusal::Undecodable)?;
-        Ok(self.classify_calls(&transaction.message)?.has_tapedrive)
+        let transaction = decode_binary(blob, encoding)?;
+        Ok(self.classify_calls(&transaction)?.has_tapedrive)
     }
 
     /// Whether a json or jsonParsed transaction calls tapedrive at the top level
@@ -176,11 +177,9 @@ impl Gate {
             .and_then(Value::as_str)
             .ok_or(Refusal::Undecodable)?;
         let encoding = submit_encoding(params)?;
-        let transaction = EncodedTransaction::Binary(blob.to_string(), encoding)
-            .decode()
-            .ok_or(Refusal::Undecodable)?;
+        let transaction = decode_binary(blob, encoding)?;
 
-        let calls = self.classify_calls(&transaction.message)?;
+        let calls = self.classify_calls(&transaction)?;
         if calls.has_foreign {
             return Err(Refusal::ForeignProgram);
         }
@@ -195,10 +194,10 @@ impl Gate {
     ///
     /// Sanitized messages index top-level programs into their static keys,
     /// lookup tables included.
-    fn classify_calls(&self, message: &VersionedMessage) -> Result<Calls, Refusal> {
-        let keys = message.static_account_keys();
+    fn classify_calls(&self, transaction: &WireTransaction) -> Result<Calls, Refusal> {
+        let keys = transaction.static_account_keys();
         let mut calls = Calls { has_tapedrive: false, has_foreign: false };
-        for instruction in message.instructions() {
+        for instruction in transaction.instructions() {
             let program = keys
                 .get(usize::from(instruction.program_id_index))
                 .ok_or(Refusal::Undecodable)?;
@@ -237,6 +236,25 @@ fn check_list_len(params: &Value, max: usize, refusal: Refusal) -> Result<(), Re
     Ok(())
 }
 
+/// Decode a base64 or base58 transaction payload.
+///
+/// Base64 supports Legacy, V0, V1, and SIMD-0759 V2 transactions up to
+/// `MAX_TRANSACTION_BYTES`. Base58 stays Legacy/V0/V1 only, matching Agave.
+fn decode_binary(blob: &str, encoding: TransactionBinaryEncoding) -> Result<WireTransaction, Refusal> {
+    match encoding {
+        TransactionBinaryEncoding::Base64 => {
+            WireTransaction::decode_base64(blob, MAX_TRANSACTION_BYTES)
+                .map_err(|_| Refusal::Undecodable)
+        }
+        TransactionBinaryEncoding::Base58 => {
+            EncodedTransaction::Binary(blob.to_string(), TransactionBinaryEncoding::Base58)
+                .decode()
+                .map(WireTransaction::LegacyOrV1)
+                .ok_or(Refusal::Undecodable)
+        }
+    }
+}
+
 /// The wire encoding of a submitted transaction; agave reads base58 when none is given
 fn submit_encoding(params: &Value) -> Result<TransactionBinaryEncoding, Refusal> {
     let encoding = params
@@ -255,7 +273,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use solana_message::v1::{Message as V1Message, TransactionConfig};
-    use solana_message::{AccountMeta, Address as SolanaAddress, Hash, Instruction, Message};
+    use solana_message::{
+        AccountMeta, Address as SolanaAddress, Hash, Instruction, Message, VersionedMessage,
+    };
     use solana_transaction::Signature;
     use solana_transaction::versioned::VersionedTransaction;
     use tape_api::helpers::build_authority_with_tokens_ix;
@@ -264,6 +284,7 @@ mod tests {
     use tape_core::types::coin::TAPE;
     use tape_core::types::{EpochNumber, StorageUnits};
     use tape_rpc::RpcError;
+    use tape_tx_v2::{TypedSignature, V2Transaction};
 
     const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 
@@ -461,7 +482,7 @@ mod tests {
         let params = json!(["signature", {
             "encoding": "base64",
             "commitment": "confirmed",
-            "maxSupportedTransactionVersion": 1,
+            "maxSupportedTransactionVersion": 2,
         }]);
         let result = json!({
             "slot": 7,
@@ -526,5 +547,153 @@ mod tests {
             let error = RpcError::Request(refusal.message());
             assert!(!error.is_retriable(), "{refusal:?} reads as retriable");
         }
+    }
+
+    /// A SIMD-0759 V2 ML-DSA-44 transaction encoded as base64
+    fn v2_ml_dsa_44(payer: Address, instructions: &[Instruction]) -> String {
+        let message = V1Message::try_compile_with_config(
+            &(*payer.as_bytes()).into(),
+            instructions,
+            Hash::default(),
+            TransactionConfig::empty().with_compute_unit_limit(200_000),
+        )
+        .expect("compile v1 message");
+        let signers = usize::from(message.header.num_required_signatures);
+        let signatures = (0..signers)
+            .map(|_| {
+                TypedSignature::try_ml_dsa_44(252, vec![0xaa; 1312], vec![0xbb; 2420])
+                    .expect("valid ml-dsa-44 signature")
+            })
+            .collect();
+        let tx = V2Transaction::try_from_parts(message, signatures).expect("build v2 tx");
+        WireTransaction::from(tx).to_base64().expect("encode v2 base64")
+    }
+
+    /// Minimal Bitcoin-alphabet base58 encoder for legacy vs V2 base58 gate tests
+    fn encode_base58(input: &[u8]) -> String {
+        const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let leading_zeros = input.iter().take_while(|&&b| b == 0).count();
+        let mut digits = vec![0u8];
+        for &byte in input {
+            let mut carry = u32::from(byte);
+            for digit in &mut digits {
+                carry += u32::from(*digit) << 8;
+                *digit = (carry % 58) as u8;
+                carry /= 58;
+            }
+            while carry > 0 {
+                digits.push((carry % 58) as u8);
+                carry /= 58;
+            }
+        }
+        let mut out = String::with_capacity(leading_zeros + digits.len());
+        for _ in 0..leading_zeros {
+            out.push('1');
+        }
+        for &digit in digits.iter().rev() {
+            out.push(ALPHABET[usize::from(digit)] as char);
+        }
+        out
+    }
+
+    // V2 ML-DSA-44 submits and simulates calling tapedrive pass; foreign or non-tapedrive calls are refused
+    #[test]
+    fn v2_ml_dsa_44_submit_and_simulate() {
+        let gate = Gate::new();
+        let payer = payer();
+        let tapedrive_only = v2_ml_dsa_44(payer, &[call(PROGRAM_ID, payer)]);
+        let with_token = v2_ml_dsa_44(
+            payer,
+            &[call(SPL_TOKEN_PROGRAM_ID, payer), call(PROGRAM_ID, payer)],
+        );
+        let unrelated_only = v2_ml_dsa_44(payer, &[system_transfer(payer)]);
+        let piggybacked = v2_ml_dsa_44(payer, &[call(PROGRAM_ID, payer), system_transfer(payer)]);
+        let token_only = v2_ml_dsa_44(payer, &[call(SPL_TOKEN_PROGRAM_ID, payer)]);
+
+        assert_eq!(gate.check_request("sendTransaction", &send(&tapedrive_only)), Ok(()));
+        assert_eq!(gate.check_request("simulateTransaction", &send(&tapedrive_only)), Ok(()));
+        assert_eq!(gate.check_request("sendTransaction", &send(&with_token)), Ok(()));
+        assert_eq!(
+            gate.check_request("sendTransaction", &send(&unrelated_only)),
+            Err(Refusal::ForeignProgram)
+        );
+        assert_eq!(
+            gate.check_request("simulateTransaction", &send(&unrelated_only)),
+            Err(Refusal::ForeignProgram)
+        );
+        assert_eq!(
+            gate.check_request("sendTransaction", &send(&piggybacked)),
+            Err(Refusal::ForeignProgram)
+        );
+        assert_eq!(
+            gate.check_request("simulateTransaction", &send(&token_only)),
+            Err(Refusal::NoTapedrive)
+        );
+    }
+
+    // V2 ML-DSA-44 getTransaction results pass when calling tapedrive and fail otherwise
+    #[test]
+    fn v2_ml_dsa_44_transaction_result() {
+        let gate = Gate::new();
+        let payer = payer();
+        let ours = json!({
+            "slot": 42,
+            "transaction": [v2_ml_dsa_44(payer, &[call(PROGRAM_ID, payer)]), "base64"],
+            "version": 2,
+        });
+        let theirs = json!({
+            "slot": 42,
+            "transaction": [v2_ml_dsa_44(payer, &[system_transfer(payer)]), "base64"],
+            "version": 2,
+        });
+
+        assert_eq!(gate.check_transaction_result(&ours), Ok(()));
+        assert_eq!(gate.check_transaction_result(&theirs), Err(Refusal::NoTapedrive));
+    }
+
+    // base58 stays supported for legacy transactions and rejects V2 cleanly
+    #[test]
+    fn base58_legacy_allowed_and_v2_rejected() {
+        let gate = Gate::new();
+        let payer = payer();
+
+        let legacy_msg = Message::new_with_blockhash(
+            &[call(PROGRAM_ID, payer)],
+            Some(&(*payer.as_bytes()).into()),
+            &Hash::default(),
+        );
+        let legacy_tx = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::Legacy(legacy_msg),
+        };
+        let legacy_b58 = encode_base58(&wincode::serialize(&legacy_tx).expect("encode legacy"));
+
+        let v2_msg = V1Message::try_compile_with_config(
+            &(*payer.as_bytes()).into(),
+            &[call(PROGRAM_ID, payer)],
+            Hash::default(),
+            TransactionConfig::empty(),
+        )
+        .expect("compile v1 message");
+        let v2_tx = V2Transaction::try_from_parts(v2_msg, vec![TypedSignature::ed25519([0x11; 64])])
+            .expect("build v2 tx");
+        let v2_b58 = encode_base58(&v2_tx.to_bytes().expect("encode v2"));
+
+        assert_eq!(
+            gate.check_request("sendTransaction", &json!([legacy_b58])),
+            Ok(())
+        );
+        assert_eq!(
+            gate.check_transaction_result(&json!({"transaction": [legacy_b58, "base58"]})),
+            Ok(())
+        );
+        assert_eq!(
+            gate.check_request("sendTransaction", &json!([v2_b58])),
+            Err(Refusal::Undecodable)
+        );
+        assert_eq!(
+            gate.check_transaction_result(&json!({"transaction": [v2_b58, "base58"]})),
+            Err(Refusal::Undecodable)
+        );
     }
 }

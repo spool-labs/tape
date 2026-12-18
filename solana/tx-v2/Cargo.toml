@@ -1,0 +1,27 @@
+[package]
+name = "tape-tx-v2"
+description = "Solana SIMD-0759 V2 transaction wire codec and VersionedTransaction shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+solana-hash.workspace = true
+solana-message.workspace = true
+solana-pubkey.workspace = true
+solana-signature.workspace = true
+solana-transaction.workspace = true
+tape-crypto.workspace = true
+thiserror.workspace = true
+wincode-tx.workspace = true
+
+[dev-dependencies]
+solana-instruction.workspace = true
+solana-keypair.workspace = true
+solana-signer.workspace = true

@@ -51,7 +51,8 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> BalanceMonitor<Db, Cluster, Block
 
     /// Sample until cancelled, keeping the last good reading when a sample fails
     pub async fn run(self) -> Result<(), NodeError> {
-        let fee_payer = self.context.pubkey().into();
+        let fee_payer: Address = self.context.pubkey().into();
+        let vote_payer: Address = self.context.vote_authority();
 
         // The first tick fires immediately: the gauge reads as unsampled until
         // it lands, and leaving it that way for a refresh interval would hide a
@@ -66,6 +67,9 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> BalanceMonitor<Db, Cluster, Block
                     match sol_balance_of(&self.context.rpc, &fee_payer).await {
                         Ok(balance) => {
                             self.context.set_fee_payer_balance(balance);
+                            if vote_payer == fee_payer {
+                                self.context.set_vote_payer_balance(balance);
+                            }
 
                             if balance <= LOW_BALANCE {
                                 warn!(
@@ -80,6 +84,28 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> BalanceMonitor<Db, Cluster, Block
                         Err(error) => {
                             // Keep the last sample rather than reporting a drop to zero
                             warn!(%error, %fee_payer, "balance: fee payer sample failed");
+                        }
+                    }
+
+                    if vote_payer != fee_payer {
+                        match sol_balance_of(&self.context.rpc, &vote_payer).await {
+                            Ok(balance) => {
+                                self.context.set_vote_payer_balance(balance);
+
+                                if balance <= LOW_BALANCE {
+                                    warn!(
+                                        %vote_payer,
+                                        lamports = balance.0,
+                                        "balance: vote authority low, block proposals and votes may stop landing"
+                                    );
+                                } else {
+                                    debug!(%vote_payer, lamports = balance.0, "balance: sampled vote authority");
+                                }
+                            }
+                            Err(error) => {
+                                // Keep the last sample rather than reporting a drop to zero
+                                warn!(%error, %vote_payer, "balance: vote authority sample failed");
+                            }
                         }
                     }
                 }

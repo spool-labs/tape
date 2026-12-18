@@ -66,14 +66,13 @@ pub struct NodeContext<Db: Store, Cluster: Api, Blockchain: Rpc> {
 
     node_id: NodeId,
     node_address: Address,
-    // Read from System once at startup. Genesis fixes it for the network's
-    // life, so it sits outside the swappable protocol state.
     params: NetworkParams,
     keypair: Arc<Keypair>,
     vote_keypair: Arc<Keypair>,
     tls_keypair: Arc<Keypair>,
     reclaim_pending: AtomicBool,
     fee_payer_balance: AtomicU64,
+    vote_payer_balance: AtomicU64,
     spool_progress: RwLock<Option<SpoolProgress>>,
 }
 
@@ -228,6 +227,23 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         self.fee_payer_balance.store(balance.0, Ordering::Relaxed);
     }
 
+    /// Last observed vote authority (`vote.json`) balance
+    ///
+    /// Sampled alongside `fee_payer_balance` by the balance monitor because
+    /// `vote.json` pays transaction fees for `ProposeBlock` and governance
+    /// `Vote*` transactions.
+    pub fn vote_payer_balance(&self) -> Option<SOL> {
+        match self.vote_payer_balance.load(Ordering::Relaxed) {
+            UNSAMPLED_BALANCE => None,
+            lamports => Some(SOL(lamports)),
+        }
+    }
+
+    /// Record a fresh vote authority balance sample from the balance monitor
+    pub fn set_vote_payer_balance(&self, balance: SOL) {
+        self.vote_payer_balance.store(balance.0, Ordering::Relaxed);
+    }
+
     /// Last sampled spool sync/repair progress across owned live spools
     pub fn spool_progress(&self) -> Option<SpoolProgress> {
         *self.spool_progress.read().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -378,6 +394,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
             metrics: NodeMetrics,
             reclaim_pending: AtomicBool::new(false),
             fee_payer_balance: AtomicU64::new(UNSAMPLED_BALANCE),
+            vote_payer_balance: AtomicU64::new(UNSAMPLED_BALANCE),
             spool_progress: RwLock::new(None),
         }))
     }

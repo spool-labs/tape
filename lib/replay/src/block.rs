@@ -312,7 +312,10 @@ fn merge_transactions_with_sources(
 }
 
 fn transaction_id(tx: &wire::Transaction) -> Result<Option<Txid>, ParseError> {
-    // Already the signature's own bytes: base64 carries them as they are.
+    if let Some(txid) = tx.transaction.txid {
+        return Ok(Some(txid));
+    }
+    // Fallback for hand-constructed fixtures that populate only signatures.
     let Some(bytes) = tx.transaction.signatures.first() else {
         return Ok(None);
     };
@@ -1352,5 +1355,138 @@ mod tests {
             Some(meta),
         );
         assert!(wire::Block::try_from(malformed_inner).is_err());
+    }
+
+    // Base64 V2 transactions (Ed25519 0x00 and ML-DSA-44 0x01 >5 KB) parse instructions, events, and V2 Txids.
+    #[test]
+    fn parse_v2_base64_transactions_and_events() {
+        use solana_message::v1::{Message as V1Message, TransactionConfig};
+        use tape_tx_v2::{TypedSignature, V2Transaction, WireTransaction, MAX_V2_TRANSACTION_SIZE};
+
+        let accounts = WriteAccounts::new();
+        // Single-signer V2 transaction (fee_payer == authority) for both Ed25519 and ML-DSA-44.
+        let authority = accounts.fee_payer;
+        let tape = tape_pda(authority).0;
+
+        let build_write = |data: &[u8]| -> Instruction {
+            let blob = BlobInfo {
+                key_input: KeyInput::Value(None),
+                data: BlobData::Inline(data.to_vec()),
+            };
+            build_track_write_ix(authority, authority, tape, blob, TrackFlags::NONE)
+                .expect("valid track write instruction")
+        };
+
+        let build_v2_entry = |payload: &[u8],
+                              extra_padding: usize,
+                              track_number: u64,
+                              sig: TypedSignature|
+         -> (serde_json::Value, Txid, usize) {
+            let write_ix = build_write(payload);
+            let event_ix = build_event_ix(&written_event(tape, track_number));
+            let mut instructions = vec![write_ix];
+            if extra_padding > 0 {
+                instructions.push(Instruction::new_with_bytes(
+                    accounts.keys[0],
+                    &vec![0xab; extra_padding],
+                    vec![],
+                ));
+            }
+            let message = V1Message::try_compile_with_config(
+                &authority.into(),
+                &instructions,
+                SolanaHash::new_unique(),
+                TransactionConfig::empty().with_compute_unit_limit(200_000),
+            )
+            .expect("compile v2 write message");
+
+            // Include EVENT_ADDRESS via loadedAddresses so inner event resolves cleanly.
+            let mut full_keys: Vec<Pubkey> = message.account_keys.clone();
+            let event_addr_pubkey: Pubkey = EVENT_ADDRESS.into();
+            let loaded_readonly = if full_keys.contains(&event_addr_pubkey) {
+                vec![]
+            } else {
+                full_keys.push(event_addr_pubkey);
+                vec![event_addr_pubkey.to_string()]
+            };
+
+            let compiled_event = compile_ui_instruction(&event_ix, &full_keys);
+            let v2_tx = V2Transaction::try_from_parts(message, vec![sig]).expect("build v2 tx");
+            let wire_len = v2_tx.len().expect("v2 len");
+            let txid = v2_tx.txid().expect("v2 txid");
+            let b64 = WireTransaction::from(v2_tx).to_base64().expect("encode v2 base64");
+
+            let entry = serde_json::json!({
+                "transaction": [b64, "base64"],
+                "meta": {
+                    "err": null,
+                    "innerInstructions": [{
+                        "index": 0,
+                        "instructions": [{
+                            "programIdIndex": compiled_event.program_id_index,
+                            "accounts": compiled_event.accounts,
+                            "data": compiled_event.data,
+                            "stackHeight": 2,
+                        }]
+                    }],
+                    "loadedAddresses": {
+                        "writable": [],
+                        "readonly": loaded_readonly,
+                    }
+                }
+            });
+            (entry, txid, wire_len)
+        };
+
+        let ed_payload = b"ed25519 v2 track";
+        let (ed_entry, ed_txid, _) =
+            build_v2_entry(ed_payload, 0, 1, TypedSignature::ed25519([0x44; 64]));
+
+        // >5 KB ML-DSA-44 V2 transaction (3,734 B sig + TrackWrite + padding ix, under 8,192 B).
+        let pq_payload = vec![0x7b; 256];
+        let pq_sig = TypedSignature::try_ml_dsa_44(254, vec![0x11; 1312], vec![0x22; 2420])
+            .expect("valid ml-dsa-44 signature");
+        let (pq_entry, pq_txid, pq_wire_len) = build_v2_entry(&pq_payload, 2048, 2, pq_sig);
+        assert!(pq_wire_len > 5 * 1024, "expected >5 KB tx, got {pq_wire_len}");
+        assert!(pq_wire_len <= MAX_V2_TRANSACTION_SIZE);
+
+        let block_json = serde_json::json!({
+            "blockhash": SolanaHash::new_unique().to_string(),
+            "previousBlockhash": SolanaHash::new_unique().to_string(),
+            "parentSlot": 10,
+            "blockTime": 1_700_000_000,
+            "transactions": [ed_entry, pq_entry],
+        });
+
+        let block: wire::Block =
+            serde_json::from_value(block_json).expect("v2 block deserializes");
+        let parsed = parse(&block, TAPENET_PROFILE).expect("v2 block parses");
+
+        assert_eq!(parsed.tx_count, 2);
+        assert_eq!(parsed.transactions[0].tx_id, Some(ed_txid));
+        assert_eq!(parsed.transactions[1].tx_id, Some(pq_txid));
+        assert!(ed_txid.v2_hash().is_some());
+        assert!(pq_txid.v2_hash().is_some());
+
+        let merged =
+            parse_and_merge_with_sources(&block, TAPENET_PROFILE).expect("v2 block merges");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].tx_id, ed_txid);
+        assert_eq!(merged[1].tx_id, pq_txid);
+
+        match &merged[0].instruction {
+            ParsedInstruction::TrackWrite { value, event, .. } => {
+                assert!(matches!(value, BlobData::Inline(bytes) if bytes == ed_payload));
+                assert_eq!(event.track_number, 1u64.into());
+            }
+            other => panic!("expected TrackWrite for Ed25519 V2 tx, got {other:?}"),
+        }
+        match &merged[1].instruction {
+            ParsedInstruction::TrackWrite { value, event, .. } => {
+                assert!(matches!(value, BlobData::Inline(bytes) if bytes == &pq_payload));
+                assert_eq!(event.track_number, 2u64.into());
+            }
+            other => panic!("expected TrackWrite for ML-DSA-44 V2 tx, got {other:?}"),
+        }
     }
 }

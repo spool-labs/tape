@@ -6,6 +6,7 @@ members = [
   "dashboard",
   "dashboard/api",
   "solana/api",
+  "solana/tx-v2",
   "lib/core",
   "lib/crypto",
   "solana/framework",
@@ -35,6 +36,7 @@ members = [
   "solana/rpc-client",
   "solana/rpc-litesvm",
   "solana/rpc-cache",
+  "solana/tx-v2",
   "lib/metrics",
   "network/observe-api",
   "network/gateway",
@@ -78,6 +80,7 @@ exclude = ["store/store-rocks"]
 # - sdk, rpc/*: not yet created
 default-members = [
   "solana/api",
+  "solana/tx-v2",
   "lib/core",
   "lib/crypto",
   "solana/framework",
@@ -144,6 +147,7 @@ tape-rpc = { version = "0.6.0", path = "./solana/rpc" }
 tape-rpc-solana = { version = "0.6.0", path = "./solana/rpc-solana" }
 tape-rpc-client = { version = "0.6.0", path = "./solana/rpc-client" }
 rpc-litesvm = { version = "0.6.0", path = "./solana/rpc-litesvm" }
+tape-tx-v2 = { version = "0.6.0", path = "./solana/tx-v2" }
 
 tape-store = { version = "0.6.0", path = "./store/tape-store" }
 tape-slicer = { version = "0.6.0", path = "./lib/slicer" }
@@ -222,6 +226,7 @@ spl-token-interface = "=3.0.0"
 spl-associated-token-account-interface = { version = "=2.0.0", features = ["borsh"] }
 
 # client-specific
+blake3 = "1.8.3"
 sha2 = "0.10.8"
 tape-sha256 = "0.2.2"
 libc = "0.2"
@@ -254,6 +259,7 @@ getrandom = "0.2"
 getrandom-03 = { package = "getrandom", version = "0.3" }
 hkdf = "0.12.4"
 ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 
 # async

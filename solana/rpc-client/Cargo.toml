@@ -13,6 +13,7 @@ readme.workspace = true
 # RPC trait and production implementation
 tape-rpc.workspace = true
 tape-rpc-solana.workspace = true
+tape-tx-v2.workspace = true
 
 # Tape crates
 tape-api.workspace = true

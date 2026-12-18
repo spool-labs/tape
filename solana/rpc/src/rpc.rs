@@ -17,6 +17,7 @@ use tape_replay::wire::Block;
 use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
+use tape_tx_v2::WireTransaction;
 
 use crate::error::RpcError;
 
@@ -238,6 +239,77 @@ pub trait Rpc: Send + Sync {
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<Txid, RpcError>;
+
+    /// Send a wire transaction (Legacy, V0, V1, or V2) without waiting for confirmation
+    async fn send_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+    ) -> Result<Txid, RpcError> {
+        match transaction {
+            WireTransaction::LegacyOrV1(tx) => self.send_transaction(tx).await,
+            WireTransaction::V2(_) => Err(RpcError::Internal(
+                "backend does not support V2 transactions".into(),
+            )),
+        }
+    }
+
+    /// Send wire transactions in the given order, one verdict each
+    ///
+    /// Delegates Legacy/V0/V1 batches to [`Rpc::send_transactions`]. Backends that do not
+    /// override this method reject V2 entries with `RpcError::Internal`.
+    async fn send_wire_transactions(
+        &self,
+        transactions: &[WireTransaction],
+    ) -> Result<Vec<Result<Txid, RpcError>>, RpcError> {
+        if transactions.iter().all(|tx| !tx.is_v2()) {
+            let legacy: Vec<VersionedTransaction> = transactions
+                .iter()
+                .filter_map(|tx| tx.as_versioned().cloned())
+                .collect();
+            return self.send_transactions(&legacy).await;
+        }
+
+        let mut sent = Vec::with_capacity(transactions.len());
+        for transaction in transactions {
+            sent.push(self.send_wire_transaction(transaction).await);
+        }
+
+        Ok(sent)
+    }
+
+    /// Simulate a wire transaction (Legacy, V0, V1, or V2) without submitting it, returning the
+    /// execution outcome and compute units consumed
+    async fn simulate_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+    ) -> Result<SimulationResult, RpcError> {
+        match transaction {
+            WireTransaction::LegacyOrV1(tx) => self.simulate_transaction(tx).await,
+            WireTransaction::V2(_) => Err(RpcError::Internal(
+                "backend does not support V2 transactions".into(),
+            )),
+        }
+    }
+
+    /// Send a wire transaction (Legacy, V0, V1, or V2) and wait until it reaches the commitment
+    /// or expires
+    async fn send_and_confirm_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+        last_valid: BlockHeight,
+        commitment: CommitmentLevel,
+        skip_preflight: bool,
+    ) -> Result<Txid, RpcError> {
+        match transaction {
+            WireTransaction::LegacyOrV1(tx) => {
+                self.send_and_confirm_transaction(tx, last_valid, commitment, skip_preflight)
+                    .await
+            }
+            WireTransaction::V2(_) => Err(RpcError::Internal(
+                "backend does not support V2 transactions".into(),
+            )),
+        }
+    }
 
     /// Check the status of a transaction signature
     ///

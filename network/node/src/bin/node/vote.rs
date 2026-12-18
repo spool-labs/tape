@@ -35,7 +35,6 @@ use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::system::{invalidation_vote_hash, standby_vote_hash};
 use tape_core::track::types::{CompressedTrackProof, PackedTrackProof};
 use tape_core::types::{BitmapRead, BitmapView, EpochNumber, SpoolIndex, bytes_for_members};
-use tape_crypto::signer::Signer;
 use tape_crypto::tx::Txid;
 use tape_crypto::{Address, Hash};
 use tape_node::config::node::{ConfigError, NodeConfig};
@@ -383,9 +382,9 @@ async fn run_propose(config: &NodeConfig, target: VoteTarget) -> Result<(), Vote
 async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteError> {
     let keypair = config.load_node_keypair()?;
     let vote_keypair = config.load_vote_keypair()?;
-    let fee_payer: Address = keypair.pubkey().into();
+    let node_authority: Address = keypair.pubkey().into();
     let vote_authority: Address = vote_keypair.pubkey().into();
-    let (signer, _) = node_pda(fee_payer);
+    let (signer, _) = node_pda(node_authority);
 
     let rpc = build_rpc_client(config)?;
     let system = rpc.get_system().await?;
@@ -461,12 +460,9 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
         });
     }
 
-    let extra_signers: Vec<&dyn Signer> = if vote_authority == fee_payer {
-        Vec::new()
-    } else {
-        vec![&vote_keypair]
-    };
-
+    // `vote_keypair` pays its own fee so governance `Vote*` transactions stay
+    // single-signer (required for SIMD-0759 ML-DSA-44 V2 transactions under
+    // the 8,192 B cap).
     for (group, spool_index) in owned_positions {
         if let (
             VoteTarget::Invalidate {
@@ -486,16 +482,15 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
                 || fetch_track_proof(http_client, node_url, track),
                 |proof| {
                     let ix = build_vote_invalidation_ix(
-                        fee_payer,
+                        vote_authority,
                         vote_authority,
                         current_epoch,
                         group,
                         spool_index,
                         proof,
                     );
-                    rpc.simulate_then_send_with_signers_and_compute_unit_limit(
-                        &keypair,
-                        &extra_signers,
+                    rpc.simulate_then_send_with_compute_unit_limit(
+                        &vote_keypair,
                         VOTE_INVALIDATION_CU,
                         vec![ix],
                     )
@@ -535,7 +530,7 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
         let (ix, compute_unit_limit) = match target {
             VoteTarget::Evict { node } => (
                 build_vote_eviction_ix(
-                    fee_payer,
+                    vote_authority,
                     vote_authority,
                     current_epoch,
                     node,
@@ -546,7 +541,7 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
             ),
             VoteTarget::Standby { standby, spool } => (
                 build_vote_standby_ix(
-                    fee_payer,
+                    vote_authority,
                     vote_authority,
                     current_epoch,
                     standby,
@@ -560,7 +555,7 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
                 proof: Some(proof), ..
             } => (
                 build_vote_invalidation_ix(
-                    fee_payer,
+                    vote_authority,
                     vote_authority,
                     current_epoch,
                     group,
@@ -573,9 +568,8 @@ async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteE
         };
 
         match rpc
-            .simulate_then_send_with_signers_and_compute_unit_limit(
-                &keypair,
-                &extra_signers,
+            .simulate_then_send_with_compute_unit_limit(
+                &vote_keypair,
                 compute_unit_limit,
                 vec![ix],
             )

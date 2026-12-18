@@ -1,5 +1,5 @@
 use crate::client::RpcClient;
-use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction};
+use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction, SimulationResult};
 use solana_hash::Hash;
 use solana_instruction::Instruction;
 use solana_message::v1::{Message, TransactionConfig, MAX_TRANSACTION_SIZE};
@@ -13,8 +13,10 @@ use tape_api::compute::{
     MAX_LOADED_ACCOUNTS_DATA_SIZE, MEASURED_CU_HEADROOM_PERCENT,
 };
 use tape_core::types::BlockHeight;
+use tape_crypto::pq::TypedSigner;
 use tape_crypto::signer::Signer as TapeSigner;
 use tape_crypto::tx::Txid;
+use tape_tx_v2::{V2Transaction, WireTransaction};
 
 struct SolanaSignerAdapter<'a>(&'a dyn TapeSigner);
 
@@ -584,6 +586,319 @@ impl<R: Rpc> RpcClient<R> {
             sign_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
         Ok((transaction, blockhash.last_valid))
     }
+
+    // ========================================================================
+    // SIMD-0759 V2 Transaction Helpers (ML-DSA-44 / Typed Signers)
+    // ========================================================================
+
+    /// Build, sign, and confirm a SIMD-0759 V2 transaction from instructions
+    pub async fn send_v2_instructions(
+        &self,
+        payer: &dyn TypedSigner,
+        instructions: Vec<Instruction>,
+    ) -> Result<Txid, RpcError> {
+        self.submit_v2(
+            payer,
+            &[],
+            default_compute_unit_limit(&instructions),
+            &instructions,
+            SubmitOptions::new(self.rpc().commitment(), "send_v2_instructions"),
+        )
+        .await
+        .map(|sent| sent.txid)
+    }
+
+    /// Build, sign, and confirm a SIMD-0759 V2 transaction with additional signers
+    /// and a fixed compute unit limit. On compute budget exhaustion, measures the
+    /// real cost via simulation and resends once.
+    pub async fn send_v2_instructions_with_signers_and_compute_unit_limit(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: Vec<Instruction>,
+    ) -> Result<Txid, RpcError> {
+        self.send_capped_v2(
+            payer,
+            signers,
+            compute_unit_limit,
+            instructions,
+            SubmitOptions::new(
+                self.rpc().commitment(),
+                "send_v2_instructions_with_signers",
+            ),
+        )
+        .await
+        .map(|sent| sent.txid)
+    }
+
+    /// Build, sign, and simulate a SIMD-0759 V2 transaction with additional signers
+    /// and an explicit compute unit limit
+    pub async fn simulate_v2_instructions_with_signers_and_compute_unit_limit(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: Vec<Instruction>,
+    ) -> Result<SimulationResult, RpcError> {
+        let (transaction, _last_valid) = self
+            .build_signed_v2_transaction(payer, signers, compute_unit_limit, &instructions)
+            .await?;
+        self.rpc().simulate_wire_transaction(&transaction).await
+    }
+
+    /// Send a V2 transaction under a compute unit limit, and on budget exhaustion
+    /// measure the real cost by simulation and resend once.
+    async fn send_capped_v2(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: Vec<Instruction>,
+        options: SubmitOptions,
+    ) -> Result<SentTransaction, RpcError> {
+        let mut attempted = None;
+        let result = self
+            .submit_v2_reporting(
+                payer,
+                signers,
+                compute_unit_limit,
+                &instructions,
+                options,
+                &mut attempted,
+            )
+            .await;
+
+        let Err(err) = &result else {
+            return result;
+        };
+        if !err.is_compute_budget_exceeded() {
+            return result;
+        }
+
+        if let Some(attempted) = attempted {
+            match self.rpc().get_signature_status(&attempted).await {
+                Ok(None) | Ok(Some(Err(_))) => {}
+                Ok(Some(Ok(()))) => {
+                    tracing::warn!(
+                        %attempted,
+                        "compute budget exceeded was reported for a v2 transaction that landed; \
+                         not resending"
+                    );
+                    return result;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %attempted, %error,
+                        "cannot confirm the failed v2 transaction did not land; not resending"
+                    );
+                    return result;
+                }
+            }
+        }
+
+        let Some(measured) = self
+            .measured_compute_unit_limit_v2(payer, signers, &instructions)
+            .await
+        else {
+            return result;
+        };
+
+        tracing::warn!(
+            requested = compute_unit_limit,
+            measured,
+            "compute budget exceeded on v2 transaction, resending with measured limit"
+        );
+
+        self.submit_v2(payer, signers, measured, &instructions, options)
+            .await
+    }
+
+    async fn simulation_rejection_v2(&self, transaction: &WireTransaction) -> Option<RpcError> {
+        let simulation = match self.rpc().simulate_wire_transaction(transaction).await {
+            Ok(simulation) => simulation,
+            Err(err) => {
+                tracing::debug!(%err, "v2 simulation unavailable, sending anyway");
+                return None;
+            }
+        };
+
+        let err = simulation.err?;
+        let message = err.to_string();
+        tracing::debug!(%message, "v2 simulation failed, transaction not sent");
+        Some(RpcError::Transaction {
+            err: Some(err),
+            message,
+            simulated: true,
+        })
+    }
+
+    async fn measured_compute_unit_limit_v2(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        instructions: &[Instruction],
+    ) -> Option<u32> {
+        let transaction = sign_v2_transaction(
+            payer,
+            signers,
+            MAX_COMPUTE_UNIT_LIMIT,
+            instructions,
+            Hash::default(),
+        )
+        .ok()?;
+
+        let simulation = self.rpc().simulate_wire_transaction(&transaction).await.ok()?;
+        if simulation.err.is_some() {
+            return None;
+        }
+
+        let consumed = simulation.units_consumed?;
+        let limit = consumed
+            .saturating_add(consumed * MEASURED_CU_HEADROOM_PERCENT / 100)
+            .min(MAX_COMPUTE_UNIT_LIMIT as u64);
+        Some(limit as u32)
+    }
+
+    async fn submit_v2(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: &[Instruction],
+        options: SubmitOptions,
+    ) -> Result<SentTransaction, RpcError> {
+        self.submit_v2_reporting(
+            payer,
+            signers,
+            compute_unit_limit,
+            instructions,
+            options,
+            &mut None,
+        )
+        .await
+    }
+
+    async fn submit_v2_reporting(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: &[Instruction],
+        options: SubmitOptions,
+        attempted: &mut Option<Txid>,
+    ) -> Result<SentTransaction, RpcError> {
+        #[cfg(not(feature = "metrics"))]
+        let _ = options.operation;
+        #[cfg(feature = "metrics")]
+        let timer = self.metrics.as_ref().map(|m| m.start_operation());
+
+        let result = async {
+            let (transaction, last_valid) = self
+                .build_signed_v2_transaction(payer, signers, compute_unit_limit, instructions)
+                .await?;
+            *attempted = transaction.txid().ok();
+
+            if options.simulate_first {
+                if let Some(rejection) = self.simulation_rejection_v2(&transaction).await {
+                    return Err(rejection);
+                }
+            }
+
+            let txid = if options.confirm {
+                self.rpc()
+                    .send_and_confirm_wire_transaction(
+                        &transaction,
+                        last_valid,
+                        options.commitment,
+                        options.skip_preflight,
+                    )
+                    .await?
+            } else {
+                self.rpc().send_wire_transaction(&transaction).await?
+            };
+
+            Ok(SentTransaction { txid, last_valid })
+        }
+        .await;
+
+        #[cfg(feature = "metrics")]
+        if let Some(metrics) = &self.metrics {
+            match &result {
+                Ok(_) => {
+                    metrics.record_transaction_success();
+                    if let Some(timer) = &timer {
+                        if options.confirm {
+                            metrics.record_transaction_confirmation("confirmed", timer);
+                        }
+                        metrics.record_operation(options.operation, "success", timer);
+                    }
+                }
+                Err(_) => {
+                    metrics.record_transaction_error();
+                    if let Some(timer) = &timer {
+                        if options.confirm {
+                            metrics.record_transaction_confirmation("error", timer);
+                        }
+                        metrics.record_operation(options.operation, "error", timer);
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn build_signed_v2_transaction(
+        &self,
+        payer: &dyn TypedSigner,
+        signers: &[&dyn TypedSigner],
+        compute_unit_limit: u32,
+        instructions: &[Instruction],
+    ) -> Result<(WireTransaction, BlockHeight), RpcError> {
+        let blockhash = self.rpc().get_latest_blockhash().await?;
+        let transaction =
+            sign_v2_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
+        Ok((transaction, blockhash.last_valid))
+    }
+}
+
+/// Sign instructions into a SIMD-0759 V2 transaction with typed signers
+///
+/// Deduplicates repeated signers and enforces the 8,192-byte SIMD-0742 wire cap.
+pub fn sign_v2_transaction(
+    payer: &dyn TypedSigner,
+    signers: &[&dyn TypedSigner],
+    compute_unit_limit: u32,
+    instructions: &[Instruction],
+    blockhash: Hash,
+) -> Result<WireTransaction, RpcError> {
+    let payer_pubkey: SolanaPubkey = payer.address().into();
+
+    let mut all_signers: Vec<&dyn TypedSigner> = Vec::with_capacity(signers.len() + 1);
+    all_signers.push(payer);
+    for signer in signers {
+        if all_signers
+            .iter()
+            .any(|existing| existing.address() == signer.address())
+        {
+            continue;
+        }
+        all_signers.push(*signer);
+    }
+
+    let message = Message::try_compile_with_config(
+        &payer_pubkey,
+        instructions,
+        blockhash,
+        transaction_config(compute_unit_limit),
+    )
+    .map_err(|err| RpcError::Internal(format!("compile v2 transaction: {err}")))?;
+
+    let transaction = V2Transaction::try_new(message, &all_signers)
+        .map_err(|err| RpcError::Internal(format!("sign v2 transaction: {err}")))?;
+
+    Ok(WireTransaction::V2(transaction))
 }
 
 /// Sign instructions into a v1 transaction with the payer as the first signer.
@@ -807,5 +1122,97 @@ mod tests {
         let result = client.send_instructions(&payer, vec![instruction]).await;
         // Expected to fail due to insufficient funds
         assert!(result.is_err());
+    }
+
+    // sign_v2_transaction with a single ML-DSA-44 payer builds a self-verifying V2 wire tx under 8,192 B
+    #[test]
+    fn sign_v2_single_ml_dsa_44() {
+        use tape_crypto::pq::MlDsa44Keypair;
+        use tape_tx_v2::{SignatureScheme, MAX_V2_TRANSACTION_SIZE};
+
+        let payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let payer_pubkey: Pubkey = payer.address().into();
+        let recipient = Pubkey::new_unique();
+        let ix = system_instruction::transfer(&payer_pubkey, &recipient, 1_000);
+
+        let wire = sign_v2_transaction(
+            &payer,
+            &[&payer],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix],
+            Hash::new_unique(),
+        )
+        .expect("sign v2 transaction");
+
+        assert!(wire.is_v2());
+        let len = wire.len().expect("measure v2 tx");
+        assert!(len <= MAX_V2_TRANSACTION_SIZE);
+
+        let v2 = wire.as_v2().expect("v2 transaction");
+        assert_eq!(v2.signatures.len(), 1);
+        assert_eq!(v2.signatures[0].scheme(), SignatureScheme::MlDsa44);
+        v2.verify().expect("self-verify single ml-dsa-44 v2 tx");
+
+        let encoded = wire.to_base64().expect("encode base64");
+        let decoded = WireTransaction::decode_base64(&encoded, MAX_V2_TRANSACTION_SIZE)
+            .expect("decode base64");
+        decoded
+            .as_v2()
+            .expect("decoded v2")
+            .verify()
+            .expect("verify decoded v2 tx");
+        assert!(decoded.txid().expect("txid").v2_hash().is_some());
+    }
+
+    // sign_v2_transaction with mixed ML-DSA-44 + Ed25519 signers deduplicates and self-verifies
+    #[test]
+    fn sign_v2_mixed_ml_dsa_44_and_ed25519() {
+        use tape_crypto::pq::MlDsa44Keypair;
+        use tape_tx_v2::{SignatureScheme, MAX_V2_TRANSACTION_SIZE};
+
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let ed_cosigner =
+            Keypair::from_keypair_bytes(SolanaKeypair::new().to_bytes()).expect("ed25519 cosigner");
+        let ed_pubkey: Pubkey = ed_cosigner.address().into();
+        let recipient = Pubkey::new_unique();
+
+        let ix = system_instruction::transfer(&ed_pubkey, &recipient, 500);
+        let wire = sign_v2_transaction(
+            &pq_payer,
+            &[&pq_payer, &ed_cosigner, &ed_cosigner],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix],
+            Hash::new_unique(),
+        )
+        .expect("sign mixed v2 transaction");
+
+        assert!(wire.is_v2());
+        let len = wire.len().expect("measure mixed v2 tx");
+        assert!(len <= MAX_V2_TRANSACTION_SIZE);
+
+        let v2 = wire.as_v2().expect("v2 transaction");
+        assert_eq!(v2.signatures.len(), 2);
+        assert_eq!(v2.signatures[0].scheme(), SignatureScheme::MlDsa44);
+        assert_eq!(v2.signatures[1].scheme(), SignatureScheme::Ed25519);
+        v2.verify().expect("self-verify mixed v2 tx");
+
+        // Also check Ed25519 payer + ML-DSA-44 cosigner
+        let pq_pubkey: Pubkey = pq_payer.address().into();
+        let ix2 = system_instruction::transfer(&pq_pubkey, &recipient, 500);
+        let wire2 = sign_v2_transaction(
+            &ed_cosigner,
+            &[&pq_payer],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix2],
+            Hash::new_unique(),
+        )
+        .expect("sign ed payer + pq cosigner v2 tx");
+
+        let v2_rev = wire2.as_v2().expect("v2 transaction");
+        assert_eq!(v2_rev.signatures.len(), 2);
+        assert_eq!(v2_rev.signatures[0].scheme(), SignatureScheme::Ed25519);
+        assert_eq!(v2_rev.signatures[1].scheme(), SignatureScheme::MlDsa44);
+        assert!(wire2.len().expect("len") <= MAX_V2_TRANSACTION_SIZE);
+        v2_rev.verify().expect("self-verify ed payer + pq cosigner");
     }
 }

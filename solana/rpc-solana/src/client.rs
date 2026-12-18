@@ -22,10 +22,12 @@ use solana_transaction_status::{
     UiTransactionEncoding,
 };
 use std::future::Future;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
-use tape_rpc::{BlockWindow, LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult};
+use tape_rpc::{
+    BlockWindow, LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult,
+    WireTransaction,
+};
 use tape_core::types::BlockHeight;
 use tape_crypto::address::Address;
 use tape_replay::wire::Block;
@@ -171,7 +173,43 @@ impl SolanaRpc {
             })
             .await?;
 
-        self.settle_replayed(endpoint, &mut sent, transactions).await;
+        let txids: Vec<Option<Txid>> = transactions
+            .iter()
+            .map(|tx| tx.signatures.first().copied().map(Txid::from))
+            .collect();
+        self.settle_replayed(endpoint, &mut sent, &txids).await;
+
+        Ok(sent)
+    }
+
+    /// Send a run of wire transactions to a tapesvm daemon as one JSON-RPC batch
+    ///
+    /// The daemon runs each call before it answers the next, so the run lands
+    /// in the order it was built.
+    async fn tapesvm_send_wire_transactions(
+        &self,
+        transactions: &[WireTransaction],
+    ) -> Result<Vec<Result<Txid, RpcError>>, RpcError> {
+        if transactions.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let body = send_wire_batch_request(transactions)?;
+        let count = transactions.len();
+
+        let (mut sent, endpoint) = self
+            .with_retry_where("sendTransaction:batch", Some(self.config.timeout), |index| {
+                send_batch(
+                    &self.http,
+                    &self.config.endpoints[index],
+                    &body,
+                    count,
+                )
+            })
+            .await?;
+
+        let txids: Vec<Option<Txid>> = transactions.iter().map(|tx| tx.txid().ok()).collect();
+        self.settle_replayed(endpoint, &mut sent, &txids).await;
 
         Ok(sent)
     }
@@ -191,7 +229,7 @@ impl SolanaRpc {
         &self,
         endpoint: usize,
         sent: &mut [Result<Txid, RpcError>],
-        transactions: &[VersionedTransaction],
+        txids: &[Option<Txid>],
     ) {
         let mut replayed = Vec::new();
         for (index, verdict) in sent.iter().enumerate() {
@@ -199,26 +237,30 @@ impl SolanaRpc {
             if !is_already_processed(err) {
                 continue;
             }
-            let Some(signature) = transactions[index].signatures.first() else {
+            let Some(txid) = txids.get(index).copied().flatten() else {
                 continue;
             };
-            replayed.push((index, *signature));
+            replayed.push((index, txid));
         }
 
         if replayed.is_empty() {
             return;
         }
 
-        let signatures: Vec<Signature> = replayed.iter().map(|(_, sig)| *sig).collect();
+        // Agave accepts base58 index_key (`[hash || 0xff * 32]`) in getSignatureStatuses.
+        let signatures: Vec<Signature> = replayed
+            .iter()
+            .map(|(_, txid)| Signature::from(txid.to_bytes()))
+            .collect();
         let Ok(statuses) = self.signature_statuses_at(endpoint, &signatures).await else {
             return;
         };
 
-        for ((index, signature), status) in replayed.into_iter().zip(statuses) {
+        for ((index, txid), status) in replayed.into_iter().zip(statuses) {
             // The chain has no status for it, so nothing here says it landed.
             let Some(status) = status else { continue };
             sent[index] = match status {
-                Ok(()) => Ok(signature.into()),
+                Ok(()) => Ok(txid),
                 Err(error) => Err(RpcError::Transaction {
                     message: error.to_string(),
                     err: Some(error),
@@ -637,7 +679,7 @@ const BLOCK_CONFIG: RpcBlockConfig = RpcBlockConfig {
     transaction_details: Some(TransactionDetails::Full),
     rewards: Some(false),
     commitment: None,
-    max_supported_transaction_version: Some(1),
+    max_supported_transaction_version: Some(2),
 };
 
 /// Serialises to exactly the config `get_transaction` sends; commitment is
@@ -646,7 +688,7 @@ const TRANSACTION_CONFIG: RpcTransactionConfig = RpcTransactionConfig {
     // Base64: the event comes out of the inner instructions, and the tapesvm daemon refuses json.
     encoding: Some(UiTransactionEncoding::Base64),
     commitment: None,
-    max_supported_transaction_version: Some(1),
+    max_supported_transaction_version: Some(2),
 };
 
 /// Post one JSON-RPC body and hand the response body to `decode`.
@@ -778,6 +820,111 @@ struct TapesvmMembershipReply {
     error: Option<JsonRpcError>,
 }
 
+/// Build the JSON-RPC body for a single wire `sendTransaction` call.
+fn send_wire_request(
+    transaction: &WireTransaction,
+    skip_preflight: bool,
+) -> Result<serde_json::Value, RpcError> {
+    let encoded = transaction
+        .to_base64()
+        .map_err(|error| RpcError::Internal(format!("encode transaction: {error}")))?;
+
+    Ok(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendTransaction",
+        "params": [
+            encoded,
+            {
+                "encoding": "base64",
+                "skipPreflight": skip_preflight,
+            },
+        ],
+    }))
+}
+
+/// Turn a single `sendTransaction` response body into a txid or classified error.
+fn decode_send_response(body: &[u8]) -> Result<Txid, RpcError> {
+    let envelope: SingleSendEnvelope = serde_json::from_slice(body)
+        .map_err(|error| RpcError::Deserialization(error.to_string()))?;
+
+    decode_send_entry(envelope.result, envelope.error)
+}
+
+/// Build the JSON-RPC body for a wire `simulateTransaction` call.
+fn simulate_wire_request(
+    transaction: &WireTransaction,
+    commitment: CommitmentLevel,
+) -> Result<serde_json::Value, RpcError> {
+    let encoded = transaction
+        .to_base64()
+        .map_err(|error| RpcError::Internal(format!("encode transaction: {error}")))?;
+
+    Ok(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "simulateTransaction",
+        "params": [
+            encoded,
+            {
+                "encoding": "base64",
+                "sigVerify": false,
+                "replaceRecentBlockhash": true,
+                "commitment": commitment,
+            },
+        ],
+    }))
+}
+
+/// Turn a `simulateTransaction` response body into a simulation result or classified error.
+fn decode_simulate_response(body: &[u8]) -> Result<SimulationResult, RpcError> {
+    let envelope: SimulateEnvelope = serde_json::from_slice(body)
+        .map_err(|error| RpcError::Deserialization(error.to_string()))?;
+
+    if let Some(error) = envelope.error {
+        return Err(decode_entry_error(error));
+    }
+
+    let response = envelope.result.ok_or_else(|| {
+        RpcError::Deserialization(
+            "simulateTransaction response has neither result nor error".into(),
+        )
+    })?;
+    let value = response.value;
+
+    Ok(SimulationResult {
+        err: value.err.map(Into::into),
+        units_consumed: value.units_consumed,
+    })
+}
+
+/// Build the JSON-RPC batch body for a run of wire sends, one call per
+/// transaction with its index as the id.
+fn send_wire_batch_request(
+    transactions: &[WireTransaction],
+) -> Result<serde_json::Value, RpcError> {
+    let mut calls = Vec::with_capacity(transactions.len());
+    for (index, transaction) in transactions.iter().enumerate() {
+        let encoded = transaction
+            .to_base64()
+            .map_err(|error| RpcError::Internal(format!("encode transaction: {error}")))?;
+        calls.push(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": index,
+            "method": "sendTransaction",
+            "params": [
+                encoded,
+                {
+                    "encoding": "base64",
+                    "skipPreflight": true,
+                },
+            ],
+        }));
+    }
+
+    Ok(serde_json::Value::Array(calls))
+}
+
 /// Build the JSON-RPC batch body for a run of sends, one call per
 /// transaction with its index as the id.
 fn send_batch_request(
@@ -877,13 +1024,11 @@ fn decode_send_entry(
         return Err(decode_entry_error(error));
     }
 
-    let signature = result.ok_or_else(|| {
-        RpcError::Deserialization("sendTransaction batch entry has neither result nor error".into())
+    let raw = result.ok_or_else(|| {
+        RpcError::Deserialization("sendTransaction response has neither result nor error".into())
     })?;
-    let signature = Signature::from_str(&signature)
-        .map_err(|error| RpcError::Deserialization(format!("send signature: {error}")))?;
-
-    Ok(signature.into())
+    Txid::parse_str(&raw)
+        .ok_or_else(|| RpcError::Deserialization(format!("send txid: invalid txid {raw}")))
 }
 
 /// Read one entry's refusal as the program verdict it holds.
@@ -936,6 +1081,22 @@ enum SendBatchReply {
 fn is_already_processed(err: &RpcError) -> bool {
     let text = err.to_string();
     text.contains("already processed") || text.contains("already been processed")
+}
+
+#[derive(serde::Deserialize)]
+struct SingleSendEnvelope {
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(serde::Deserialize)]
+struct SimulateEnvelope {
+    #[serde(default)]
+    result: Option<Response<RpcSimulateTransactionResult>>,
+    #[serde(default)]
+    error: Option<JsonRpcError>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1140,6 +1301,9 @@ impl Rpc for SolanaRpc {
         txid: &Txid,
     ) -> Result<EncodedConfirmedTransactionWithStatusMeta, RpcError> {
         let txid = *txid;
+        // `solana-client` formats `Signature` as base58; for V2 transactions that
+        // is the padded `index_key` (`[blake3_hash || 0xff * 32]`), which Agave
+        // accepts in `getTransaction` alongside 64-char hex.
         let signature: Signature = txid.into();
         let config = RpcTransactionConfig {
             commitment: Some(CommitmentConfig {
@@ -1377,6 +1541,87 @@ impl Rpc for SolanaRpc {
         Ok(signature.into())
     }
 
+    async fn send_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+    ) -> Result<Txid, RpcError> {
+        let body = send_wire_request(transaction, false)?;
+
+        self.with_retry_at("sendTransaction", |index| {
+            post_json(
+                &self.http,
+                &self.config.endpoints[index],
+                "sendTransaction",
+                &body,
+                decode_send_response,
+            )
+        })
+        .await
+    }
+
+    async fn send_wire_transactions(
+        &self,
+        transactions: &[WireTransaction],
+    ) -> Result<Vec<Result<Txid, RpcError>>, RpcError> {
+        if self.is_tapesvm().await {
+            return self.tapesvm_send_wire_transactions(transactions).await;
+        }
+
+        let mut sent = Vec::with_capacity(transactions.len());
+        for transaction in transactions {
+            sent.push(self.send_wire_transaction(transaction).await);
+        }
+
+        Ok(sent)
+    }
+
+    async fn simulate_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+    ) -> Result<SimulationResult, RpcError> {
+        let body = simulate_wire_request(transaction, self.config.commitment)?;
+
+        self.with_retry_at("simulateTransaction", |index| {
+            post_json(
+                &self.http,
+                &self.config.endpoints[index],
+                "simulateTransaction",
+                &body,
+                decode_simulate_response,
+            )
+        })
+        .await
+    }
+
+    async fn send_and_confirm_wire_transaction(
+        &self,
+        transaction: &WireTransaction,
+        last_valid: BlockHeight,
+        commitment: CommitmentLevel,
+        skip_preflight: bool,
+    ) -> Result<Txid, RpcError> {
+        let body = send_wire_request(transaction, skip_preflight)?;
+
+        let txid = self
+            .with_retry_at("sendAndConfirmTransaction", |index| {
+                post_json(
+                    &self.http,
+                    &self.config.endpoints[index],
+                    "sendTransaction",
+                    &body,
+                    decode_send_response,
+                )
+            })
+            .await?;
+
+        // Agave accepts base58 index_key (`[hash || 0xff * 32]`) in getSignatureStatuses.
+        self.confirm(Signature::from(txid.to_bytes()), last_valid, commitment)
+            .await?
+            .map_err(|error| Self::convert_error(error.into()))?;
+
+        Ok(txid)
+    }
+
     async fn get_signature_status(
         &self,
         txid: &Txid,
@@ -1478,6 +1723,7 @@ const HANG_TIMEOUT: Duration = Duration::from_millis(200);
 struct MockEndpoint {
     url: String,
     served: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1491,25 +1737,36 @@ impl MockEndpoint {
             .expect("mock endpoint binds");
         let url = format!("http://{}", listener.local_addr().expect("mock endpoint address"));
         let served = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let answer = Arc::new(answer);
 
         let task = tokio::spawn({
             let served = served.clone();
+            let requests = requests.clone();
             async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let answer = answer.clone();
                     let served = served.clone();
-                    tokio::spawn(async move { serve_one(stream, answer, served).await });
+                    let requests = requests.clone();
+                    tokio::spawn(async move { serve_one(stream, answer, served, requests).await });
                 }
             }
         });
 
-        Self { url, served, task }
+        Self { url, served, requests, task }
     }
 
     /// Methods this endpoint answered, in the order they arrived
     fn served(&self) -> Vec<String> {
         self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Raw JSON-RPC request bodies this endpoint received, in arrival order
+    fn requests(&self) -> Vec<serde_json::Value> {
+        self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -1527,6 +1784,7 @@ async fn serve_one(
     mut stream: tokio::net::TcpStream,
     answer: Arc<dyn Fn(&str) -> serde_json::Value + Send + Sync>,
     served: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1554,6 +1812,10 @@ async fn serve_one(
     };
 
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    requests
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(request.clone());
     // A batch post is an array of calls, and every call of one batch is the
     // same method here.
     let call = match request.as_array().and_then(|calls| calls.first()) {
@@ -2183,7 +2445,7 @@ async fn listed_window_skips_tip() {
         assert_eq!(params[1]["encoding"], "base64");
         assert_eq!(params[1]["transactionDetails"], "full");
         assert_eq!(params[1]["rewards"], false);
-        assert_eq!(params[1]["maxSupportedTransactionVersion"], 1);
+        assert_eq!(params[1]["maxSupportedTransactionVersion"], 2);
         // Rendered by Display, so pin the wire spelling rather than trust it.
         assert_eq!(params[1]["commitment"], "confirmed");
     }
@@ -2214,7 +2476,7 @@ async fn listed_window_skips_tip() {
         let params = serde_json::to_value(config).expect("config encodes");
 
         assert_eq!(params["encoding"], "base64");
-        assert_eq!(params["maxSupportedTransactionVersion"], 1);
+        assert_eq!(params["maxSupportedTransactionVersion"], 2);
         assert_eq!(params["commitment"], "confirmed");
     }
 
@@ -2577,5 +2839,284 @@ async fn listed_window_skips_tip() {
         let converted = SolanaRpc::convert_error(error);
 
         assert!(matches!(converted, RpcError::BlockhashExpired));
+    }
+
+    /// Build a sample V2 wire transaction carrying an ML-DSA-44 typed signature
+    fn sample_v2_wire_transaction() -> (WireTransaction, Txid) {
+        use solana_instruction::Instruction;
+        use solana_message::v1::{Message as V1Message, TransactionConfig};
+        use tape_tx_v2::{TypedSignature, V2Transaction};
+
+        let payer = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let ix = Instruction::new_with_bytes(program, &[0xde, 0xad, 0xbe, 0xef], vec![]);
+        let message = V1Message::try_compile_with_config(
+            &payer,
+            &[ix],
+            Hash::new_unique(),
+            TransactionConfig::empty().with_compute_unit_limit(200_000),
+        )
+        .expect("compile v1 message");
+        let sig = TypedSignature::try_ml_dsa_44(252, vec![0xaa; 1312], vec![0xbb; 2420])
+            .expect("valid ml-dsa-44 signature");
+        let v2_tx = V2Transaction::try_from_parts(message, vec![sig]).expect("build v2 tx");
+        let txid = v2_tx.txid().expect("v2 txid");
+        (WireTransaction::from(v2_tx), txid)
+    }
+
+    // send_wire_transaction posts base64 V2 wire bytes and parses a 64-char hex txid response
+    #[tokio::test]
+    async fn send_wire_v2_parses_hex_txid() {
+        let (wire_tx, expected_txid) = sample_v2_wire_transaction();
+        let expected_hex = expected_txid.to_string();
+        assert_eq!(expected_hex.len(), 64);
+
+        let reply_hex = expected_hex.clone();
+        let mock = MockEndpoint::start(move |method: &str| match method {
+            "sendTransaction" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": reply_hex,
+            }),
+            _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+        })
+        .await;
+        let client = client_for(&[&mock], EndpointStrategy::PreferPrimary);
+
+        let txid = client
+            .send_wire_transaction(&wire_tx)
+            .await
+            .expect("v2 wire send succeeds");
+
+        assert_eq!(txid, expected_txid);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "sendTransaction");
+        assert_eq!(requests[0]["params"][0], wire_tx.to_base64().expect("base64"));
+        assert_eq!(requests[0]["params"][1]["encoding"], "base64");
+        assert_eq!(requests[0]["params"][1]["skipPreflight"], false);
+    }
+
+    // send_and_confirm_wire_transaction accepts a 64-char hex txid and confirms via index_key
+    #[tokio::test]
+    async fn send_and_confirm_wire_v2_confirms() {
+        let (wire_tx, expected_txid) = sample_v2_wire_transaction();
+        let reply_hex = expected_txid.to_string();
+        let mock = MockEndpoint::start(move |method: &str| match method {
+            "sendTransaction" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": reply_hex,
+            }),
+            "getBlockHeight" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": 500,
+            }),
+            "getSignatureStatuses" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "context": { "slot": 100 },
+                    "value": [{
+                        "slot": 100,
+                        "confirmations": null,
+                        "err": null,
+                        "status": { "Ok": null },
+                        "confirmationStatus": "confirmed",
+                    }]
+                }
+            }),
+            _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+        })
+        .await;
+        let client = client_for(&[&mock], EndpointStrategy::PreferPrimary);
+
+        let confirmed = client
+            .send_and_confirm_wire_transaction(
+                &wire_tx,
+                LAST_VALID,
+                CommitmentLevel::Confirmed,
+                true,
+            )
+            .await
+            .expect("v2 send and confirm succeeds");
+
+        assert_eq!(confirmed, expected_txid);
+        let requests = mock.requests();
+        assert_eq!(requests[0]["method"], "sendTransaction");
+        assert_eq!(requests[0]["params"][1]["skipPreflight"], true);
+        let status_req = requests
+            .iter()
+            .find(|req| req["method"] == "getSignatureStatuses")
+            .expect("getSignatureStatuses was called");
+        assert_eq!(
+            status_req["params"][0][0],
+            Signature::from(expected_txid.to_bytes()).to_string()
+        );
+    }
+
+    // simulate_wire_transaction posts base64 V2 wire bytes and parses unitsConsumed and err
+    #[tokio::test]
+    async fn simulate_wire_v2_parses_units_and_err() {
+        let (wire_tx, _) = sample_v2_wire_transaction();
+
+        let ok_mock = MockEndpoint::start(|method: &str| match method {
+            "simulateTransaction" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "context": { "slot": 42 },
+                    "value": {
+                        "err": null,
+                        "logs": ["Program log: ok"],
+                        "accounts": null,
+                        "unitsConsumed": 48_123,
+                    }
+                }
+            }),
+            _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+        })
+        .await;
+        let ok_client = client_for(&[&ok_mock], EndpointStrategy::PreferPrimary);
+
+        let sim_ok = ok_client
+            .simulate_wire_transaction(&wire_tx)
+            .await
+            .expect("v2 simulation succeeds");
+        assert!(sim_ok.err.is_none());
+        assert_eq!(sim_ok.units_consumed, Some(48_123));
+
+        let req = &ok_mock.requests()[0];
+        assert_eq!(req["method"], "simulateTransaction");
+        assert_eq!(req["params"][0], wire_tx.to_base64().expect("base64"));
+        assert_eq!(req["params"][1]["encoding"], "base64");
+        assert_eq!(req["params"][1]["sigVerify"], false);
+        assert_eq!(req["params"][1]["replaceRecentBlockhash"], true);
+        assert_eq!(req["params"][1]["commitment"], "confirmed");
+
+        let err_mock = MockEndpoint::start(|method: &str| match method {
+            "simulateTransaction" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "context": { "slot": 43 },
+                    "value": {
+                        "err": { "InstructionError": [0, { "Custom": 77 }] },
+                        "logs": [],
+                        "accounts": null,
+                        "unitsConsumed": 12_345,
+                    }
+                }
+            }),
+            _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+        })
+        .await;
+        let err_client = client_for(&[&err_mock], EndpointStrategy::PreferPrimary);
+
+        let sim_err = err_client
+            .simulate_wire_transaction(&wire_tx)
+            .await
+            .expect("failed simulation still returns SimulationResult");
+        assert_eq!(
+            sim_err.err,
+            Some(TransactionError::InstructionError(0, InstructionError::Custom(77)))
+        );
+        assert_eq!(sim_err.units_consumed, Some(12_345));
+    }
+
+    // tapesvm_send_wire_transactions settles replayed V2 transactions via WireTransaction::txid()
+    #[tokio::test]
+    async fn tapesvm_wire_batch_settles_replayed_v2() {
+        let (wire_tx, expected_txid) = sample_v2_wire_transaction();
+        let landed = serde_json::json!({
+            "slot": 100,
+            "confirmations": serde_json::Value::Null,
+            "err": serde_json::Value::Null,
+            "status": { "Ok": serde_json::Value::Null },
+            "confirmationStatus": "confirmed",
+        });
+        let batch = already_processed_batch();
+        let member = MockEndpoint::start(move |method: &str| match method {
+            "sendTransaction" => batch.clone(),
+            other => replaying_member(landed.clone())(other),
+        })
+        .await;
+        let client = client_for(&[&member], EndpointStrategy::PreferPrimary);
+
+        let sent = client
+            .tapesvm_send_wire_transactions(&[wire_tx])
+            .await
+            .expect("v2 batch answered");
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].as_ref().ok(), Some(&expected_txid));
+    }
+
+    // get_block and get_transaction send maxSupportedTransactionVersion: 2 on the wire
+    #[tokio::test]
+    async fn get_block_and_get_transaction_send_version_2() {
+        let (wire_tx, v2_txid) = sample_v2_wire_transaction();
+        let v2_b64 = wire_tx.to_base64().expect("v2 base64");
+        let mock = MockEndpoint::start(move |method: &str| match method {
+            "getBlock" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "blockhash": "abc",
+                    "previousBlockhash": "def",
+                    "parentSlot": 10,
+                    "blockTime": 1_700_000_000,
+                    "transactions": [{
+                        "transaction": [v2_b64, "base64"],
+                        "meta": { "err": null }
+                    }]
+                }
+            }),
+            "getTransaction" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "slot": 11,
+                    "blockTime": 1_700_000_000,
+                    "version": 2,
+                    "transaction": [v2_b64, "base64"],
+                    "meta": {
+                        "err": null,
+                        "status": { "Ok": null },
+                        "fee": 5000,
+                        "preBalances": [100],
+                        "postBalances": [95],
+                        "innerInstructions": [],
+                        "logMessages": [],
+                        "preTokenBalances": [],
+                        "postTokenBalances": [],
+                        "rewards": []
+                    }
+                }
+            }),
+            _ => serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }),
+        })
+        .await;
+        let client = client_for(&[&mock], EndpointStrategy::PreferPrimary);
+
+        let block = client.get_block(11).await.expect("get_block decodes v2");
+        let txs = block.transactions.expect("block has tx");
+        assert_eq!(txs[0].transaction.txid, Some(v2_txid));
+
+        let fetched = client
+            .get_transaction(&v2_txid)
+            .await
+            .expect("get_transaction decodes v2");
+        assert_eq!(fetched.slot, 11);
+        let decoded = Transaction::try_from(fetched.transaction).expect("replay decodes v2 tx");
+        assert_eq!(decoded.transaction.txid, Some(v2_txid));
+
+        let requests = mock.requests();
+        assert_eq!(requests[0]["method"], "getBlock");
+        assert_eq!(requests[0]["params"][1]["maxSupportedTransactionVersion"], 2);
+        assert_eq!(requests[1]["method"], "getTransaction");
+        assert_eq!(requests[1]["params"][1]["maxSupportedTransactionVersion"], 2);
+        assert_eq!(requests[1]["params"][1]["encoding"], "base64");
     }
 }

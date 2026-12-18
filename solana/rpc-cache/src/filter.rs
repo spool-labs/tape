@@ -10,13 +10,18 @@
 //! fix. Blocks arrive base64-encoded; the json form of each kept
 //! transaction is rendered from its bytes for consumers that ask for it.
 
+use solana_message::VersionedMessage;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_status::{
     option_serializer::OptionSerializer, EncodableWithMeta, EncodedTransaction,
-    EncodedTransactionWithStatusMeta, UiConfirmedBlock,
+    EncodedTransactionWithStatusMeta, TransactionBinaryEncoding, UiConfirmedBlock,
 };
 
 use tape_crypto::address::Address;
+use tape_tx_v2::WireTransaction;
+
+/// Ceiling on one decoded transaction, with headroom above SIMD-0742's 8,192 B limit
+const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// Bump when the filter keeps different data, so the stored blocks are fetched again
 pub const FILTER_VERSION: u32 = 1;
@@ -43,7 +48,7 @@ pub fn filter_block(mut block: UiConfirmedBlock, program_ids: &[Address]) -> Fil
             let Some(decoded) = kept_transaction(&tx, program_ids, &program_id_strings) else {
                 continue;
             };
-            json_transactions.push(decoded.json_encode());
+            json_transactions.push(encode_json(&decoded));
             kept.push(strip_tx(tx));
         }
     }
@@ -68,12 +73,12 @@ fn kept_transaction(
     tx: &EncodedTransactionWithStatusMeta,
     program_ids: &[Address],
     program_id_strings: &[String],
-) -> Option<VersionedTransaction> {
+) -> Option<WireTransaction> {
     let meta = tx.meta.as_ref()?;
     if meta.status.is_err() {
         return None;
     }
-    let decoded = tx.transaction.decode()?;
+    let decoded = decode_transaction(&tx.transaction)?;
 
     let (alt_writable, alt_readonly): (&[String], &[String]) = match &meta.loaded_addresses {
         OptionSerializer::Some(loaded) => (&loaded.writable, &loaded.readonly),
@@ -85,7 +90,6 @@ fn kept_transaction(
     };
 
     let has_tracked_static_key = decoded
-        .message
         .static_account_keys()
         .iter()
         .any(|key| program_ids.contains(&Address::from(key.to_bytes())));
@@ -95,6 +99,38 @@ fn kept_transaction(
             || logs.iter().any(|line| log_invokes_program(line, program_id))
     });
     (has_tracked_static_key || has_tracked_loaded_or_log).then_some(decoded)
+}
+
+fn decode_transaction(transaction: &EncodedTransaction) -> Option<WireTransaction> {
+    match transaction {
+        EncodedTransaction::Binary(blob, TransactionBinaryEncoding::Base64) => {
+            WireTransaction::decode_base64(blob, MAX_TRANSACTION_BYTES).ok()
+        }
+        other => other.decode().map(WireTransaction::LegacyOrV1),
+    }
+}
+
+fn encode_json(decoded: &WireTransaction) -> EncodedTransaction {
+    match decoded {
+        WireTransaction::LegacyOrV1(tx) => tx.json_encode(),
+        WireTransaction::V2(tx) => {
+            let signatures = tx
+                .txid()
+                .map(|txid| vec![txid.to_string()])
+                .unwrap_or_default();
+            let placeholder = VersionedTransaction {
+                signatures: Vec::new(),
+                message: VersionedMessage::V1(tx.message.clone()),
+            };
+            match placeholder.json_encode() {
+                EncodedTransaction::Json(mut ui) => {
+                    ui.signatures = signatures;
+                    EncodedTransaction::Json(ui)
+                }
+                other => other,
+            }
+        }
+    }
 }
 
 fn log_invokes_program(line: &str, pid: &str) -> bool {
@@ -126,12 +162,13 @@ fn strip_tx(mut tx: EncodedTransactionWithStatusMeta) -> EncodedTransactionWithS
 mod tests {
     use super::*;
     use solana_instruction::{AccountMeta, Instruction};
-    use solana_message::{Message, VersionedMessage};
+    use solana_message::v1::{Message as V1Message, TransactionConfig};
+    use solana_message::{Hash, Message};
+    use solana_transaction::versioned::TransactionVersion;
     use solana_transaction::Signature;
     use solana_transaction_error::TransactionError;
-    use solana_transaction_status::{
-        TransactionBinaryEncoding, UiLoadedAddresses, UiMessage, UiTransactionStatusMeta,
-    };
+    use solana_transaction_status::{UiLoadedAddresses, UiMessage, UiTransactionStatusMeta};
+    use tape_tx_v2::{TypedSignature, V2Transaction};
 
     fn pid() -> Address {
         Address::new_unique()
@@ -421,5 +458,147 @@ mod tests {
         assert_eq!(fingerprint, block_fingerprint("genesis", &[second, first]));
         assert_ne!(fingerprint, block_fingerprint("other", &[first, second]));
         assert_ne!(fingerprint, block_fingerprint("genesis", &[first]));
+    }
+
+    /// A one-instruction SIMD-0759 V2 transaction signed with ML-DSA-44
+    fn v2_ml_dsa_44_transaction(
+        program: Address,
+        data: &[u8],
+    ) -> (EncodedTransactionWithStatusMeta, V2Transaction) {
+        let payer = Address::new_unique();
+        let message = V1Message::try_compile_with_config(
+            &(*payer.as_bytes()).into(),
+            &[Instruction::new_with_bytes(
+                (*program.as_bytes()).into(),
+                data,
+                vec![AccountMeta::new((*payer.as_bytes()).into(), true)],
+            )],
+            Hash::default(),
+            TransactionConfig::empty().with_compute_unit_limit(200_000),
+        )
+        .expect("compile v1 message");
+        let signature = TypedSignature::try_ml_dsa_44(252, vec![0xaa; 1312], vec![0xbb; 2420])
+            .expect("valid ml-dsa-44 signature");
+        let v2_tx = V2Transaction::try_from_parts(message, vec![signature]).expect("build v2 tx");
+        let encoded = WireTransaction::from(v2_tx.clone())
+            .to_base64()
+            .expect("encode v2 base64");
+
+        let tx = EncodedTransactionWithStatusMeta {
+            transaction: EncodedTransaction::Binary(encoded, TransactionBinaryEncoding::Base64),
+            meta: Some(UiTransactionStatusMeta {
+                err: None,
+                status: Ok(()),
+                fee: 5000,
+                pre_balances: vec![1, 2],
+                post_balances: vec![1, 2],
+                inner_instructions: OptionSerializer::Skip,
+                log_messages: OptionSerializer::Some(vec![]),
+                pre_token_balances: OptionSerializer::Skip,
+                post_token_balances: OptionSerializer::Skip,
+                rewards: OptionSerializer::Skip,
+                loaded_addresses: OptionSerializer::Skip,
+                return_data: OptionSerializer::Skip,
+                compute_units_consumed: OptionSerializer::Skip,
+                cost_units: OptionSerializer::Skip,
+            }),
+            version: Some(TransactionVersion::Number(2)),
+        };
+        (tx, v2_tx)
+    }
+
+    // a V2 ML-DSA-44 transaction touching a tracked program is kept, while an unrelated V2 transaction is filtered out
+    #[test]
+    fn filters_v2_ml_dsa_44_transactions() {
+        let tracked = pid();
+        let unrelated = pid();
+        let (kept_tx, kept_v2) = v2_ml_dsa_44_transaction(tracked, &[1, 2, 3]);
+        let (dropped_tx, _) = v2_ml_dsa_44_transaction(unrelated, &[4, 5, 6]);
+
+        let filtered = filter_block(make_block(vec![kept_tx, dropped_tx]), &[tracked]);
+
+        assert_eq!(kept(&filtered).len(), 1);
+        assert_eq!(kept(&filtered)[0].version, Some(TransactionVersion::Number(2)));
+        assert!(matches!(
+            kept(&filtered)[0].transaction,
+            EncodedTransaction::Binary(_, TransactionBinaryEncoding::Base64)
+        ));
+        assert_eq!(filtered.json_transactions.len(), 1);
+
+        let EncodedTransaction::Json(ui) = &filtered.json_transactions[0] else {
+            panic!("expected json rendering for kept v2 transaction");
+        };
+        assert_eq!(ui.signatures, vec![kept_v2.txid().expect("txid").to_string()]);
+        assert_eq!(ui.signatures[0].len(), 64);
+
+        let UiMessage::Raw(raw) = &ui.message else {
+            panic!("expected raw ui message");
+        };
+        assert!(raw.account_keys.contains(&tracked.to_string()));
+        assert_eq!(raw.instructions.len(), 1);
+    }
+
+    // an oversized SIMD-0742 V2 ML-DSA-44 transaction (> 4,096 B, <= 8,192 B) decodes and filters cleanly
+    #[test]
+    fn keeps_large_simd_0742_v2_transaction() {
+        let tracked = pid();
+        let (large_tx, large_v2) = v2_ml_dsa_44_transaction(tracked, &[0xcd; 3500]);
+        let wire_len = large_v2.len().expect("wire len");
+        assert!(wire_len > 4096 && wire_len <= 8192, "wire_len={wire_len}");
+
+        let filtered = filter_block(make_block(vec![large_tx]), &[tracked]);
+
+        assert_eq!(kept(&filtered).len(), 1);
+        assert_eq!(filtered.json_transactions.len(), 1);
+    }
+
+    // a JSON UiConfirmedBlock payload carrying version 2 V2 transactions deserializes and filters cleanly
+    #[test]
+    fn deserializes_version_2_block_json() {
+        let tracked = pid();
+        let unrelated = pid();
+        let (_, tracked_v2) = v2_ml_dsa_44_transaction(tracked, &[9, 8, 7]);
+        let (_, unrelated_v2) = v2_ml_dsa_44_transaction(unrelated, &[6, 5, 4]);
+        let tracked_b64 = WireTransaction::from(tracked_v2).to_base64().expect("b64");
+        let unrelated_b64 = WireTransaction::from(unrelated_v2).to_base64().expect("b64");
+
+        let raw_block = serde_json::json!({
+            "previousBlockhash": "prev",
+            "blockhash": "this",
+            "parentSlot": 10,
+            "transactions": [
+                {
+                    "transaction": [tracked_b64, "base64"],
+                    "meta": {
+                        "err": null,
+                        "status": {"Ok": null},
+                        "fee": 5000,
+                        "preBalances": [100],
+                        "postBalances": [95],
+                        "logMessages": [],
+                    },
+                    "version": 2,
+                },
+                {
+                    "transaction": [unrelated_b64, "base64"],
+                    "meta": {
+                        "err": null,
+                        "status": {"Ok": null},
+                        "fee": 5000,
+                        "preBalances": [100],
+                        "postBalances": [95],
+                        "logMessages": [],
+                    },
+                    "version": 2,
+                }
+            ]
+        });
+
+        let block: UiConfirmedBlock =
+            serde_json::from_value(raw_block).expect("deserialize version 2 block");
+        let filtered = filter_block(block, &[tracked]);
+
+        assert_eq!(kept(&filtered).len(), 1);
+        assert_eq!(filtered.json_transactions.len(), 1);
     }
 }

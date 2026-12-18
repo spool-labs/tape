@@ -10,6 +10,8 @@ use solana_signature::Signature as SolanaRuntimeSignature;
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
+pub use crate::pq::INDEX_KEY_PADDING;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "wincode", derive(SchemaRead, SchemaWrite))]
@@ -35,7 +37,6 @@ impl Txid {
     pub const fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }
-
 }
 
 impl AsRef<[u8]> for Txid {
@@ -59,6 +60,12 @@ impl From<Txid> for [u8; 64] {
 #[cfg(not(target_os = "solana"))]
 impl fmt::Display for Txid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(hash) = self.v2_hash() {
+            for byte in hash {
+                write!(formatter, "{byte:02x}")?;
+            }
+            return Ok(());
+        }
         fmt::Display::fmt(&SolanaRuntimeSignature::from(self.0), formatter)
     }
 }

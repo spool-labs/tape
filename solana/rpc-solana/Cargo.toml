@@ -51,6 +51,11 @@ tape-metrics = { workspace = true, optional = true }
 tape-core.workspace = true
 tape-crypto.workspace = true
 tape-replay.workspace = true
+tape-tx-v2.workspace = true
+
+[dev-dependencies]
+solana-instruction.workspace = true
+solana-message.workspace = true
 
 [features]
 default = []

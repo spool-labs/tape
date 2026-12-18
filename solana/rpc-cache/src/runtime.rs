@@ -72,7 +72,7 @@ const BLOCK_FETCH_CONFIG: RpcBlockConfig = RpcBlockConfig {
     commitment: Some(CommitmentConfig {
         commitment: CommitmentLevel::Confirmed,
     }),
-    max_supported_transaction_version: Some(1),
+    max_supported_transaction_version: Some(2),
 };
 
 /// Status of a single upstream `getBlock` call.

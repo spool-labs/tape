@@ -14,6 +14,7 @@ readme.workspace = true
 tape-api = { workspace = true }
 tape-core = { workspace = true }
 tape-crypto = { workspace = true }
+tape-tx-v2 = { workspace = true }
 
 # Solana RPC block types
 solana-transaction-status = { workspace = true }

@@ -2,6 +2,7 @@ pub mod address;
 pub mod ed25519;
 pub mod hash;
 pub mod merkle;
+pub mod pq;
 pub mod signer;
 pub mod tx;
 

@@ -16,12 +16,13 @@
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use solana_transaction::versioned::VersionedTransaction;
 use tape_crypto::address::Address;
+use tape_crypto::tx::Txid;
+use tape_tx_v2::{TxV2Error, WireTransaction};
 
-/// Ceiling on one decoded transaction, above what solana accepts today so a
+/// Ceiling on one decoded transaction, above SIMD-0742's 8,192-byte limit so a
 /// larger limit upstream does not silently start failing here.
-const MAX_TRANSACTION_BYTES: usize = 5 * 1024;
+const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// A confirmed block, carrying only what the parser consumes.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -44,6 +45,7 @@ pub struct Transaction {
 /// The transaction itself, decoded from the `[base64, "base64"]` pair.
 #[derive(Debug, Clone, Default)]
 pub struct TransactionBody {
+    pub txid: Option<Txid>,
     pub signatures: Vec<Signature>,
     pub message: Message,
 }
@@ -99,27 +101,32 @@ pub type Signature = [u8; 64];
 impl TransactionBody {
     /// Decode the base64 payload an rpc returns for a transaction
     fn try_from_base64(payload: &str) -> Result<Self, &'static str> {
-        let raw = base64::decode(payload).map_err(|_| "transaction is not base64")?;
-        // The limit is what keeps a length prefix from asking for an allocation;
-        // wincode's own default ceiling is 4 MiB.
-        let tx: VersionedTransaction = wincode::config::deserialize(
-            &raw,
-            wincode::config::Configuration::default()
-                .with_preallocation_size_limit::<MAX_TRANSACTION_BYTES>(),
-        )
-        .map_err(|_| "transaction did not decode")?;
+        let wire = WireTransaction::decode_base64(payload, MAX_TRANSACTION_BYTES).map_err(
+            |err| match err {
+                TxV2Error::InvalidBase64(_) => "transaction is not base64",
+                _ => "transaction did not decode",
+            },
+        )?;
+        let txid = wire.txid().ok();
+        let signatures = match &wire {
+            WireTransaction::LegacyOrV1(tx) => tx
+                .signatures
+                .iter()
+                .filter_map(|sig| sig.as_ref().try_into().ok())
+                .collect(),
+            WireTransaction::V2(_) => Vec::new(),
+        };
 
         Ok(Self {
-            signatures: tx.signatures.iter().filter_map(|sig| sig.as_ref().try_into().ok()).collect(),
+            txid,
+            signatures,
             message: Message {
-                account_keys: tx
-                    .message
+                account_keys: wire
                     .static_account_keys()
                     .iter()
                     .map(|key| Address::from(key.to_bytes()))
                     .collect(),
-                instructions: tx
-                    .message
+                instructions: wire
                     .instructions()
                     .iter()
                     .map(|ix| CompiledInstruction {
@@ -198,7 +205,7 @@ mod from_typed {
 
     use super::{
         Address, Block, CompiledInstruction, IgnoredAny, InnerInstructions, LoadedAddresses,
-        Message, Meta, Signature, Transaction, TransactionBody,
+        Message, Meta, Signature, Transaction, TransactionBody, Txid,
     };
 
     fn validate_instruction_indices(tx: &Transaction) -> Result<(), String> {
@@ -271,8 +278,8 @@ mod from_typed {
 
         fn try_from(tx: EncodedTransactionWithStatusMeta) -> Result<Self, Self::Error> {
             let body = match tx.transaction {
-                EncodedTransaction::Json(ui_tx) => TransactionBody {
-                    signatures: ui_tx
+                EncodedTransaction::Json(ui_tx) => {
+                    let signatures = ui_tx
                         .signatures
                         .iter()
                         .map(|sig| {
@@ -285,28 +292,33 @@ mod from_typed {
                                 })?;
                             Ok(signature)
                         })
-                        .collect::<Result<Vec<_>, String>>()?,
-                    message: match ui_tx.message {
-                        UiMessage::Raw(raw) => Message {
-                            account_keys: raw
-                                .account_keys
-                                .iter()
-                                .map(|key| {
-                                    key.parse::<Address>()
-                                        .map_err(|_| "account key is not base58".to_owned())
-                                })
-                                .collect::<Result<Vec<_>, _>>()?,
-                            instructions: raw
-                                .instructions
-                                .into_iter()
-                                .map(CompiledInstruction::try_from)
-                                .collect::<Result<Vec<_>, _>>()?,
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let txid = signatures.first().copied().map(Txid::from);
+                    TransactionBody {
+                        txid,
+                        signatures,
+                        message: match ui_tx.message {
+                            UiMessage::Raw(raw) => Message {
+                                account_keys: raw
+                                    .account_keys
+                                    .iter()
+                                    .map(|key| {
+                                        key.parse::<Address>()
+                                            .map_err(|_| "account key is not base58".to_owned())
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?,
+                                instructions: raw
+                                    .instructions
+                                    .into_iter()
+                                    .map(CompiledInstruction::try_from)
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            },
+                            UiMessage::Parsed(_) => {
+                                return Err("parsed transaction message is unsupported".to_owned());
+                            }
                         },
-                        UiMessage::Parsed(_) => {
-                            return Err("parsed transaction message is unsupported".to_owned());
-                        }
-                    },
-                },
+                    }
+                }
                 // What `getTransaction` returns under the encoding the client asks for.
                 EncodedTransaction::Binary(payload, TransactionBinaryEncoding::Base64) => {
                     TransactionBody::try_from_base64(&payload)?
@@ -525,5 +537,97 @@ mod tests {
             serde_json::from_str(&without_meta).expect("block without meta");
         // No meta reads as failed, which is what the typed path does.
         assert!(no_meta.transactions.expect("transactions")[0].is_failed());
+    }
+
+    // V2 base64 transaction with Ed25519 (0x00) typed signature decodes and yields its V2 Txid
+    #[test]
+    fn deserialises_v2_ed25519_transaction() {
+        use solana_message::v1::{Message as V1Message, TransactionConfig};
+        use tape_tx_v2::{v2_message_hash, TypedSignature, V2Transaction};
+
+        let payer = solana_pubkey::Pubkey::from([7u8; 32]);
+        let program = solana_pubkey::Pubkey::from([9u8; 32]);
+        let ix = solana_instruction::Instruction::new_with_bytes(
+            program,
+            &[0xca, 0xfe, 0xba, 0xbe],
+            vec![solana_instruction::AccountMeta::new(payer, true)],
+        );
+        let message = V1Message::try_compile_with_config(
+            &payer,
+            &[ix],
+            solana_hash::Hash::default(),
+            TransactionConfig::empty().with_compute_unit_limit(200_000),
+        )
+        .expect("compile v1 message");
+        let v2_tx = V2Transaction::try_from_parts(message, vec![TypedSignature::ed25519([0x33; 64])])
+            .expect("build v2 ed25519 tx");
+        let expected_hash = v2_message_hash(&v2_tx.message_bytes().expect("v2 message bytes"));
+        let expected_txid = Txid::from_v2_hash(expected_hash);
+        let encoded = WireTransaction::from(v2_tx).to_base64().expect("encode v2 base64");
+
+        let json = RESPONSE
+            .replace("__TX_B64__", &encoded)
+            .replace("__WRITABLE__", &bs58::encode([3u8; 32]).into_string())
+            .replace("__READONLY__", &bs58::encode([4u8; 32]).into_string());
+        let block: Block = serde_json::from_str(&json).expect("valid v2 block");
+
+        let tx = &block.transactions.expect("transactions")[0];
+        assert!(!tx.is_failed());
+        assert_eq!(tx.transaction.txid, Some(expected_txid));
+        assert_eq!(tx.transaction.txid.unwrap().v2_hash(), Some(expected_hash));
+        assert!(tx.transaction.signatures.is_empty());
+        assert!(tx.transaction.message.account_keys.contains(&Address::from(payer.to_bytes())));
+        assert!(tx.transaction.message.account_keys.contains(&Address::from(program.to_bytes())));
+        assert_eq!(tx.transaction.message.instructions[0].data, vec![0xca, 0xfe, 0xba, 0xbe]);
+    }
+
+    // V2 base64 transaction with ML-DSA-44 (0x01) typed signature up to 8,192 B decodes cleanly
+    #[test]
+    fn deserialises_v2_mldsa44_8kb_transaction() {
+        use solana_message::v1::{Message as V1Message, TransactionConfig};
+        use tape_tx_v2::{v2_message_hash, TypedSignature, V2Transaction, MAX_V2_TRANSACTION_SIZE};
+
+        let payer = solana_pubkey::Pubkey::from([8u8; 32]);
+        let program = solana_pubkey::Pubkey::from([10u8; 32]);
+        let pq_sig = TypedSignature::try_ml_dsa_44(253, vec![0xaa; 1312], vec![0xbb; 2420])
+            .expect("valid ml-dsa-44 signature");
+
+        let probe_ix = solana_instruction::Instruction::new_with_bytes(program, &[], vec![]);
+        let probe_msg = V1Message::try_compile_with_config(
+            &payer,
+            &[probe_ix],
+            solana_hash::Hash::default(),
+            TransactionConfig::empty(),
+        )
+        .expect("probe message");
+        let payload_len = MAX_V2_TRANSACTION_SIZE - (1 + probe_msg.size() + pq_sig.wire_len());
+        let payload = vec![0x5a; payload_len];
+
+        let ix = solana_instruction::Instruction::new_with_bytes(program, &payload, vec![]);
+        let message = V1Message::try_compile_with_config(
+            &payer,
+            &[ix],
+            solana_hash::Hash::default(),
+            TransactionConfig::empty(),
+        )
+        .expect("compile 8kb v1 message");
+        let v2_tx = V2Transaction::try_from_parts(message, vec![pq_sig]).expect("build 8kb v2 tx");
+        assert_eq!(v2_tx.len().expect("len"), MAX_V2_TRANSACTION_SIZE);
+        assert!(v2_tx.len().expect("len") > 5 * 1024);
+
+        let expected_hash = v2_message_hash(&v2_tx.message_bytes().expect("v2 message bytes"));
+        let expected_txid = Txid::from_v2_hash(expected_hash);
+        let encoded = WireTransaction::from(v2_tx).to_base64().expect("encode 8kb v2 base64");
+
+        let json = RESPONSE
+            .replace("__TX_B64__", &encoded)
+            .replace("__WRITABLE__", &bs58::encode([3u8; 32]).into_string())
+            .replace("__READONLY__", &bs58::encode([4u8; 32]).into_string());
+        let block: Block = serde_json::from_str(&json).expect("valid 8kb v2 block");
+
+        let tx = &block.transactions.expect("transactions")[0];
+        assert_eq!(tx.transaction.txid, Some(expected_txid));
+        assert_eq!(tx.transaction.txid.unwrap().v2_hash(), Some(expected_hash));
+        assert_eq!(tx.transaction.message.instructions[0].data, payload);
     }
 }

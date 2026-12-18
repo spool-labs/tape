@@ -31,6 +31,7 @@ const GROUPS_TOTAL: (&str, &str) = ("tape_node_groups_total", "Spool groups in t
 const PEERS_TOTAL: (&str, &str) = ("tape_node_peers_total", "Known peers in the directory");
 const EPOCH_SYNCED: (&str, &str) = ("tape_node_epoch_synced_groups", "Groups past the sync threshold this epoch");
 const FEE_PAYER_BALANCE: (&str, &str) = ("tape_node_fee_payer_lamports", "Fee payer balance sampled by the balance monitor");
+const VOTE_PAYER_BALANCE: (&str, &str) = ("tape_node_vote_payer_lamports", "Vote authority balance sampled by the balance monitor");
 const MISSING_TRACKS: (&str, &str) = ("tape_node_missing_tracks", "Certified live missing tracks across owned live spools");
 const MISSING_HANDOVER_TRACKS: (&str, &str) = ("tape_node_missing_handover_tracks", "Certified live handover missing tracks across owned live spools");
 const MISSING_BYTES: (&str, &str) = ("tape_node_missing_bytes", "Estimated missing bytes remaining across owned live spools");
@@ -120,6 +121,7 @@ pub struct NodeStatusCollector<Db: Store, Cluster: Api, Blockchain: Rpc> {
     peers: IntGauge,
     synced: IntGauge,
     fee_payer: IntGauge,
+    vote_payer: IntGauge,
     missing_tracks: IntGauge,
     missing_handover_tracks: IntGauge,
     missing_bytes: IntGauge,
@@ -142,6 +144,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeStatusCollector<Db, Cluster, 
             peers: int_gauge(PEERS_TOTAL),
             synced: int_gauge(EPOCH_SYNCED),
             fee_payer: int_gauge(FEE_PAYER_BALANCE),
+            vote_payer: int_gauge(VOTE_PAYER_BALANCE),
             missing_tracks: int_gauge(MISSING_TRACKS),
             missing_handover_tracks: int_gauge(MISSING_HANDOVER_TRACKS),
             missing_bytes: int_gauge(MISSING_BYTES),
@@ -178,6 +181,7 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static> Col
             .into_iter()
             .chain([
                 &self.fee_payer,
+                &self.vote_payer,
                 &self.missing_tracks,
                 &self.missing_handover_tracks,
                 &self.missing_bytes,
@@ -219,6 +223,11 @@ impl<Db: Store + 'static, Cluster: Api + 'static, Blockchain: Rpc + 'static> Col
         if let Some(balance) = self.context.fee_payer_balance() {
             self.fee_payer.set(balance.0 as i64);
             families.extend(self.fee_payer.collect());
+        }
+
+        if let Some(balance) = self.context.vote_payer_balance() {
+            self.vote_payer.set(balance.0 as i64);
+            families.extend(self.vote_payer.collect());
         }
 
         if let Some(progress) = self.context.spool_progress() {

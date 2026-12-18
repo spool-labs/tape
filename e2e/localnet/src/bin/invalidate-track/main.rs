@@ -157,7 +157,7 @@ async fn main() -> Result<()> {
         let vote_signer =
             CryptoKeypair::from_solana_keypair(vote_key).context("convert vote keypair")?;
         let vote_ix = build_vote_invalidation_ix(
-            payer.pubkey().into(),
+            spool.vote_authority,
             spool.vote_authority,
             epoch,
             live_group,
@@ -166,10 +166,10 @@ async fn main() -> Result<()> {
         );
         sdk.rpc()
             .send_instructions_with_signers_and_compute_unit_limit(
-                payer,
+                &vote_signer,
                 VOTE_INVALIDATION_CU,
                 vec![vote_ix],
-                &[&vote_signer],
+                &[],
                 sdk.rpc().rpc().commitment(),
                 true,
             )

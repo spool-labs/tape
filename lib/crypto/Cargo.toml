@@ -47,6 +47,9 @@ solana-keypair = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
+ml-dsa = { workspace = true }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 criterion = "0.5"
