@@ -155,6 +155,14 @@ where
 
     seed_epoch_group_counts(context.store.as_ref(), &context.state())?;
 
+    // Replay populated `registered_nodes` in the store (including gateways and
+    // standby peers not present in the current/previous Group accounts).
+    // Hydrate their live Node accounts via getMultipleAccounts before live
+    // services begin serving requests.
+    if let Err(error) = context.refresh_peers().await {
+        warn!(error = %error, "post-replay peer refresh failed during bootstrap");
+    }
+
     let validate_began = Instant::now();
     validate::validate_bootstrap_store(context.store.as_ref())?;
     let validate_ms = validate_began.elapsed().as_millis();

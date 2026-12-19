@@ -169,7 +169,9 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         })
     }
 
-    /// Add the holders the peer directory does not know, then load the Node accounts
+    /// Add the holders the peer directory does not know, then load live `Node`
+    /// accounts for all known holders and replay-discovered registered nodes
+    /// via batched `getMultipleAccounts`.
     ///
     /// A Node account that loads replaces the entry. A peer the directory
     /// knows keeps its entry until then, since an address or key patched from
@@ -177,7 +179,16 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
     /// holder the directory did not know stays reachable at its Group entry.
     pub async fn refresh_peers(&self) -> Result<(), PeerManagerError> {
         self.peer_manager.add_unknown_holders(&self.state());
-        self.peer_manager.refresh_registered_nodes(&self.rpc).await
+        let registered = match self.store.registered_nodes() {
+            Ok(nodes) => nodes,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list registered nodes from store; hydrating cached peers only");
+                Vec::new()
+            }
+        };
+        self.peer_manager
+            .refresh_nodes_by_address(&self.rpc, &registered)
+            .await
     }
 
     pub fn node_status(&self) -> NodeStatus {
@@ -488,10 +499,14 @@ mod tests {
         assert!(state.current.holder_count() > 0);
         assert_eq!(ctx.peer_manager.count(), 0);
 
-        // one account the Node list can't decode fails the whole load
+        // one account the Node batch can't decode fails the whole load
+        let bad = Address::new_unique();
+        ctx.store
+            .add_registered_node(bad)
+            .expect("register bad node");
         harness
             .rpc()
-            .set_account_data(Address::new_unique(), tapedrive::ID, &[AccountType::Node as u8])
+            .set_account_data(bad, tapedrive::ID, &[AccountType::Node as u8])
             .expect("write a short node account");
 
         assert!(ctx.refresh_peers().await.is_err());
@@ -523,9 +538,13 @@ mod tests {
         let mut peer = PeerNode::from_holder(entry);
         peer.network_address = moved;
         ctx.peer_manager.add_peer(peer);
+        let bad = Address::new_unique();
+        ctx.store
+            .add_registered_node(bad)
+            .expect("register bad node");
         harness
             .rpc()
-            .set_account_data(Address::new_unique(), tapedrive::ID, &[AccountType::Node as u8])
+            .set_account_data(bad, tapedrive::ID, &[AccountType::Node as u8])
             .expect("write a short node account");
 
         assert!(ctx.refresh_peers().await.is_err());

@@ -8,7 +8,6 @@
 //!
 //! ## Pattern
 //!
-//! This follows the same pattern as `store/` in `tapedrive/archive/`:
 //! ```text
 //! tape-rpc (trait)  →  tape-rpc-solana | test backends
 //!                           ↓
@@ -38,7 +37,6 @@ pub use tape_tx_v2::WireTransaction;
 pub use async_trait::async_trait;
 
 // Re-export commonly used Solana types for convenience
-pub use solana_client::rpc_config::RpcProgramAccountsConfig;
 pub use solana_commitment_config::CommitmentLevel;
 pub use solana_instruction_error::InstructionError;
 pub use solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS;

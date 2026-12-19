@@ -54,7 +54,7 @@ pub fn process_initialize_mint(accounts: &[AccountInfo<'_>], _data: &[u8]) -> Pr
     token_program_info
         .is_program(&spl_token::ID)?;
     metadata_program_info
-        .is_program(&metaplex::ID)?;
+        .has_address(&metaplex::ID)?;
     rent_sysvar_info
         .is_sysvar(&sysvar::rent::ID)?;
 
@@ -92,25 +92,28 @@ pub fn process_initialize_mint(accounts: &[AccountInfo<'_>], _data: &[u8]) -> Pr
         TREASURY_BUMP,
     )?;
 
-    // Initialize mint metadata.
-    metaplex::create_metadata_account_v3_signed(
-        metadata_program_info,
-        metadata_info,
-        mint_info,
-        treasury_info,
-        fee_payer_info,
-        authority_info,
-        system_program_info,
-        Some(rent_sysvar_info),
-        metaplex::MetadataData {
-            name: METADATA_NAME,
-            symbol: METADATA_SYMBOL,
-            uri: METADATA_URI,
-            seller_fee_basis_points: 0,
-            is_mutable: true,
-        },
-        &[&[TREASURY, &[TREASURY_BUMP]]],
-    )?;
+    // Initialize mint metadata when the Metaplex Token Metadata program is
+    // deployed on this cluster (absent on fresh test clusters like Edgenet).
+    if metadata_program_info.executable {
+        metaplex::create_metadata_account_v3_signed(
+            metadata_program_info,
+            metadata_info,
+            mint_info,
+            treasury_info,
+            fee_payer_info,
+            authority_info,
+            system_program_info,
+            Some(rent_sysvar_info),
+            metaplex::MetadataData {
+                name: METADATA_NAME,
+                symbol: METADATA_SYMBOL,
+                uri: METADATA_URI,
+                seller_fee_basis_points: 0,
+                is_mutable: true,
+            },
+            &[&[TREASURY, &[TREASURY_BUMP]]],
+        )?;
+    }
 
     // Create authority_ata token account.
     create_associated_token_account(

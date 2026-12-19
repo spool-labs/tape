@@ -14,9 +14,7 @@ use convert::{tx_result_to_status_result, tx_result_to_transaction_status};
 use litesvm::types::TransactionResult;
 use litesvm::LiteSVM;
 use tape_rpc::{LatestBlockhash, Rpc, RpcError, SentTransaction, SimulationResult};
-use solana_account::{Account, ReadableAccount as SvmReadableAccount};
-use solana_client::rpc_config::RpcProgramAccountsConfig;
-use solana_client::rpc_filter::RpcFilterType;
+use solana_account::Account;
 use solana_clock::{Clock as SvmClock, Slot, MAX_PROCESSING_AGE};
 use solana_commitment_config::CommitmentLevel;
 use solana_hash::Hash;
@@ -616,54 +614,6 @@ impl Rpc for LiteSvmRpc {
                     .get_account(&svm_pubkey)
             })
             .collect())
-    }
-
-    async fn get_program_accounts(
-        &self,
-        program_id: &Address,
-        config: RpcProgramAccountsConfig,
-    ) -> Result<Vec<(Address, Account)>, RpcError> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|e| RpcError::Internal(format!("mutex poisoned: {e}")))?;
-        let svm_program_id: Pubkey = (*program_id).into();
-        let filters = config.filters.unwrap_or_default();
-
-        let out = inner
-            .svm
-            .accounts_db()
-            .inner
-            .iter()
-            .filter_map(|(k, acc)| {
-                if acc.owner() != &svm_program_id {
-                    return None;
-                }
-
-                let passes = filters.iter().all(|f| match f {
-                    RpcFilterType::DataSize(size) => acc.data().len() as u64 == *size,
-                    RpcFilterType::Memcmp(memcmp) => memcmp.bytes_match(acc.data()),
-                    RpcFilterType::TokenAccountState => true,
-                });
-
-                if passes {
-                    Some((
-                        Address::from(*k),
-                        Account {
-                            lamports: acc.lamports(),
-                            data: acc.data().to_vec(),
-                            owner: *acc.owner(),
-                            executable: acc.executable(),
-                            rent_epoch: acc.rent_epoch(),
-                        },
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Ok(out)
     }
 
     async fn send_transaction(

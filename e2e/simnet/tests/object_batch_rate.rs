@@ -16,7 +16,7 @@ use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_si
 use tape_peer_http::HybridApi;
 use tape_rpc::{
     CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, LatestBlockhash, Rpc, RpcError,
-    RpcProgramAccountsConfig, SentTransaction, SimulationResult, TransactionError, async_trait,
+    SentTransaction, SimulationResult, TransactionError, async_trait,
 };
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::metrics::{InMemory, Operation, Outcome};
@@ -150,15 +150,6 @@ impl Rpc for RemoteChain {
     ) -> Result<Vec<Option<Account>>, RpcError> {
         sleep(ROUND_TRIP).await;
         self.inner.get_multiple_accounts(pubkeys).await
-    }
-
-    async fn get_program_accounts(
-        &self,
-        program_id: &Address,
-        config: RpcProgramAccountsConfig,
-    ) -> Result<Vec<(Address, Account)>, RpcError> {
-        sleep(ROUND_TRIP).await;
-        self.inner.get_program_accounts(program_id, config).await
     }
 
     async fn send_transaction(

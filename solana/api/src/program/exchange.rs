@@ -3,7 +3,7 @@ use tape_crypto::address::Address;
 
 use super::token::MINT_ADDRESS;
 
-tape_solana::declare_id!("BC5dqhE9NVftbKHDeSdRZzUhbP9EvrsEFkYLGzHeCGQk");
+tape_solana::declare_id!("79AVT9vs4fPucjAkMNgvCK2WXq1pYqSV1ayXgtTHxdTM");
 
 pub const PROGRAM_ID: [u8; 32] = 
     unsafe { *(&id() as *const Pubkey as *const [u8; 32]) };

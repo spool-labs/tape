@@ -1,22 +1,18 @@
 //! Chain-side discovery of which snapshot epochs this node needs to replay.
 //!
-//! The epoch-advance gate guarantees that at any point in time, the snapshot
-//! for either `current - 1` or `current - 2` is `Finalized` on-chain.
+//! Delegates to `tape_protocol::bootstrap::discover_missing_snapshot_epochs` so
+//! nodes, gateways, explorer, and the dashboard share one discovery rule.
 
-use tape_rpc::{Rpc, RpcError};
-use tape_store_api::Store;
 use tape_core::types::EpochNumber;
+use tape_protocol::bootstrap::discover_missing_snapshot_epochs;
 use tape_protocol::Api;
+use tape_rpc::{CommitmentLevel, Rpc};
 use tape_store::ops::MetaOps;
+use tape_store_api::Store;
 use tracing::debug;
 
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-
-/// Epoch 0 carries the bootstrap control-plane events needed after RPC
-/// history has been pruned, so a finalized network snapshots it like every
-/// other epoch.
-const FIRST_SNAPSHOT_EPOCH: EpochNumber = EpochNumber(0);
 
 /// Compute the ordered range of snapshot epochs this node still needs to
 /// replay, oldest -> newest.
@@ -29,91 +25,27 @@ where
     Cluster: Api,
     Blockchain: Rpc,
 {
-    let Some(newest) = newest_finalized_epoch(context, current).await? else {
-        debug!(
-            current = current.0,
-            "bootstrap: no finalized snapshots on chain yet"
-        );
-        return Ok(Vec::new());
-    };
-
     let cursor = context
         .store
         .get_bootstrap_target_epoch()
         .map_err(|error| NodeError::Store(format!("get_bootstrap_target_epoch: {error}")))?;
 
-    let start = match cursor {
-        Some(c) => c.next(),
-        None => FIRST_SNAPSHOT_EPOCH,
-    };
-
-    if start > newest {
-        debug!(
-            cursor = cursor.map(|e| e.0),
-            newest = newest.0,
-            "bootstrap: cursor already past newest finalized snapshot"
-        );
-        return Ok(Vec::new());
-    }
-
-    let epochs: Vec<EpochNumber> = (start.0..=newest.0)
-        .map(EpochNumber).collect();
+    let epochs = discover_missing_snapshot_epochs(
+        &context.rpc,
+        current,
+        cursor,
+        CommitmentLevel::Confirmed,
+    )
+    .await
+    .map_err(NodeError::Rpc)?;
 
     debug!(
         cursor = cursor.map(|e| e.0),
-        newest = newest.0,
+        current = current.0,
         count = epochs.len(),
         "bootstrap: epochs to replay"
     );
     Ok(epochs)
-}
-
-/// Walk back from `current` to find the newest epoch whose snapshot tape
-/// exists on-chain.
-async fn newest_finalized_epoch<Db, Cluster, Blockchain>(
-    context: &NodeContext<Db, Cluster, Blockchain>,
-    current: EpochNumber,
-) -> Result<Option<EpochNumber>, NodeError>
-where
-    Db: Store,
-    Cluster: Api,
-    Blockchain: Rpc,
-{
-    if current.0 == 0 {
-        return Ok(None);
-    }
-
-    let prev = EpochNumber(current.0 - 1);
-    if is_finalized(context, prev).await? {
-        return Ok(Some(prev));
-    }
-
-    if current.0 < 2 {
-        return Ok(None);
-    }
-
-    let prev_prev = EpochNumber(current.0 - 2);
-    if is_finalized(context, prev_prev).await? {
-        Ok(Some(prev_prev))
-    } else {
-        Ok(None)
-    }
-}
-
-async fn is_finalized<Db, Cluster, Blockchain>(
-    context: &NodeContext<Db, Cluster, Blockchain>,
-    epoch: EpochNumber,
-) -> Result<bool, NodeError>
-where
-    Db: Store,
-    Cluster: Api,
-    Blockchain: Rpc,
-{
-    match context.rpc.get_snapshot_tape(epoch).await {
-        Ok(tape) => Ok(tape.is_snapshot_tape(epoch)),
-        Err(RpcError::AccountNotFound(_)) => Ok(false),
-        Err(error) => Err(NodeError::Rpc(error)),
-    }
 }
 
 #[cfg(test)]

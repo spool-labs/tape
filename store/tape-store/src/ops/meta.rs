@@ -30,6 +30,7 @@ const OBSERVE_LAST_EPOCH_KEY: &str = "observe_last_epoch";
 const OBSERVE_LIFETIME_KEY: &str = "observe_lifetime";
 const EPOCH_GROUP_COUNT_PREFIX: &str = "epoch_group_count:";
 const EPOCH_LINEAGE_PREFIX: &str = "epoch_lineage:";
+const REGISTERED_NODE_PREFIX: &str = "registered_node:";
 
 // GC keys
 const GC_STARTED_KEY: &str = "started";
@@ -48,6 +49,10 @@ pub trait MetaOps {
     // Node ID
     fn get_node_id(&self) -> Result<Option<NodeId>>;
     fn set_node_id(&self, id: NodeId) -> Result<()>;
+
+    // Registered nodes
+    fn add_registered_node(&self, node: Address) -> Result<()>;
+    fn registered_nodes(&self) -> Result<Vec<Address>>;
 
     // Sync cursor: the last slot processed and the block it chains from
     fn get_sync_cursor(&self) -> Result<Option<SlotNumber>>;
@@ -170,6 +175,40 @@ impl<S: Store> MetaOps for TapeStore<S> {
         self.put::<MetaCol>(&key, &id.0.to_le_bytes().to_vec())?;
         Ok(())
     }
+
+    fn add_registered_node(&self, node: Address) -> Result<()> {
+        if node == Address::default() {
+            return Ok(());
+        }
+        let key = format!("{REGISTERED_NODE_PREFIX}{node}");
+        self.put::<MetaCol>(&key, &node.to_bytes().to_vec())?;
+        Ok(())
+    }
+
+    fn registered_nodes(&self) -> Result<Vec<Address>> {
+        let mut nodes = Vec::new();
+        for (key, value) in self.iter::<MetaCol>()? {
+            if !key.starts_with(REGISTERED_NODE_PREFIX) {
+                continue;
+            }
+            if value.len() != 32 {
+                return Err(TapeStoreError::InvalidDataLength {
+                    expected: 32,
+                    actual: value.len(),
+                });
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&value);
+            let address = Address::from(arr);
+            if address != Address::default() {
+                nodes.push(address);
+            }
+        }
+        nodes.sort();
+        nodes.dedup();
+        Ok(nodes)
+    }
+
 
     fn get_sync_cursor(&self) -> Result<Option<SlotNumber>> {
         Ok(self.get::<SyncCursorCol>(&UnitKey)?.map(|cursor| cursor.slot))
@@ -563,5 +602,21 @@ mod tests {
         assert_eq!(store.get_schema_version().unwrap(), Some(1));
         let row = store.inner().inner().get(GcCol::CF_NAME, b"row").unwrap();
         assert_eq!(row.as_deref(), Some(b"value".as_slice()));
+    }
+
+    #[test]
+    fn registered_nodes_roundtrip() {
+        let store = test_store();
+        let a = Address::from([2; 32]);
+        let b = Address::from([1; 32]);
+
+        assert!(store.registered_nodes().unwrap().is_empty());
+
+        store.add_registered_node(Address::default()).unwrap();
+        store.add_registered_node(a).unwrap();
+        store.add_registered_node(b).unwrap();
+        store.add_registered_node(a).unwrap();
+
+        assert_eq!(store.registered_nodes().unwrap(), vec![b, a]);
     }
 }

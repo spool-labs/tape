@@ -1,10 +1,13 @@
 //! One-off debug dump for the epoch 81 stall (2026-07-07).
 //! Usage: cargo run --release -p tape-rpc-client --example epoch_debug
 
-use tape_rpc_client::RpcClient;
-use tape_rpc_solana::RpcConfig;
+use std::collections::BTreeSet;
+
+use tape_core::spooler::GroupIndex;
 use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
+use tape_rpc_client::RpcClient;
+use tape_rpc_solana::RpcConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -23,7 +26,43 @@ async fn main() -> anyhow::Result<()> {
         system.live_group_count,
     );
 
-    let nodes = client.get_all_nodes().await?;
+    let mut candidate_addrs = BTreeSet::new();
+    for e in [80u64, 81, 82, 83] {
+        let epoch = EpochNumber(e);
+        match client.get_epoch(epoch).await {
+            Ok(ep) => {
+                println!(
+                    "epoch {}: phase={:?} start_time={} total_groups={} assignment_hash={} snapshot_hash={} duration={}s",
+                    e,
+                    ep.state.phase(),
+                    ep.start_time,
+                    ep.total_groups,
+                    ep.has_assignment_hash(),
+                    ep.has_snapshot_hash(),
+                    ep.preferences.epoch_duration.0,
+                );
+                for g in 0..ep.total_groups {
+                    if let Ok(group) = client.get_group(epoch, GroupIndex(g)).await {
+                        for spool in &group.spools {
+                            if spool.node != Address::default() {
+                                candidate_addrs.insert(spool.node);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => println!("epoch {e}: <{err}>"),
+        }
+    }
+
+    let ordered: Vec<Address> = candidate_addrs.into_iter().collect();
+    let fetched = client.get_nodes_by_address(&ordered).await?;
+    let nodes: Vec<_> = ordered
+        .into_iter()
+        .zip(fetched)
+        .filter_map(|(addr, node)| node.map(|n| (addr, n)))
+        .collect();
+
     let name_of = |addr: &Address| -> String {
         nodes
             .iter()
@@ -35,23 +74,6 @@ async fn main() -> anyhow::Result<()> {
             })
             .unwrap_or_else(|| format!("{addr}"))
     };
-
-    for e in [80u64, 81, 82, 83] {
-        let epoch = EpochNumber(e);
-        match client.get_epoch(epoch).await {
-            Ok(ep) => println!(
-                "epoch {}: phase={:?} start_time={} total_groups={} assignment_hash={} snapshot_hash={} duration={}s",
-                e,
-                ep.state.phase(),
-                ep.start_time,
-                ep.total_groups,
-                ep.has_assignment_hash(),
-                ep.has_snapshot_hash(),
-                ep.preferences.epoch_duration.0,
-            ),
-            Err(err) => println!("epoch {e}: <{err}>"),
-        }
-    }
 
     for e in [81u64, 82] {
         let epoch = EpochNumber(e);

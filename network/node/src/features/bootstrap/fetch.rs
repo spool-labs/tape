@@ -5,14 +5,15 @@
 
 use std::sync::Arc;
 
-use tape_rpc::Rpc;
+use tape_rpc::{CommitmentLevel, Rpc};
 use tape_store_api::Store;
 use tape_api::program::tapedrive::{snapshot_tape_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_core::tape::{snapshot_tape_number, TapeFlags};
 use tape_core::track::data::BlobData;
 use tape_core::types::{EpochNumber, TrackNumber};
 use tape_crypto::address::Address;
-use tape_protocol::{read_snapshot_epoch, Api, DecodedSnapshot, ReaderScores};
+use tape_protocol::bootstrap::{fetch_snapshot_epoch, BootstrapError};
+use tape_protocol::{Api, DecodedSnapshot, ReaderScores};
 use tape_store::ops::{ObjectInfoOps, TapeOps, TrackDataOps, TrackOps};
 use tape_store::types::{ObjectInfo, SystemObjectKind, TapeInfo};
 use tape_store::TapeStore;
@@ -35,30 +36,22 @@ where
     Cluster: Api + 'static,
     Blockchain: Rpc + 'static,
 {
-    let tape = snapshot_tape_pda(epoch).0;
-
-    // The committed merkle root the snapshot was voted on. The
-    // reader verifies every chunk list against this before it
-    // trusts metadata or decodes slices.
-    let committed = context
-        .rpc
-        .get_snapshot_tape(epoch)
-        .await
-        .map_err(NodeError::Rpc)?;
-
     let state = context.state();
 
-    read_snapshot_epoch(
+    fetch_snapshot_epoch(
+        &context.rpc,
         &context.api,
         state.as_ref(),
-        &committed.tracks,
-        tape,
         epoch,
+        CommitmentLevel::Confirmed,
         scores,
-        cancel
+        cancel,
     )
-        .await
-        .map_err(|error| NodeError::Store(error.to_string()))
+    .await
+    .map_err(|error| match error {
+        BootstrapError::Rpc(rpc) => NodeError::Rpc(rpc),
+        other => NodeError::Store(other.to_string()),
+    })
 }
 
 /// Materialize the snapshot tape and its chunk-track metadata after a bootstrap

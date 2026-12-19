@@ -7,7 +7,6 @@
 
 use async_trait::async_trait;
 use solana_account::Account;
-use solana_client::rpc_config::RpcProgramAccountsConfig;
 use solana_commitment_config::CommitmentLevel;
 use solana_hash::Hash;
 use solana_transaction::versioned::VersionedTransaction;
@@ -188,15 +187,6 @@ pub trait Rpc: Send + Sync {
         let _ = (commitment, min_slot);
         self.get_multiple_accounts(pubkeys).await
     }
-
-    /// Fetch program accounts with filters
-    ///
-    /// A scan is costly: the RPC walks every account the program owns.
-    async fn get_program_accounts(
-        &self,
-        program_id: &Address,
-        config: RpcProgramAccountsConfig,
-    ) -> Result<Vec<(Address, Account)>, RpcError>;
 
     // ========================================================================
     // Transaction Operations

@@ -1,19 +1,17 @@
 use crate::client::RpcClient;
-use solana_client::rpc_config::RpcProgramAccountsConfig;
-use solana_client::rpc_filter::{Memcmp, RpcFilterType};
-use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
+use solana_commitment_config::CommitmentLevel;
 use tape_rpc::{Rpc, RpcError};
 
 use tape_api::state::{
-    AccountType, Archive, Epoch, Group, Node, Stake, System, Tape,
+    Archive, Epoch, Group, Node, Stake, System, Tape,
 };
 use tape_api::program::tapedrive::{
-    self, SYSTEM_ADDRESS, ARCHIVE_ADDRESS,
+    SYSTEM_ADDRESS, ARCHIVE_ADDRESS,
     epoch_pda, group_pda, history_pda, node_pda, stake_pda, tape_pda,
 };
 
 use tape_core::spooler::GroupIndex;
-use tape_core::types::{EpochNumber, SlotNumber, TapeNumber};
+use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::address::Address;
 
 /// Fixed accounts read before the per-group ones in an epoch batch.
@@ -418,158 +416,6 @@ impl<R: Rpc> RpcClient<R> {
         result
     }
 
-    // ========================================================================
-    // Discovery Methods
-    // ========================================================================
-
-    /// Find all nodes registered in the system
-    ///
-    /// WARNING: This is an expensive operation that fetches all node accounts.
-    /// Use sparingly, especially on mainnet.
-    ///
-    /// It sends one `getProgramAccounts` request. The RPC scans every account
-    /// the program owns, and the payload grows with the registered nodes. RPC
-    /// is slow and expensive. A storage node keeps its view from the block
-    /// stream and fetches accounts around an epoch transition only. Call this
-    /// only where the block stream cannot give the answer, and say why at the
-    /// call site.
-    pub async fn get_all_nodes(&self) -> Result<Vec<(Address, Node)>, RpcError> {
-        let config = RpcProgramAccountsConfig {
-            filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                0, // Offset 0 is the discriminator
-                vec![AccountType::Node as u8],
-            ))]),
-            account_config: solana_client::rpc_config::RpcAccountInfoConfig {
-                encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
-                commitment: Some(CommitmentConfig {
-                    commitment: self.rpc().commitment(),
-                }),
-                data_slice: None,
-                min_context_slot: None,
-            },
-            with_context: None,
-            sort_results: None,
-        };
-
-        let program_id: Address = tapedrive::ID.into();
-        let accounts = self.rpc().get_program_accounts(&program_id, config).await?;
-
-        accounts
-            .into_iter()
-            .map(|(pubkey, account)| {
-                let node = Node::unpack_with_discriminator(&account.data).copied()
-                    .map_err(|e| RpcError::Deserialization(e.to_string()))?;
-                Ok((pubkey, node))
-            })
-            .collect()
-    }
-
-    /// Find all tapes registered in the system
-    ///
-    /// WARNING: This is an expensive operation that fetches all tape accounts.
-    /// Use sparingly, especially on mainnet.
-    ///
-    /// It sends one `getProgramAccounts` request. The RPC scans every account
-    /// the program owns, and the payload grows with the tapes on chain. RPC
-    /// is slow and expensive. A storage node keeps its view from the block
-    /// stream and fetches accounts around an epoch transition only. Call this
-    /// only where the block stream cannot give the answer, and say why at the
-    /// call site.
-    pub async fn get_all_tapes(&self) -> Result<Vec<(Address, Tape)>, RpcError> {
-        let config = RpcProgramAccountsConfig {
-            filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                0, // Offset 0 is the discriminator
-                vec![AccountType::Tape as u8],
-            ))]),
-            account_config: solana_client::rpc_config::RpcAccountInfoConfig {
-                encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
-                commitment: Some(CommitmentConfig {
-                    commitment: self.rpc().commitment(),
-                }),
-                data_slice: None,
-                min_context_slot: None,
-            },
-            with_context: None,
-            sort_results: None,
-        };
-
-        let program_id: Address = tapedrive::ID.into();
-        let accounts = self.rpc().get_program_accounts(&program_id, config).await?;
-
-        accounts
-            .into_iter()
-            .map(|(pubkey, account)| {
-                let tape = Tape::unpack_with_discriminator(&account.data).copied()
-                    .map_err(|e| RpcError::Deserialization(e.to_string()))?;
-                Ok((pubkey, tape))
-            })
-            .collect()
-    }
-
-    // ========================================================================
-    // ID-based Lookups
-    // ========================================================================
-
-    /// Find a Tape account by its TapeNumber.
-    ///
-    /// Uses getProgramAccounts with a memcmp filter on the id field.
-    ///
-    /// # Arguments
-    /// * `tape_number` - The unique TapeNumber assigned when the tape was created
-    ///
-    /// # Returns
-    /// The Tape account address and data, or an error if not found.
-    ///
-    /// This call is costly: it sends one `getProgramAccounts` request. The
-    /// RPC scans every account the program owns to find the one that matches,
-    /// so the work grows with the registered nodes and the tapes, and the
-    /// payload is one account. RPC is slow and expensive. A storage node
-    /// keeps its view from the block stream and fetches accounts around an
-    /// epoch transition only. Call this only where the block stream cannot
-    /// give the answer, and say why at the call site.
-    pub async fn get_tape_by_number(&self, tape_number: TapeNumber) -> Result<(Address, Tape), RpcError> {
-        // Account layout: [discriminator (8 bytes)][id (8 bytes)]...
-        let id_bytes = tape_number.as_u64().to_le_bytes();
-
-        let config = RpcProgramAccountsConfig {
-            filters: Some(vec![
-                // Filter by discriminator at offset 0
-                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                    0,
-                    vec![AccountType::Tape as u8],
-                )),
-                // Filter by TapeNumber at offset 8 (after 8-byte discriminator)
-                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
-                    8,
-                    id_bytes.to_vec(),
-                )),
-            ]),
-            account_config: solana_client::rpc_config::RpcAccountInfoConfig {
-                encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
-                commitment: Some(CommitmentConfig {
-                    commitment: self.rpc().commitment(),
-                }),
-                data_slice: None,
-                min_context_slot: None,
-            },
-            with_context: None,
-            sort_results: None,
-        };
-
-        let program_id: Address = tapedrive::ID.into();
-        let accounts = self.rpc().get_program_accounts(&program_id, config).await?;
-
-        accounts
-            .into_iter()
-            .next()
-            .map(|(pubkey, account)| {
-                let tape = Tape::unpack_with_discriminator(&account.data).copied()
-                    .map_err(|e| RpcError::Deserialization(e.to_string()))?;
-                Ok((pubkey, tape))
-            })
-            .unwrap_or(Err(RpcError::Internal(format!("Tape not found with number {}", tape_number))))
-    }
-
     /// Fetch a Tape account by its PDA address directly.
     ///
     /// This is useful when you already know the tape address (e.g., from
@@ -581,6 +427,39 @@ impl<R: Rpc> RpcClient<R> {
         let account = self.rpc().get_account(address).await?;
         Tape::unpack_with_discriminator(&account.data).copied()
             .map_err(|e| RpcError::Deserialization(e.to_string()))
+    }
+
+    /// Fetch Tape accounts by their PDA addresses, in the order given and one
+    /// request per 100 addresses. An address with no account gives `None`.
+    pub async fn get_tapes_by_address(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<Tape>>, RpcError> {
+        let mut tapes = Vec::with_capacity(addresses.len());
+        for chunk in addresses.chunks(MAX_ACCOUNTS_PER_CALL) {
+            let accounts = self.rpc().get_multiple_accounts(chunk).await?;
+
+            if accounts.len() != chunk.len() {
+                return Err(RpcError::Deserialization(format!(
+                    "tape batch returned {} accounts, expected {}",
+                    accounts.len(),
+                    chunk.len()
+                )));
+            }
+
+            for account in accounts {
+                tapes.push(match account {
+                    None => None,
+                    Some(account) => Some(
+                        Tape::unpack_with_discriminator(&account.data)
+                            .copied()
+                            .map_err(|e| RpcError::Deserialization(e.to_string()))?,
+                    ),
+                });
+            }
+        }
+
+        Ok(tapes)
     }
 
     /// Read the system row and one epoch's accounts in a single round trip.

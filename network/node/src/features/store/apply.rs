@@ -255,6 +255,7 @@ pub fn apply_event_with_seq<Db: Store>(
             })?;
         }
         ReplayableEvent::RegisterNode { node, id, .. } => {
+            store.add_registered_node(*node).map_err(store_error)?;
             let (history, _) = history_pda(*node);
             store
                 .put_tape(

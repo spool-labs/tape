@@ -149,21 +149,36 @@ impl PeerManager {
         self.add_peer(peer);
     }
 
-    /// Fetch all registered Node accounts and merge them into the peer cache.
+    /// Fetch live `Node` accounts for the given addresses (unioned with any
+    /// peers already cached) via batched `getMultipleAccounts` and merge them
+    /// into the peer cache.
     ///
-    /// This keeps gateway/read peers that hold no spool discoverable without
-    /// a dedicated on-chain GatewaySet.
-    pub async fn refresh_registered_nodes<R: Rpc>(
+    /// Keeps gateway/read peers that hold no spool discoverable from event
+    /// replay without `getProgramAccounts`.
+    pub async fn refresh_nodes_by_address<R: Rpc>(
         &self,
         rpc: &RpcClient<R>,
+        addresses: &[Address],
     ) -> Result<(), PeerManagerError> {
-        let nodes = rpc.get_all_nodes().await?;
+        let mut candidates: BTreeSet<Address> = addresses.iter().copied().collect();
+        {
+            let directory = self.lock();
+            candidates.extend(directory.peers.keys().copied());
+        }
+        candidates.remove(&Address::default());
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let ordered: Vec<Address> = candidates.into_iter().collect();
+        let accounts = rpc.get_nodes_by_address(&ordered).await?;
 
         let mut directory = self.lock();
-        for (address, node) in nodes {
-            if address == Address::default() {
+        for (address, maybe_node) in ordered.into_iter().zip(accounts) {
+            let Some(node) = maybe_node else {
                 continue;
-            }
+            };
             directory.insert(PeerNode {
                 node: address,
                 vote_authority: node.metadata.vote_authority,

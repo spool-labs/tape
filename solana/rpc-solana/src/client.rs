@@ -8,7 +8,7 @@ use solana_account::Account;
 use solana_account_decoder::{UiAccount, UiAccountEncoding};
 use solana_client::client_error::{ClientError, ClientErrorKind};
 use solana_client::nonblocking::rpc_client::RpcClient;
-use solana_client::rpc_config::{RpcAccountInfoConfig, RpcBlockConfig, RpcProgramAccountsConfig, RpcSendTransactionConfig, RpcSimulateTransactionConfig, RpcTransactionConfig};
+use solana_client::rpc_config::{RpcAccountInfoConfig, RpcBlockConfig, RpcSendTransactionConfig, RpcSimulateTransactionConfig, RpcTransactionConfig};
 use solana_client::rpc_request::{RpcError as SolanaRpcError, RpcRequest, RpcResponseErrorData};
 use solana_client::rpc_response::{Response, RpcSimulateTransactionResult};
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
@@ -1409,36 +1409,6 @@ impl Rpc for SolanaRpc {
                 None => Ok(None),
             })
             .collect()
-    }
-
-    async fn get_program_accounts(
-        &self,
-        program_id: &Address,
-        config: RpcProgramAccountsConfig,
-    ) -> Result<Vec<(Address, Account)>, RpcError> {
-        let solana_program_id: Pubkey = (*program_id).into();
-
-        let accounts = self
-            .with_retry("getProgramAccounts", move |client| {
-                let config = config.clone();
-                async move {
-                    client
-                        .get_program_ui_accounts_with_config(&solana_program_id, config)
-                        .await
-                        .map_err(Self::convert_error)
-                }
-            })
-            .await?;
-
-        let mut out = Vec::with_capacity(accounts.len());
-        for (address, account) in accounts {
-            let account = account.to_account().ok_or_else(|| {
-                RpcError::Deserialization("program account was not binary-decodable".to_string())
-            })?;
-            out.push((address.into(), account));
-        }
-
-        Ok(out)
     }
 
     async fn send_transaction(
