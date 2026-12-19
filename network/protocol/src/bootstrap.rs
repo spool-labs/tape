@@ -8,22 +8,18 @@
 //! 2. Blocks from the snapshot handoff slot forward, parsed via `tape_replay`.
 //!
 //! Centralizing snapshot discovery, epoch handoff slot calculation, snapshot
-//! epoch replay, block-range replay, and address catalog projection here keeps
-//! every service self-contained without `getProgramAccounts` or cross-service
-//! HTTP dependencies.
+//! epoch replay, and block-range replay here keeps every service self-contained
+//! without `getProgramAccounts`, periodic tape scans, or cross-service HTTP
+//! dependencies.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
 use tape_api::program::tapedrive::snapshot_tape_pda;
-use tape_core::encoding::ErasureCode;
-use tape_core::snapshot::replay::{ReplayableEvent, SnapshotLog};
-use tape_core::tape::TapeFlags;
 use tape_core::types::{EpochNumber, SlotNumber};
-use tape_crypto::address::Address;
-use tape_replay::{parse, ParseError, ParsedBlock, TapedriveEvent};
+use tape_replay::wire::Block;
+use tape_replay::ParseError;
 use tape_rpc::{CommitmentLevel, Rpc, RpcError};
 use tape_rpc_client::RpcClient;
 use tokio_util::sync::CancellationToken;
@@ -149,6 +145,23 @@ pub async fn post_snapshot_start_slot<R: Rpc>(
     Ok(snapshot_end_slot.min(next_start))
 }
 
+/// Return `Some(snapshot_epoch)` while `slot` is inside the snapshot-to-live
+/// overlap window (`slot <= snapshot_end`), and `None` past `snapshot_end`.
+///
+/// Mirrors the overlap rule used by the explorer and node ingestors so events
+/// already covered by `snapshot_epoch` are skipped across
+/// `[next_epoch.start_slot, snapshot_end]`.
+pub fn snapshot_filter_epoch(
+    snapshot_epoch: Option<EpochNumber>,
+    snapshot_end: Option<SlotNumber>,
+    slot: SlotNumber,
+) -> Option<EpochNumber> {
+    match (snapshot_epoch, snapshot_end) {
+        (Some(epoch), Some(end)) if slot <= end => Some(epoch),
+        _ => None,
+    }
+}
+
 /// Fetch and verify a single finalized epoch snapshot from committee peers
 /// against the on-chain committed snapshot tape root.
 pub async fn fetch_snapshot_epoch<R: Rpc, A: Api + 'static>(
@@ -206,8 +219,10 @@ where
     Ok(last)
 }
 
-/// Fetch and parse every produced block in `[start_slot, end_slot]` in slot
-/// order, invoking `on_block` for each parsed block.
+/// Fetch every produced block in `[start_slot, end_slot]` in slot order,
+/// invoking `on_block` with each raw `wire::Block` so callers can parse and
+/// capture directly via `tape_replay::parse_and_merge_with_sources` +
+/// `tape_replay::capture_block`.
 ///
 /// Skipped slots are ignored. Returns the highest slot scanned (or `None` when
 /// `start_slot > end_slot`).
@@ -215,13 +230,12 @@ pub async fn replay_block_range<R, F, Fut, E>(
     rpc: &RpcClient<R>,
     start_slot: SlotNumber,
     end_slot: SlotNumber,
-    profile: ErasureCode,
     cancel: &CancellationToken,
     mut on_block: F,
 ) -> Result<Option<SlotNumber>, E>
 where
     R: Rpc,
-    F: FnMut(SlotNumber, ParsedBlock) -> Fut,
+    F: FnMut(SlotNumber, Block) -> Fut,
     Fut: Future<Output = Result<(), E>>,
     E: From<BootstrapError>,
 {
@@ -267,9 +281,7 @@ where
             }
             let (slot, maybe_block) = fetched?;
             if let Some(block) = maybe_block {
-                let parsed = parse(&block, profile)
-                    .map_err(|source| BootstrapError::Parse { slot, source })?;
-                on_block(slot, parsed).await?;
+                on_block(slot, block).await?;
             }
         }
 
@@ -277,131 +289,6 @@ where
     }
 
     Ok(Some(end_slot))
-}
-
-/// Lightweight in-memory projection of all registered node addresses and live
-/// user tape addresses reconstructed purely from `ProtocolState`, finalized
-/// snapshot logs, and live `TapedriveEvent` streams.
-///
-/// Used by read-only views (dashboard) and one-shot CLIs (`tape-admin`) to
-/// enumerate accounts for batched `getMultipleAccounts` hydration without
-/// `getProgramAccounts` or external indexers.
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub struct AddressCatalog {
-    nodes: BTreeSet<Address>,
-    tapes: BTreeSet<Address>,
-}
-
-impl AddressCatalog {
-    /// Seed node addresses from the current and previous epoch holder sets.
-    pub fn seed_holders(&mut self, state: &ProtocolState) {
-        for holder in state.current.holders() {
-            self.insert_node(holder.node);
-        }
-        if let Some(previous) = &state.previous {
-            for holder in previous.holders() {
-                self.insert_node(holder.node);
-            }
-        }
-    }
-
-    /// Project a finalized epoch snapshot log into the catalog.
-    pub fn apply_snapshot_log(&mut self, log: &SnapshotLog) {
-        for entry in &log.entries {
-            for record in &entry.records {
-                self.apply_replayable_event(&record.event);
-            }
-        }
-    }
-
-    /// Project one canonical `ReplayableEvent` into the catalog.
-    pub fn apply_replayable_event(&mut self, event: &ReplayableEvent) {
-        match event {
-            ReplayableEvent::RegisterNode { node, .. }
-            | ReplayableEvent::JoinCommittee { node, .. } => {
-                self.insert_node(*node);
-            }
-            ReplayableEvent::ReserveTape { tape, flags, .. } => {
-                if flags & TapeFlags::SYSTEM == 0 {
-                    self.insert_tape(*tape);
-                }
-            }
-            ReplayableEvent::RenewTape { tape, .. }
-            | ReplayableEvent::ExtendTape { tape, .. } => {
-                self.insert_tape(*tape);
-            }
-            ReplayableEvent::CloseTape { tape, .. } => {
-                self.tapes.remove(tape);
-            }
-            _ => {}
-        }
-    }
-
-    /// Project live events parsed from a block into the catalog.
-    pub fn apply_events(&mut self, events: &[TapedriveEvent]) {
-        for event in events {
-            match event {
-                TapedriveEvent::NodeRegistered(registered) => {
-                    self.insert_node(registered.node);
-                }
-                TapedriveEvent::NodeJoinedCommittee(joined) => {
-                    self.insert_node(joined.node);
-                }
-                TapedriveEvent::TapeReserved(reserved) => {
-                    if reserved.flags & TapeFlags::SYSTEM == 0 {
-                        self.insert_tape(reserved.tape);
-                    }
-                }
-                TapedriveEvent::TapeRenewed(renewed) => {
-                    self.insert_tape(renewed.tape);
-                }
-                TapedriveEvent::TapeExtended(extended) => {
-                    self.insert_tape(extended.tape);
-                }
-                TapedriveEvent::TapeClosed(closed) => {
-                    self.tapes.remove(&closed.tape);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Merge another catalog into this one (union of nodes and tapes).
-    pub fn merge(&mut self, other: &AddressCatalog) {
-        self.nodes.extend(other.nodes.iter().copied());
-        self.tapes.extend(other.tapes.iter().copied());
-    }
-
-    /// All discovered non-default node addresses, in deterministic order.
-    pub fn nodes(&self) -> Vec<Address> {
-        self.nodes.iter().copied().collect()
-    }
-
-    /// All discovered non-default, non-closed user tape addresses, in
-    /// deterministic order.
-    pub fn tapes(&self) -> Vec<Address> {
-        self.tapes.iter().copied().collect()
-    }
-
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn tape_count(&self) -> usize {
-        self.tapes.len()
-    }
-
-    fn insert_node(&mut self, address: Address) {
-        if address != Address::default() {
-            self.nodes.insert(address);
-        }
-    }
-
-    fn insert_tape(&mut self, address: Address) {
-        if address != Address::default() {
-            self.tapes.insert(address);
-        }
-    }
 }
 
 async fn is_snapshot_finalized<R: Rpc>(
@@ -413,184 +300,5 @@ async fn is_snapshot_finalized<R: Rpc>(
         Ok(tape) => Ok(tape.is_snapshot_tape(epoch)),
         Err(RpcError::AccountNotFound(_)) => Ok(false),
         Err(error) => Err(error),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use bytemuck::Zeroable;
-    use tape_api::event::{NodeJoinedCommittee, NodeRegistered, TapeClosed, TapeRenewed, TapeReserved};
-    use tape_api::state::{Epoch, Group};
-    use tape_core::snapshot::replay::{ReplayRecord, SnapshotEntry, SnapshotLog};
-    use tape_core::types::coin::TAPE;
-    use tape_core::types::{NodeId, StorageUnits, TapeNumber};
-    use tape_crypto::tx::Txid;
-
-    use super::*;
-    use crate::EpochBundle;
-
-    fn addr(byte: u8) -> Address {
-        Address::from([byte; 32])
-    }
-
-    fn record(event: ReplayableEvent) -> ReplayRecord {
-        ReplayRecord {
-            event,
-            tx_id: Txid::default(),
-            actor: None,
-        }
-    }
-
-    fn holding(addresses: &[Address]) -> EpochBundle {
-        let mut group = Group::zeroed();
-        for (slot, address) in addresses.iter().enumerate() {
-            group.spools[slot].node = *address;
-        }
-        EpochBundle::new(Epoch::zeroed(), vec![group])
-    }
-
-    #[test]
-    fn catalog_projects_snapshot_events_and_filters_system_tapes() {
-        let mut catalog = AddressCatalog::default();
-        let node1 = addr(1);
-        let node2 = addr(2);
-        let user_tape = addr(10);
-        let closed_tape = addr(11);
-        let sys_tape = addr(12);
-
-        let log = SnapshotLog {
-            epoch: EpochNumber(0),
-            start_slot: SlotNumber(0),
-            end_slot: SlotNumber(10),
-            entries: vec![SnapshotEntry {
-                slot: SlotNumber(1),
-                block_time: None,
-                records: vec![
-                    record(ReplayableEvent::RegisterNode {
-                        authority: addr(20),
-                        node: node1,
-                        id: NodeId(1),
-                    }),
-                    record(ReplayableEvent::RegisterNode {
-                        authority: addr(21),
-                        node: Address::default(),
-                        id: NodeId(2),
-                    }),
-                    record(ReplayableEvent::JoinCommittee {
-                        node: node2,
-                        stake: TAPE(0),
-                        vote_authority: addr(22),
-                        preferences: tape_core::system::NodePreferences::zeroed(),
-                        activation_epoch: EpochNumber(1),
-                    }),
-                    record(ReplayableEvent::ReserveTape {
-                        tape: user_tape,
-                        id: TapeNumber(1),
-                        flags: 0,
-                        authority: addr(30),
-                        capacity: StorageUnits(1024),
-                        active_epoch: EpochNumber(0),
-                        expiry_epoch: EpochNumber(5),
-                        cost: TAPE(0),
-                        burned: TAPE(0),
-                        scheduled: TAPE(0),
-                    }),
-                    record(ReplayableEvent::ReserveTape {
-                        tape: closed_tape,
-                        id: TapeNumber(2),
-                        flags: 0,
-                        authority: addr(31),
-                        capacity: StorageUnits(1024),
-                        active_epoch: EpochNumber(0),
-                        expiry_epoch: EpochNumber(5),
-                        cost: TAPE(0),
-                        burned: TAPE(0),
-                        scheduled: TAPE(0),
-                    }),
-                    record(ReplayableEvent::ReserveTape {
-                        tape: sys_tape,
-                        id: TapeNumber(3),
-                        flags: TapeFlags::SYSTEM,
-                        authority: addr(32),
-                        capacity: StorageUnits(0),
-                        active_epoch: EpochNumber(0),
-                        expiry_epoch: EpochNumber(u64::MAX),
-                        cost: TAPE(0),
-                        burned: TAPE(0),
-                        scheduled: TAPE(0),
-                    }),
-                    record(ReplayableEvent::CloseTape {
-                        tape: closed_tape,
-                        id: TapeNumber(2),
-                        epoch: EpochNumber(0),
-                    }),
-                ],
-            }],
-        };
-
-        catalog.apply_snapshot_log(&log);
-
-        assert_eq!(catalog.nodes(), vec![node1, node2]);
-        assert_eq!(catalog.tapes(), vec![user_tape]);
-    }
-
-    #[test]
-    fn catalog_projects_live_events_and_holders() {
-        let mut catalog = AddressCatalog::default();
-        let holder_curr = addr(1);
-        let holder_prev = addr(2);
-        let live_node = addr(3);
-        let joined_node = addr(4);
-        let tape_live = addr(10);
-        let tape_closed = addr(11);
-        let tape_renewed = addr(12);
-        let tape_sys = addr(13);
-
-        let state = ProtocolState {
-            current: holding(&[holder_curr, Address::default()]),
-            previous: Some(holding(&[holder_prev])),
-            ..ProtocolState::default()
-        };
-        catalog.seed_holders(&state);
-
-        catalog.apply_events(&[
-            TapedriveEvent::NodeRegistered(NodeRegistered {
-                node: live_node,
-                ..NodeRegistered::zeroed()
-            }),
-            TapedriveEvent::NodeJoinedCommittee(NodeJoinedCommittee {
-                node: joined_node,
-                ..NodeJoinedCommittee::zeroed()
-            }),
-            TapedriveEvent::TapeReserved(TapeReserved {
-                tape: tape_live,
-                flags: 0,
-                ..TapeReserved::zeroed()
-            }),
-            TapedriveEvent::TapeReserved(TapeReserved {
-                tape: tape_closed,
-                flags: 0,
-                ..TapeReserved::zeroed()
-            }),
-            TapedriveEvent::TapeReserved(TapeReserved {
-                tape: tape_sys,
-                flags: TapeFlags::SYSTEM,
-                ..TapeReserved::zeroed()
-            }),
-            TapedriveEvent::TapeClosed(TapeClosed {
-                tape: tape_closed,
-                ..TapeClosed::zeroed()
-            }),
-            TapedriveEvent::TapeRenewed(TapeRenewed {
-                tape: tape_renewed,
-                ..TapeRenewed::zeroed()
-            }),
-        ]);
-
-        assert_eq!(
-            catalog.nodes(),
-            vec![holder_curr, holder_prev, live_node, joined_node]
-        );
-        assert_eq!(catalog.tapes(), vec![tape_live, tape_renewed]);
     }
 }

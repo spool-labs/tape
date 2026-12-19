@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use bytemuck::Zeroable;
 use tape_api::state::{Epoch, Group, System};
 use tape_core::erasure::MAX_GROUP_SIZE;
-use tape_core::snapshot::replay::{ReplayableEvent, SnapshotEntry};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, VIRTUAL_GROUP_COUNT};
 use tape_core::system::{EpochPhase, Spool};
 use tape_core::types::network::NetworkAddress;
@@ -174,33 +173,6 @@ impl ProtocolState {
             || self.next_joined.is_active(node)
     }
 
-    /// Record a join event. True when it joined the node to the next epoch,
-    /// which is the only epoch a join can still change.
-    ///
-    /// The set orders a node that holds a spool in the current epoch ahead of
-    /// an equal stake that holds none. This call reads that from the current
-    /// epoch's holders, so a state's set is filled through it.
-    pub fn apply_join(&self, epoch: EpochNumber, joined: Joined) -> bool {
-        if epoch != self.epoch().next() {
-            return false;
-        }
-        let is_holder = self.find_holder(joined.node).is_some();
-        self.next_joined.insert(joined, is_holder);
-        true
-    }
-
-    /// Record an eviction event. True when the eviction is new for the next
-    /// epoch.
-    pub fn apply_eviction(&self, epoch: EpochNumber, node: Address) -> bool {
-        epoch == self.epoch().next() && self.next_joined.remove(node)
-    }
-
-    /// Record a landed standby vote. True when the vote is new for the current
-    /// epoch.
-    pub fn apply_standby(&self, epoch: EpochNumber, standby: Address, spool: SpoolIndex) -> bool {
-        epoch == self.epoch() && self.standbys.insert(standby, spool)
-    }
-
     /// True when the node was evicted from the next epoch
     pub fn is_evicted(&self, node: Address) -> bool {
         self.next_joined.is_evicted(node)
@@ -234,20 +206,6 @@ impl ProtocolState {
             return Vec::new();
         }
         self.standbys.spools_for_standby(node)
-    }
-
-    /// Replay the current epoch's stored events into the next epoch's
-    /// joined set and the current epoch's standby pool, in block order
-    ///
-    /// A fetched state has no joins, evictions or standbys. A node that comes
-    /// up fetches its state, then calls this once with its event log for the
-    /// current epoch.
-    pub fn replay_events(&self, entries: &[SnapshotEntry]) {
-        for entry in entries {
-            for record in &entry.records {
-                self.replay_event(&record.event);
-            }
-        }
     }
 
     /// Where each virtual group lives in the current epoch, once a group is live.
@@ -418,51 +376,6 @@ impl ProtocolState {
         self.previous_groups()
             .map(|groups| groups.member_count(group))
             .unwrap_or_default()
-    }
-
-    fn replay_event(&self, event: &ReplayableEvent) {
-        match event {
-            ReplayableEvent::JoinCommittee { node, stake, preferences, activation_epoch, .. } => {
-                let joined = Joined { node: *node, stake: *stake, preferences: *preferences };
-                self.apply_join(*activation_epoch, joined);
-            }
-            ReplayableEvent::NodeEvicted { node, target_epoch } => {
-                self.apply_eviction(*target_epoch, *node);
-            }
-            ReplayableEvent::StandbyVoted { standby, spool, epoch } => {
-                self.apply_standby(*epoch, *standby, *spool);
-            }
-            ReplayableEvent::Track(_)
-            | ReplayableEvent::BlockProposed { .. }
-            | ReplayableEvent::DeleteTrack { .. }
-            | ReplayableEvent::InvalidateTrack { .. }
-            | ReplayableEvent::AdvanceEpoch { .. }
-            | ReplayableEvent::SyncSpool { .. }
-            | ReplayableEvent::ReserveTape { .. }
-            | ReplayableEvent::CloseTape { .. }
-            | ReplayableEvent::ExtendTape { .. }
-            | ReplayableEvent::RegisterNode { .. }
-            | ReplayableEvent::SnapshotFinalized { .. }
-            | ReplayableEvent::AssignmentFinalized { .. }
-            | ReplayableEvent::StakeDeposited { .. }
-            | ReplayableEvent::StakeUnlockRequested { .. }
-            | ReplayableEvent::StakeWithdrawn { .. }
-            | ReplayableEvent::VoteProposed { .. }
-            | ReplayableEvent::VoteRecorded { .. }
-            | ReplayableEvent::SetTapeDelegate { .. }
-            | ReplayableEvent::RewindTape { .. }
-            | ReplayableEvent::RenewTape { .. }
-            | ReplayableEvent::PermissionCreated(_)
-            | ReplayableEvent::PermissionClosed(_)
-            | ReplayableEvent::TapeKeyRotated { .. }
-            | ReplayableEvent::SetNodeName { .. }
-            | ReplayableEvent::SetNodeNetworkAddress { .. }
-            | ReplayableEvent::SetNodeNetworkTls { .. }
-            | ReplayableEvent::SetNodeVoteAuthority { .. }
-            | ReplayableEvent::SetNodeAuthority { .. }
-            | ReplayableEvent::SetNodeCommissionRate { .. }
-            | ReplayableEvent::SetNodePreference { .. } => {}
-        }
     }
 
     fn current_groups(&self) -> Option<EpochGroups<'_>> {
@@ -696,7 +609,7 @@ mod tests {
     use super::*;
     use bytemuck::Zeroable;
     use tape_core::erasure::MAX_GROUP_SIZE;
-    use tape_core::snapshot::replay::ReplayRecord;
+    use tape_core::snapshot::replay::{ReplayRecord, ReplayableEvent, SnapshotEntry};
     use tape_core::system::{NodePreferences, Spool};
     use tape_core::types::coin::TAPE;
     use tape_core::types::SlotNumber;

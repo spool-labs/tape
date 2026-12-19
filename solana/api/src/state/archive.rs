@@ -52,6 +52,18 @@ impl Archive {
         let layout = self.schedule.layout()?;
         Ok(layout.expiry_for(requested, self.max_reservation_epochs))
     }
+
+    /// The capacity reserved for the current epoch (the first row of the
+    /// archive's schedule, or zero when the schedule has no active layout).
+    pub fn current_reserved(&self) -> StorageUnits {
+        let Ok(layout) = self.schedule.layout() else {
+            return StorageUnits::zero();
+        };
+        match layout.all_rows().next() {
+            Some(row) => self.schedule.rows[row.slot()].reserved(),
+            None => StorageUnits::zero(),
+        }
+    }
 }
 
 tape_solana::state!(AccountType, Archive);

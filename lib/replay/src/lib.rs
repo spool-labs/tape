@@ -45,7 +45,7 @@ pub use block::{
     pair_events, parse, parse_and_merge, parse_and_merge_with_sources, parse_events,
     PairedInstruction, ParsedBlock, ParsedInstructionWithSource, ParsedTransaction,
 };
-pub use capture::{capture_block, CaptureOutput, CapturedEvent, RawTrack};
+pub use capture::{capture_block, capture_sourced, CaptureOutput, CapturedEvent, RawTrack};
 pub use error::ParseError;
 pub use event::{parse_event_data, TapedriveEvent};
 pub use instruction::{EmittedInstruction, ParsedInstruction, RawInstruction};

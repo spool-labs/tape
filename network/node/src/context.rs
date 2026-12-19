@@ -170,8 +170,8 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
     }
 
     /// Add the holders the peer directory does not know, then load live `Node`
-    /// accounts for all known holders and replay-discovered registered nodes
-    /// via batched `getMultipleAccounts`.
+    /// accounts for self, holders, and replay-discovered registered nodes via
+    /// batched `getMultipleAccounts`.
     ///
     /// A Node account that loads replaces the entry. A peer the directory
     /// knows keeps its entry until then, since an address or key patched from
@@ -179,13 +179,14 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
     /// holder the directory did not know stays reachable at its Group entry.
     pub async fn refresh_peers(&self) -> Result<(), PeerManagerError> {
         self.peer_manager.add_unknown_holders(&self.state());
-        let registered = match self.store.registered_nodes() {
+        let mut registered = match self.store.registered_nodes() {
             Ok(nodes) => nodes,
             Err(error) => {
                 tracing::warn!(%error, "failed to list registered nodes from store; hydrating cached peers only");
                 Vec::new()
             }
         };
+        registered.push(self.node_address);
         self.peer_manager
             .refresh_nodes_by_address(&self.rpc, &registered)
             .await

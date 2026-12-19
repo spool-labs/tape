@@ -50,7 +50,9 @@ pub trait MetaOps {
     fn get_node_id(&self) -> Result<Option<NodeId>>;
     fn set_node_id(&self, id: NodeId) -> Result<()>;
 
-    // Registered nodes
+    // Registered node addresses learned from RegisterNode events during
+    // snapshot and live block replay (used to hydrate live Node accounts via
+    // getMultipleAccounts without getProgramAccounts).
     fn add_registered_node(&self, node: Address) -> Result<()>;
     fn registered_nodes(&self) -> Result<Vec<Address>>;
 

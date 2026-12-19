@@ -4,14 +4,13 @@ use bytemuck::Zeroable;
 use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_api::event::{
-    AssignmentFinalized, EpochCreated, NodeEvicted, NodeJoinedCommittee, NodeRegistered,
-    PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, VoteRecorded,
+    AssignmentFinalized, EpochCommitted, EpochCreated, NodeEvicted, NodeJoinedCommittee,
+    NodeRegistered, PoolAdvanced, SnapshotFinalized, SpoolSynced, StandbyVoted, VoteRecorded,
 };
-use tape_api::state::Epoch;
 use tape_replay::ParsedInstruction;
 use tape_peer_manager::PeerNode;
 use tape_core::types::coin::TAPE;
-use tape_core::system::{EpochPhase, NodePreferences, VoteKind};
+use tape_core::system::NodePreferences;
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_core::types::{EpochNumber, SlotNumber};
@@ -230,41 +229,21 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         next_nonce: Hash,
     ) -> Result<(), NodeError> {
         let mut state = (*self.context.state()).clone();
-        if state.epoch() != epoch {
+        let inst = ParsedInstruction::CommitEpoch {
+            event: EpochCommitted {
+                epoch,
+                next_nonce,
+                ..EpochCommitted::zeroed()
+            },
+        };
+        if !state.apply_instruction(&inst) {
             debug!(
                 event_epoch = epoch.0,
                 local_epoch = state.epoch().0,
-                "ignoring commit epoch for non-current epoch"
+                "ignoring commit epoch for non-current or missing next epoch"
             );
             return Ok(());
         }
-
-        // Blocks are handled in order, so every join the program accepted
-        // before this commit is already in the set.
-        state.current.epoch.state.phase = EpochPhase::Closing as u64;
-        state.has_closed_joins = true;
-
-        let next_epoch = epoch.next();
-        let Some(next) = state.next_epoch.as_mut() else {
-            warn!(
-                epoch = epoch.0,
-                next_epoch = next_epoch.0,
-                "commit epoch observed but next epoch is missing from local protocol state"
-            );
-            return Ok(());
-        };
-
-        if next.id != next_epoch {
-            warn!(
-                epoch = epoch.0,
-                expected_next_epoch = next_epoch.0,
-                local_next_epoch = next.id.0,
-                "commit epoch observed but local next epoch does not match"
-            );
-            return Ok(());
-        }
-
-        next.nonce = next_nonce;
 
         self.context.set_state(state)?;
 
@@ -278,28 +257,11 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
 
     pub async fn handle_create_epoch(&self, event: EpochCreated) -> Result<(), NodeError> {
         let mut state = (*self.context.state()).clone();
-        let expected_next = state.epoch().next();
-        let expected_candidate = state.epoch().saturating_add(EpochNumber(2));
-
-        if event.epoch == expected_next {
-            if state
-                .next_epoch
-                .as_ref().is_none_or(|epoch| epoch.id != event.epoch)
-            {
-                let mut epoch = Epoch::zeroed();
-                epoch.id = event.epoch;
-                state.next_epoch = Some(epoch);
-            }
-        } else if event.epoch == expected_candidate {
-            if state
-                .candidate_epoch
-                .as_ref().is_none_or(|epoch| epoch.id != event.epoch)
-            {
-                let mut epoch = Epoch::zeroed();
-                epoch.id = event.epoch;
-                state.candidate_epoch = Some(epoch);
-            }
-        } else {
+        let inst = ParsedInstruction::CreateEpoch {
+            epoch: event.epoch,
+            event,
+        };
+        if !state.apply_instruction(&inst) {
             debug!(
                 event_epoch = event.epoch.0,
                 current_epoch = state.epoch().0,
@@ -321,20 +283,14 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         );
 
         let mut state = (*self.context.state()).clone();
-        if state.epoch() != event.epoch {
-            return Ok(());
-        }
-
-        let spool = event.spool;
-        let Some(position) = event.group.position_of(spool) else {
-            return Ok(());
+        let inst = ParsedInstruction::SyncSpool {
+            node: event.node,
+            spool: event.spool.0,
+            event,
         };
-
-        if !state.current.mark_synced(event.group, position) {
+        if !state.apply_instruction(&inst) {
             return Ok(());
         }
-
-        apply_event_phase(&mut state, event.phase);
 
         self.context.set_state(state)?;
         Ok(())
@@ -488,27 +444,17 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
     }
 
     pub async fn handle_snapshot_vote(&self, event: VoteRecorded) -> Result<(), NodeError> {
-        if event.kind != VoteKind::Snapshot as u64 || event.signed_groups != event.total_groups {
-            return Ok(());
-        }
-
-        let target_epoch = event.target_epoch;
         let mut state = (*self.context.state()).clone();
-        if state.epoch() != event.voting_epoch {
+        let inst = ParsedInstruction::VoteSnapshot {
+            hash: event.hash,
+            group: event.group,
+            submitter: Address::default(),
+            event,
+        };
+        if !state.apply_instruction(&inst) {
             return Ok(());
         }
-
-        // Record the canonical snapshot hash; FinalizeSnapshot moves the epoch to Active.
-        if let Some(previous) = state
-            .previous
-            .as_mut()
-            .filter(|previous| previous.epoch.id == target_epoch)
-        {
-            previous.epoch.snapshot_hash = event.hash;
-        }
-
         self.context.set_state(state)?;
-
         Ok(())
     }
 
@@ -516,23 +462,15 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         &self,
         event: SnapshotFinalized,
     ) -> Result<(), NodeError> {
-        let voting_epoch = event.epoch.next();
         let mut state = (*self.context.state()).clone();
-        if state.epoch() != voting_epoch {
+        let inst = ParsedInstruction::FinalizeSnapshot {
+            epoch: event.epoch,
+            event,
+        };
+        if !state.apply_instruction(&inst) {
             return Ok(());
         }
-
-        state.current.epoch.state.phase = EpochPhase::Active as u64;
-        if let Some(previous) = state
-            .previous
-            .as_mut()
-            .filter(|previous| previous.epoch.id == event.epoch)
-        {
-            previous.epoch.snapshot_hash = event.hash;
-        }
-
         self.context.set_state(state)?;
-
         Ok(())
     }
 
@@ -546,27 +484,19 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         root: Hash,
         settings: NodePreferences,
     ) -> Result<(), NodeError> {
-        if event.kind != VoteKind::Assignment as u64 || event.signed_groups != event.total_groups {
-            return Ok(());
-        }
-
-        let target_epoch = event.target_epoch;
         let mut state = (*self.context.state()).clone();
-        if state.epoch() != event.voting_epoch {
+        let inst = ParsedInstruction::VoteAssignment {
+            hash: event.hash,
+            group: event.group,
+            submitter: Address::default(),
+            root,
+            settings,
+            event,
+        };
+        if !state.apply_instruction(&inst) {
             return Ok(());
         }
-
-        if let Some(next) = state
-            .next_epoch
-            .as_mut()
-            .filter(|next| next.id == target_epoch)
-        {
-            next.assignment_hash = root;
-            next.preferences = settings;
-        }
-
         self.context.set_state(state)?;
-
         Ok(())
     }
 
@@ -575,30 +505,16 @@ ProtocolStateHandlers<Db, Cluster, Blockchain> {
         event: AssignmentFinalized,
     ) -> Result<(), NodeError> {
         let mut state = (*self.context.state()).clone();
-
-        if let Some(next) = state
-            .next_epoch
-            .as_mut()
-            .filter(|next| next.id == event.epoch)
-        {
-            next.assignment_hash = event.hash;
-            next.total_groups = event.total_groups;
-            next.total_assigned = event.total_assigned;
+        let inst = ParsedInstruction::FinalizeGroup {
+            epoch: event.epoch,
+            group: event.group,
+            event,
+        };
+        if !state.apply_instruction(&inst) {
+            return Ok(());
         }
-
         self.context.set_state(state)?;
-
         Ok(())
-    }
-}
-
-fn apply_event_phase(state: &mut tape_protocol::ProtocolState, phase: u64) {
-    let Ok(event_phase) = EpochPhase::try_from(phase) else {
-        return;
-    };
-
-    if event_phase >= state.phase() {
-        state.current.epoch.state.phase = phase;
     }
 }
 

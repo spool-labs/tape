@@ -10309,6 +10309,7 @@ dependencies = [
  "tape-peer-http",
  "tape-peer-manager",
  "tape-protocol",
+ "tape-replay",
  "tape-rpc",
  "tape-rpc-client",
  "tape-rpc-solana",

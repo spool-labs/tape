@@ -16,7 +16,7 @@ use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
 use tape_crypto::Hash;
 
-use crate::{ParseError, ParsedInstruction};
+use crate::{ParseError, ParsedInstruction, ParsedInstructionWithSource};
 
 /// An event captured from a parsed instruction, ready for replay
 pub struct CapturedEvent {
@@ -71,6 +71,44 @@ pub fn capture_block(
         })?;
 
         let Some(captured) = capture_instruction(&mut current_epoch, instruction, tx_id, profile)?
+        else {
+            continue;
+        };
+        if snapshot_epoch.is_some_and(|applied| captured.event.epoch <= applied) {
+            skipped += 1;
+            continue;
+        }
+        if let Some(raw_track) = captured.raw_track {
+            raw_tracks.push(raw_track);
+        }
+        events.push(captured.event);
+    }
+
+    Ok(CaptureOutput {
+        next_epoch: current_epoch,
+        events,
+        raw_tracks,
+        skipped,
+    })
+}
+
+/// Capture replayable events directly from sourced instructions (as returned by
+/// [`crate::parse_and_merge_with_sources`]), avoiding parallel `instructions`
+/// and `tx_ids` vector splits at callers.
+pub fn capture_sourced(
+    initial_epoch: EpochNumber,
+    snapshot_epoch: Option<EpochNumber>,
+    sourced: &[ParsedInstructionWithSource],
+    profile: ErasureCode,
+) -> Result<CaptureOutput, ParseError> {
+    let mut current_epoch = initial_epoch;
+    let mut events = Vec::new();
+    let mut raw_tracks = Vec::new();
+    let mut skipped = 0usize;
+
+    for entry in sourced {
+        let Some(captured) =
+            capture_instruction(&mut current_epoch, &entry.instruction, entry.tx_id, profile)?
         else {
             continue;
         };
@@ -849,7 +887,7 @@ mod tests {
     use tape_crypto::Hash;
 
     use super::{capture_block, CaptureOutput};
-    use crate::{ParseError, ParsedInstruction};
+    use crate::{ParseError, ParsedInstruction, ParsedInstructionWithSource};
 
     fn blob_encoding(slices: &[Vec<u8>]) -> BlobEncoding {
         let leaves =
