@@ -25,9 +25,11 @@
 # Remote localnet deployment (see tools/tape-network/README.md):
 #   make admin        - Build tape-admin release binary
 #   make network      - Build tape-network release binary
+#   make ctl          - Build tape-ctl (operator) CLI release binary
 #   make tape         - Build tape (end-user) CLI release binary
 #   make node-linux   - Build tape-node for x86_64 Linux (native on Linux; on
 #                       macOS builds inside a linux container via docker)
+#   make ctl-linux    - Same, for tape-ctl
 #   make node-rocks-linux - Same, for the RocksDB node, as tape-node-rocks
 #   make migrate-linux - Same, for tape-migrate
 #   make cache-linux  - Same, for rpc-cache
@@ -35,10 +37,10 @@
 #   make explorer-linux - The live explorer: server and browser app, by dx
 #   make dashboard-linux - The live dashboard: server and browser app, by dx
 #   make moderation-linux - Same, for tape-moderation
-#   make linux-binaries - All five Linux deploy binaries
+#   make linux-binaries - All six Linux deploy binaries
 #   make deploy-tools - All of the above plus the Solana programs
-#   make install      - `cargo install` tape-node, tape-admin, tape-network, and
-#                       tape into ~/.cargo/bin
+#   make install      - `cargo install` tape-node, tape-ctl, tape-admin,
+#                       tape-network, and tape into ~/.cargo/bin
 #   make uninstall    - Remove every installed tape binary
 #
 # Optional overrides:
@@ -80,7 +82,7 @@ EXPLORER_RPC ?= http://$(CACHE_BIND)?api=$(CACHE_API_KEY)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer explorer-check explorer-dev cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network tape tape-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
+.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer explorer-check explorer-dev cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network ctl tape tape-linux ctl-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
 
 programs:
 	$(MAKE) -C $(PROGRAMS_DIR) build
@@ -216,6 +218,9 @@ admin:
 network:
 	cargo build --release -p tape-network
 
+ctl:
+	cargo build --release -p tape-ctl
+
 tape:
 	cargo build --release -p tape
 
@@ -263,6 +268,9 @@ endif
 
 node-linux:
 	$(call linux-cargo,.,--features metrics -p tape-node,tape-node)
+
+ctl-linux:
+	$(call linux-cargo,.,-p tape-ctl,tape-ctl)
 
 # The RocksDB node, under a name of its own. The ansible trees deploy
 # tape-node from this directory, and this build leaves that file alone.
@@ -368,7 +376,7 @@ dashboard-dev:
 moderation-linux:
 	$(call linux-cargo,.,-p tape-moderation,tape-moderation)
 
-linux-binaries: node-linux cache-linux gateway-linux explorer-linux moderation-linux
+linux-binaries: node-linux ctl-linux cache-linux gateway-linux explorer-linux moderation-linux
 
 # Timed S3 upload plus read-after-write against a live gateway: PUT, wait for
 # the gateway to serve the uploaded version (etag match), GET it back and
@@ -403,16 +411,18 @@ s3-bench:
 		then echo "verify: read-back matches upload"; \
 		else echo "verify: MISMATCH" >&2; exit 1; fi
 
-deploy-tools: programs admin network tape linux-binaries
+deploy-tools: programs admin network ctl tape linux-binaries
 
 install:
 	cargo install --locked --force --features metrics --path network/node
+	cargo install --locked --force --path cli/ctl
 	cargo install --locked --force --path tools/tape-admin
 	cargo install --locked --force --path tools/tape-network
-	cargo install --locked --force --path tools/tape
+	cargo install --locked --force --path cli/tape
 
 uninstall:
 	cargo uninstall tape-node
+	cargo uninstall tape-ctl
 	cargo uninstall tape-admin
 	cargo uninstall tape-network
 	cargo uninstall tape

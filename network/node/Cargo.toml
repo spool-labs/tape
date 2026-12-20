@@ -74,10 +74,7 @@ wincode = { workspace = true }
 lz4_flex = { workspace = true }
 rlimit = "0.10"
 rand = { workspace = true }
-rand_chacha = "0.3"
-hex = { workspace = true }
 serde_json = { workspace = true }
-reqwest = { workspace = true }
 # Force vendored openssl so zigbuild doesn't need a system libssl for the
 # x86_64-linux cross-compile. Indirect dep via solana-rpc-client → reqwest
 # with native-tls; vendored=1 builds libssl from source via openssl-src.
@@ -90,6 +87,7 @@ tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_support
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 curve25519-dalek = { workspace = true }
+hex = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 solana-keypair = { workspace = true }

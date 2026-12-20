@@ -1,0 +1,58 @@
+[package]
+name = "tape-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+readme = "README.md"
+description = "Tapedrive operator CLI (node lifecycle, keys, preferences, governance, blacklist, status)"
+
+[lib]
+name = "tape_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tape-ctl"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace crates (lightweight: zero dependency on tape-node, tape-store*, axum, rocksdb, or reel)
+tape-api = { workspace = true }
+tape-cli-common = { workspace = true }
+tape-core = { workspace = true }
+tape-crypto = { workspace = true }
+tape-peer-http = { workspace = true }
+tape-peer-manager = { workspace = true }
+tape-peer-tls = { workspace = true }
+tape-protocol = { workspace = true }
+tape-replay = { workspace = true }
+tape-rpc = { workspace = true }
+tape-rpc-client = { workspace = true }
+tape-rpc-solana = { workspace = true }
+
+# External
+bytemuck = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rand_chacha = "0.3"
+ratatui = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+solana-instruction = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wincode = { workspace = true }
+
+[dev-dependencies]
+solana-hash = { workspace = true }
+solana-signature = { workspace = true }
+tempfile = "3"

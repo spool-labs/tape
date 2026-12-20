@@ -52,12 +52,13 @@ members = [
   "e2e/simnet",
   "e2e/devnet",
   "e2e/localnet",
+  "cli/common",
+  "cli/ctl",
+  "cli/tape",
   "tools/tape-admin",
   "tools/tape-grind",
   "tools/tape-loadgen",
   "tools/tape-network",
-  "tools/tape",
-  "tools/tape-cli-common",
   "tools/tape-recover-assignment",
   "tools/tape-cue",
   "tools/tape-measure",
@@ -110,12 +111,13 @@ default-members = [
   "network/moderation",
   "lib/retry",
   "lib/digest",
+  "cli/common",
+  "cli/ctl",
+  "cli/tape",
   "tools/tape-admin",
   "tools/tape-grind",
   "tools/tape-loadgen",
   "tools/tape-network",
-  "tools/tape",
-  "tools/tape-cli-common",
   "tools/tape-recover-assignment",
   "tools/tape-cue",
   "tools/tape-measure",
@@ -160,6 +162,8 @@ tape-store-memory = { version = "0.6.0", path = "./store/store-memory" }
 tape-store-rocks = { version = "0.6.0", path = "./store/store-rocks" }
 tape-store-reel = { version = "0.6.0", path = "./store/store-reel" }
 tape-sdk = { version = "0.6.0", path = "./sdk" }
+tape-cli-common = { version = "0.6.0", path = "./cli/common" }
+tape-ctl = { version = "0.6.0", path = "./cli/ctl" }
 tape-privacy = { version = "0.6.0", path = "./privacy" }
 tape-test = { version = "0.6.0", path = "./test" }
 tape-chain-harness = { version = "0.6.0", path = "./test/harness" }

@@ -1,0 +1,56 @@
+[package]
+name = "tape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+readme = "README.md"
+description = "Tapedrive user CLI (read, write, tape management)"
+
+[lib]
+name = "tape_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tape"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace crates
+tape-api = { workspace = true }
+tape-core = { workspace = true }
+tape-crypto = { workspace = true }
+tape-privacy = { workspace = true }
+tape-protocol = { workspace = true }
+tape-sdk = { workspace = true }
+tape-cli-common = { workspace = true }
+tape-rpc = { workspace = true }
+tape-rpc-client = { workspace = true }
+tape-rpc-solana = { workspace = true }
+tape-peer-http = { workspace = true }
+
+# External
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { workspace = true }
+hex = { workspace = true }
+mime_guess = { workspace = true }
+# Vendor OpenSSL so Linux cross-builds stay self-contained without needing a
+# target libssl sysroot (reqwest pulls in OpenSSL via native-tls on Linux).
+openssl = { version = "0.10", features = ["vendored"] }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+solana-instruction = { workspace = true }
+solana-program = { workspace = true }
+solana-system-interface = { workspace = true }
+spl-associated-token-account = { workspace = true }
+spl-token = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

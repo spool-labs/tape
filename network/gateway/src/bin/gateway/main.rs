@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use tape_node::VERSION;
 use tape_node::config::node::{default_config_path, NodeConfig};
 use tape_node::core::limits::check_fd_limit;
 use tape_node::runtime::{build_runtime, init_tracing};
@@ -9,23 +10,42 @@ use tracing::info;
 #[derive(Parser)]
 #[command(
     name = "tape-gateway",
-    about = "Tapedrive read gateway runtime",
-    version = tape_node::VERSION
+    about = "Tapedrive gateway runtime",
+    version = VERSION
 )]
 struct Cli {
-    #[arg(short, long, default_value_t = default_config_path().to_string_lossy().into_owned())]
+    #[arg(short, long, default_value_t = default_config_path().to_string_lossy().into_owned(), global = true)]
     config: String,
 
-    #[arg(long)]
+    #[arg(long, global = true)]
     rpc_url: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print the boot marker (Cargo version + git sha).
+    Version,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    match cli.command {
+        Some(Command::Version) => {
+            println!("{VERSION}");
+            ExitCode::SUCCESS
+        }
+        None => run_gateway(&cli.config, cli.rpc_url),
+    }
+}
+
+fn run_gateway(config_path: &str, rpc_url: Option<String>) -> ExitCode {
     check_fd_limit();
 
-    let mut config = match NodeConfig::from_yaml_file(&cli.config) {
+    let mut config = match NodeConfig::from_yaml_file(config_path) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("configuration failed: {error}");
@@ -33,7 +53,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(rpc_url) = cli.rpc_url {
+    if let Some(rpc_url) = rpc_url {
         config.solana.rpc = vec![rpc_url];
     }
 
@@ -47,7 +67,7 @@ fn main() -> ExitCode {
     info!(
         node_name = %config.node.name,
         rpc = rpc_display,
-        version = env!("CARGO_PKG_VERSION"),
+        boot_marker = VERSION,
         "starting gateway"
     );
 

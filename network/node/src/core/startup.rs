@@ -299,9 +299,31 @@ fn init_metrics(config: &NodeConfig) {
     }
 }
 
+/// Load the vote signing key for startup.
+///
+/// Storage nodes always require `node.vote_keypair` on disk. Gateways never
+/// join a committee or cast votes, so when `node.vote_keypair` does not exist
+/// on disk we default `vote_authority` to the gateway's own `identity` key
+/// (existing gateway configs with a `vote.json` file continue to load it).
+fn load_vote_keypair(
+    config: &NodeConfig,
+    kind: NodeKind,
+    identity: &SigningKey,
+) -> Result<SigningKey, NodeError> {
+    if kind == NodeKind::Gateway && !config.node.vote_keypair.exists() {
+        info!(
+            path = %config.node.vote_keypair.display(),
+            vote_authority = %identity.address(),
+            "gateway vote_keypair not present; defaulting vote_authority to node identity"
+        );
+        return Ok(identity.clone());
+    }
+    config.load_vote_keypair()
+}
+
 pub async fn build_context(config: &NodeConfig, kind: NodeKind) -> Result<AppContext, NodeError> {
     let keypair = config.load_node_keypair()?;
-    let vote_keypair = config.load_vote_keypair()?;
+    let vote_keypair = load_vote_keypair(config, kind, &keypair)?;
     let tls_keypair = config.load_or_generate_tls_keypair()?;
 
     init_metrics(config);
@@ -378,7 +400,7 @@ async fn reconcile_network_tls<Blockchain: Rpc>(
     if !config.https.auto_update {
         return Err(NodeError::Config(format!(
             "on-chain network_tls {on_chain} does not match local TLS keypair {local_tls_pubkey}; \
-             rotate on-chain via SetNetworkTls, or enable https.auto_update to overwrite"
+             rotate on-chain via `tape-ctl node set-tls` (SetNetworkTls), or enable https.auto_update to overwrite"
         )));
     }
 
@@ -415,7 +437,7 @@ fn validate_node_metadata(
     if node.metadata.network_address != expected_address {
         return Err(NodeError::Config(
             "on-chain network address does not match config; \
-             update on-chain address via SetNetworkAddress or fix config"
+             update on-chain address via `tape-ctl node set-address` (SetNetworkAddress) or fix config"
                 .into(),
         ));
     }
@@ -1030,5 +1052,35 @@ mod tests {
         let gateway_3 = super::build_peer_api(&config, NodeKind::Gateway, peers, tls)
             .expect("gateway api 3s");
         assert_eq!(gateway_3.get_slice_timeout, std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn gateway_vote_keypair_defaults_to_identity_when_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_vote = dir.path().join("missing-vote.json");
+        let identity = SigningKey::generate(SignatureScheme::Ed25519).expect("identity");
+
+        let mut config = NodeConfig::default();
+        config.node.vote_keypair = missing_vote;
+
+        // Gateway falls back to identity when vote.json is absent.
+        let gw_vote = super::load_vote_keypair(&config, NodeKind::Gateway, &identity)
+            .expect("gateway fallback");
+        assert_eq!(gw_vote.address(), identity.address());
+
+        // Storage node still requires vote.json on disk.
+        let storage_err = super::load_vote_keypair(&config, NodeKind::Storage, &identity)
+            .expect_err("storage requires vote keypair");
+        assert!(matches!(storage_err, NodeError::Keypair(_)));
+
+        // Existing gateway configs with a vote.json continue loading it.
+        let explicit_vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
+        let vote_path = dir.path().join("vote.json");
+        explicit_vote.write_keypair_file(&vote_path).expect("write vote");
+        config.node.vote_keypair = vote_path;
+
+        let loaded = super::load_vote_keypair(&config, NodeKind::Gateway, &identity)
+            .expect("gateway loads explicit vote.json");
+        assert_eq!(loaded.address(), explicit_vote.address());
     }
 }

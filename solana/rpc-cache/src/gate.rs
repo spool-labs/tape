@@ -3,14 +3,22 @@
 //!
 //! See `docs/public-rpc.md`.
 
+use std::mem::size_of;
+
 use serde_json::Value;
 use solana_transaction_status::{EncodedTransaction, TransactionBinaryEncoding};
 
+use tape_api::program::staking::PROGRAM_ID as STAKING_PROGRAM_ID;
 use tape_api::program::tapedrive::{
     ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID, PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
 };
 use tape_crypto::address::Address;
 use tape_tx_v2::WireTransaction;
+
+/// Solana System Program id
+const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+/// Little-endian tag for `SystemInstruction::Transfer`
+const SYSTEM_TRANSFER_TAG: [u8; 4] = 2u32.to_le_bytes();
 
 /// Ceiling on one decoded transaction, with headroom above SIMD-0742's 8,192 B limit
 const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
@@ -71,15 +79,15 @@ impl Refusal {
 
 /// Decides which requests a public instance answers and which transactions it relays
 pub struct Gate {
-    tapedrive: Address,
+    protocol_programs: [Address; 2],
     token_programs: [Address; 2],
 }
 
 impl Gate {
-    /// A gate for the compiled tapedrive program
+    /// A gate for the compiled protocol programs
     pub fn new() -> Self {
         Self {
-            tapedrive: Address::from(PROGRAM_ID),
+            protocol_programs: [Address::from(PROGRAM_ID), Address::from(STAKING_PROGRAM_ID)],
             token_programs: [
                 Address::from(ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID),
                 Address::from(SPL_TOKEN_PROGRAM_ID),
@@ -109,22 +117,22 @@ impl Gate {
             return Ok(());
         }
         let transaction = result.get("transaction").ok_or(Refusal::Undecodable)?;
-        let has_tapedrive = match transaction {
-            Value::Array(encoded) => self.binary_calls_tapedrive(encoded)?,
-            Value::Object(_) => self.json_calls_tapedrive(transaction)?,
+        let has_protocol = match transaction {
+            Value::Array(encoded) => self.binary_calls_protocol(encoded)?,
+            Value::Object(_) => self.json_calls_protocol(transaction)?,
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
                 return Err(Refusal::Undecodable);
             }
         };
-        if has_tapedrive {
+        if has_protocol {
             Ok(())
         } else {
             Err(Refusal::NoTapedrive)
         }
     }
 
-    /// Whether a base64 or base58 transaction calls tapedrive at the top level
-    fn binary_calls_tapedrive(&self, encoded: &[Value]) -> Result<bool, Refusal> {
+    /// Whether a base64 or base58 transaction calls a protocol program at the top level
+    fn binary_calls_protocol(&self, encoded: &[Value]) -> Result<bool, Refusal> {
         let blob = encoded
             .first()
             .and_then(Value::as_str)
@@ -135,14 +143,14 @@ impl Gate {
             Some(_) | None => return Err(Refusal::Undecodable),
         };
         let transaction = decode_binary(blob, encoding)?;
-        Ok(self.classify_calls(&transaction)?.has_tapedrive)
+        Ok(self.classify_calls(&transaction)?.has_protocol)
     }
 
-    /// Whether a json or jsonParsed transaction calls tapedrive at the top level
+    /// Whether a json or jsonParsed transaction calls a protocol program at the top level
     ///
     /// json gives each instruction's program as an index into the account
     /// keys; jsonParsed gives the program id itself.
-    fn json_calls_tapedrive(&self, transaction: &Value) -> Result<bool, Refusal> {
+    fn json_calls_protocol(&self, transaction: &Value) -> Result<bool, Refusal> {
         let message = transaction.get("message").ok_or(Refusal::Undecodable)?;
         let keys = message
             .get("accountKeys")
@@ -153,7 +161,7 @@ impl Gate {
             .and_then(Value::as_array)
             .ok_or(Refusal::Undecodable)?;
 
-        let tapedrive = self.tapedrive.to_string();
+        let allowed: [String; 2] = self.protocol_programs.map(|id| id.to_string());
         for instruction in instructions {
             let program = match instruction.get("programId") {
                 Some(program) => program.as_str(),
@@ -163,14 +171,15 @@ impl Gate {
                     .and_then(|index| keys.get(usize::try_from(index).ok()?))
                     .and_then(Value::as_str),
             };
-            if program == Some(tapedrive.as_str()) {
+            if program.is_some_and(|p| allowed.iter().any(|id| id == p)) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// A submitted transaction must call only relayed programs, tapedrive at least once
+    /// Submitted transactions must call a protocol program (with optional token helpers)
+    /// or be a single-instruction V2 system transfer for authority funding and sweeps.
     fn check_submit(&self, params: &Value) -> Result<(), Refusal> {
         let blob = params
             .get(0)
@@ -179,11 +188,15 @@ impl Gate {
         let encoding = submit_encoding(params)?;
         let transaction = decode_binary(blob, encoding)?;
 
+        if is_v2_system_transfer(&transaction) {
+            return Ok(());
+        }
+
         let calls = self.classify_calls(&transaction)?;
         if calls.has_foreign {
             return Err(Refusal::ForeignProgram);
         }
-        if calls.has_tapedrive {
+        if calls.has_protocol {
             Ok(())
         } else {
             Err(Refusal::NoTapedrive)
@@ -196,14 +209,14 @@ impl Gate {
     /// lookup tables included.
     fn classify_calls(&self, transaction: &WireTransaction) -> Result<Calls, Refusal> {
         let keys = transaction.static_account_keys();
-        let mut calls = Calls { has_tapedrive: false, has_foreign: false };
+        let mut calls = Calls { has_protocol: false, has_foreign: false };
         for instruction in transaction.instructions() {
             let program = keys
                 .get(usize::from(instruction.program_id_index))
                 .ok_or(Refusal::Undecodable)?;
             let program = Address::from(program.to_bytes());
-            if program == self.tapedrive {
-                calls.has_tapedrive = true;
+            if self.protocol_programs.contains(&program) {
+                calls.has_protocol = true;
             } else if !self.token_programs.contains(&program) {
                 calls.has_foreign = true;
             }
@@ -218,10 +231,29 @@ impl Default for Gate {
     }
 }
 
-/// Records whether top-level instructions call tapedrive or a foreign program
+/// Records whether top-level instructions call a protocol program or a foreign program
 struct Calls {
-    has_tapedrive: bool,
+    has_protocol: bool,
     has_foreign: bool,
+}
+
+/// Whether a transaction is a standalone V2 system transfer
+fn is_v2_system_transfer(transaction: &WireTransaction) -> bool {
+    if !matches!(transaction, WireTransaction::V2(_)) {
+        return false;
+    }
+    let [instruction] = transaction.instructions() else {
+        return false;
+    };
+    let Some(program) = transaction
+        .static_account_keys()
+        .get(usize::from(instruction.program_id_index))
+    else {
+        return false;
+    };
+    program.to_bytes() == SYSTEM_PROGRAM_ID
+        && instruction.data.len() == size_of::<u32>() + size_of::<u64>()
+        && instruction.data.starts_with(&SYSTEM_TRANSFER_TAG)
 }
 
 /// A list in the first param holds at most `max` entries
@@ -276,6 +308,7 @@ mod tests {
     use solana_message::{
         AccountMeta, Address as SolanaAddress, Hash, Instruction, Message, VersionedMessage,
     };
+    use solana_system_interface::instruction as system_instruction;
     use solana_transaction::Signature;
     use solana_transaction::versioned::VersionedTransaction;
     use tape_api::helpers::build_authority_with_tokens_ix;
@@ -695,5 +728,105 @@ mod tests {
             gate.check_transaction_result(&json!({"transaction": [v2_b58, "base58"]})),
             Err(Refusal::Undecodable)
         );
+    }
+
+    // staking program transactions pass submit, simulate, and getTransaction (binary and json)
+    #[test]
+    fn staking_program_allowed() {
+        let gate = Gate::new();
+        let payer = payer();
+        let staking_v1 = v1(payer, &[call(STAKING_PROGRAM_ID, payer)]);
+        let staking_with_token = v2_ml_dsa_44(
+            payer,
+            &[call(SPL_TOKEN_PROGRAM_ID, payer), call(STAKING_PROGRAM_ID, payer)],
+        );
+
+        assert_eq!(gate.check_request("sendTransaction", &send(&staking_v1)), Ok(()));
+        assert_eq!(gate.check_request("simulateTransaction", &send(&staking_v1)), Ok(()));
+        assert_eq!(gate.check_request("sendTransaction", &send(&staking_with_token)), Ok(()));
+        assert_eq!(
+            gate.check_transaction_result(&json!({"transaction": [staking_v1, "base64"]})),
+            Ok(())
+        );
+        assert_eq!(
+            gate.check_transaction_result(&json!({"transaction": [staking_with_token, "base64"]})),
+            Ok(())
+        );
+
+        let staking_id = Address::from(STAKING_PROGRAM_ID).to_string();
+        let payer_str = payer.to_string();
+        let json_res = json!({"transaction": {"message": {
+            "accountKeys": [payer_str, staking_id],
+            "instructions": [{"programIdIndex": 1, "accounts": [0]}],
+        }}});
+        let parsed_res = json!({"transaction": {"message": {
+            "accountKeys": [{"pubkey": payer_str}],
+            "instructions": [{"programId": staking_id, "accounts": [payer_str]}],
+        }}});
+
+        assert_eq!(gate.check_transaction_result(&json_res), Ok(()));
+        assert_eq!(gate.check_transaction_result(&parsed_res), Ok(()));
+    }
+
+    // single-instruction V2 system transfers pass submit and simulate
+    #[test]
+    fn v2_system_transfer_allowed() {
+        let gate = Gate::new();
+        let from = payer();
+        let to = Address::new_unique();
+        let ix = system_instruction::transfer(&(*from.as_bytes()).into(), &(*to.as_bytes()).into(), 50_000);
+        let blob = v2_ml_dsa_44(from, &[ix]);
+
+        assert_eq!(gate.check_request("sendTransaction", &send(&blob)), Ok(()));
+        assert_eq!(gate.check_request("simulateTransaction", &send(&blob)), Ok(()));
+        assert_eq!(
+            gate.check_transaction_result(&json!({"transaction": [blob, "base64"]})),
+            Err(Refusal::NoTapedrive)
+        );
+    }
+
+    // non-V2 transfers, multi-instruction transfers, and other system instructions are rejected
+    #[test]
+    fn system_transfer_restrictions() {
+        let gate = Gate::new();
+        let from = payer();
+        let to = Address::new_unique();
+        let from_addr: SolanaAddress = (*from.as_bytes()).into();
+        let to_addr: SolanaAddress = (*to.as_bytes()).into();
+
+        let transfer_ix = system_instruction::transfer(&from_addr, &to_addr, 50_000);
+        let create_ix = system_instruction::create_account(
+            &from_addr,
+            &to_addr,
+            1_000_000,
+            64,
+            &PROGRAM_ID.into(),
+        );
+        let allocate_ix = system_instruction::allocate(&from_addr, 64);
+
+        let v1_transfer = v1(from, std::slice::from_ref(&transfer_ix));
+        let legacy_transfer = legacy(from, std::slice::from_ref(&transfer_ix));
+        let v2_create = v2_ml_dsa_44(from, &[create_ix]);
+        let v2_allocate = v2_ml_dsa_44(from, &[allocate_ix]);
+        let v2_two_transfers = v2_ml_dsa_44(from, &[transfer_ix.clone(), transfer_ix.clone()]);
+        let v2_piggyback = v2_ml_dsa_44(from, &[transfer_ix, call(PROGRAM_ID, from)]);
+
+        for blob in [
+            v1_transfer,
+            legacy_transfer,
+            v2_create,
+            v2_allocate,
+            v2_two_transfers,
+            v2_piggyback,
+        ] {
+            assert_eq!(
+                gate.check_request("sendTransaction", &send(&blob)),
+                Err(Refusal::ForeignProgram)
+            );
+            assert_eq!(
+                gate.check_request("simulateTransaction", &send(&blob)),
+                Err(Refusal::ForeignProgram)
+            );
+        }
     }
 }

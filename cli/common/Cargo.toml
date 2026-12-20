@@ -1,0 +1,30 @@
+[package]
+name = "tape-cli-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Shared cluster/config/output/args plumbing for tape CLI tools"
+
+[dependencies]
+# Workspace crates
+tape-api = { workspace = true }
+tape-core = { workspace = true }
+tape-crypto = { workspace = true }
+tape-rpc = { workspace = true }
+
+# External
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "sync", "macros"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

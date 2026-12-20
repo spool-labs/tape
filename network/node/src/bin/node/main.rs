@@ -1,11 +1,8 @@
-mod vote;
-
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tape_crypto::hash::sha256_backend;
 use tape_node::VERSION;
-use tape_node::keygen;
 use tape_node::config::node::{NodeConfig, default_config_path};
 use tape_node::core::limits::check_fd_limit;
 use tape_node::runtime::{build_runtime, init_tracing, run_application};
@@ -40,11 +37,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a fresh per-node key bundle (identity, vote, TLS) and a
-    /// starter node.yaml. Used by operators and by tape-network.
-    Keygen(keygen::KeygenArgs),
-    /// Propose and submit manual eviction, standby, or invalidation votes
-    Vote(vote::VoteArgs),
     /// Print the boot marker (Cargo version + git sha).
     Version,
 }
@@ -53,20 +45,6 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Command::Keygen(args)) => match keygen::run(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("keygen failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Some(Command::Vote(args)) => match vote::run(&cli.config, cli.rpc_url, args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("vote failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
         Some(Command::Version) => {
             println!("{VERSION}");
             ExitCode::SUCCESS

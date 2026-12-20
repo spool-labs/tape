@@ -13,7 +13,6 @@ pub mod config;
 pub mod context;
 pub mod core;
 pub mod features;
-pub mod keygen;
 #[cfg(feature = "metrics")]
 pub mod observe;
 pub mod runtime;
