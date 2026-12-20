@@ -275,10 +275,7 @@ impl Context {
 
 /// The erasure code of the network this client talks to, read from the chain
 pub async fn network_profile(sdk: &CliSdk) -> Result<ErasureCode> {
-    let params = sdk
-        .params()
-        .await
-        .map_err(|e| Error::Sdk(format!("network params: {e}")))?;
+    let params = sdk.params().await?;
     Ok(params.profile)
 }
 

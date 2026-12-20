@@ -32,7 +32,7 @@ pub async fn list_remote_objects(
         let page = sdk
             .list_objects_with_key(read_key, query)
             .await
-            .map_err(|e| Error::Sdk(format!("list_objects_with_key: {e}")))?;
+            .map_err(Error::from_read)?;
 
         let is_truncated = page.is_truncated;
         cursor = page.next_cursor.clone();

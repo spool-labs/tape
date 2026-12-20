@@ -50,9 +50,7 @@ pub async fn run(
         .map_err(|e| Error::Invalid(format!("invalid delegate address: {e}")))?;
 
     let sdk = ctx.sdk()?;
-    sdk.set_tape_delegate(&tape_key, delegate_addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("set_tape_delegate: {e}")))?;
+    sdk.set_tape_delegate(&tape_key, delegate_addr).await?;
 
     Ok(DelegateOutput {
         tape_address: tape_key.address().to_string(),

@@ -97,8 +97,17 @@ use tape_api::errors::{ProgramError, TapeError};
 /// Try to decode a typed `TapeError` from an RPC transaction error.
 ///
 /// Reads the structured error when the RPC reported one, and falls back to
-/// message parsing for proxies that flatten errors into text.
+/// message parsing for proxies that flatten errors into text. When the
+/// failing instruction's program is known and is not the tapedrive program,
+/// returns `None` so errors from other programs (such as SPL Token) are not
+/// misclassified as `TapeError`.
 pub fn parse_tape_error(err: &RpcError) -> Option<TapeError> {
+    if let Some(program) = err.program() {
+        if program != tape_api::program::tapedrive::ID.into() {
+            return None;
+        }
+    }
+
     if let Some(code) = err.custom_program_error() {
         return TapeError::from_code(code);
     }
@@ -140,6 +149,7 @@ mod tests {
                 0,
                 InstructionError::Custom(code),
             )),
+            program: None,
             message: format!("custom program error: {code:#x}"),
             simulated: false,
         }
@@ -159,9 +169,42 @@ mod tests {
     }
 
     #[test]
+    fn parse_respects_failing_program() {
+        let spl_token: tape_crypto::address::Address =
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+                .parse()
+                .expect("spl token id");
+        let spl_err = RpcError::Transaction {
+            err: Some(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(0x10),
+            )),
+            program: Some(spl_token),
+            message: "Error processing Instruction 0: custom program error: 0x10".to_string(),
+            simulated: false,
+        };
+        assert_eq!(parse_tape_error(&spl_err), None);
+
+        let tapedrive_err = RpcError::Transaction {
+            err: Some(TransactionError::InstructionError(
+                1,
+                InstructionError::Custom(0x22),
+            )),
+            program: Some(tape_api::program::tapedrive::ID.into()),
+            message: "Error processing Instruction 1: custom program error: 0x22".to_string(),
+            simulated: false,
+        };
+        assert_eq!(
+            parse_tape_error(&tapedrive_err),
+            Some(TapeError::TapeExpired)
+        );
+    }
+
+    #[test]
     fn parse_flattened_hex() {
         let err = RpcError::Transaction {
             err: None,
+            program: None,
             message: "custom program error: 0x52".to_string(),
             simulated: false,
         };
@@ -172,6 +215,7 @@ mod tests {
     fn parse_flattened_decimal() {
         let err = RpcError::Transaction {
             err: None,
+            program: None,
             message: "TransactionError::InstructionError(0, Custom(81))".to_string(),
             simulated: false,
         };

@@ -14,6 +14,7 @@ tape-api = { workspace = true }
 tape-core = { workspace = true }
 tape-crypto = { workspace = true }
 tape-rpc = { workspace = true }
+tape-rpc-client = { workspace = true }
 
 # External
 anyhow = { workspace = true }

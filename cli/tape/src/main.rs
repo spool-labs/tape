@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use self::Command::*;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -35,12 +35,12 @@ use tape_cli::commands::{
     use_cmd::run as use_run,
     write::{Args as WriteArgs, run as write_run},
 };
+use tape_cli::error::tape_error_advice;
 use tape_cli::funding::ensure_fee_balance;
 use tape_cli::keys::key_scheme_value_parser;
 use tape_cli::ui::console::Console;
-use tape_cli::ui::failure::Failure;
-use tape_cli::ui::format::format_elapsed;
-use tape_cli::{Context, OutputFormat, emit, style};
+use tape_cli::{Context, OutputFormat, emit};
+use tape_cli_common::{ErrorReportContext, report_failure, report_failure_with_advice};
 use tape_sdk::SignatureScheme;
 use tracing_subscriber::EnvFilter;
 
@@ -371,6 +371,10 @@ async fn main() -> ExitCode {
         )
         .try_init();
 
+    let verbose = cli.verbose;
+    let gateway_url = cli.gateway_url.clone();
+    let started = Instant::now();
+
     let mut ctx = match Context::load(
         cli.rpc_url,
         cli.gateway_url,
@@ -378,18 +382,22 @@ async fn main() -> ExitCode {
         cli.config,
         cli.encryption_key,
         cli.output,
-        console,
+        console.clone(),
         cli.timings,
     ) {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("context init failed: {e}");
+            let report_ctx = ErrorReportContext {
+                rpc_endpoints: &[],
+                gateway_url: gateway_url.as_deref(),
+                verbose,
+            };
+            report_failure(&console, &name, started.elapsed(), &e, &report_ctx);
             return ExitCode::FAILURE;
         }
     };
 
     let hint = interrupt_hint(&cli.command);
-    let started = Instant::now();
     // the command's future lives on the heap, so `main` holds a pointer to it
     let command = Box::pin(dispatch(&mut ctx, cli.command));
     let result = tokio::select! {
@@ -415,7 +423,20 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report(&ctx.console, &name, started.elapsed(), &error);
+            let report_ctx = ErrorReportContext {
+                rpc_endpoints: &ctx.rpc_endpoints,
+                gateway_url: ctx.gateway_url.as_deref(),
+                verbose,
+            };
+            let advice = tape_error_advice(error.as_ref(), ctx.gateway_url.as_deref());
+            report_failure_with_advice(
+                &ctx.console,
+                &name,
+                started.elapsed(),
+                error.as_ref(),
+                &report_ctx,
+                advice,
+            );
             ExitCode::FAILURE
         }
     }
@@ -429,25 +450,6 @@ fn command_name(matches: &ArgMatches) -> String {
     match inner.subcommand_name() {
         Some(inner) => format!("{name} {inner}"),
         None => name.to_string(),
-    }
-}
-
-/// Print why the command failed: a styled block on a live terminal, today's lines anywhere else
-fn report(console: &Console, name: &str, elapsed: Duration, error: &anyhow::Error) {
-    let hint = throttle_hint(&format!("{error:#}"));
-    if console.is_live() {
-        let failure = Failure {
-            headline: format!("{name} failed after {}", format_elapsed(elapsed)),
-            cause: error.to_string(),
-            hint: hint.map(str::to_string),
-        };
-        if console.report(&failure).is_ok() {
-            return;
-        }
-    }
-    eprintln!("error: {}", style::error(error.to_string()));
-    if let Some(hint) = hint {
-        eprintln!("hint: {hint}");
     }
 }
 
@@ -834,12 +836,6 @@ fn stake_sends(action: &StakeCommand) -> bool {
         | StakeCommand::Info { .. }
         | StakeCommand::List => false,
     }
-}
-
-fn throttle_hint(message: &str) -> Option<&'static str> {
-    let message = message.to_lowercase();
-    let is_throttled = message.contains("429") || message.contains("too many requests");
-    is_throttled.then_some("the RPC endpoint is throttling requests; pass --url or set TAPE_RPC_URL to use your own RPC")
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction::TransactionError;
+use solana_transaction_status::option_serializer::OptionSerializer;
 use solana_transaction_status::{
     EncodedConfirmedTransactionWithStatusMeta, TransactionDetails,
     UiTransactionEncoding,
@@ -264,6 +265,7 @@ impl SolanaRpc {
                 Err(error) => Err(RpcError::Transaction {
                     message: error.to_string(),
                     err: Some(error),
+                    program: None,
                     simulated: false,
                 }),
             };
@@ -378,11 +380,11 @@ impl SolanaRpc {
         cursor
     }
 
-    /// Rotate a failing operation to the next endpoint
+    /// Rotate a failing operation to the next endpoint.
     ///
-    /// Best-effort: when the rotation is exhausted the operation keeps
-    /// retrying where it is via backoff.
-    fn fail_over(&self, cursor: &mut EndpointCursor) {
+    /// Returns `true` when the cursor rotated to an untried endpoint, or
+    /// `false` when the rotation budget or endpoint list is exhausted.
+    fn fail_over(&self, cursor: &mut EndpointCursor) -> bool {
         #[cfg(feature = "metrics")]
         let old_index = cursor.index();
 
@@ -392,6 +394,7 @@ impl SolanaRpc {
             .unwrap_or_else(PoisonError::into_inner)
             .fail_over(cursor);
         if !is_rotated {
+            return false;
         }
 
         // Endpoint urls carry an api key in the query string, and the metrics
@@ -410,6 +413,8 @@ impl SolanaRpc {
                 metrics.set_current_endpoint(cursor.index());
             }
         }
+
+        true
     }
 
     /// Drive one RPC operation: pick an endpoint, run the call with a
@@ -515,8 +520,17 @@ impl SolanaRpc {
             metrics.record_error(_method, err.category());
         }
 
-        // If not retriable, return immediately
+        // Non-retriable errors normally return immediately, unless the error
+        // indicates an endpoint-specific problem (e.g. MissingTxMetadata) and
+        // an untried failover endpoint is available.
         if !err.is_retriable() {
+            if err.should_failover() && self.fail_over(cursor) {
+                #[cfg(feature = "metrics")]
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_retry(_method, err.category());
+                }
+                return Ok(());
+            }
             return Err(err);
         }
 
@@ -600,6 +614,14 @@ impl SolanaRpc {
             return RpcError::BlockhashExpired;
         }
 
+        let simulated = matches!(
+            err.kind(),
+            ClientErrorKind::RpcError(SolanaRpcError::RpcResponseError {
+                data: RpcResponseErrorData::SendTransactionPreflightFailure(_),
+                ..
+            })
+        );
+
         if let Some(tx_error) = err.get_transaction_error() {
             let display = tx_error.to_string();
             let message = if err_str.contains(&display) {
@@ -609,16 +631,18 @@ impl SolanaRpc {
             };
             return RpcError::Transaction {
                 err: Some(tx_error),
+                program: None,
                 message,
-                simulated: false,
+                simulated,
             };
         }
 
         if err_str.contains("Transaction simulation failed") {
             return RpcError::Transaction {
                 err: None,
+                program: None,
                 message: err_str,
-                simulated: false,
+                simulated: true,
             };
         }
 
@@ -630,8 +654,7 @@ impl SolanaRpc {
     /// TransactionNotFound.
     fn convert_transaction_error(err: ClientError, txid: Txid) -> RpcError {
         let err_str = err.to_string();
-        if err_str.contains("not found") || err_str.contains("Transaction version not supported")
-        {
+        if err_str.contains("not found") {
             return RpcError::TransactionNotFound(txid);
         }
 
@@ -1056,6 +1079,7 @@ fn decode_entry_error(error: JsonRpcError) -> RpcError {
         if tape_rpc::looks_like_transaction_error(message) {
             return RpcError::Transaction {
                 err: None,
+                program: None,
                 message: message.clone(),
                 simulated: false,
             };
@@ -1313,10 +1337,19 @@ impl Rpc for SolanaRpc {
         };
 
         self.with_retry("getTransaction", move |client| async move {
-            client
+            let tx = client
                 .get_transaction_with_config(&signature, config)
                 .await
-                .map_err(|error| Self::convert_transaction_error(error, txid))
+                .map_err(|error| Self::convert_transaction_error(error, txid))?;
+            let has_inner_instructions = tx
+                .transaction
+                .meta
+                .as_ref()
+                .is_some_and(|meta| matches!(meta.inner_instructions, OptionSerializer::Some(_)));
+            if !has_inner_instructions {
+                return Err(RpcError::MissingTxMetadata);
+            }
+            Ok(tx)
         })
         .await
     }
@@ -2784,7 +2817,12 @@ async fn listed_window_skips_tip() {
         let converted = SolanaRpc::convert_error(error);
 
         match converted {
-            RpcError::Transaction { err, message, .. } => {
+            RpcError::Transaction {
+                err,
+                message,
+                simulated,
+                ..
+            } => {
                 assert_eq!(
                     err,
                     Some(TransactionError::InstructionError(
@@ -2792,11 +2830,168 @@ async fn listed_window_skips_tip() {
                         InstructionError::Custom(0x12),
                     ))
                 );
+                assert!(!simulated, "on-chain TransactionError must not be marked simulated");
                 assert!(message.contains("Error processing Instruction 1"));
                 assert!(message.contains("custom program error: 0x12"));
             }
             other => panic!("expected transaction error, got {other:?}"),
         }
+    }
+
+    // convert_error marks preflight simulation failures as simulated: true.
+    #[test]
+    fn convert_preflight_simulation_error_marks_simulated() {
+        let tx_error = TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(0x22),
+        );
+        let preflight = ClientError::from(ClientErrorKind::RpcError(
+            SolanaRpcError::RpcResponseError {
+                code: -32002,
+                message: "Transaction simulation failed: Error processing Instruction 0".into(),
+                data: RpcResponseErrorData::SendTransactionPreflightFailure(
+                    RpcSimulateTransactionResult {
+                        err: Some(tx_error.clone().into()),
+                        logs: Some(vec![]),
+                        accounts: None,
+                        units_consumed: Some(1_000),
+                        return_data: None,
+                        inner_instructions: None,
+                        replacement_blockhash: None,
+                        loaded_accounts_data_size: None,
+                        fee: None,
+                        pre_balances: None,
+                        post_balances: None,
+                        pre_token_balances: None,
+                        post_token_balances: None,
+                        loaded_addresses: None,
+                    },
+                ),
+            },
+        ));
+        let converted = SolanaRpc::convert_error(preflight);
+        assert!(matches!(
+            converted,
+            RpcError::Transaction {
+                err: Some(ref e),
+                simulated: true,
+                ..
+            } if *e == tx_error
+        ));
+
+        let flattened_sim = ClientError::from(ClientErrorKind::RpcError(
+            SolanaRpcError::RpcResponseError {
+                code: -32002,
+                message: "Transaction simulation failed: insufficient funds".into(),
+                data: RpcResponseErrorData::Empty,
+            },
+        ));
+        let converted = SolanaRpc::convert_error(flattened_sim);
+        assert!(matches!(
+            converted,
+            RpcError::Transaction {
+                err: None,
+                simulated: true,
+                ..
+            }
+        ));
+    }
+
+    // convert_transaction_error does not treat unsupported transaction version as not found.
+    #[test]
+    fn convert_transaction_error_version_unsupported_is_request_error() {
+        let txid = Txid::default();
+        let unsupported = ClientError::from(ClientErrorKind::RpcError(
+            SolanaRpcError::RpcResponseError {
+                code: -32015,
+                message: "Transaction version not supported".into(),
+                data: RpcResponseErrorData::Empty,
+            },
+        ));
+
+        let converted = SolanaRpc::convert_transaction_error(unsupported, txid);
+        assert!(
+            matches!(converted, RpcError::Request(_)),
+            "expected Request error, got {converted:?}"
+        );
+        assert!(!converted.is_retriable());
+
+        let not_found = ClientError::from(ClientErrorKind::RpcError(
+            SolanaRpcError::RpcResponseError {
+                code: -32004,
+                message: "Transaction not found".into(),
+                data: RpcResponseErrorData::Empty,
+            },
+        ));
+        assert!(matches!(
+            SolanaRpc::convert_transaction_error(not_found, txid),
+            RpcError::TransactionNotFound(id) if id == txid
+        ));
+    }
+
+    // MissingTxMetadata fails fast on a 1-endpoint client, and fails over once per untried endpoint on multi-endpoint clients.
+    #[tokio::test]
+    async fn missing_tx_metadata_single_and_multi_endpoint_failover() {
+        // 1-endpoint client fails fast on attempt 1.
+        let single = client_at(vec!["http://127.0.0.1:1".into()]);
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = single_calls.clone();
+        let err = single
+            .with_retry_at("getTransaction", move |_idx| {
+                let calls = calls_ref.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err::<u64, _>(RpcError::MissingTxMetadata)
+                }
+            })
+            .await
+            .expect_err("single endpoint must fail immediately");
+        assert!(matches!(err, RpcError::MissingTxMetadata));
+        assert_eq!(single_calls.load(Ordering::Relaxed), 1);
+
+        // 2-endpoint client rotates from endpoint 0 to endpoint 1 and succeeds if endpoint 1 succeeds.
+        let dual_ok = client_at(vec![
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:2".into(),
+        ]);
+        let visited_ok = Arc::new(Mutex::new(Vec::new()));
+        let visited_ref = visited_ok.clone();
+        let value = dual_ok
+            .with_retry_at("getTransaction", move |idx| {
+                let visited = visited_ref.clone();
+                async move {
+                    visited.lock().unwrap().push(idx);
+                    if idx == 0 {
+                        Err(RpcError::MissingTxMetadata)
+                    } else {
+                        Ok(42u64)
+                    }
+                }
+            })
+            .await
+            .expect("second endpoint should succeed");
+        assert_eq!(value, 42);
+        assert_eq!(*visited_ok.lock().unwrap(), vec![0, 1]);
+
+        // 2-endpoint client stops after trying each endpoint once when both lack metadata.
+        let dual_fail = client_at(vec![
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:2".into(),
+        ]);
+        let visited_fail = Arc::new(Mutex::new(Vec::new()));
+        let visited_ref = visited_fail.clone();
+        let err = dual_fail
+            .with_retry_at("getTransaction", move |idx| {
+                let visited = visited_ref.clone();
+                async move {
+                    visited.lock().unwrap().push(idx);
+                    Err::<u64, _>(RpcError::MissingTxMetadata)
+                }
+            })
+            .await
+            .expect_err("all endpoints missing metadata must fail");
+        assert!(matches!(err, RpcError::MissingTxMetadata));
+        assert_eq!(*visited_fail.lock().unwrap(), vec![0, 1]);
     }
 
     // convert_error preserves BlockhashNotFound as BlockhashExpired.
@@ -3088,5 +3283,81 @@ async fn listed_window_skips_tip() {
         assert_eq!(requests[1]["method"], "getTransaction");
         assert_eq!(requests[1]["params"][1]["maxSupportedTransactionVersion"], 2);
         assert_eq!(requests[1]["params"][1]["encoding"], "base64");
+    }
+
+    // get_transaction returns MissingTxMetadata when innerInstructions is omitted, failing fast on 1 endpoint and failing over on 2.
+    #[tokio::test]
+    async fn get_transaction_missing_inner_instructions_fails_over() {
+        let (wire_v2, v2_txid) = sample_v2_wire_transaction();
+        let v2_b64 = wire_v2.to_base64().expect("encode v2 base64");
+
+        let stripped_b64 = v2_b64.clone();
+        let stripped_mock = MockEndpoint::start(move |_| serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "slot": 11,
+                "blockTime": 1_700_000_000,
+                "version": 2,
+                "transaction": [stripped_b64, "base64"],
+                "meta": {
+                    "err": null,
+                    "status": { "Ok": null },
+                    "fee": 5000,
+                    "preBalances": [100],
+                    "postBalances": [95],
+                    "innerInstructions": null,
+                    "logMessages": [],
+                    "preTokenBalances": [],
+                    "postTokenBalances": [],
+                    "rewards": []
+                }
+            }
+        }))
+        .await;
+
+        let full_b64 = v2_b64;
+        let full_mock = MockEndpoint::start(move |_| serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "slot": 11,
+                "blockTime": 1_700_000_000,
+                "version": 2,
+                "transaction": [full_b64, "base64"],
+                "meta": {
+                    "err": null,
+                    "status": { "Ok": null },
+                    "fee": 5000,
+                    "preBalances": [100],
+                    "postBalances": [95],
+                    "innerInstructions": [],
+                    "logMessages": [],
+                    "preTokenBalances": [],
+                    "postTokenBalances": [],
+                    "rewards": []
+                }
+            }
+        }))
+        .await;
+
+        // Single endpoint lacking innerInstructions fails immediately with MissingTxMetadata.
+        let single = client_for(&[&stripped_mock], EndpointStrategy::PreferPrimary);
+        let err = single
+            .get_transaction(&v2_txid)
+            .await
+            .expect_err("missing innerInstructions must fail");
+        assert!(matches!(err, RpcError::MissingTxMetadata));
+        assert_eq!(stripped_mock.requests().len(), 1);
+
+        // Two endpoints: primary lacks innerInstructions, backup has them -> fails over and succeeds.
+        let dual = client_for(&[&stripped_mock, &full_mock], EndpointStrategy::PreferPrimary);
+        let fetched = dual
+            .get_transaction(&v2_txid)
+            .await
+            .expect("should fail over to endpoint with innerInstructions");
+        assert_eq!(fetched.slot, 11);
+        assert_eq!(stripped_mock.requests().len(), 2);
+        assert_eq!(full_mock.requests().len(), 1);
     }
 }

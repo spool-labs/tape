@@ -233,7 +233,11 @@ impl<R: Rpc> RpcClient<R> {
         let (transaction, _last_valid) = self
             .build_signed_transaction(payer, signers, compute_unit_limit, &instructions)
             .await?;
-        self.simulate_wire(&transaction).await
+        let mut result = self.simulate_wire(&transaction).await;
+        if let Err(err) = &mut result {
+            attach_failing_program(err, &instructions);
+        }
+        result
     }
 
     /// Send a transaction without waiting for confirmation.
@@ -368,6 +372,7 @@ impl<R: Rpc> RpcClient<R> {
         tracing::debug!(%message, "simulation failed, transaction not sent");
         Some(RpcError::Transaction {
             err: Some(err),
+            program: None,
             message,
             simulated: true,
         })
@@ -437,7 +442,7 @@ impl<R: Rpc> RpcClient<R> {
         #[cfg(feature = "metrics")]
         let timer = self.metrics.as_ref().map(|m| m.start_operation());
 
-        let result = async {
+        let mut result = async {
             let (transaction, last_valid) = self
                 .build_signed_transaction(payer, signers, compute_unit_limit, instructions)
                 .await?;
@@ -454,6 +459,10 @@ impl<R: Rpc> RpcClient<R> {
             Ok(SentTransaction { txid, last_valid })
         }
         .await;
+
+        if let Err(err) = &mut result {
+            attach_failing_program(err, instructions);
+        }
 
         #[cfg(feature = "metrics")]
         if let Some(metrics) = &self.metrics {
@@ -666,6 +675,23 @@ fn transaction_config(compute_unit_limit: u32, priority_fee: Option<u64>) -> Tra
     match priority_fee {
         Some(fee) => config.with_priority_fee(fee),
         None => config,
+    }
+}
+
+/// Populate `RpcError::Transaction::program` from the submitted instruction list
+/// when the RPC reported an `InstructionError(idx, _)`.
+fn attach_failing_program(err: &mut RpcError, instructions: &[Instruction]) {
+    if let RpcError::Transaction {
+        err: Some(tape_rpc::TransactionError::InstructionError(idx, _)),
+        program,
+        ..
+    } = err
+    {
+        if program.is_none() {
+            *program = instructions
+                .get(usize::from(*idx))
+                .map(|ix| ix.program_id.into());
+        }
     }
 }
 
@@ -1643,6 +1669,7 @@ mod tests {
                 0,
                 InstructionError::ComputationalBudgetExceeded,
             )),
+            program: None,
             message: "Program failed to complete: exceeded CU meter".into(),
             simulated: false,
         }));
@@ -1689,6 +1716,57 @@ mod tests {
                 .config
                 .compute_unit_limit,
             Some(expected_measured)
+        );
+    }
+
+    // RpcClient attaches the failing instruction's program_id to RpcError::Transaction
+    // for both send failures and pre-send simulation rejections.
+    #[tokio::test]
+    async fn attaches_failing_program_from_instructions() {
+        let payer = new_ed25519_keypair();
+        let spl_token_id =
+            Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").expect("spl token");
+        let tapedrive_id = tape_api::program::tapedrive::ID;
+        let spl_ix = Instruction::new_with_bytes(spl_token_id, &[1], vec![]);
+        let tape_ix = Instruction::new_with_bytes(tapedrive_id, &[2], vec![]);
+
+        // Instruction 0 (SPL Token) fails with Custom(0x10) on send -> program is SPL Token,
+        // so parse_tape_error returns None.
+        let rpc = MockWireRpc::new(100);
+        rpc.push_send_result(Err(RpcError::Transaction {
+            err: Some(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(0x10),
+            )),
+            program: None,
+            message: "Error processing Instruction 0: custom program error: 0x10".into(),
+            simulated: false,
+        }));
+        let client = RpcClient::from_rpc(rpc.clone());
+        let err = client
+            .send_instructions(&payer, vec![spl_ix.clone(), tape_ix.clone()])
+            .await
+            .expect_err("send should fail");
+        assert_eq!(err.program(), Some(spl_token_id.into()));
+        assert_eq!(crate::parse_tape_error(&err), None);
+
+        // Instruction 1 (Tapedrive) fails with Custom(0x22) in pre-send simulation ->
+        // program is Tapedrive, so parse_tape_error returns Some(TapeError::TapeExpired).
+        rpc.push_simulate(Ok(SimulationResult {
+            err: Some(TransactionError::InstructionError(
+                1,
+                InstructionError::Custom(0x22),
+            )),
+            units_consumed: Some(10_000),
+        }));
+        let err = client
+            .simulate_then_send(&payer, vec![spl_ix, tape_ix])
+            .await
+            .expect_err("simulation should reject");
+        assert_eq!(err.program(), Some(tapedrive_id.into()));
+        assert_eq!(
+            crate::parse_tape_error(&err),
+            Some(tape_api::errors::TapeError::TapeExpired)
         );
     }
 }

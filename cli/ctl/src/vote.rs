@@ -1406,6 +1406,7 @@ mod tests {
                 0,
                 InstructionError::Custom(code),
             )),
+            program: None,
             message: format!("custom program error: {code:#x}"),
             simulated: true,
         }
@@ -1616,6 +1617,7 @@ mod tests {
 
         let flattened_bad_proof = RpcError::Transaction {
             err: None,
+            program: None,
             message: "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x70".to_string(),
             simulated: true,
         };

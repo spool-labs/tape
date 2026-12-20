@@ -52,18 +52,13 @@ pub async fn run(
         .map_err(|e| Error::Invalid(format!("invalid track address: {e}")))?;
 
     let sdk = ctx.sdk()?;
-    let track = sdk
-        .get_track(&addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_track: {e}")))?;
+    let track = sdk.get_track(&addr).await?;
     // a large private file's manifest sits behind the read gate, so its delete presents direct operator mTLS
     let sdk = match track.is_private() {
         true => ctx.operator_sdk(&tape_key)?,
         false => sdk,
     };
-    sdk.delete_object_as(&tape_key, addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("delete: {e}")))?;
+    sdk.delete_object_as(&tape_key, addr).await?;
 
     Ok(DeleteOutput {
         tape_address: tape_key.address().to_string(),

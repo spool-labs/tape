@@ -658,6 +658,7 @@ mod tests {
                 if log.len() == 1 {
                     Err(TapedriveError::Rpc(RpcError::Transaction {
                         err: None,
+                        program: None,
                         message: "Transaction results in an account (1) with insufficient funds for rent"
                             .into(),
                         simulated: true,

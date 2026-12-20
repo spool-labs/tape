@@ -271,6 +271,7 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
                 store_depth,
                 flags: track_flags(is_public, is_immutable),
                 resume,
+                ..WriteOptions::default()
             },
             is_public,
         ))

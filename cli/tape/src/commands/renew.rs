@@ -122,10 +122,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     let wallet = ctx.payer()?.address();
     let sdk = ctx.sdk()?;
 
-    let tape = sdk
-        .get_tape(&address)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&address).await?;
     let clock = EpochClock::load(sdk.rpc()).await?;
     if !tape.is_expired(clock.current) {
         return Err(Error::Invalid(format!(
@@ -140,10 +137,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     };
     let epochs = resolve_epochs(&clock, args.epochs, args.duration.as_deref())?;
 
-    let cost = sdk
-        .estimate_cost(capacity, epochs)
-        .await
-        .map_err(|e| Error::Sdk(format!("estimate_cost: {e}")))?;
+    let cost = sdk.estimate_cost(capacity, epochs).await?;
     let lamports = SOL(RENEW_SIGNATURES * LAMPORTS_PER_SIGNATURE);
     let charge = Charge::quote(sdk.rpc(), wallet, cost, lamports).await?;
 
@@ -153,7 +147,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     let requested = clock.current.saturating_add(EpochNumber(epochs));
     let expiry_epoch = archive
         .expiry_for(requested)
-        .map_err(|e| Error::Other(format!("archive schedule: {e:?}")))?;
+        .map_err(Error::from_schedule_error)?;
 
     let mut output = RenewOutput {
         address: address.to_string(),
@@ -170,10 +164,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     }
     output.charge.ensure_covered()?;
 
-    let tape = sdk
-        .renew_tape(&tape_key, capacity, epochs)
-        .await
-        .map_err(|e| Error::Sdk(format!("renew_tape: {e}")))?;
+    let tape = sdk.renew_tape(&tape_key, capacity, epochs).await?;
 
     output.capacity_bytes = tape.capacity.to_bytes();
     output.active_epoch = tape.active_epoch.as_u64();

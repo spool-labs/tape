@@ -75,6 +75,7 @@ fn classify_rpc(error: &RpcError) -> Failure {
         RpcError::TransactionNotFound(_) => Failure::Transient,
         RpcError::BlockhashExpired => Failure::Transient,
         RpcError::TransactionExpired(_) => Failure::Transient,
+        RpcError::MissingTxMetadata => Failure::Transient,
         RpcError::SlotSkipped => Failure::Permanent,
         RpcError::Deserialization(_) => Failure::Permanent,
     }
@@ -255,6 +256,7 @@ mod tests {
     fn transaction_error(message: &str) -> TapedriveError {
         TapedriveError::Rpc(RpcError::Transaction {
             err: None,
+            program: None,
             message: message.to_string(),
             simulated: false,
         })

@@ -91,7 +91,7 @@ pub async fn put_file_object(
     let address = sdk
         .put_file(key, name.as_bytes(), content_type, path)
         .await
-        .map_err(|error| Error::from_write(&format!("put_file {}", path.display()), &error))?;
+        .map_err(Error::from_write)?;
 
     Ok((address, metadata.len()))
 }

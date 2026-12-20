@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::cassette;
 use crate::context::Context;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::output::CliOutput;
 use crate::ui::receipt::{Receipt, Row};
 use crate::ui::styled::Styled;
@@ -40,9 +40,7 @@ pub async fn run(ctx: &Context, cassette_flag: Option<&Path>) -> Result<RevokeOu
     let tape_key = cassette::load(&cassette_path)?;
 
     let sdk = ctx.sdk()?;
-    sdk.revoke_tape_delegate(&tape_key)
-        .await
-        .map_err(|e| Error::Sdk(format!("revoke_tape_delegate: {e}")))?;
+    sdk.revoke_tape_delegate(&tape_key).await?;
 
     Ok(RevokeOutput {
         tape_address: tape_key.address().to_string(),

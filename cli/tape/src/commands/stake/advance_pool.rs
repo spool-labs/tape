@@ -44,9 +44,7 @@ pub async fn run_advance_pool(ctx: &Context, pool_raw: &str) -> Result<AdvancePo
     let pool = resolve_pool_address(rpc, pool_raw).await?;
     let current_epoch = rpc.get_system().await.map_err(Error::Rpc)?.current_epoch;
 
-    sdk.advance_pool(pool)
-        .await
-        .map_err(|e| Error::Sdk(format!("advance_pool: {e}")))?;
+    sdk.advance_pool(pool).await?;
 
     Ok(AdvancePoolOutput {
         pool: pool.to_string(),

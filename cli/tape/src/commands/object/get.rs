@@ -149,7 +149,7 @@ impl ObjectSource<'_> {
             Self::Nodes(sdk) => sdk
                 .get_object_into(bucket, name, writer)
                 .await
-                .map_err(|e| Error::Sdk(format!("get_object_into: {e}"))),
+                .map_err(|e| Error::from_object_read(bucket, name, e)),
             Self::Keyed { sdk, read_key, is_private_tape } => {
                 copy_by_name(sdk, read_key, *is_private_tape, name, writer).await
             }
@@ -157,7 +157,7 @@ impl ObjectSource<'_> {
             Self::Gateway(gateway) => gateway
                 .get_object_into(bucket, name, writer)
                 .await
-                .map_err(|e| Error::Sdk(format!("gateway get_object_into: {e}"))),
+                .map_err(|e| Error::from_object_read(bucket, name, e)),
         }
     }
 }
@@ -187,10 +187,7 @@ async fn attach_feed(
         return Ok(sdk);
     };
     let sdk = sdk.with_progress(feed.clone());
-    let params = sdk
-        .params()
-        .await
-        .map_err(|e| Error::Sdk(format!("network params: {e}")))?;
+    let params = sdk.params().await?;
     feed.begin(params);
     Ok(sdk)
 }
@@ -249,7 +246,7 @@ async fn get_object(
                 .await;
             }
             Err(TapedriveError::NotFound) => {}
-            Err(error) => return Err(Error::Sdk(format!("find_track_by_name: {error}"))),
+            Err(error) => return Err(Error::from_read(error)),
         }
     }
 
@@ -273,7 +270,10 @@ async fn get_object(
         )));
     }
 
-    Err(Error::Sdk(format!("get_object_into: {}", TapedriveError::NotFound)))
+    Err(Error::ObjectNotFound {
+        name: get.name.clone(),
+        tape: get.bucket.to_string(),
+    })
 }
 
 async fn write_object_to_destination(
@@ -336,7 +336,7 @@ async fn copy_by_name<Writer: AsyncWrite + Unpin>(
         match sdk.get_object_into(&read_key.tape(), name, &mut *writer).await {
             Ok(bytes) => return Ok(bytes),
             Err(TapedriveError::NotFound) => {}
-            Err(error) => return Err(Error::Sdk(format!("get_object_into: {error}"))),
+            Err(error) => return Err(Error::from_read(error)),
         }
     }
 
@@ -353,7 +353,7 @@ async fn copy_private<Writer: AsyncWrite + Unpin>(
     sdk.get_private_object_into(read_key, name.as_bytes(), writer)
         .await
         .map(|meta| meta.size.to_bytes())
-        .map_err(|e| Error::Sdk(format!("get_private_object_into: {e}")))
+        .map_err(|e| Error::from_object_read(&read_key.tape(), name, e))
 }
 
 #[cfg(test)]

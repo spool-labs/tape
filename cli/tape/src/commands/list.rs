@@ -172,7 +172,7 @@ pub async fn run(ctx: &Context) -> Result<ListOutput> {
                 continue;
             };
             let tape = Tape::unpack_with_discriminator(&account.data)
-                .map_err(|error| Error::Sdk(format!("tape {}: {error}", key.address)))?;
+                .map_err(|error| Error::Other(format!("failed to decode tape {}: {error}", key.address)))?;
             tapes.push(summarize(key, tape, ctx.active_cassette.as_deref()));
         }
     }

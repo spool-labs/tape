@@ -137,6 +137,7 @@ impl S3WriteContext {
 
         Ok(WriteOptions {
             flags: with_tape_privacy(info.as_ref(), flags),
+            max_upload_retries: Some(2),
             ..WriteOptions::default()
         })
     }

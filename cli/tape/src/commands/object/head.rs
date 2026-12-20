@@ -89,13 +89,13 @@ pub async fn run_head(
             match sdk.head_object(&bucket, &name).await {
                 Ok(meta) => return Ok(head_output(bucket, name, meta, false)),
                 Err(TapedriveError::NotFound) => {}
-                Err(error) => return Err(Error::Sdk(format!("head_object: {error}"))),
+                Err(error) => return Err(Error::from_read(error)),
             }
         }
         let meta = sdk
             .head_private_object(&read_key, name.as_bytes())
             .await
-            .map_err(|e| Error::Sdk(format!("head_private_object: {e}")))?;
+            .map_err(|e| Error::from_object_read(&bucket, &name, e))?;
 
         return Ok(head_output(bucket, name, meta, true));
     }
@@ -108,7 +108,7 @@ pub async fn run_head(
         match sdk.head_object(&bucket, &name).await {
             Ok(meta) => return Ok(head_output(bucket, name, meta, false)),
             Err(TapedriveError::NotFound) => {}
-            Err(error) => return Err(Error::Sdk(format!("head_object: {error}"))),
+            Err(error) => return Err(Error::from_read(error)),
         }
     }
 
@@ -121,7 +121,7 @@ pub async fn run_head(
         let meta = reader_sdk
             .head_private_object(read_key, name.as_bytes())
             .await
-            .map_err(|e| Error::Sdk(format!("head_private_object: {e}")))?;
+            .map_err(|e| Error::from_object_read(&bucket, &name, e))?;
         return Ok(head_output(bucket, name, meta, true));
     }
 
@@ -131,7 +131,10 @@ pub async fn run_head(
         )));
     }
 
-    Err(Error::Sdk(format!("head_object: {}", TapedriveError::NotFound)))
+    Err(Error::ObjectNotFound {
+        name,
+        tape: bucket.to_string(),
+    })
 }
 
 /// Describe an object under its plain name

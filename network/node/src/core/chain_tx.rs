@@ -289,6 +289,7 @@ mod tests {
     fn text_error(message: &str) -> RpcError {
         RpcError::Transaction {
             err: None,
+            program: None,
             message: message.to_string(),
             simulated: false,
         }
@@ -337,6 +338,7 @@ mod tests {
                 1,
                 InstructionError::AccountAlreadyInitialized,
             )),
+            program: None,
             message: "instruction requires an uninitialized account".to_string(),
             simulated: true,
         }));
@@ -396,6 +398,7 @@ mod tests {
                 1,
                 InstructionError::AccountAlreadyInitialized,
             )),
+            program: None,
             message: "Error processing Instruction 1: instruction requires an uninitialized account"
                 .to_string(),
             simulated: false,
@@ -410,6 +413,7 @@ mod tests {
                 1,
                 InstructionError::InvalidAccountData,
             )),
+            program: None,
             message: "Error processing Instruction 1: invalid account data for instruction"
                 .to_string(),
             simulated: false,
@@ -424,6 +428,7 @@ mod tests {
                 1,
                 InstructionError::ComputationalBudgetExceeded,
             )),
+            program: None,
             message: "Error processing Instruction 1: Computational budget exceeded".to_string(),
             simulated: false,
         };

@@ -94,7 +94,10 @@ fn should_retry_delete(err: &TapedriveError) -> bool {
         TapedriveError::RateLimited { .. } => true,
         TapedriveError::Rpc(rpc) => {
             matches!(parse_tape_error(rpc), Some(TapeError::BadProof))
-                || matches!(rpc, RpcError::TransactionExpired(_))
+                || matches!(
+                    rpc,
+                    RpcError::TransactionExpired(_) | RpcError::BlockhashExpired
+                )
                 || rpc.is_retriable()
         }
         _ => false,
@@ -139,5 +142,11 @@ mod tests {
         let expired = TapedriveError::Rpc(RpcError::TransactionExpired(Txid::default()));
 
         assert!(should_retry_delete(&expired));
+        assert!(should_retry_delete(&TapedriveError::Rpc(
+            RpcError::BlockhashExpired
+        )));
+        assert!(!should_retry_delete(&TapedriveError::Rpc(
+            RpcError::MissingTxMetadata
+        )));
     }
 }

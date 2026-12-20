@@ -185,7 +185,9 @@ fn load_tape_keys(tape: Address, file: &Path) -> Result<TapeKeys, NodeError> {
 /// A parse error can quote what the file holds, so it is left out.
 fn describe(error: &HelperError) -> String {
     match error {
-        HelperError::FileRead { message, .. } => message.clone(),
+        HelperError::FileRead { message, .. } | HelperError::FileWrite { message, .. } => {
+            message.clone()
+        }
         HelperError::InvalidLength {
             expected, actual, ..
         } => format!("the file holds {actual} bytes, and an encryption key is {expected}"),

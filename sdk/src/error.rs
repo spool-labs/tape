@@ -17,7 +17,7 @@ use tape_peer_manager::PeerManagerError;
 /// Errors that can occur during client operations.
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error("download failed: {0}")]
+    #[error("{0}")]
     Download(#[from] DownloadError),
 
     #[error("decoding error: {0}")]
@@ -33,7 +33,7 @@ pub enum UploadError {
     #[error("insufficient slices: got {got}, need {need}")]
     InsufficientSlices { got: usize, need: usize },
 
-    #[error("peer error: {0}")]
+    #[error("{0}")]
     Peer(#[from] ApiError),
 
     #[error("no nodes available")]
@@ -89,7 +89,7 @@ pub enum TapedriveError {
     #[error("a payer keypair is required for this operation")]
     MissingPayer,
 
-    #[error("RPC error: {0}")]
+    #[error("{0}")]
     Rpc(#[from] RpcError),
 
     #[error("upload failed: {0}")]
@@ -101,7 +101,7 @@ pub enum TapedriveError {
     #[error("network error: {0}")]
     Network(#[from] PeerManagerError),
 
-    #[error("peer error: {0}")]
+    #[error("{0}")]
     Peer(ApiError),
 
     #[error("rate limited")]
@@ -134,7 +134,7 @@ pub enum TapedriveError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("stream error: {0}")]
+    #[error("{0}")]
     Stream(String),
 
     #[error("privacy error: {0}")]
@@ -263,5 +263,26 @@ mod tests {
 
         let error = TapedriveError::from(ApiError::NotFound);
         assert!(matches!(error, TapedriveError::Peer(ApiError::NotFound)));
+    }
+
+    #[test]
+    fn display_avoids_duplicate_prefixes() {
+        let rpc = TapedriveError::Rpc(RpcError::Request("boom".into())).to_string();
+        assert_eq!(rpc, "RPC request failed: boom");
+
+        let download =
+            TapedriveError::Download(ClientError::Download(DownloadError::NoNodesAvailable))
+                .to_string();
+        assert_eq!(download, "download failed: no nodes available");
+
+        let peer = TapedriveError::Peer(ApiError::Other("nope".into())).to_string();
+        assert_eq!(peer, "peer error: nope");
+
+        let upload_peer =
+            TapedriveError::Upload(UploadError::Peer(ApiError::Other("nope".into()))).to_string();
+        assert_eq!(upload_peer, "upload failed: peer error: nope");
+
+        let stream = TapedriveError::Stream("manifest error: bad header".into()).to_string();
+        assert_eq!(stream, "manifest error: bad header");
     }
 }

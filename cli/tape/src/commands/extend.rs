@@ -104,10 +104,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
     let wallet = ctx.payer()?.address();
     let sdk = ctx.sdk()?;
 
-    let tape = sdk
-        .get_tape(&tape_key.address())
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&tape_key.address()).await?;
     let clock = EpochClock::load(sdk.rpc()).await?;
     if clock.current >= tape.expiry_epoch {
         return Err(Error::Invalid(format!(
@@ -123,10 +120,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
         (None, None) => return Err(Error::Invalid("pass --epochs or --duration".into())),
     };
 
-    let cost = sdk
-        .estimate_extend_expiry_cost(&tape, epochs)
-        .await
-        .map_err(|e| Error::Sdk(format!("estimate_extend_expiry_cost: {e}")))?;
+    let cost = sdk.estimate_extend_expiry_cost(&tape, epochs).await?;
     let charge = Charge::quote(sdk.rpc(), wallet, cost, SOL(LAMPORTS_PER_SIGNATURE)).await?;
 
     // The expiry `extend_expiry` gets: rounded up to a schedule row, and no
@@ -135,7 +129,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
     let requested = tape.expiry_epoch.saturating_add(EpochNumber(epochs));
     let new_expiry = archive
         .expiry_for(requested)
-        .map_err(|e| Error::Other(format!("archive schedule: {e:?}")))?;
+        .map_err(Error::from_schedule_error)?;
     if new_expiry <= tape.expiry_epoch {
         return Err(Error::Invalid(format!(
             "tape already runs to epoch {}, the longest reservation the network takes",
@@ -157,10 +151,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
     }
     output.charge.ensure_covered()?;
 
-    let tape = sdk
-        .extend_expiry(&tape_key.address(), epochs)
-        .await
-        .map_err(|e| Error::Sdk(format!("extend_expiry: {e}")))?;
+    let tape = sdk.extend_expiry(&tape_key.address(), epochs).await?;
 
     output.added_epochs = tape.expiry_epoch.saturating_sub(old_expiry).as_u64();
     output.new_expiry_epoch = tape.expiry_epoch.as_u64();

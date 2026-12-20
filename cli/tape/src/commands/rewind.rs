@@ -74,10 +74,7 @@ pub async fn run(ctx: &Context, args: RewindArgs) -> Result<RewindOutput> {
     let address = tape_key.address();
     let sdk = ctx.sdk()?;
 
-    let tape = sdk
-        .get_tape(&address)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&address).await?;
     if tape.is_immutable() {
         return Err(Error::Invalid("tape is immutable and can't be rewound".into()));
     }
@@ -90,9 +87,7 @@ pub async fn run(ctx: &Context, args: RewindArgs) -> Result<RewindOutput> {
     }
 
     if args.is_confirmed {
-        sdk.rewind_tape(&tape_key)
-            .await
-            .map_err(|e| Error::Sdk(format!("rewind_tape: {e}")))?;
+        sdk.rewind_tape(&tape_key).await?;
     }
 
     Ok(RewindOutput {

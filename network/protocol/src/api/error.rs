@@ -8,7 +8,7 @@ use tape_retry::Retryable;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
-    #[error("node not found in directory: {0:?}")]
+    #[error("node not found in directory: {0}")]
     NodeUnresolved(Address),
 
     #[error("not found")]

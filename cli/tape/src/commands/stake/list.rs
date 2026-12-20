@@ -169,7 +169,7 @@ pub async fn run_list(ctx: &Context) -> Result<StakeListOutput> {
             };
             let stake = Stake::unpack_with_discriminator(&account.data)
                 .copied()
-                .map_err(|e| Error::Sdk(format!("stake {}: {e}", key.address)))?;
+                .map_err(|e| Error::Other(format!("failed to decode stake {}: {e}", key.address)))?;
             live_pairs.push((key, stake));
         }
     }

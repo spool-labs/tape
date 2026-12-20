@@ -158,7 +158,7 @@ pub async fn run_list(
         let page = sdk
             .list_objects_with_key(&read_key, query)
             .await
-            .map_err(|e| Error::Sdk(format!("list_objects_with_key: {e}")))?;
+            .map_err(Error::from_read)?;
         (prefix_value, page)
     } else if let Some((reader_sdk, keys)) = discover_reader_shares(ctx, &bucket).await? {
         list_as_reader(&reader_sdk, &bucket, &keys, prefix, is_recursive, limit, cursor).await?
@@ -203,7 +203,7 @@ async fn list_as_reader(
             let page = sdk
                 .list_objects_with_key(read_key, query)
                 .await
-                .map_err(|e| Error::Sdk(format!("list_objects_with_key: {e}")))?;
+                .map_err(Error::from_read)?;
             return Ok((prefix_value, page));
         }
 
@@ -230,7 +230,7 @@ async fn list_as_reader(
         let page = sdk
             .list_objects_with_key(scopes[0], query)
             .await
-            .map_err(|e| Error::Sdk(format!("list_objects_with_key: {e}")))?;
+            .map_err(Error::from_read)?;
         return Ok((scope_prefix, page));
     }
 
@@ -281,7 +281,7 @@ async fn list_across_scopes(
         let page = sdk
             .list_objects_with_key(key, query)
             .await
-            .map_err(|e| Error::Sdk(format!("list_objects_with_key: {e}")))?;
+            .map_err(Error::from_read)?;
         if page.is_truncated {
             merged.is_truncated = true;
         }
@@ -366,7 +366,7 @@ async fn list_as_stored(
     let page = sdk
         .list_objects(bucket, query)
         .await
-        .map_err(|e| Error::Sdk(format!("list_objects: {e}")))?;
+        .map_err(Error::from_read)?;
 
     Ok(to_plain_page(page))
 }

@@ -19,6 +19,7 @@ use crate::node_config::NodeConfig;
 pub struct Context {
     pub rpc: RpcClient<SolanaRpc>,
     pub rpc_url: String,
+    pub rpc_endpoints: Vec<String>,
     pub output: OutputFormat,
     pub console: Console,
     payer: Option<SigningKey>,
@@ -69,7 +70,7 @@ impl Context {
             .cloned()
             .ok_or_else(|| Error::Config("at least one RPC endpoint is required".into()))?;
         let rpc_config = RpcConfig {
-            endpoints,
+            endpoints: endpoints.clone(),
             strategy,
             ..Default::default()
         };
@@ -78,6 +79,7 @@ impl Context {
         Ok(Self {
             rpc,
             rpc_url,
+            rpc_endpoints: endpoints,
             output,
             console: Console::detect(output == OutputFormat::Json),
             payer,
@@ -92,9 +94,11 @@ impl Context {
         payer: Option<SigningKey>,
         output: OutputFormat,
     ) -> Self {
+        let rpc_url = rpc_url.into();
         Self {
             rpc,
-            rpc_url: rpc_url.into(),
+            rpc_endpoints: vec![rpc_url.clone()],
+            rpc_url,
             output,
             console: Console::detect(output == OutputFormat::Json),
             payer,
@@ -161,21 +165,21 @@ impl Context {
         };
 
         let (endpoints, strategy) = if let Some(url) = cli_rpc_url {
-            (vec![cluster::resolve(&url)], EndpointStrategy::default())
+            (cluster::user_endpoints(&url), EndpointStrategy::default())
         } else if let Some(nc) = node_config {
             let resolved = nc
                 .solana
                 .rpc
                 .iter()
-                .map(|endpoint| cluster::resolve(endpoint))
+                .flat_map(|endpoint| cluster::user_endpoints(endpoint))
                 .collect();
             (resolved, nc.solana.rpc_strategy)
         } else {
             let url = cfg
                 .rpc_url
                 .clone()
-                .unwrap_or_else(|| cluster::DEVNET.to_string());
-            (vec![cluster::resolve(&url)], EndpointStrategy::default())
+                .unwrap_or_else(|| "devnet".to_string());
+            (cluster::user_endpoints(&url), EndpointStrategy::default())
         };
 
         let (payer, payer_path) = match cli_keypair {
@@ -334,5 +338,49 @@ solana:
         .expect("ctx with plain config");
         assert!(!ctx.console.is_live());
         assert!(!ctx.console.is_styled());
+    }
+
+    #[test]
+    fn cluster_shortcuts_and_default_use_tapedrive_endpoints_first() {
+        let dir = TempDir::new().expect("temp dir");
+        let missing_cfg = dir.path().join("cli-config.yaml");
+
+        let default_ctx = Context::from_global_args(
+            None,
+            None,
+            Some(missing_cfg.clone()),
+            OutputFormat::Text,
+        )
+        .expect("default devnet context");
+        assert_eq!(default_ctx.rpc_url, cluster::TAPEDRIVE_DEVNET);
+        assert_eq!(
+            default_ctx.rpc_endpoints,
+            vec![cluster::TAPEDRIVE_DEVNET, cluster::DEVNET]
+        );
+
+        let devnet_ctx = Context::from_global_args(
+            Some("d".into()),
+            None,
+            Some(missing_cfg.clone()),
+            OutputFormat::Text,
+        )
+        .expect("devnet shortcut context");
+        assert_eq!(
+            devnet_ctx.rpc_endpoints,
+            vec![cluster::TAPEDRIVE_DEVNET, cluster::DEVNET]
+        );
+
+        let edgenet_ctx = Context::from_global_args(
+            Some("e".into()),
+            None,
+            Some(missing_cfg),
+            OutputFormat::Text,
+        )
+        .expect("edgenet shortcut context");
+        assert_eq!(edgenet_ctx.rpc_url, cluster::TAPEDRIVE_EDGENET);
+        assert_eq!(
+            edgenet_ctx.rpc_endpoints,
+            vec![cluster::TAPEDRIVE_EDGENET, cluster::EDGENET]
+        );
     }
 }

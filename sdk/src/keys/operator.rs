@@ -5,6 +5,7 @@ use tape_crypto::address::Address;
 use tape_crypto::SigningKey;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
+use tape_privacy::keys::errors::KeyError;
 use tape_privacy::keys::read_key::ReadKey;
 
 use crate::keys::tape_key::TapeKey;
@@ -32,8 +33,9 @@ pub trait TapeOperator: Send + Sync {
         let Some(key) = self.encryption_key()? else {
             return Ok(None);
         };
+
         let encryption_index = u16::try_from(tape.encryption_index)
-            .map_err(|_| PrivacyError::UnknownEncryptionIndex { index: u16::MAX })?;
+            .map_err(|_| PrivacyError::Key(KeyError::Derivation))?;
 
         Ok(Some(ReadKey::from_encryption_key(
             &key,
@@ -194,5 +196,17 @@ mod tests {
             delegate_key.content_key(NAME).unwrap().get_hash(),
             owner_key.content_key(NAME).unwrap().get_hash(),
         );
+    }
+
+    #[test]
+    fn encryption_index_overflow_does_not_fabricate_u16_max() {
+        let owner = TapeKey::generate_ed25519().expect("owner");
+        let mut tape = sample_tape();
+        tape.encryption_index = u64::from(u16::MAX) + 1;
+
+        let err = owner
+            .derive_read_key(&tape)
+            .expect_err("overflowing encryption_index must fail");
+        assert!(matches!(err, PrivacyError::Key(KeyError::Derivation)));
     }
 }

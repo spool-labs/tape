@@ -38,7 +38,7 @@ pub enum RpcError {
     AccountNotFound(Address),
 
     /// Transaction does not exist for the given signature
-    #[error("Transaction not found: {0:?}")]
+    #[error("Transaction not found: {0}")]
     TransactionNotFound(Txid),
 
     /// Failed to deserialize account data
@@ -50,6 +50,10 @@ pub enum RpcError {
     Transaction {
         /// Structured runtime error when the RPC reported one.
         err: Option<TransactionError>,
+
+        /// Program that owned the failing instruction, when known from the
+        /// submitted instructions.
+        program: Option<Address>,
 
         /// Full error text, including logs when available.
         message: String,
@@ -76,6 +80,11 @@ pub enum RpcError {
     #[error("block missing from this endpoint's history")]
     BlockPruned,
 
+    /// The RPC endpoint returned a transaction without inner instructions
+    /// (extended transaction metadata is disabled on this RPC server).
+    #[error("RPC endpoint omitted inner instructions (extended transaction metadata)")]
+    MissingTxMetadata,
+
     /// Internal error (configuration, setup, etc.)
     #[error("Internal error: {0}")]
     Internal(String),
@@ -89,7 +98,6 @@ impl RpcError {
             RpcError::Timeout(_) => true,
             RpcError::BlockNotAvailable => true,
             RpcError::BlockPruned => true,
-            RpcError::BlockhashExpired => true,
             RpcError::Request(msg) => is_retriable_message(msg),
             RpcError::SlotSkipped => false,
 
@@ -98,7 +106,9 @@ impl RpcError {
             RpcError::TransactionNotFound(_) => false,
             RpcError::Deserialization(_) => false,
             RpcError::Transaction { .. } => false,
+            RpcError::BlockhashExpired => false,
             RpcError::TransactionExpired(_) => false,
+            RpcError::MissingTxMetadata => false,
             RpcError::AllEndpointsFailed { .. } => false,
             RpcError::Internal(_) => false,
         }
@@ -113,6 +123,7 @@ impl RpcError {
             // nothing about the endpoint; the fetch loop settles it on the chain.
             RpcError::BlockPruned => false,
             RpcError::SlotSkipped => false,
+            RpcError::MissingTxMetadata => true,
             RpcError::Request(msg) => is_endpoint_error_message(msg),
             RpcError::AccountNotFound(_) => false,
             RpcError::TransactionNotFound(_) => false,
@@ -132,6 +143,7 @@ impl RpcError {
             RpcError::BlockNotAvailable => "block_not_available",
             RpcError::BlockPruned => "block_pruned",
             RpcError::SlotSkipped => "slot_skipped",
+            RpcError::MissingTxMetadata => "missing_tx_metadata",
             RpcError::Request(_) => "rpc_error",
             RpcError::AccountNotFound(_) => "not_found",
             RpcError::TransactionNotFound(_) => "not_found",
@@ -149,6 +161,14 @@ impl RpcError {
     pub fn transaction_error(&self) -> Option<&TransactionError> {
         match self {
             RpcError::Transaction { err, .. } => err.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Program that owned the failing instruction, when known.
+    pub fn program(&self) -> Option<Address> {
+        match self {
+            RpcError::Transaction { program, .. } => *program,
             _ => None,
         }
     }
@@ -199,11 +219,28 @@ impl RpcError {
     }
 }
 
+/// True when `msg` contains `code` bounded on both sides by start/end of
+/// string or a non-alphanumeric ASCII byte.
+fn contains_status_code(msg: &str, code: &str) -> bool {
+    let bytes = msg.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = msg[offset..].find(code) {
+        let start = offset + pos;
+        let end = start + code.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// Check if error message indicates a retriable condition.
 fn is_retriable_message(msg: &str) -> bool {
     let msg = msg.to_lowercase();
-    msg.contains("blockhash not found")
-        || msg.contains("node is behind")
+    msg.contains("node is behind")
         || msg.contains("minimum context slot")
         || msg.contains("block not available")
         || msg.contains("not yet available for slot")
@@ -211,16 +248,21 @@ fn is_retriable_message(msg: &str) -> bool {
         || msg.contains("timed out")
         || msg.contains("too many requests")
         || msg.contains("rate limit")
-        || msg.contains("exceeded")
+        || msg.contains("quota exceeded")
+        || msg.contains("request limit exceeded")
+        || msg.contains("credit limit exceeded")
+        || msg.contains("daily limit exceeded")
         || msg.contains("connection")
         || msg.contains("network")
         || msg.contains("reset by peer")
         || msg.contains("error sending request")
         || msg.contains("bad gateway")
-        || msg.contains("429")
-        || msg.contains("502")
-        || msg.contains("503")
-        || msg.contains("504")
+        || msg.contains("service unavailable")
+        || msg.contains("gateway timeout")
+        || contains_status_code(&msg, "429")
+        || contains_status_code(&msg, "502")
+        || contains_status_code(&msg, "503")
+        || contains_status_code(&msg, "504")
 }
 
 /// Check if error message suggests trying a different endpoint
@@ -234,10 +276,12 @@ fn is_endpoint_error_message(msg: &str) -> bool {
         || msg.contains("rate limit")
         || msg.contains("connection")
         || msg.contains("bad gateway")
-        || msg.contains("502")
-        || msg.contains("503")
-        || msg.contains("504")
-        || msg.contains("429")
+        || msg.contains("service unavailable")
+        || msg.contains("gateway timeout")
+        || contains_status_code(&msg, "502")
+        || contains_status_code(&msg, "503")
+        || contains_status_code(&msg, "504")
+        || contains_status_code(&msg, "429")
 }
 
 /// True when a flattened error message reads like a transaction execution
@@ -285,7 +329,8 @@ mod tests {
     fn test_retriable_classification() {
         assert!(RpcError::Timeout(Duration::from_secs(1)).is_retriable());
         assert!(RpcError::BlockNotAvailable.is_retriable());
-        assert!(RpcError::BlockhashExpired.is_retriable());
+        assert!(!RpcError::BlockhashExpired.is_retriable());
+        assert!(!RpcError::MissingTxMetadata.is_retriable());
         assert!(!RpcError::AccountNotFound(Address::default()).is_retriable());
         assert!(!RpcError::Deserialization("test".to_string()).is_retriable());
     }
@@ -293,6 +338,7 @@ mod tests {
     #[test]
     fn test_failover_classification() {
         assert!(RpcError::Timeout(Duration::from_secs(1)).should_failover());
+        assert!(RpcError::MissingTxMetadata.should_failover());
         assert!(!RpcError::BlockNotAvailable.should_failover());
         assert!(!RpcError::BlockhashExpired.should_failover());
         assert!(!RpcError::AccountNotFound(Address::default()).should_failover());
@@ -302,41 +348,62 @@ mod tests {
     fn test_retriable_messages() {
         assert!(RpcError::Request("connection reset".to_string()).is_retriable());
         assert!(RpcError::Request("rate limit exceeded".to_string()).is_retriable());
+        assert!(RpcError::Request("quota exceeded".to_string()).is_retriable());
+        assert!(RpcError::Request("request limit exceeded".to_string()).is_retriable());
+        assert!(RpcError::Request("credit limit exceeded".to_string()).is_retriable());
+        assert!(RpcError::Request("daily limit exceeded".to_string()).is_retriable());
         assert!(!RpcError::Request("invalid account".to_string()).is_retriable());
+        assert!(!RpcError::Request("Blockhash not found".to_string()).is_retriable());
+        assert!(!RpcError::Request("max account data size exceeded".to_string()).is_retriable());
     }
 
     #[test]
     fn test_retriable_http_status_codes() {
         // Public Solana devnet returns these as plain integers in error text.
-        assert!(
-            RpcError::Request("HTTP status code 429".into()).is_retriable(),
-            "429 must be retriable"
-        );
-        assert!(
-            RpcError::Request("status: 503 Service Unavailable".into()).is_retriable(),
-            "503 must be retriable"
-        );
-        assert!(
-            RpcError::Request("Gateway Timeout (504)".into()).is_retriable(),
-            "504 must be retriable"
-        );
+        for msg in [
+            "getBlock http 429: slow down",
+            "(502 Bad Gateway)",
+            "status: 503 Service Unavailable",
+            "Gateway Timeout (504)",
+            "HTTP status code 429",
+            "HTTP status server error (502 Bad Gateway) for url (http://cache:8899/)",
+            "Service Unavailable",
+            "Gateway Timeout",
+        ] {
+            let err = RpcError::Request(msg.into());
+            assert!(err.is_retriable(), "{msg} must be retriable");
+            assert!(err.should_failover(), "{msg} must fail over");
+        }
         assert!(
             RpcError::Request("request timed out".into()).is_retriable(),
             "timed out variant must be retriable"
         );
-        let nginx_502 =
-            "HTTP status server error (502 Bad Gateway) for url (http://cache:8899/)";
+        // Embedded digits inside larger numbers must not trigger status-code matching.
+        for msg in ["slot 503123", "size 4290", "slot 1503", "height 50400"] {
+            let err = RpcError::Request(msg.into());
+            assert!(!err.is_retriable(), "{msg} must not be retriable");
+            assert!(!err.should_failover(), "{msg} must not fail over");
+        }
         assert!(
-            RpcError::Request(nginx_502.into()).is_retriable(),
-            "502 must be retriable"
+            !RpcError::Request("compute budget exceeded".into()).is_retriable(),
+            "compute budget exceeded is a deterministic tx failure, not retriable"
         );
-        assert!(
-            RpcError::Request(nginx_502.into()).should_failover(),
-            "502 must fail over"
-        );
-        assert!(
-            RpcError::Request("compute budget exceeded".into()).is_retriable(),
-            "exceeded limits must be retriable"
+    }
+
+    #[test]
+    fn missing_tx_metadata_classification() {
+        let err = RpcError::MissingTxMetadata;
+        assert!(!err.is_retriable());
+        assert!(err.should_failover());
+        assert_eq!(err.category(), "missing_tx_metadata");
+    }
+
+    #[test]
+    fn transaction_not_found_display_is_clean() {
+        let txid = Txid::default();
+        assert_eq!(
+            RpcError::TransactionNotFound(txid).to_string(),
+            format!("Transaction not found: {txid}")
         );
     }
 
@@ -347,30 +414,36 @@ mod tests {
                 1,
                 InstructionError::ComputationalBudgetExceeded,
             )),
+            program: None,
             message: "Error processing Instruction 1: Computational budget exceeded".to_string(),
             simulated: false,
         };
         assert!(budget.is_compute_budget_exceeded());
         assert_eq!(budget.custom_program_error(), None);
 
+        let program_addr = Address::new_unique();
         let program = RpcError::Transaction {
             err: Some(TransactionError::InstructionError(
                 0,
                 InstructionError::Custom(0x10),
             )),
+            program: Some(program_addr),
             message: "Error processing Instruction 0: custom program error: 0x10".to_string(),
             simulated: false,
         };
         assert!(!program.is_compute_budget_exceeded());
         assert_eq!(program.custom_program_error(), Some(0x10));
+        assert_eq!(program.program(), Some(program_addr));
 
         let unstructured = RpcError::Transaction {
             err: None,
+            program: None,
             message: "Transaction simulation failed".to_string(),
             simulated: false,
         };
         assert!(!unstructured.is_compute_budget_exceeded());
         assert_eq!(unstructured.transaction_error(), None);
+        assert_eq!(unstructured.program(), None);
 
         assert!(!RpcError::BlockhashExpired.is_compute_budget_exceeded());
     }

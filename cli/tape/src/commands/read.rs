@@ -153,10 +153,7 @@ async fn fetch(ctx: &Context, read: &Read<'_>, feed: Option<&Arc<Feed>>) -> Resu
         let sdk = match feed {
             Some(feed) => {
                 let sdk = client.sdk.with_progress(feed.clone());
-                let params = sdk
-                    .params()
-                    .await
-                    .map_err(|e| Error::Sdk(format!("read network params: {e}")))?;
+                let params = sdk.params().await?;
                 feed.begin(params);
                 sdk
             }
@@ -171,11 +168,11 @@ async fn fetch(ctx: &Context, read: &Read<'_>, feed: Option<&Arc<Feed>>) -> Resu
             ReadMode::Track => gateway
                 .read_track(&addr)
                 .await
-                .map_err(|e| Error::Sdk(format!("gateway read track: {e}")))?,
+                .map_err(Error::from_read)?,
             ReadMode::Auto | ReadMode::Stream => gateway
                 .read_object_by_track(&addr)
                 .await
-                .map_err(|e| Error::Sdk(format!("gateway read object: {e}")))?,
+                .map_err(Error::from_read)?,
         };
         let result = write_bytes_to_destination(&bytes, out, overwrite).await?;
         return Ok(ReadResult { mode: read.mode, ..result });
@@ -184,10 +181,7 @@ async fn fetch(ctx: &Context, read: &Read<'_>, feed: Option<&Arc<Feed>>) -> Resu
     let sdk = match feed {
         Some(feed) => {
             let sdk = client.sdk.with_progress(feed.clone());
-            let params = sdk
-                .params()
-                .await
-                .map_err(|e| Error::Sdk(format!("read network params: {e}")))?;
+            let params = sdk.params().await?;
             feed.begin(params);
             sdk
         }
@@ -196,15 +190,8 @@ async fn fetch(ctx: &Context, read: &Read<'_>, feed: Option<&Arc<Feed>>) -> Resu
 
     let actual_mode = match read.mode {
         ReadMode::Auto => {
-            let direct = sdk
-                .read(&addr)
-                .await
-                .map_err(|e| Error::from_read("read track", &e))?;
-            let profile = sdk
-                .params()
-                .await
-                .map_err(|e| Error::Sdk(format!("read network params: {e}")))?
-                .profile;
+            let direct = sdk.read(&addr).await.map_err(Error::from_read)?;
+            let profile = sdk.params().await?.profile;
             if ChunkManifest::from_bytes(&direct, profile).is_ok() {
                 read_stream_to_destination(&sdk, &addr, out, overwrite).await?
             } else {
@@ -212,10 +199,7 @@ async fn fetch(ctx: &Context, read: &Read<'_>, feed: Option<&Arc<Feed>>) -> Resu
             }
         }
         ReadMode::Track => {
-            let direct = sdk
-                .read(&addr)
-                .await
-                .map_err(|e| Error::from_read("read track", &e))?;
+            let direct = sdk.read(&addr).await.map_err(Error::from_read)?;
             write_bytes_to_destination(&direct, out, overwrite).await?
         }
         ReadMode::Stream => read_stream_to_destination(&sdk, &addr, out, overwrite).await?,
@@ -238,20 +222,14 @@ struct ReadClient {
 /// reader key.
 async fn read_client(ctx: &Context, track: &Address) -> Result<ReadClient> {
     let sdk = ctx.sdk()?;
-    let found = sdk
-        .get_track(track)
-        .await
-        .map_err(|error| Error::Sdk(format!("read track: {error}")))?;
+    let found = sdk.get_track(track).await.map_err(Error::from_read)?;
     if !found.is_private() {
         return Ok(ReadClient { sdk, read_keys: Vec::new() });
     }
 
     if let Some(key) = ctx.find_cassette(None, found.tape)? {
         let sdk = ctx.operator_sdk(&key)?;
-        let tape = sdk
-            .get_tape(&found.tape)
-            .await
-            .map_err(|error| Error::Sdk(format!("get_tape: {error}")))?;
+        let tape = sdk.get_tape(&found.tape).await.map_err(Error::from_read)?;
         let read_key = cassette::derive_read_key(&key, &tape)?;
         return Ok(ReadClient {
             sdk,
@@ -265,7 +243,7 @@ async fn read_client(ctx: &Context, track: &Address) -> Result<ReadClient> {
         let keys = reader_sdk
             .decrypt_shares(&found.tape, &reader_kp)
             .await
-            .map_err(|error| Error::Sdk(format!("decrypt_shares: {error}")))?;
+            .map_err(Error::from_read)?;
         if !keys.is_empty() {
             // If a single-file share directly matches this track's key_hash, prefer it immediately;
             // otherwise keep folder shares so `read_private_track_into` matches against the stored name.
@@ -366,12 +344,12 @@ async fn decrypt_into<Writer: AsyncWriteExt + Unpin>(
             Err(TapedriveError::Privacy(PrivacyError::OutsidePath)) => {
                 last_outside = Some(TapedriveError::Privacy(PrivacyError::OutsidePath));
             }
-            Err(error) => return Err(Error::from_read("read private track", &error)),
+            Err(error) => return Err(Error::from_read(error)),
         }
     }
 
     let error = last_outside.unwrap_or(TapedriveError::Privacy(PrivacyError::OutsidePath));
-    Err(Error::from_read("read private track", &error))
+    Err(Error::from_read(error))
 }
 
 async fn read_stream_to_destination(
@@ -391,7 +369,7 @@ async fn read_stream_to_destination(
             let mut writer = BufWriter::new(file);
             sdk.read_into(addr, &mut writer)
                 .await
-                .map_err(|e| Error::Sdk(format!("read stream: {e}")))?;
+                .map_err(Error::from_read)?;
             writer.flush().await.map_err(|source| Error::Io {
                 path: path_buf.display().to_string(),
                 source,
@@ -411,7 +389,7 @@ async fn read_stream_to_destination(
             write_stdout(&mut writer, style::data_open().as_bytes()).await?;
             sdk.read_into(addr, &mut writer)
                 .await
-                .map_err(|e| Error::Sdk(format!("read stream: {e}")))?;
+                .map_err(Error::from_read)?;
             write_stdout(&mut writer, style::data_close().as_bytes()).await?;
             flush_stdout(&mut writer).await?;
             Ok(ReadResult {

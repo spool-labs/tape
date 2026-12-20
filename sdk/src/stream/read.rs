@@ -61,8 +61,7 @@ pub(crate) async fn read_manifest<Blockchain: Rpc, Cluster: Api>(
         .read_known(manifest_address, manifest_track, Operation::ReadStream, ReadRole::Part)
         .await?;
     let profile = client.params().await?.profile;
-    let manifest = ChunkManifest::from_bytes(&manifest_bytes, profile)
-        .map_err(|error| stream_error(StreamError::Manifest(format!("invalid manifest: {error}"))))?;
+    let manifest = ChunkManifest::from_bytes(&manifest_bytes, profile).map_err(stream_error)?;
     Ok((manifest, manifest_track))
 }
 

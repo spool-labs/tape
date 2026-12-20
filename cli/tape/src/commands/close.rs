@@ -84,10 +84,7 @@ pub async fn run(ctx: &Context, args: CloseArgs) -> Result<CloseOutput> {
     let address = tape_key.address();
     let sdk = ctx.sdk()?;
 
-    let tape = sdk
-        .get_tape(&address)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&address).await?;
     let clock = EpochClock::load(sdk.rpc()).await?;
     if tape.is_immutable() && !tape.is_expired(clock.current) {
         return Err(Error::Invalid(format!(
@@ -95,14 +92,10 @@ pub async fn run(ctx: &Context, args: CloseArgs) -> Result<CloseOutput> {
             tape.expiry_epoch.as_u64()
         )));
     }
-    let rent = sol_balance_of(sdk.rpc(), &address)
-        .await
-        .map_err(|e| Error::Sdk(format!("tape rent: {e}")))?;
+    let rent = sol_balance_of(sdk.rpc(), &address).await?;
 
     if args.is_confirmed {
-        sdk.close_tape(&tape_key)
-            .await
-            .map_err(|e| Error::Sdk(format!("close_tape: {e}")))?;
+        sdk.close_tape(&tape_key).await?;
     }
 
     Ok(CloseOutput {

@@ -9,7 +9,7 @@ use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::tape_key::TapeKey;
 
 use crate::context::Context;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::output::CliOutput;
 use crate::ui::receipt::Receipt;
 use crate::ui::styled::Styled;
@@ -64,12 +64,11 @@ async fn remove_object(ctx: &Context, key: &TapeKey, name: &str) -> Result<()> {
         match sdk.delete_object(key, name).await {
             Ok(()) => return Ok(()),
             Err(TapedriveError::NotFound) => {}
-            Err(error) => return Err(Error::Sdk(format!("delete_object: {error}"))),
+            Err(error) => return Err(error.into()),
         }
     }
 
     let sdk = ctx.operator_sdk(key)?;
-    sdk.delete_private_object(key, name.as_bytes())
-        .await
-        .map_err(|e| Error::Sdk(format!("delete_private_object: {e}")))
+    sdk.delete_private_object(key, name.as_bytes()).await?;
+    Ok(())
 }

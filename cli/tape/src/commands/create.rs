@@ -210,7 +210,7 @@ pub async fn run(ctx: &mut Context, args: CreateArgs) -> Result<CreateOutput> {
     let requested = clock.current.saturating_add(EpochNumber(epochs));
     let expiry_epoch = archive
         .expiry_for(requested)
-        .map_err(|e| Error::Other(format!("archive schedule: {e:?}")))?;
+        .map_err(Error::from_schedule_error)?;
     let flags = tape_flags(args.is_private, args.is_immutable);
     let mut output = CreateOutput {
         tape_address: None,
@@ -240,8 +240,7 @@ pub async fn run(ctx: &mut Context, args: CreateArgs) -> Result<CreateOutput> {
 
     let tape = sdk
         .reserve_with_flags_and_delegate(&key, capacity, epochs, flags, delegate)
-        .await
-        .map_err(|e| Error::Sdk(format!("reserve: {e}")))?;
+        .await?;
 
     if set_active {
         ctx.active_cassette = Some(path.clone());
@@ -324,14 +323,8 @@ async fn quote(
     capacity: StorageUnits,
     epochs: u64,
 ) -> Result<Charge> {
-    let cost = sdk
-        .estimate_cost(capacity, epochs)
-        .await
-        .map_err(|e| Error::Sdk(format!("estimate_cost: {e}")))?;
-    let lamports = sdk
-        .estimate_reserve_lamports()
-        .await
-        .map_err(|e| Error::Sdk(format!("estimate_reserve_lamports: {e}")))?;
+    let cost = sdk.estimate_cost(capacity, epochs).await?;
+    let lamports = sdk.estimate_reserve_lamports().await?;
     Charge::quote(sdk.rpc(), wallet, cost, lamports).await
 }
 

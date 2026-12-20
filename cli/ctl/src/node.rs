@@ -404,12 +404,6 @@ pub async fn join_committee_for_node(
                 tracing::info!("join_committee skipped (already joined the next epoch)");
                 Ok(())
             }
-            Some(TapeError::NodeStale) => {
-                tracing::info!(
-                    "join_committee skipped (node stale; waits on pool advance, node lifecycle will retry)"
-                );
-                Ok(())
-            }
             _ => Err(e.into()),
         },
     }
@@ -472,12 +466,6 @@ pub async fn advance_pool_for_node(
         Err(e) => match as_tape_error(&e) {
             Some(TapeError::AlreadyAdvanced) => {
                 tracing::info!("advance_pool skipped (already advanced)");
-                Ok(())
-            }
-            Some(TapeError::BadEpochState) => {
-                tracing::info!(
-                    "advance_pool skipped (epoch state not ready; node lifecycle will retry)"
-                );
                 Ok(())
             }
             _ => Err(e.into()),

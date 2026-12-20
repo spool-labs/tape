@@ -163,13 +163,8 @@ pub async fn run_merge(ctx: &Context, args: MergeArgs) -> Result<MergeOutput> {
         (0, 0)
     } else {
         let rent = get_rent(rpc).await.unwrap_or_default();
-        let rent_min_0 = rent_exempt_minimum(&rent, 0)
-            .map_err(|e| Error::Sdk(format!("rent minimum: {e}")))?
-            .lamports();
-        let bal = sol_balance_of(rpc, &source_key.authority())
-            .await
-            .map_err(|e| Error::Sdk(format!("source sol balance: {e}")))?
-            .lamports();
+        let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
+        let bal = sol_balance_of(rpc, &source_key.authority()).await?.lamports();
         (bal, rent_min_0)
     };
 

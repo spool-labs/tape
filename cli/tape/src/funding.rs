@@ -42,12 +42,8 @@ impl Charge {
         cost: Coin<TAPE>,
         lamports: Coin<SOL>,
     ) -> Result<Self> {
-        let balance_flux = tape_balance_of(rpc, &wallet)
-            .await
-            .map_err(|error| Error::Sdk(format!("tape balance: {error}")))?;
-        let balance_lamports = sol_balance_of(rpc, &wallet)
-            .await
-            .map_err(|error| Error::Sdk(format!("sol balance: {error}")))?;
+        let balance_flux = tape_balance_of(rpc, &wallet).await?;
+        let balance_lamports = sol_balance_of(rpc, &wallet).await?;
         Ok(Self {
             cost_flux: cost.flux(),
             estimated_lamports: lamports.lamports(),
@@ -108,9 +104,7 @@ impl Charge {
 pub async fn ensure_fee_balance(ctx: &Context) -> Result<()> {
     let wallet = ctx.payer()?.address();
     let rpc = ctx.rpc_client()?;
-    let balance = sol_balance_of(&rpc, &wallet)
-        .await
-        .map_err(|error| Error::Sdk(format!("sol balance: {error}")))?;
+    let balance = sol_balance_of(&rpc, &wallet).await?;
     if balance.lamports() >= MIN_FEE_LAMPORTS {
         return Ok(());
     }
@@ -139,23 +133,14 @@ pub async fn ensure_reader_register_balance(
     let payer_is_reader = payer_addr == reader_addr;
     let fits_single_tx = register_reader_fits_single_tx(payer, reader, rpc.tx_version());
 
-    let balance = sol_balance_of(rpc, &payer_addr)
-        .await
-        .map_err(|error| Error::Sdk(format!("sol balance: {error}")))?;
+    let balance = sol_balance_of(rpc, &payer_addr).await?;
     let rent = get_rent(rpc).await.unwrap_or_default();
-    let rent_min_0 = rent_exempt_minimum(&rent, 0)
-        .map_err(|error| Error::Sdk(format!("rent minimum: {error}")))?
-        .lamports();
+    let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
     let account_len = Reader::size_for_capacity(MLKEM768_X25519_EK_BYTES as u64);
-    let reader_pda_rent = rent_exempt_minimum(&rent, account_len)
-        .map_err(|error| Error::Sdk(format!("reader rent: {error}")))?
-        .lamports();
+    let reader_pda_rent = rent_exempt_minimum(&rent, account_len)?.lamports();
 
     let reader_pda_exists = if fits_single_tx {
-        sdk.get_reader(&reader_addr)
-            .await
-            .map_err(|error| Error::Sdk(format!("get_reader: {error}")))?
-            .is_some()
+        sdk.get_reader(&reader_addr).await?.is_some()
     } else {
         // Funded-authority fallback transfers the full rent top-up up-front even
         // when updating an existing Reader PDA, then sweeps any surplus back.
@@ -164,10 +149,7 @@ pub async fn ensure_reader_register_balance(
     let reader_balance = if fits_single_tx {
         0
     } else {
-        sol_balance_of(rpc, &reader_addr)
-            .await
-            .map_err(|error| Error::Sdk(format!("reader sol balance: {error}")))?
-            .lamports()
+        sol_balance_of(rpc, &reader_addr).await?.lamports()
     };
 
     let needed = reader_register_required_lamports(

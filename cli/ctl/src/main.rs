@@ -1,23 +1,23 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use ratatui::text::Text;
 use serde::Serialize;
 use tape_api::program::tapedrive::node_pda;
 use tape_cli_common::ui::console::Console;
-use tape_cli_common::ui::failure::Failure;
-use tape_cli_common::ui::format::{format_elapsed, group_amount};
+use tape_cli_common::ui::format::group_amount;
 use tape_cli_common::ui::receipt::{Receipt, Row};
 use tape_cli_common::ui::styled::Styled;
 use tape_cli_common::ui::theme::Theme;
 use tape_cli_common::{
-    CliConfig, CliOutput, GlobalArgs, OkMessage, OutputFormat, load_signing_key, style,
+    CliConfig, CliOutput, ErrorReportContext, GlobalArgs, OkMessage, OutputFormat, cluster,
+    load_signing_key, report_failure,
 };
 use tape_core::system::{NodeKind, NodePreferences};
-use tape_core::types::coin::TAPE;
+use tape_core::types::coin::{Coin, CoinError, TAPE};
 use tape_core::types::{BasisPoints, EpochDuration, StorageUnits};
 use tape_crypto::Address;
 use tape_ctl::blacklist::{self, BlacklistOutput, BlacklistTargetKind};
@@ -499,13 +499,23 @@ async fn main() -> ExitCode {
         _ => console,
     };
 
+    let verbose = cli.globals.verbose;
+    let mut rpc_endpoints = cli
+        .globals
+        .rpc_url
+        .as_deref()
+        .map(cluster::user_endpoints)
+        .unwrap_or_default();
+
     let started = Instant::now();
-    let command = Box::pin(run(cli, console.clone()));
-    let result = tokio::select! {
-        // Safe: a dropped command drops its live region, which hands the cursor back.
-        result = command => Some(result),
-        // Safe: ctrl_c holds nothing between polls.
-        _ = ctrl_c() => None,
+    let result = {
+        let command = Box::pin(run(cli, console.clone(), &mut rpc_endpoints));
+        tokio::select! {
+            // Safe: a dropped command drops its live region, which hands the cursor back.
+            result = command => Some(result),
+            // Safe: ctrl_c holds nothing between polls.
+            _ = ctrl_c() => None,
+        }
     };
     let Some(result) = result else {
         return ExitCode::from(INTERRUPTED);
@@ -514,7 +524,12 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report(&console, &name, started.elapsed(), &error);
+            let report_ctx = ErrorReportContext {
+                rpc_endpoints: &rpc_endpoints,
+                gateway_url: None,
+                verbose,
+            };
+            report_failure(&console, &name, started.elapsed(), &error, &report_ctx);
             ExitCode::FAILURE
         }
     }
@@ -529,44 +544,6 @@ fn command_name(matches: &ArgMatches) -> String {
         current = inner;
     }
     parts.join(" ")
-}
-
-/// Print why the command failed: a styled block on a live terminal, plain lines anywhere else.
-fn report(console: &Console, name: &str, elapsed: Duration, error: &Error) {
-    let hint = throttle_hint(&error_chain(error));
-    if console.is_live() {
-        let failure = Failure {
-            headline: format!("{name} failed after {}", format_elapsed(elapsed)),
-            cause: error.to_string(),
-            hint: hint.map(str::to_string),
-        };
-        if console.report(&failure).is_ok() {
-            return;
-        }
-    }
-    eprintln!("error: {}", style::error(error.to_string()));
-    if let Some(hint) = hint {
-        eprintln!("hint: {hint}");
-    }
-}
-
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut chain = error.to_string();
-    let mut source = error.source();
-    while let Some(inner) = source {
-        chain.push_str(": ");
-        chain.push_str(&inner.to_string());
-        source = inner.source();
-    }
-    chain
-}
-
-fn throttle_hint(message: &str) -> Option<&'static str> {
-    let message = message.to_lowercase();
-    let is_throttled = message.contains("429") || message.contains("too many requests");
-    is_throttled.then_some(
-        "the RPC endpoint is throttling requests; pass --url or set TAPE_RPC_URL to use your own RPC",
-    )
 }
 
 /// What a command's wait line says. Offline commands return `None`.
@@ -608,7 +585,7 @@ async fn waiting<Work: Future>(console: &Console, wait: Option<&str>, work: Work
     }
 }
 
-async fn run(cli: Cli, console: Console) -> Result<()> {
+async fn run(cli: Cli, console: Console, rpc_endpoints: &mut Vec<String>) -> Result<()> {
     let Cli {
         globals,
         node_config: node_config_path,
@@ -640,6 +617,7 @@ async fn run(cli: Cli, console: Console) -> Result<()> {
                 globals.output,
                 console,
             )?;
+            *rpc_endpoints = ctx.rpc_endpoints.clone();
 
             dispatch(&ctx, explicit_node_config.as_ref(), wait, command).await
         }
@@ -1232,6 +1210,20 @@ async fn run_vote(
     }
 }
 
+fn parse_tape_flag(flag: &str, raw: &str) -> Result<Coin<TAPE>> {
+    TAPE::parse(raw).map_err(|err| {
+        let reason = match err {
+            CoinError::InvalidFormat => {
+                "expected a non-negative decimal amount such as `954` or `1.25`".to_string()
+            }
+            CoinError::Overflow => "amount overflows maximum TAPE value".to_string(),
+            CoinError::DivisionByZero => "division by zero".to_string(),
+            CoinError::Int(e) => format!("invalid integer part: {e}"),
+        };
+        Error::Invalid(format!("invalid {flag} `{raw}`: {reason}"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_preference_patch(
     storage_price: Option<&str>,
@@ -1248,15 +1240,10 @@ fn build_preference_patch(
     leader_window_slots: Option<u64>,
 ) -> Result<PreferencePatch> {
     let storage_price = storage_price
-        .map(|s| {
-            TAPE::parse(s).map_err(|e| Error::Invalid(format!("invalid --storage-price: {e:?}")))
-        })
+        .map(|s| parse_tape_flag("--storage-price", s))
         .transpose()?;
     let access_threshold = access_threshold
-        .map(|s| {
-            TAPE::parse(s)
-                .map_err(|e| Error::Invalid(format!("invalid --access-threshold: {e:?}")))
-        })
+        .map(|s| parse_tape_flag("--access-threshold", s))
         .transpose()?;
 
     Ok(PreferencePatch {
@@ -1595,10 +1582,46 @@ mod tests {
     }
 
     #[test]
-    fn throttle_hint_detects_rate_limits() {
-        assert!(throttle_hint("rpc error: HTTP 429 Too Many Requests").is_some());
-        assert!(throttle_hint("too many requests from client").is_some());
-        assert!(throttle_hint("connection refused").is_none());
+    fn preference_tape_flag_errors_are_human_readable() {
+        let err = build_preference_patch(
+            Some("not-a-number"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("invalid --storage-price should fail");
+        let text = err.to_string();
+        assert!(text.contains("--storage-price"), "{text}");
+        assert!(text.contains("not-a-number"), "{text}");
+        assert!(!text.contains("InvalidFormat"), "{text}");
+        assert!(!text.contains("ParseIntError"), "{text}");
+
+        let err = build_preference_patch(
+            None,
+            Some("99999999999999999999999"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("overflowing --access-threshold should fail");
+        let text = err.to_string();
+        assert!(text.contains("--access-threshold"), "{text}");
+        assert!(!text.contains("Overflow"), "{text}");
     }
 
     #[test]

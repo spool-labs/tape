@@ -198,19 +198,13 @@ async fn sync_files(
 
     let flags = sdk.write_options.flags;
     let is_private = TrackFlags::is_private(flags);
-    let tape = sdk
-        .get_tape(&bucket)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&bucket).await?;
     let read_key = cassette::derive_read_key(key, &tape)?;
     let private_read_key = is_private.then_some(&read_key);
     let remote = list_remote_objects(sdk, &read_key, &prefix, is_private).await?;
     let mut cache = SyncCache::open(directory);
     cache.retain(&local_names);
-    let params = sdk
-        .params()
-        .await
-        .map_err(|e| Error::Sdk(format!("network params: {e}")))?;
+    let params = sdk.params().await?;
     let profile = params.profile;
     let tracks = plan_tracks(&files, flags, profile)?;
     placement.plan(params, tracks.sizes);
@@ -369,7 +363,7 @@ async fn sync_files(
                 Some(operator) => operator.delete_private_object(key, name.as_bytes()).await,
                 None => sdk.delete_object(key, &name).await,
             };
-            deleted.map_err(|error| Error::Sdk(format!("delete_object {name}: {error}")))?;
+            deleted?;
             pruned.push(name);
         }
     }
@@ -397,7 +391,7 @@ fn plan_tracks(files: &[SyncFile], flags: u64, profile: ErasureCode) -> Result<S
         let size = get_write_size(flags, StorageUnits::from_bytes(file.size))?;
         if size.to_bytes() > max_track_size(profile) as u64 {
             let chunks = chunk_sizes(size, profile)
-                .map_err(|error| Error::Sdk(format!("chunk sizes: {error}")))?;
+                .map_err(|error| Error::Other(format!("chunk sizes: {error}")))?;
             sizes.extend(chunks);
         } else {
             sizes.push(size);
@@ -435,10 +429,10 @@ async fn flush_sync_batch(
     let receipts = sdk
         .put_objects_batch(key, objects)
         .await
-        .map_err(|error| Error::from_write("put_objects_batch", &error))?;
+        .map_err(Error::from_write)?;
     for receipt in receipts {
         let (size, mtime_ns, content) = metadata.remove(&receipt.name).ok_or_else(|| {
-            Error::Sdk(format!(
+            Error::Other(format!(
                 "put_objects_batch returned an unexpected object {}",
                 receipt.name
             ))
@@ -454,7 +448,7 @@ async fn flush_sync_batch(
         uploaded.push(receipt.name);
     }
     if !metadata.is_empty() {
-        return Err(Error::Sdk(
+        return Err(Error::Other(
             "put_objects_batch did not return every requested object".into(),
         ));
     }

@@ -19,7 +19,7 @@ use tape_sdk::tape::ShareInfo;
 
 use crate::config;
 use crate::context::{CliSdk, Context};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::output::CliOutput;
 use crate::reader;
 use crate::ui::format::format_time;
@@ -194,10 +194,7 @@ pub async fn run(
         Some(key) => ctx.operator_sdk(key)?,
         None => ctx.sdk()?,
     };
-    let shares = sdk
-        .list_shared(&tape_addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("list_shared: {e}")))?;
+    let shares = sdk.list_shared(&tape_addr).await?;
 
     let paths = match &cassette {
         Some(key) if !shares.is_empty() => {
@@ -233,10 +230,7 @@ async fn run_incoming(ctx: &Context) -> Result<SharesOutput> {
     let reader_kp = reader::load_with_default_scheme(ctx.default_key_scheme())?;
     let reader_addr = reader_kp.address();
     let sdk = ctx.reader_sdk()?;
-    let shares = sdk
-        .list_shared_with(&reader_addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("list_shared_with: {e}")))?;
+    let shares = sdk.list_shared_with(&reader_addr).await?;
 
     let mut rows = Vec::with_capacity(shares.len());
     for info in &shares {

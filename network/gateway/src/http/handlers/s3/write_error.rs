@@ -125,6 +125,7 @@ mod tests {
         assert!(matches!(
             s3_write_error(TapedriveError::Rpc(RpcError::Transaction {
                 err: None,
+                program: None,
                 message: "Error processing Instruction 0: invalid account data for instruction"
                     .into(),
                 simulated: false,
@@ -136,6 +137,7 @@ mod tests {
         assert!(matches!(
             s3_write_error(TapedriveError::Rpc(RpcError::Transaction {
                 err: None,
+                program: None,
                 message: "blockhash expired".into(),
                 simulated: false,
             })),

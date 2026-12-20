@@ -204,9 +204,7 @@ pub async fn run_unstake(ctx: &Context, stake_path: &Path) -> Result<UnstakeOutp
             0
         } else {
             let rent = get_rent(rpc).await.unwrap_or_default();
-            rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)
-                .map_err(|e| Error::Sdk(format!("token rent: {e}")))?
-                .lamports()
+            rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)?.lamports()
         };
         let cleanup_fee = (2 * LAMPORTS_PER_SIGNATURE)
             .saturating_add(rpc.priority_fee().unwrap_or(0));
@@ -231,14 +229,9 @@ pub async fn run_unstake(ctx: &Context, stake_path: &Path) -> Result<UnstakeOutp
 
     // Snapshot pre-unstake balance so withdrawn = post - pre accurately reflects
     // principal + rewards even if the ATA already held TAPE (or authority == payer).
-    let pre_ata_balance = tape_balance_of(rpc, &stake_authority)
-        .await
-        .map_err(|e| Error::Sdk(format!("tape balance: {e}")))?
-        .flux();
+    let pre_ata_balance = tape_balance_of(rpc, &stake_authority).await?.flux();
 
-    sdk.unstake_from_pool(&stake_key)
-        .await
-        .map_err(|e| Error::Sdk(format!("unstake_from_pool: {e}")))?;
+    sdk.unstake_from_pool(&stake_key).await?;
 
     let principal_flux = stake.inner.amount.flux();
     let stake_ata = ata(&stake_authority);
@@ -249,7 +242,7 @@ pub async fn run_unstake(ctx: &Context, stake_path: &Path) -> Result<UnstakeOutp
             Err(err) => return Err(Error::Rpc(err)),
             Ok(account) => {
                 let token_account = spl_token::state::Account::unpack(&account.data)
-                    .map_err(|e| Error::Sdk(format!("unpack stake ATA {stake_ata}: {e}")))?;
+                    .map_err(|e| Error::Other(format!("failed to decode stake token account {stake_ata}: {e}")))?;
                 let post_balance = token_account.amount;
                 let withdrawn = post_balance.saturating_sub(pre_ata_balance);
 

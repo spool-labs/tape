@@ -12,7 +12,7 @@ use ratatui::widgets::Widget;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::output::{emit, CliOutput, OutputFormat};
-use crate::ui::failure::{hint_line, Failure};
+use crate::ui::failure::{hint_lines, Failure};
 use crate::ui::logs::Logs;
 use crate::ui::paint::print_text;
 use crate::ui::styled::Styled;
@@ -120,8 +120,8 @@ impl Console {
         if !self.is_live {
             return Ok(());
         }
-        let line = hint_line(hint, &Theme::new(self.depth));
-        print_text(&mut stderr(), &Text::from(line))
+        let lines = hint_lines(hint, &Theme::new(self.depth));
+        print_text(&mut stderr(), &Text::from(lines))
     }
 
     /// Run `work` with a wait line beside it, where there is a terminal to draw on

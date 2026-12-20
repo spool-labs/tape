@@ -18,6 +18,8 @@ use tape_api::state::Tape;
 use tape_core::thresholds::NetworkParams;
 use tape_core::track::types::TrackFlags;
 use tape_core::types::StorageUnits;
+use tape_rpc::RpcError;
+use tape_sdk::error::TapedriveError;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::track::write::{UNNAMED_TRACK, UNTYPED_TRACK};
 use tape_sdk::config::WriteOptions;
@@ -251,7 +253,7 @@ async fn store_file(
     let address = sdk
         .put_file(tape_key, UNNAMED_TRACK, UNTYPED_TRACK, path)
         .await
-        .map_err(|error| Error::from_write(&format!("put_file {}", path.display()), &error))?;
+        .map_err(Error::from_write)?;
 
     Ok(address.to_string())
 }
@@ -264,25 +266,26 @@ async fn write_track(
     let track = sdk
         .write_track(tape_key, data)
         .await
-        .map_err(|error| Error::from_write("write_track", &error))?;
+        .map_err(Error::from_write)?;
     Ok(track_address(&track))
 }
 
 async fn network_params(sdk: &CliSdk) -> Result<NetworkParams> {
-    sdk.params()
-        .await
-        .map_err(|e| Error::Sdk(format!("network params: {e}")))
+    Ok(sdk.params().await?)
 }
 
 async fn require_reserved(
     sdk: &CliSdk,
     tape_key: &TapeKey,
 ) -> Result<Tape> {
-    sdk.get_tape(&tape_key.address()).await.map_err(|e| {
-        Error::Sdk(format!(
-            "get_tape: {e}; reserve a tape first with `tape create --capacity <SIZE> --epochs <N>`"
-        ))
-    })
+    match sdk.get_tape(&tape_key.address()).await {
+        Ok(tape) => Ok(tape),
+        Err(TapedriveError::Rpc(RpcError::AccountNotFound(_))) => Err(Error::Other(format!(
+            "tape {} is not reserved on-chain; reserve a tape first with `tape create --capacity <SIZE> --epochs <N>`",
+            tape_key.address()
+        ))),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn track_address(track: &CompressedTrack) -> String {

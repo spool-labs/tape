@@ -42,18 +42,18 @@ pub enum HelperError {
     #[error("Failed to read {path}: {message}")]
     FileRead { path: String, message: String },
 
+    #[error("Failed to write {path}: {message}")]
+    FileWrite { path: String, message: String },
+
     #[error("Invalid JSON in {path}: {message}")]
     JsonParse { path: String, message: String },
 
-    /// Invalid hash format.
     #[error("Invalid {name} hex: {message}")]
     InvalidHex { name: String, message: String },
 
-    /// Invalid hash length.
     #[error("{name} must be {expected} bytes (got {actual})")]
     InvalidLength { name: String, expected: usize, actual: usize },
 
-    /// The node holds no spool in the given groups.
     #[error("Node {0} holds no spool")]
     NodeHoldsNoSpool(Address),
 
@@ -81,7 +81,7 @@ pub fn ensure_signing_key(path: &Path, scheme: SignatureScheme) -> Result<Signin
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| HelperError::FileRead {
+            std::fs::create_dir_all(parent).map_err(|e| HelperError::FileWrite {
                 path: parent.display().to_string(),
                 message: e.to_string(),
             })?;
@@ -134,7 +134,7 @@ pub fn ensure_ed25519_keypair(path: &Path) -> Result<Keypair, HelperError> {
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| HelperError::FileRead {
+            std::fs::create_dir_all(parent).map_err(|e| HelperError::FileWrite {
                 path: parent.display().to_string(),
                 message: e.to_string(),
             })?;
@@ -153,17 +153,17 @@ pub fn ensure_ed25519_keypair(path: &Path) -> Result<Keypair, HelperError> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     options.mode(ENCRYPTION_KEY_FILE_MODE);
-    let mut file = options.open(path).map_err(|e| HelperError::FileRead {
+    let mut file = options.open(path).map_err(|e| HelperError::FileWrite {
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
     #[cfg(unix)]
     file.set_permissions(Permissions::from_mode(ENCRYPTION_KEY_FILE_MODE))
-        .map_err(|e| HelperError::FileRead {
+        .map_err(|e| HelperError::FileWrite {
             path: path.display().to_string(),
             message: e.to_string(),
         })?;
-    file.write_all(&json).map_err(|e| HelperError::FileRead {
+    file.write_all(&json).map_err(|e| HelperError::FileWrite {
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
@@ -421,5 +421,20 @@ mod tests {
             assert_eq!(existing.scheme(), scheme);
             assert_eq!(existing.address(), created.address());
         }
+    }
+
+    #[test]
+    fn write_path_errors_report_file_write() {
+        let blocker = NamedTempFile::new().expect("temp file");
+        let impossible = blocker.path().join("nested").join("key.json");
+
+        let err = ensure_ed25519_keypair(&impossible).expect_err("cannot create dir under file");
+        assert!(matches!(err, HelperError::FileWrite { .. }));
+        assert!(err.to_string().starts_with("Failed to write "));
+
+        let err = ensure_signing_key(&impossible, SignatureScheme::Ed25519)
+            .expect_err("cannot create dir under file");
+        assert!(matches!(err, HelperError::FileWrite { .. }));
+        assert!(err.to_string().starts_with("Failed to write "));
     }
 }

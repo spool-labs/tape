@@ -194,24 +194,15 @@ pub async fn run_split(ctx: &Context, args: SplitArgs) -> Result<SplitOutput> {
     }
 
     let rent = get_rent(rpc).await.unwrap_or_default();
-    let stake_pda_rent = rent_exempt_minimum(&rent, Stake::get_size())
-        .map_err(|e| Error::Sdk(format!("stake rent: {e}")))?
-        .lamports();
-    let vault_rent = rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)
-        .map_err(|e| Error::Sdk(format!("vault rent: {e}")))?
-        .lamports();
+    let stake_pda_rent = rent_exempt_minimum(&rent, Stake::get_size())?.lamports();
+    let vault_rent = rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)?.lamports();
     let extra_rent = stake_pda_rent.saturating_add(vault_rent);
 
     let (source_balance, rent_min_0) = if fits_single_tx {
         (0, 0)
     } else {
-        let rent_min_0 = rent_exempt_minimum(&rent, 0)
-            .map_err(|e| Error::Sdk(format!("rent minimum: {e}")))?
-            .lamports();
-        let bal = sol_balance_of(rpc, &source_key.authority())
-            .await
-            .map_err(|e| Error::Sdk(format!("source sol balance: {e}")))?
-            .lamports();
+        let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
+        let bal = sol_balance_of(rpc, &source_key.authority()).await?.lamports();
         (bal, rent_min_0)
     };
 

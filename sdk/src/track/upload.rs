@@ -10,6 +10,7 @@ use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
 use tape_crypto::address::Address;
 use tape_crypto::SigningKey;
+use tape_peer_manager::PeerManagerError;
 use tape_protocol::api::{with_read_auth, GetTrackDataReq, ReadAuth};
 use tape_protocol::Api;
 use tape_retry::{Backoff, RetryConfig, Retryable};
@@ -38,7 +39,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
 ) -> Result<(), TapedriveError> {
     // Retries push only spools that are still missing.
     let mut progress = UploadProgress::default();
-    let mut backoff = Backoff::new(write_retry_config());
+    let mut backoff = Backoff::new(write_retry_config(client.write_options.max_upload_retries));
     loop {
         match upload(
             client,
@@ -120,11 +121,11 @@ pub(crate) async fn ensure_on_tape<Blockchain: Rpc, Cluster: Api>(
     }
 }
 
-pub(crate) fn write_retry_config() -> RetryConfig {
+pub(crate) fn write_retry_config(max_retries: Option<usize>) -> RetryConfig {
     RetryConfig {
         base_delay: Duration::from_secs(1),
         max_delay: Duration::from_secs(60),
-        max_retries: None,
+        max_retries: max_retries.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
     }
 }
 
@@ -297,9 +298,8 @@ fn should_retry_upload(err: &TapedriveError) -> bool {
         | TapedriveError::Upload(UploadError::InsufficientQuorum { .. })
         | TapedriveError::Upload(UploadError::InsufficientSlices { .. })
         | TapedriveError::Upload(UploadError::NoNodesAvailable)
-        | TapedriveError::Upload(UploadError::Semaphore)
-        | TapedriveError::Upload(UploadError::Network(_))
-        | TapedriveError::Network(_) => true,
+        | TapedriveError::Upload(UploadError::Network(_)) => true,
+        TapedriveError::Network(PeerManagerError::Rpc(rpc_err)) => rpc_err.is_retriable(),
         TapedriveError::Upload(UploadError::Peer(err)) => err.is_retryable(),
         _ => false,
     }
@@ -394,5 +394,35 @@ mod tests {
         assert!(!should_retry_upload(&TapedriveError::Upload(
             UploadError::Peer(tape_protocol::ApiError::UploadWindowExpired),
         )));
+    }
+
+    // closed semaphore and permanent RPC failures do not retry; transient RPC and quorum failures do
+    #[test]
+    fn upload_retry_predicate_boundaries() {
+        assert!(!should_retry_upload(&TapedriveError::Upload(
+            UploadError::Semaphore,
+        )));
+        assert!(!should_retry_upload(&TapedriveError::Network(
+            PeerManagerError::Rpc(RpcError::AccountNotFound(Address::default())),
+        )));
+        assert!(!should_retry_upload(&TapedriveError::Network(
+            PeerManagerError::Rpc(RpcError::Deserialization("bad account".into())),
+        )));
+        assert!(!should_retry_upload(&TapedriveError::Network(
+            PeerManagerError::Rpc(RpcError::Internal("misconfigured".into())),
+        )));
+
+        assert!(should_retry_upload(&TapedriveError::Network(
+            PeerManagerError::Rpc(RpcError::Timeout(Duration::from_secs(5))),
+        )));
+        assert!(should_retry_upload(&TapedriveError::Upload(
+            UploadError::InsufficientQuorum { got: 1, need: 3 },
+        )));
+    }
+
+    #[test]
+    fn write_retry_config_respects_cap() {
+        assert_eq!(write_retry_config(Some(2)).max_retries, Some(2));
+        assert_eq!(write_retry_config(None).max_retries, None);
     }
 }

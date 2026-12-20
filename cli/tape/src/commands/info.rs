@@ -107,10 +107,7 @@ pub async fn run(
     };
     let sdk = ctx.sdk()?;
 
-    let tape = sdk
-        .get_tape(&address)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&address).await?;
     let clock = EpochClock::load(sdk.rpc()).await?;
 
     let capacity = tape.capacity.to_bytes();

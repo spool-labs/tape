@@ -150,12 +150,8 @@ pub async fn run_delegate(ctx: &Context, args: DelegateArgs) -> Result<DelegateO
 
     // Quote TAPE + SOL rent and fees before writing any keypair or sending a tx.
     let rent = get_rent(rpc).await.unwrap_or_default();
-    let stake_pda_rent = rent_exempt_minimum(&rent, Stake::get_size())
-        .map_err(|e| Error::Sdk(format!("stake rent: {e}")))?
-        .lamports();
-    let token_account_rent = rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)
-        .map_err(|e| Error::Sdk(format!("token rent: {e}")))?
-        .lamports();
+    let stake_pda_rent = rent_exempt_minimum(&rent, Stake::get_size())?.lamports();
+    let token_account_rent = rent_exempt_minimum(&rent, SPL_TOKEN_ACCOUNT_LEN)?.lamports();
     let ata_exists = if is_new_key {
         false
     } else {
@@ -182,9 +178,7 @@ pub async fn run_delegate(ctx: &Context, args: DelegateArgs) -> Result<DelegateO
         save_stake_key(&stake_key, &path)?;
     }
 
-    sdk.stake_with_pool(&stake_key, pool, amount)
-        .await
-        .map_err(|e| Error::Sdk(format!("stake_with_pool: {e}")))?;
+    sdk.stake_with_pool(&stake_key, pool, amount).await?;
 
     let activation_epoch = match rpc.get_stake(&stake_key.authority()).await {
         Ok(live) => live.inner.activation_epoch.as_u64(),

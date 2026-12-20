@@ -1401,8 +1401,11 @@ fn validate_ttl(ttl: Duration) -> Result<i64, TapedriveError> {
 }
 
 fn to_encryption_index(encryption_index: u64) -> Result<u16, TapedriveError> {
-    u16::try_from(encryption_index)
-        .map_err(|_| PrivacyError::UnknownEncryptionIndex { index: u16::MAX }.into())
+    u16::try_from(encryption_index).map_err(|_| {
+        TapedriveError::InvalidArgument(format!(
+            "encryption index {encryption_index} exceeds u16::MAX"
+        ))
+    })
 }
 
 fn parse_and_encrypt_scope(
@@ -2572,5 +2575,14 @@ mod tests {
             .expect("fallback scope recovered");
         assert_eq!(meta.plain_path, b"photos");
         assert!(meta.is_folder);
+    }
+
+    #[test]
+    fn encryption_index_overflow_returns_invalid_argument() {
+        assert_eq!(to_encryption_index(u64::from(u16::MAX)).unwrap(), u16::MAX);
+        let err = to_encryption_index(u64::from(u16::MAX) + 1)
+            .expect_err("overflowing encryption_index must fail");
+        assert!(matches!(err, TapedriveError::InvalidArgument(_)));
+        assert!(err.to_string().contains("65536"));
     }
 }

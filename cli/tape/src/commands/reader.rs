@@ -128,10 +128,7 @@ pub async fn register(
     let key = reader::load_with_default_scheme(default_scheme)?;
     let sdk = ctx.sdk()?;
     funding::ensure_reader_register_balance(ctx, &sdk, &key).await?;
-    let pda = sdk
-        .register_reader(&key)
-        .await
-        .map_err(|e| Error::Sdk(format!("register_reader: {e}")))?;
+    let pda = sdk.register_reader(&key).await?;
 
     Ok(ReaderRegisterOutput {
         reader: key.address().to_string(),
@@ -157,7 +154,7 @@ async fn close_with_path(ctx: &Context, path: &Path) -> Result<ReaderCloseOutput
             TapedriveError::ReaderNotRegistered(addr) => {
                 Error::Other(format!("reader {addr} has no on-chain reader account registered to close"))
             }
-            other => Error::Sdk(format!("close_reader: {other}")),
+            other => Error::Sdk(other),
         })?;
 
     let (pda, _) = reader_pda(reader_addr, READER_ALG_MLKEM768_X25519);

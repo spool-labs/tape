@@ -20,7 +20,7 @@ use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Hash};
 use tape_crypto::{SignatureScheme, Signer, SigningKey};
 use tape_protocol::Api;
-use tape_retry::{retry, RetryConfig};
+use tape_retry::{retry_if, RetryConfig};
 use tape_rpc::{
     CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError, SentTransaction,
     TransactionError,
@@ -625,10 +625,21 @@ where
     wait.await?.map_err(|error| RpcError::Transaction {
         message: error.to_string(),
         err: Some(error),
+        program: None,
         simulated: false,
     })?;
 
-    retry(read_retry_config(), None, read).await
+    retry_if(
+        read_retry_config(),
+        None,
+        read,
+        should_retry_confirmed_read,
+    )
+    .await
+}
+
+fn should_retry_confirmed_read(err: &RpcError) -> bool {
+    matches!(err, RpcError::TransactionNotFound(_)) || err.is_retriable()
 }
 
 fn read_retry_config() -> RetryConfig {
@@ -660,6 +671,14 @@ fn extract_track_written_events(
 ) -> Result<Vec<TrackWritten>, TapedriveError> {
     let transaction = Transaction::try_from(transaction.transaction)
         .map_err(|error| TapedriveError::InvalidArgument(format!("read transaction: {error}")))?;
+    if transaction
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.inner_instructions.as_ref())
+        .is_none()
+    {
+        return Err(TapedriveError::Rpc(RpcError::MissingTxMetadata));
+    }
     let emitted = parse_events(&transaction)
         .map_err(|error| TapedriveError::InvalidArgument(format!("parse event: {error}")))?;
 
@@ -763,6 +782,72 @@ mod tests {
 
         assert!(matches!(read, Err(RpcError::TransactionNotFound(_))));
         assert_eq!(reads.load(Ordering::SeqCst), 7, "one read and six retries");
+    }
+
+    // permanent RPC failures like MissingTxMetadata or unsupported tx version fail fast without retrying
+    #[tokio::test(start_paused = true)]
+    async fn read_fails_fast_on_permanent_rpc_errors() {
+        let reads = AtomicUsize::new(0);
+        let missing = read_after_confirmation(async { Ok(Ok(())) }, || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err::<u64, _>(RpcError::MissingTxMetadata)
+        })
+        .await;
+        assert!(matches!(missing, Err(RpcError::MissingTxMetadata)));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        reads.store(0, Ordering::SeqCst);
+        let unsupported = read_after_confirmation(async { Ok(Ok(())) }, || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err::<u64, _>(RpcError::Request("Transaction version not supported".into()))
+        })
+        .await;
+        assert!(matches!(unsupported, Err(RpcError::Request(_))));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    // a transaction whose RPC metadata omits inner_instructions reports MissingTxMetadata instead of NotFound
+    #[test]
+    fn extract_events_reports_missing_inner_instructions() {
+        let tx: super::EncodedConfirmedTransactionWithStatusMeta = serde_json::from_value(
+            serde_json::json!({
+                "slot": 1,
+                "blockTime": null,
+                "transaction": {
+                    "signatures": [],
+                    "message": {
+                        "header": {
+                            "numRequiredSignatures": 0,
+                            "numReadonlySignedAccounts": 0,
+                            "numReadonlyUnsignedAccounts": 0
+                        },
+                        "accountKeys": [Address::default().to_string()],
+                        "recentBlockhash": Blockhash::default().to_string(),
+                        "instructions": []
+                    }
+                },
+                "meta": {
+                    "err": null,
+                    "status": { "Ok": null },
+                    "fee": 0,
+                    "preBalances": [],
+                    "postBalances": [],
+                    "innerInstructions": null,
+                    "logMessages": [],
+                    "preTokenBalances": [],
+                    "postTokenBalances": [],
+                    "rewards": []
+                }
+            }),
+        )
+        .expect("deserialize confirmed tx");
+
+        let err = super::extract_track_written_events(tx)
+            .expect_err("omitted inner_instructions must fail");
+        assert!(
+            matches!(err, TapedriveError::Rpc(RpcError::MissingTxMetadata)),
+            "unexpected error: {err:?}"
+        );
     }
 
     // A payload over the program limit never becomes an instruction.

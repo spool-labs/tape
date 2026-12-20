@@ -95,17 +95,11 @@ pub async fn run(ctx: &Context, args: ResizeArgs) -> Result<ResizeOutput> {
     let wallet = ctx.payer()?.address();
     let sdk = ctx.sdk()?;
 
-    let current = sdk
-        .get_tape(&tape_key.address())
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let current = sdk.get_tape(&tape_key.address()).await?;
     let extra_bytes = capacity_delta(&current, args.add.as_deref(), args.to.as_deref())?;
     let extra = StorageUnits::from_bytes(extra_bytes);
 
-    let cost = sdk
-        .estimate_extend_capacity_cost(&current, extra)
-        .await
-        .map_err(|e| Error::Sdk(format!("estimate_extend_capacity_cost: {e}")))?;
+    let cost = sdk.estimate_extend_capacity_cost(&current, extra).await?;
     let charge = Charge::quote(sdk.rpc(), wallet, cost, SOL(LAMPORTS_PER_SIGNATURE)).await?;
 
     let mut output = ResizeOutput {
@@ -120,10 +114,7 @@ pub async fn run(ctx: &Context, args: ResizeArgs) -> Result<ResizeOutput> {
     }
     output.charge.ensure_covered()?;
 
-    let tape = sdk
-        .extend_capacity(&tape_key.address(), extra)
-        .await
-        .map_err(|e| Error::Sdk(format!("extend_capacity: {e}")))?;
+    let tape = sdk.extend_capacity(&tape_key.address(), extra).await?;
 
     output.new_capacity_bytes = tape.capacity.to_bytes();
     Ok(output)

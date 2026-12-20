@@ -10,6 +10,7 @@ use tokio::io::{stdin, AsyncBufReadExt, BufReader};
 use tokio::time::timeout;
 use tracing::debug;
 
+use tape_cli_common::{ErrorReportContext, present_error_with_advice};
 use tape_core::track::types::TrackFlags;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
@@ -19,7 +20,7 @@ use tape_sdk::object::{MAX_OBJECT_BATCH_BYTES, MAX_OBJECT_BATCH_ITEMS, ObjectBat
 use tape_sdk::stream::manifest::max_track_size;
 
 use crate::context::{network_profile, CliSdk, Context};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, tape_error_advice};
 use crate::output::CliOutput;
 use crate::ui::format::format_count;
 use crate::ui::receipt::{Receipt, Row};
@@ -220,7 +221,16 @@ impl From<Result<(Address, u64, String)>> for PutManyOutcome {
                 bytes_written,
                 content_type,
             },
-            Err(error) => Self::Err { error: error.to_string() },
+            Err(error) => {
+                let presented = present_error_with_advice(
+                    &error,
+                    &ErrorReportContext::default(),
+                    tape_error_advice(&error, None),
+                );
+                Self::Err {
+                    error: presented.cause,
+                }
+            }
         }
     }
 }
@@ -261,8 +271,8 @@ impl PutManyBatch {
                 }
             }
             Err(error) if count == 1 => {
-                for (name, _, _, started) in answers {
-                    tally.emit(name, started, Err(Error::from_write("put_objects_batch", &error)))?;
+                if let Some((name, _, _, started)) = answers.into_iter().next() {
+                    tally.emit(name, started, Err(Error::from_write(error)))?;
                 }
             }
             Err(error) => {

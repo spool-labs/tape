@@ -53,10 +53,7 @@ pub async fn derive_owner_read_key(
     sdk: &CliSdk,
     key: &TapeKey,
 ) -> Result<(Tape, ReadKey)> {
-    let tape = sdk
-        .get_tape(&key.address())
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(&key.address()).await?;
     let read_key = cassette::derive_read_key(key, &tape)?;
     Ok((tape, read_key))
 }
@@ -73,10 +70,7 @@ pub async fn discover_reader_shares(
     }
     let reader_kp = reader::load_with_default_scheme(ctx.default_key_scheme())?;
     let sdk = ctx.reader_sdk()?;
-    let keys = sdk
-        .decrypt_shares(bucket, &reader_kp)
-        .await
-        .map_err(|e| Error::Sdk(format!("decrypt_shares: {e}")))?;
+    let keys = sdk.decrypt_shares(bucket, &reader_kp).await?;
     if keys.is_empty() {
         return Ok(None);
     }
@@ -229,10 +223,7 @@ pub async fn is_private_tape(sdk: &CliSdk, tape: &Address) -> Result<bool> {
 
 /// Fetch the flags of the tape a command works on
 async fn get_tape_flags(sdk: &CliSdk, tape: &Address) -> Result<u64> {
-    let tape = sdk
-        .get_tape(tape)
-        .await
-        .map_err(|e| Error::Sdk(format!("get_tape: {e}")))?;
+    let tape = sdk.get_tape(tape).await?;
     Ok(tape.flags)
 }
 

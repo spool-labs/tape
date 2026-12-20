@@ -200,10 +200,7 @@ async fn put_source(
     feed: Option<&Feed>,
 ) -> Result<(Address, u64)> {
     if let Some(feed) = feed {
-        let params = sdk
-            .params()
-            .await
-            .map_err(|e| Error::Sdk(format!("network params: {e}")))?;
+        let params = sdk.params().await?;
         feed.begin(params);
     }
     match source {
@@ -212,7 +209,7 @@ async fn put_source(
             let address = sdk
                 .put_object(key, name, data, Some(content_type.to_str()))
                 .await
-                .map_err(|error| Error::from_write("put_object", &error))?;
+                .map_err(Error::from_write)?;
             Ok((address, data.len() as u64))
         }
     }

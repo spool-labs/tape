@@ -129,7 +129,7 @@ pub async fn share(
     let info = sdk
         .share(&tape_key, path.as_bytes(), reader_addr, ttl)
         .await
-        .map_err(|e| Error::from_share("share", &e))?;
+        .map_err(Error::from_share)?;
 
     Ok(ShareOutput {
         share_address: info.address.to_string(),
@@ -155,9 +155,7 @@ pub async fn unshare(
     let sdk = ctx.operator_sdk(&tape_key)?;
 
     if is_all {
-        sdk.unshare_all(&tape_key)
-            .await
-            .map_err(|e| Error::Sdk(format!("unshare_all: {e}")))?;
+        sdk.unshare_all(&tape_key).await?;
 
         return Ok(UnshareOutput {
             bucket_address: tape_key.address().to_string(),
@@ -176,9 +174,7 @@ pub async fn unshare(
     })?;
     let reader_addr = parse_reader(reader)?;
 
-    sdk.unshare(&tape_key, path.as_bytes(), reader_addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("unshare: {e}")))?;
+    sdk.unshare(&tape_key, path.as_bytes(), reader_addr).await?;
 
     Ok(UnshareOutput {
         bucket_address: tape_key.address().to_string(),

@@ -130,7 +130,7 @@ pub async fn run_info(
     };
     let stake = Stake::unpack_with_discriminator(&account.data)
         .copied()
-        .map_err(|e| Error::Sdk(format!("stake {stake_address}: {e}")))?;
+        .map_err(|e| Error::Other(format!("failed to decode stake {stake_address}: {e}")))?;
     let current_epoch = rpc.get_system().await.map_err(Error::Rpc)?.current_epoch;
 
     let amount_flux = stake.inner.amount.flux();

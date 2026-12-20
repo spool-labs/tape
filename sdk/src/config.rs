@@ -7,6 +7,9 @@ use tape_protocol::api::ReadAuth;
 /// Peers asked at once before a metadata query widens.
 pub const DEFAULT_QUERY_FAN_OUT: usize = 3;
 
+/// Default cap on upload retry attempts (1 initial + 7 retries: ~1–2 min exponential backoff).
+const DEFAULT_MAX_UPLOAD_RETRIES: usize = 7;
+
 /// Read pacing knobs and optional signed read authorization; defaults are the tuned fast path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
@@ -40,6 +43,10 @@ pub struct WriteOptions {
     /// Stream writes and the one-call write list the tape first, and finish or
     /// reuse the tracks that hold their content. Off by default: a write appends.
     pub resume: bool,
+    /// Maximum upload retries after a retryable slice-upload failure.
+    /// Defaults to `Some(7)` (~1–2 minutes of exponential backoff); `None`
+    /// retries without bound.
+    pub max_upload_retries: Option<usize>,
 }
 
 impl Default for ReadOptions {
@@ -59,6 +66,7 @@ impl Default for WriteOptions {
             store_depth: None,
             flags: TrackFlags::NONE,
             resume: false,
+            max_upload_retries: Some(DEFAULT_MAX_UPLOAD_RETRIES),
         }
     }
 }
@@ -82,5 +90,6 @@ mod tests {
         assert_eq!(options.store_depth, None);
         assert_eq!(options.flags, TrackFlags::NONE);
         assert!(!options.resume);
+        assert_eq!(options.max_upload_retries, Some(DEFAULT_MAX_UPLOAD_RETRIES));
     }
 }

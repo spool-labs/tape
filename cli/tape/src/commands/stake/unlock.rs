@@ -99,9 +99,7 @@ pub async fn run_unlock(ctx: &Context, stake_path: &Path) -> Result<UnlockOutput
     )
     .await?;
 
-    sdk.request_stake_unlock(&stake_key)
-        .await
-        .map_err(|e| Error::Sdk(format!("request_stake_unlock: {e}")))?;
+    sdk.request_stake_unlock(&stake_key).await?;
 
     let deactivation_epoch = match rpc.get_stake(&stake_key.authority()).await {
         Ok(updated) => updated.inner.withdraw_epoch().map(|e| e.as_u64()),

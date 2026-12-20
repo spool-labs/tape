@@ -285,9 +285,7 @@ pub async fn ensure_payer_sol<Blockchain: Rpc>(
     reason: &str,
 ) -> Result<()> {
     let wallet = payer.address();
-    let balance = sol_balance_of(rpc, &wallet)
-        .await
-        .map_err(|e| Error::Sdk(format!("sol balance: {e}")))?;
+    let balance = sol_balance_of(rpc, &wallet).await?;
     if balance.lamports() >= needed {
         return Ok(());
     }
@@ -324,13 +322,8 @@ pub async fn ensure_stake_authority_tx_sol<Blockchain: Rpc>(
         (0, 0)
     } else {
         let rent = get_rent(rpc).await.unwrap_or_default();
-        let rent_min_0 = rent_exempt_minimum(&rent, 0)
-            .map_err(|e| Error::Sdk(format!("rent minimum: {e}")))?
-            .lamports();
-        let authority_balance = sol_balance_of(rpc, &stake_key.authority())
-            .await
-            .map_err(|e| Error::Sdk(format!("authority sol balance: {e}")))?
-            .lamports();
+        let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
+        let authority_balance = sol_balance_of(rpc, &stake_key.authority()).await?.lamports();
         (authority_balance, rent_min_0)
     };
 
@@ -427,14 +420,9 @@ where
         ));
     }
 
-    let initial_balance = sol_balance_of(rpc, &authority_addr)
-        .await
-        .map_err(|e| Error::Sdk(format!("authority sol balance: {e}")))?
-        .lamports();
+    let initial_balance = sol_balance_of(rpc, &authority_addr).await?.lamports();
     let rent = get_rent(rpc).await.unwrap_or_default();
-    let rent_min_0 = rent_exempt_minimum(&rent, 0)
-        .map_err(|e| Error::Sdk(format!("rent minimum: {e}")))?
-        .lamports();
+    let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
     let priority = rpc.priority_fee().unwrap_or(0);
     let fallback_sigs = 1 + fallback_extra.len() as u64;
     let main_fee = fallback_sigs
