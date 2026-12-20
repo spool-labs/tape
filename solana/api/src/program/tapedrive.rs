@@ -21,7 +21,7 @@ pub const MAX_SUBSIDY_DECAY_BPS:        BasisPoints = BasisPoints(500);
 pub const EPOCH_VALUES:           usize = 4;    // Epoch N, N+1, N+2, N+3
 pub const SEAT_COUNT:             usize = 3;    // Epoch N-1, N, N+1
 
-tape_solana::declare_id!("24LtjwHwGDoXn7VZvd2L7Bmr8GpEn5fRrvfssR8SE92W");
+tape_solana::declare_id!("4DEGDrKJWAptTqWTeYvG2TBba5De1vkWyLvnVoqLVqVY");
 
 pub const PROGRAM_ID: [u8; 32] =
     unsafe { *(&id() as *const Pubkey as *const [u8; 32]) };

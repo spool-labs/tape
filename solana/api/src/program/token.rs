@@ -3,7 +3,7 @@ use solana_program::pubkey::Pubkey;
 use tape_crypto::address::Address;
 use crate::program::metaplex;
 
-tape_solana::declare_id!("4PmgqM9FdFxarEqbUQk7nYBx5QjT8Du6pqV2yjDpLZkF");
+tape_solana::declare_id!("7Lk1SAcwamUtzAeCXDZzc8hfUey1dJwd5PUuf7nqUZjj");
 
 pub const PROGRAM_ID: [u8; 32] = 
     unsafe { *(&id() as *const Pubkey as *const [u8; 32]) };

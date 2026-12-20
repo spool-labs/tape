@@ -51,10 +51,10 @@ test: $(PROGRAMS)
 local:
 	solana-test-validator \
 		--limit-ledger-size $(LEDGER_SHREDS) \
-		--bpf-program 24LtjwHwGDoXn7VZvd2L7Bmr8GpEn5fRrvfssR8SE92W $(ROOT_TARGET_DEPLOY)/tapedrive.so \
-		--bpf-program 4PmgqM9FdFxarEqbUQk7nYBx5QjT8Du6pqV2yjDpLZkF $(ROOT_TARGET_DEPLOY)/token.so \
-		--bpf-program 79AVT9vs4fPucjAkMNgvCK2WXq1pYqSV1ayXgtTHxdTM $(ROOT_TARGET_DEPLOY)/exchange.so \
-		--bpf-program 7Ue6vYnQ3N75kKZRiH66sddLuCDMMdZV2z82xA8hC6xq $(ROOT_TARGET_DEPLOY)/staking.so \
+		--bpf-program 4DEGDrKJWAptTqWTeYvG2TBba5De1vkWyLvnVoqLVqVY $(ROOT_TARGET_DEPLOY)/tapedrive.so \
+		--bpf-program 7Lk1SAcwamUtzAeCXDZzc8hfUey1dJwd5PUuf7nqUZjj $(ROOT_TARGET_DEPLOY)/token.so \
+		--bpf-program CzxBxTxhhiuQG9LKu4yrV6tZ371UWGRFZg9m2RZAXoZ4 $(ROOT_TARGET_DEPLOY)/exchange.so \
+		--bpf-program adrvz4eRMTmWVHZZunayhAnuF8nWJtMi93T9sftn4zc $(ROOT_TARGET_DEPLOY)/staking.so \
 		--bpf-program metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s $(ROOT_TEST_ELFS)/mpl_token_metadata.so
 
 .PHONY: reset-ledger
