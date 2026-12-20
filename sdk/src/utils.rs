@@ -1,5 +1,8 @@
 //! Shared transaction sizing and fee-funding helpers.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+
 use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
 use solana_system_interface::instruction as system_instruction;
@@ -15,8 +18,19 @@ use crate::balance::{get_rent, rent_exempt_minimum, sol_balance_of};
 use crate::error::TapedriveError;
 use crate::tape::price::LAMPORTS_PER_SIGNATURE;
 
-/// Fixed compute unit limit for the single-instruction top-up and sweep transfers.
+/// Base compute unit limit for single-instruction top-up and sweep transfers.
 const TRANSFER_CU: u32 = 1_000;
+
+/// Modulo range added to `TRANSFER_CU` so back-to-back identical transfers on
+/// the same cached blockhash produce distinct transaction hashes.
+const TRANSFER_CU_SPAN: u32 = 50_000;
+
+/// Return a unique compute unit limit for a funding or sweep transfer.
+fn unique_transfer_cu() -> u32 {
+    static COUNTER: OnceLock<AtomicU32> = OnceLock::new();
+    let counter = COUNTER.get_or_init(|| AtomicU32::new(rand::random::<u32>()));
+    TRANSFER_CU + (counter.fetch_add(1, Ordering::Relaxed) % TRANSFER_CU_SPAN)
+}
 
 /// Return whether signing `instructions` with `payer` and `signers` fits the
 /// wire transaction size limit for `tx_version`.
@@ -95,8 +109,7 @@ where
 
     let authority_ixs = build_instructions(authority_addr)?;
     let (initial_balance, topup, sweep_fee) =
-        plan_authority_funding(rpc, &authority_addr, compute_unit_limit, account_rent_bytes)
-            .await?;
+        plan_authority_funding(rpc, &authority_addr, account_rent_bytes).await?;
 
     let confirm_level = rpc.rpc().commitment();
     if topup > 0 {
@@ -104,7 +117,7 @@ where
             system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), topup);
         rpc.send_instructions_with_signers_and_compute_unit_limit(
             payer,
-            TRANSFER_CU,
+            unique_transfer_cu(),
             vec![transfer_ix],
             &[],
             confirm_level,
@@ -176,12 +189,12 @@ where
 
     let authority_ixs = build_instructions(authority_addr)?;
     let (initial_balance, topup, sweep_fee) =
-        plan_authority_funding(rpc, &authority_addr, compute_unit_limit, None).await?;
+        plan_authority_funding(rpc, &authority_addr, None).await?;
 
     if topup > 0 {
         let transfer_ix =
             system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), topup);
-        submit_tapesvm_wire(rpc, payer, &[], TRANSFER_CU, &[transfer_ix]).await?;
+        submit_tapesvm_wire(rpc, payer, &[], unique_transfer_cu(), &[transfer_ix]).await?;
     }
 
     let main_result =
@@ -237,7 +250,6 @@ async fn submit_tapesvm_wire<Blockchain: Rpc>(
 async fn plan_authority_funding<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
     authority_addr: &Address,
-    compute_unit_limit: u32,
     account_rent_bytes: Option<usize>,
 ) -> Result<(u64, u64, u64), TapedriveError> {
     let initial_balance = sol_balance_of(rpc, authority_addr).await?.lamports();
@@ -249,8 +261,8 @@ async fn plan_authority_funding<Blockchain: Rpc>(
     };
 
     let priority_fee = rpc.priority_fee();
-    let main_fee = estimated_tx_fee(compute_unit_limit, priority_fee);
-    let sweep_fee = estimated_tx_fee(TRANSFER_CU, priority_fee);
+    let main_fee = estimated_tx_fee(priority_fee);
+    let sweep_fee = estimated_tx_fee(priority_fee);
     let topup = compute_topup(
         initial_balance,
         rent_min_0,
@@ -279,7 +291,7 @@ async fn sweep_surplus_rpc<Blockchain: Rpc>(
         system_instruction::transfer(&authority_addr.into(), &payer_addr.into(), sweep_amount);
     rpc.send_instructions_with_signers_and_compute_unit_limit(
         authority,
-        TRANSFER_CU,
+        unique_transfer_cu(),
         vec![sweep_ix],
         &[],
         commitment,
@@ -303,19 +315,12 @@ async fn sweep_surplus_tapesvm<Blockchain: Rpc>(
     };
     let sweep_ix =
         system_instruction::transfer(&authority_addr.into(), &payer_addr.into(), sweep_amount);
-    submit_tapesvm_wire(rpc, authority, &[], TRANSFER_CU, &[sweep_ix]).await?;
+    submit_tapesvm_wire(rpc, authority, &[], unique_transfer_cu(), &[sweep_ix]).await?;
     Ok(())
 }
 
-fn estimated_tx_fee(compute_unit_limit: u32, priority_fee_micro_lamports: Option<u64>) -> u64 {
-    let priority = match priority_fee_micro_lamports {
-        Some(micro_lamports) => {
-            let total = u128::from(compute_unit_limit).saturating_mul(u128::from(micro_lamports));
-            u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
-        }
-        None => 0,
-    };
-    LAMPORTS_PER_SIGNATURE.saturating_add(priority)
+fn estimated_tx_fee(priority_fee_lamports: Option<u64>) -> u64 {
+    LAMPORTS_PER_SIGNATURE.saturating_add(priority_fee_lamports.unwrap_or(0))
 }
 
 /// Compute the lamports to transfer from `payer` to `authority` so `authority`
@@ -446,6 +451,74 @@ mod tests {
             &[&pq_reader],
             200_000,
             &[mixed_ix],
+            TxVersion::Auto,
+        ));
+    }
+
+    #[test]
+    fn unique_transfer_cu_produces_distinct_v2_txids_on_same_blockhash() {
+        let payer = SigningKey::generate_ml_dsa_44().expect("pq payer");
+        let dest = SigningKey::generate_ml_dsa_44().expect("pq dest").address();
+        let ix = system_instruction::transfer(&payer.address().into(), &dest.into(), 900_880);
+        let blockhash = Blockhash::new_unique();
+
+        let tx1 = sign_transaction(
+            &payer,
+            &[],
+            unique_transfer_cu(),
+            &[ix.clone()],
+            blockhash,
+            TxVersion::Auto,
+        )
+        .expect("sign tx1");
+        let tx2 = sign_transaction(
+            &payer,
+            &[],
+            unique_transfer_cu(),
+            &[ix],
+            blockhash,
+            TxVersion::Auto,
+        )
+        .expect("sign tx2");
+
+        assert_ne!(
+            tx1.txid().expect("tx1 txid"),
+            tx2.txid().expect("tx2 txid")
+        );
+    }
+
+    #[test]
+    fn estimated_tx_fee_adds_flat_priority_fee() {
+        assert_eq!(estimated_tx_fee(None), LAMPORTS_PER_SIGNATURE);
+        assert_eq!(estimated_tx_fee(Some(2_500)), LAMPORTS_PER_SIGNATURE + 2_500);
+    }
+
+    #[test]
+    fn fits_wire_size_covers_two_pq_stake_with_pool() {
+        use tape_api::compute::STAKE_WITH_POOL_CU;
+        use tape_api::helpers::build_authority_with_tokens_ix;
+        use tape_api::instruction::build_stake_with_pool_ix;
+        use tape_core::types::coin::{Coin, TAPE};
+
+        let pq_payer = SigningKey::generate_ml_dsa_44().expect("pq payer");
+        let pq_stake = SigningKey::generate_ml_dsa_44().expect("pq stake");
+        let pool = Address::new_unique();
+        let amount = Coin::<TAPE>::new(1_000_000_000);
+
+        let mut ixs = build_authority_with_tokens_ix(pq_payer.address(), pq_stake.address(), amount)
+            .expect("authority token ixs");
+        ixs.push(build_stake_with_pool_ix(
+            pq_payer.address(),
+            pq_stake.address(),
+            pool,
+            amount,
+        ));
+
+        assert!(fits_wire_size(
+            &pq_payer,
+            &[&pq_stake],
+            STAKE_WITH_POOL_CU,
+            &ixs,
             TxVersion::Auto,
         ));
     }

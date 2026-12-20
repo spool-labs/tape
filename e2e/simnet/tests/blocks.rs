@@ -328,8 +328,8 @@ async fn minority_withholding_and_repair_certifies_inner() {
         .await
         .expect("all nodes ingest TrackWrite");
 
-    // Upload slices to ONLY 12 of 20 holders (quorum requires 14).
-    const WITHHELD_HOLDERS: usize = 12;
+    // Upload slices to ONLY 6 of 20 holders (below recovery threshold k = 7 and quorum 14).
+    const WITHHELD_HOLDERS: usize = 6;
     let group0 = scenario
         .read_group(EpochNumber(1), GroupIndex(0))
         .await
@@ -341,7 +341,7 @@ async fn minority_withholding_and_repair_certifies_inner() {
         assert_eq!(status, StatusCode::OK, "holder {pos} should accept slice");
     }
 
-    // Wait several leader turns: with only 12/20 slices (< 14), no QC can form.
+    // Wait several leader turns: with only 6/20 slices (< k = 7), neither repair nor a QC can proceed.
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     for node in harness.nodes() {
         let stored = node
@@ -352,7 +352,7 @@ async fn minority_withholding_and_repair_certifies_inner() {
             .expect("track present");
         assert!(
             stored.is_registered() && !stored.is_certified(),
-            "node {} must NOT certify a track with only 12/20 holders",
+            "node {} must NOT certify a track with only {WITHHELD_HOLDERS}/20 holders",
             node.id()
         );
         let blocks = node
@@ -362,12 +362,12 @@ async fn minority_withholding_and_repair_certifies_inner() {
             .expect("iter_group_blocks");
         assert!(
             blocks.is_empty(),
-            "node {} should see 0 blocks for a 12/20 withheld track",
+            "node {} should see 0 blocks for a {WITHHELD_HOLDERS}/20 withheld track",
             node.id()
         );
     }
 
-    // Now upload 2 more slices (total 14 >= quorum) -> receipts cross 14, blocks certify track.
+    // Now upload 8 more slices (total 14 >= quorum) -> receipts cross 14, blocks certify track.
     for pos in WITHHELD_HOLDERS..14 {
         let holder = find_node_by_address(&harness, group0.spools[pos].node);
         let spool_id = written.group.spool_at(pos);

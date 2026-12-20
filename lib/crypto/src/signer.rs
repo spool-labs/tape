@@ -21,15 +21,18 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(not(target_os = "solana"))]
 use crate::address::Address;
-use crate::ed25519::consts::{ED25519_KEYPAIR_LEN, ED25519_SCHEME, ED25519_SIG_LEN};
+#[cfg(not(target_os = "solana"))]
+use crate::ed25519::consts::ED25519_KEYPAIR_LEN;
+use crate::ed25519::consts::{ED25519_SCHEME, ED25519_SIG_LEN};
 #[cfg(not(target_os = "solana"))]
 use crate::ed25519::{
     Keypair as Ed25519Keypair, Pubkey as Ed25519Pubkey, SecretKey as Ed25519SecretKey,
     Signature as Ed25519Signature,
 };
+#[cfg(not(target_os = "solana"))]
+use crate::ml_dsa::consts::ML_DSA_44_SEED_LEN;
 use crate::ml_dsa::consts::{
-    ML_DSA_44_BUMP_LEN, ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SCHEME, ML_DSA_44_SEED_LEN,
-    ML_DSA_44_SIG_LEN,
+    ML_DSA_44_BUMP_LEN, ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SCHEME, ML_DSA_44_SIG_LEN,
 };
 #[cfg(not(target_os = "solana"))]
 use crate::ml_dsa::utils::{encode_json_bytes, write_secret_file};
