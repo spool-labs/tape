@@ -65,6 +65,8 @@ pub struct RenewOutput {
     #[serde(flatten)]
     pub charge: Charge,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for RenewOutput {
@@ -86,6 +88,9 @@ impl CliOutput for RenewOutput {
             }
             println!("dry run:          nothing was renewed");
         }
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
@@ -105,6 +110,9 @@ impl Styled for RenewOutput {
         if self.dry_run {
             rows.extend(self.charge.rows());
             facts.push("nothing was renewed".to_string());
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt { headline: headline.to_string(), facts, rows };
         if self.dry_run {
@@ -158,6 +166,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
         expiry: clock.expiry(expiry_epoch),
         charge,
         dry_run: args.dry_run,
+        explorer: None,
     };
     if args.dry_run {
         return Ok(output);
@@ -170,5 +179,6 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     output.active_epoch = tape.active_epoch.as_u64();
     output.expiry_epoch = tape.expiry_epoch.as_u64();
     output.expiry = clock.expiry(tape.expiry_epoch);
+    output.explorer = ctx.explorer_account_url(&output.address);
     Ok(output)
 }

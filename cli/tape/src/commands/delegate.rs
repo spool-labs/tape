@@ -19,21 +19,33 @@ use crate::ui::theme::Theme;
 pub struct DelegateOutput {
     pub tape_address: String,
     pub delegate: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for DelegateOutput {
     fn print_text(&self) {
         println!("tape address:     {}", self.tape_address);
         println!("delegate:         {}", self.delegate);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for DelegateOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = vec![
+            Row::text("delegate", &self.delegate),
+            Row::text("tape", &self.tape_address),
+        ];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: "delegate set".to_string(),
             facts: Vec::new(),
-            rows: vec![Row::text("delegate", &self.delegate), Row::text("tape", &self.tape_address)],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -52,8 +64,12 @@ pub async fn run(
     let sdk = ctx.sdk()?;
     sdk.set_tape_delegate(&tape_key, delegate_addr).await?;
 
+    let tape_address = tape_key.address().to_string();
+    let explorer = ctx.explorer_account_url(&tape_address);
+
     Ok(DelegateOutput {
-        tape_address: tape_key.address().to_string(),
+        tape_address,
         delegate: delegate_addr.to_string(),
+        explorer,
     })
 }

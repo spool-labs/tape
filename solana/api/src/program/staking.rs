@@ -1,7 +1,7 @@
 use solana_program::pubkey::Pubkey;
 use tape_crypto::address::Address;
 
-tape_solana::declare_id!("adrvz4eRMTmWVHZZunayhAnuF8nWJtMi93T9sftn4zc");
+tape_solana::declare_id!("8d13R8XRXPS2xLUDxngSPrPDWRyM12LRrKMJES46d6iH");
 
 pub const PROGRAM_ID: [u8; 32] = 
     unsafe { *(&id() as *const Pubkey as *const [u8; 32]) };

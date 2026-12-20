@@ -20,6 +20,7 @@ pub struct Context {
     pub rpc: RpcClient<SolanaRpc>,
     pub rpc_url: String,
     pub rpc_endpoints: Vec<String>,
+    pub explorer_url: Option<String>,
     pub output: OutputFormat,
     pub console: Console,
     payer: Option<SigningKey>,
@@ -76,10 +77,12 @@ impl Context {
         };
         let rpc = RpcClient::new(rpc_config)
             .map_err(|e| Error::Other(format!("create rpc client: {e}")))?;
+        let explorer_url = cluster::resolve_explorer_url(&rpc_url, None);
         Ok(Self {
             rpc,
             rpc_url,
             rpc_endpoints: endpoints,
+            explorer_url,
             output,
             console: Console::detect(output == OutputFormat::Json),
             payer,
@@ -95,10 +98,12 @@ impl Context {
         output: OutputFormat,
     ) -> Self {
         let rpc_url = rpc_url.into();
+        let explorer_url = cluster::resolve_explorer_url(&rpc_url, None);
         Self {
             rpc,
             rpc_endpoints: vec![rpc_url.clone()],
             rpc_url,
+            explorer_url,
             output,
             console: Console::detect(output == OutputFormat::Json),
             payer,
@@ -164,22 +169,25 @@ impl Context {
             console
         };
 
-        let (endpoints, strategy) = if let Some(url) = cli_rpc_url {
-            (cluster::user_endpoints(&url), EndpointStrategy::default())
+        let (raw_rpc, endpoints, strategy) = if let Some(url) = cli_rpc_url {
+            let endpoints = cluster::user_endpoints(&url);
+            (url, endpoints, EndpointStrategy::default())
         } else if let Some(nc) = node_config {
+            let raw = nc.solana.rpc.first().cloned().unwrap_or_default();
             let resolved = nc
                 .solana
                 .rpc
                 .iter()
                 .flat_map(|endpoint| cluster::user_endpoints(endpoint))
                 .collect();
-            (resolved, nc.solana.rpc_strategy)
+            (raw, resolved, nc.solana.rpc_strategy)
         } else {
             let url = cfg
                 .rpc_url
                 .clone()
                 .unwrap_or_else(|| "devnet".to_string());
-            (cluster::user_endpoints(&url), EndpointStrategy::default())
+            let endpoints = cluster::user_endpoints(&url);
+            (url, endpoints, EndpointStrategy::default())
         };
 
         let (payer, payer_path) = match cli_keypair {
@@ -204,8 +212,24 @@ impl Context {
         };
 
         let mut ctx = Self::with_rpc_endpoints(endpoints, strategy, payer, payer_path, output)?;
+        ctx.explorer_url = cluster::resolve_explorer_url(&raw_rpc, cfg.explorer_url.as_deref());
         ctx.console = console;
         Ok(ctx)
+    }
+
+    /// Explorer URL for an on-chain account (node, tape, or track), when the
+    /// active cluster has a known Explorer.
+    pub fn explorer_account_url(&self, address: &str) -> Option<String> {
+        self.explorer_url
+            .as_deref()
+            .map(|base| cluster::explorer_account_url(base, address))
+    }
+
+    /// Explorer URL for an epoch, when the active cluster has a known Explorer.
+    pub fn explorer_epoch_url(&self, epoch: u64) -> Option<String> {
+        self.explorer_url
+            .as_deref()
+            .map(|base| cluster::explorer_epoch_url(base, epoch))
     }
 
     /// Return the loaded payer signing key, or `Error::MissingPayer` if none was
@@ -381,6 +405,41 @@ solana:
         assert_eq!(
             edgenet_ctx.rpc_endpoints,
             vec![cluster::TAPEDRIVE_EDGENET, cluster::EDGENET]
+        );
+        assert_eq!(
+            default_ctx.explorer_account_url("Node111").as_deref(),
+            Some("https://explorer.tape.network/account/Node111")
+        );
+        assert_eq!(
+            edgenet_ctx.explorer_epoch_url(7).as_deref(),
+            Some("https://explorer.edgenet.tape.network/account/epoch/7")
+        );
+    }
+
+    #[test]
+    fn explorer_url_respects_config_and_omits_localhost() {
+        let local = Context::new("http://127.0.0.1:8899", None, OutputFormat::Text)
+            .expect("local context");
+        assert!(local.explorer_url.is_none());
+        assert!(local.explorer_account_url("Node111").is_none());
+        assert!(local.explorer_epoch_url(1).is_none());
+
+        let dir = TempDir::new().expect("temp dir");
+        let cfg_path = dir.path().join("cli-config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "rpc_url: http://127.0.0.1:8899\nexplorer_url: https://local.explorer.test/\n",
+        )
+        .expect("write cli config");
+        let custom = Context::from_global_args(None, None, Some(cfg_path), OutputFormat::Text)
+            .expect("custom explorer context");
+        assert_eq!(
+            custom.explorer_account_url("Node111").as_deref(),
+            Some("https://local.explorer.test/account/Node111")
+        );
+        assert_eq!(
+            custom.explorer_epoch_url(42).as_deref(),
+            Some("https://local.explorer.test/account/epoch/42")
         );
     }
 }

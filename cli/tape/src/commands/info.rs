@@ -41,6 +41,8 @@ pub struct InfoOutput {
     pub epochs_remaining: u64,
     #[serde(flatten)]
     pub expiry: Expiry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for InfoOutput {
@@ -65,6 +67,9 @@ impl CliOutput for InfoOutput {
         );
         println!("epoch duration:    {}", self.expiry.epoch_length());
         println!("expires:           {}", self.expiry.describe(Utc::now()));
+        if let Some(url) = &self.explorer {
+            println!("explorer:          {url}");
+        }
     }
 }
 
@@ -84,6 +89,9 @@ impl Styled for InfoOutput {
         rows.push(Row::text("expires", &self.expiry.describe(Utc::now())));
         if self.private || self.immutable {
             rows.push(Row::text("flags", flags_text(self.private, self.immutable)));
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
 
         let receipt = Receipt {
@@ -115,9 +123,11 @@ pub async fn run(
     let remaining = remaining_tape_epochs(clock.current, tape.active_epoch, tape.expiry_epoch);
 
     let delegate = (tape.delegate != Address::default()).then(|| tape.delegate.to_string());
+    let address_str = address.to_string();
+    let explorer = ctx.explorer_account_url(&address_str);
 
     Ok(InfoOutput {
-        address: address.to_string(),
+        address: address_str,
         label: address.to_subdomain_label(),
         id: tape.id.as_u64(),
         authority: tape.authority.to_string(),
@@ -133,6 +143,7 @@ pub async fn run(
         expiry_epoch: tape.expiry_epoch.as_u64(),
         epochs_remaining: remaining.unwrap_or(0),
         expiry: clock.expiry(tape.expiry_epoch),
+        explorer,
     })
 }
 
@@ -165,6 +176,7 @@ mod tests {
             expiry_epoch: 10,
             epochs_remaining: 9,
             expiry: clock.expiry(EpochNumber(10)),
+            explorer: None,
         }
     }
 

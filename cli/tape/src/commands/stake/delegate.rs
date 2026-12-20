@@ -73,6 +73,8 @@ pub struct DelegateOutput {
     pub activation_epoch: u64,
     pub key_scheme: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for DelegateOutput {
@@ -84,23 +86,30 @@ impl CliOutput for DelegateOutput {
         println!("activation epoch: {}", self.activation_epoch);
         println!("key scheme:       {}", self.key_scheme);
         println!("keypair:          {}", self.path);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for DelegateOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
         let amount = group_amount(&self.amount_tape);
+        let mut rows = vec![
+            Row::text("address", &self.stake_address),
+            Row::text("authority", &self.authority),
+            Row::text("pool", &self.pool),
+            Row::text("activation epoch", &self.activation_epoch.to_string()),
+            Row::text("key scheme", &self.key_scheme),
+            Row::text("keypair", &self.path),
+        ];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: "stake delegated".to_string(),
             facts: vec![format!("{amount} TAPE")],
-            rows: vec![
-                Row::text("address", &self.stake_address),
-                Row::text("authority", &self.authority),
-                Row::text("pool", &self.pool),
-                Row::text("activation epoch", &self.activation_epoch.to_string()),
-                Row::text("key scheme", &self.key_scheme),
-                Row::text("keypair", &self.path),
-            ],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -192,15 +201,19 @@ pub async fn run_delegate(ctx: &Context, args: DelegateArgs) -> Result<DelegateO
         }
     };
 
+    let pool_str = pool.to_string();
+    let explorer = ctx.explorer_account_url(&pool_str);
+
     Ok(DelegateOutput {
         stake_address: stake_key.address().to_string(),
         authority: stake_key.authority().to_string(),
-        pool: pool.to_string(),
+        pool: pool_str,
         amount_flux: amount.flux(),
         amount_tape: TAPE(amount.flux()).as_string(),
         activation_epoch,
         key_scheme: stake_key.scheme().as_str().to_string(),
         path: path.display().to_string(),
+        explorer,
     })
 }
 
@@ -219,6 +232,7 @@ mod tests {
             activation_epoch: 44,
             key_scheme: "ml-dsa-44".to_string(),
             path: "/tmp/stakes/Stake111.json".to_string(),
+            explorer: Some("https://explorer.tape.network/account/Pool111".to_string()),
         };
 
         let json = serde_json::to_value(&out).expect("serialize");
@@ -228,6 +242,7 @@ mod tests {
         assert_eq!(json["amount_tape"], "12.5");
         assert_eq!(json["activation_epoch"], 44);
         assert_eq!(json["key_scheme"], "ml-dsa-44");
+        assert_eq!(json["explorer"], "https://explorer.tape.network/account/Pool111");
 
         let lines: Vec<String> = out
             .styled(&Theme::bare())
@@ -238,5 +253,6 @@ mod tests {
         assert_eq!(lines[0], "  ✓ stake delegated   12.5 TAPE");
         assert!(lines.iter().any(|l| l.contains("pool") && l.contains("Pool111")));
         assert!(lines.iter().any(|l| l.contains("activation epoch") && l.contains("44")));
+        assert!(lines.iter().any(|l| l.contains("explorer") && l.contains("Pool111")));
     }
 }

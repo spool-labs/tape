@@ -21,6 +21,9 @@ pub const TAPEDRIVE_EDGENET: &str = "https://edgenet.tape.network";
 pub const SITE_DOMAIN: &str = "tape.site";
 pub const EDGENET_SITE_DOMAIN: &str = "edgenet.tape.site";
 
+pub const EXPLORER_URL: &str = "https://explorer.tape.network";
+pub const EDGENET_EXPLORER_URL: &str = "https://explorer.edgenet.tape.network";
+
 /// Resolve `-u <value>` into a concrete URL. Accepts single-letter shortcuts
 /// `l` (`localhost`), `d` (`devnet`), `e` (`edgenet`), `t` (`testnet`), and
 /// `m` (`mainnet` / `mainnet-beta`). Anything else passes through unchanged.
@@ -52,6 +55,47 @@ pub fn site_domain(raw: &str) -> &'static str {
         "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => EDGENET_SITE_DOMAIN,
         _ => SITE_DOMAIN,
     }
+}
+
+/// Default Explorer base URL for the selected cluster, or `None` for
+/// localhost and unrecognized custom RPCs.
+pub fn explorer_url(raw: &str) -> Option<&'static str> {
+    match raw {
+        "d" | "devnet" | DEVNET | TAPEDRIVE_DEVNET => Some(EXPLORER_URL),
+        "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => Some(EDGENET_EXPLORER_URL),
+        _ => None,
+    }
+}
+
+/// Resolve the Explorer base URL using precedence:
+/// `TAPE_EXPLORER_URL` env var -> `config_explorer` -> [`explorer_url(raw_rpc)`].
+///
+/// Trailing `/` characters are stripped, and empty strings resolve to `None`.
+pub fn resolve_explorer_url(raw_rpc: &str, config_explorer: Option<&str>) -> Option<String> {
+    let env_explorer = std::env::var("TAPE_EXPLORER_URL").ok();
+    resolve_explorer_url_with(raw_rpc, env_explorer.as_deref(), config_explorer)
+}
+
+fn resolve_explorer_url_with(
+    raw_rpc: &str,
+    env_explorer: Option<&str>,
+    config_explorer: Option<&str>,
+) -> Option<String> {
+    let candidate = env_explorer
+        .or(config_explorer)
+        .or_else(|| explorer_url(raw_rpc))?;
+    let trimmed = candidate.trim().trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Build an Explorer account URL (`<base>/account/<address>`).
+pub fn explorer_account_url(base: &str, address: &str) -> String {
+    format!("{}/account/{address}", base.trim_end_matches('/'))
+}
+
+/// Build an Explorer epoch URL (`<base>/account/epoch/<epoch>`).
+pub fn explorer_epoch_url(base: &str, epoch: u64) -> String {
+    format!("{}/account/epoch/{epoch}", base.trim_end_matches('/'))
 }
 
 #[cfg(test)]
@@ -106,5 +150,73 @@ mod tests {
         assert_eq!(site_domain("edgenet"), EDGENET_SITE_DOMAIN);
         assert_eq!(site_domain(TAPEDRIVE_EDGENET), EDGENET_SITE_DOMAIN);
         assert_eq!(site_domain(EDGENET), EDGENET_SITE_DOMAIN);
+    }
+
+    #[test]
+    fn explorer_url_matches_known_clusters_only() {
+        assert_eq!(explorer_url("d"), Some(EXPLORER_URL));
+        assert_eq!(explorer_url("devnet"), Some(EXPLORER_URL));
+        assert_eq!(explorer_url(DEVNET), Some(EXPLORER_URL));
+        assert_eq!(explorer_url(TAPEDRIVE_DEVNET), Some(EXPLORER_URL));
+
+        assert_eq!(explorer_url("e"), Some(EDGENET_EXPLORER_URL));
+        assert_eq!(explorer_url("edgenet"), Some(EDGENET_EXPLORER_URL));
+        assert_eq!(explorer_url(EDGENET), Some(EDGENET_EXPLORER_URL));
+        assert_eq!(explorer_url(TAPEDRIVE_EDGENET), Some(EDGENET_EXPLORER_URL));
+
+        assert_eq!(explorer_url("l"), None);
+        assert_eq!(explorer_url("localhost"), None);
+        assert_eq!(explorer_url(LOCALHOST), None);
+        assert_eq!(explorer_url("https://custom.rpc"), None);
+        assert_eq!(explorer_url("t"), None);
+        assert_eq!(explorer_url("m"), None);
+    }
+
+    #[test]
+    fn resolve_explorer_url_precedence_and_normalization() {
+        // Env wins over config and cluster default, trimming trailing slashes.
+        assert_eq!(
+            resolve_explorer_url_with(
+                "d",
+                Some("https://env.explorer.example///"),
+                Some("https://cfg.explorer.example/"),
+            ),
+            Some("https://env.explorer.example".to_string())
+        );
+
+        // Config wins over cluster default and works even for localhost/custom RPC.
+        assert_eq!(
+            resolve_explorer_url_with("l", None, Some("https://cfg.explorer.example/")),
+            Some("https://cfg.explorer.example".to_string())
+        );
+
+        // Falls back to cluster default when neither env nor config is set.
+        assert_eq!(
+            resolve_explorer_url_with("e", None, None),
+            Some(EDGENET_EXPLORER_URL.to_string())
+        );
+        assert_eq!(resolve_explorer_url_with("l", None, None), None);
+
+        // Empty or slash-only overrides suppress the URL.
+        assert_eq!(resolve_explorer_url_with("d", Some(""), None), None);
+        assert_eq!(resolve_explorer_url_with("d", Some("   "), None), None);
+        assert_eq!(resolve_explorer_url_with("d", Some("/"), None), None);
+        assert_eq!(resolve_explorer_url_with("d", None, Some("")), None);
+    }
+
+    #[test]
+    fn explorer_url_builders_format_paths() {
+        assert_eq!(
+            explorer_account_url("https://explorer.tape.network/", "Tape111"),
+            "https://explorer.tape.network/account/Tape111"
+        );
+        assert_eq!(
+            explorer_account_url(EDGENET_EXPLORER_URL, "Node111"),
+            "https://explorer.edgenet.tape.network/account/Node111"
+        );
+        assert_eq!(
+            explorer_epoch_url("https://explorer.tape.network/", 42),
+            "https://explorer.tape.network/account/epoch/42"
+        );
     }
 }

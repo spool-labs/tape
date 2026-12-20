@@ -26,6 +26,8 @@ pub struct ShareOutput {
     pub key_hash: String,
     pub expiry: i64,
     pub expires_in_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for ShareOutput {
@@ -35,20 +37,27 @@ impl CliOutput for ShareOutput {
         println!("name:             {}", self.name);
         println!("reader:           {}", self.reader);
         println!("expires:          {} ({}s)", format_time(self.expiry), self.expires_in_secs);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for ShareOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
         let lifetime = format_span(Duration::from_secs(self.expires_in_secs));
+        let mut rows = vec![
+            Row::text("share", &self.share_address),
+            Row::text("reader", &self.reader),
+            Row::text("tape", &self.bucket_address),
+        ];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: self.name.to_string(),
             facts: vec![format!("shared for {lifetime}")],
-            rows: vec![
-                Row::text("share", &self.share_address),
-                Row::text("reader", &self.reader),
-                Row::text("tape", &self.bucket_address),
-            ],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -62,6 +71,8 @@ pub struct UnshareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader: Option<String>,
     pub all: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for UnshareOutput {
@@ -78,16 +89,23 @@ impl CliOutput for UnshareOutput {
             }
             println!("share revoked");
         }
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for UnshareOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
         let receipt = if self.all {
+            let mut rows = vec![Row::text("tape", &self.bucket_address)];
+            if let Some(url) = &self.explorer {
+                rows.push(Row::text("explorer", url));
+            }
             Receipt {
                 headline: "shares revoked".to_string(),
                 facts: vec!["every share on this tape".to_string()],
-                rows: vec![Row::text("tape", &self.bucket_address)],
+                rows,
             }
         } else {
             let mut facts = Vec::new();
@@ -99,6 +117,9 @@ impl Styled for UnshareOutput {
                 rows.push(Row::text("reader", reader));
             }
             rows.push(Row::text("tape", &self.bucket_address));
+            if let Some(url) = &self.explorer {
+                rows.push(Row::text("explorer", url));
+            }
             Receipt {
                 headline: "share revoked".to_string(),
                 facts,
@@ -131,14 +152,18 @@ pub async fn share(
         .await
         .map_err(Error::from_share)?;
 
+    let bucket_address = info.tape.to_string();
+    let explorer = ctx.explorer_account_url(&bucket_address);
+
     Ok(ShareOutput {
         share_address: info.address.to_string(),
-        bucket_address: info.tape.to_string(),
+        bucket_address,
         name: path.to_string(),
         reader: info.reader.to_string(),
         key_hash: info.key_hash.to_string(),
         expiry: info.expiry,
         expires_in_secs: ttl.as_secs(),
+        explorer,
     })
 }
 
@@ -153,15 +178,18 @@ pub async fn unshare(
     let cassette_path = ctx.require_cassette(cassette_flag)?;
     let tape_key = ctx.load_cassette(&cassette_path)?;
     let sdk = ctx.operator_sdk(&tape_key)?;
+    let bucket_address = tape_key.address().to_string();
+    let explorer = ctx.explorer_account_url(&bucket_address);
 
     if is_all {
         sdk.unshare_all(&tape_key).await?;
 
         return Ok(UnshareOutput {
-            bucket_address: tape_key.address().to_string(),
+            bucket_address,
             name: None,
             reader: None,
             all: true,
+            explorer,
         });
     }
 
@@ -177,10 +205,11 @@ pub async fn unshare(
     sdk.unshare(&tape_key, path.as_bytes(), reader_addr).await?;
 
     Ok(UnshareOutput {
-        bucket_address: tape_key.address().to_string(),
+        bucket_address,
         name: Some(path.to_string()),
         reader: Some(reader_addr.to_string()),
         all: false,
+        explorer,
     })
 }
 
@@ -240,6 +269,7 @@ mod tests {
             key_hash: "Hash111".to_string(),
             expiry: 1_791_845_160,
             expires_in_secs: 86_400,
+            explorer: None,
         };
 
         assert_eq!(
@@ -261,12 +291,14 @@ mod tests {
             name: Some("photos/".to_string()),
             reader: Some("ReaderAddr111".to_string()),
             all: false,
+            explorer: None,
         };
         let all = UnshareOutput {
             bucket_address: "TapeAddr111".to_string(),
             name: None,
             reader: None,
             all: true,
+            explorer: None,
         };
 
         assert_eq!(

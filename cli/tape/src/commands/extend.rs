@@ -54,6 +54,8 @@ pub struct ExtendOutput {
     #[serde(flatten)]
     pub charge: Charge,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for ExtendOutput {
@@ -70,6 +72,9 @@ impl CliOutput for ExtendOutput {
                 println!("                  not enough to pay for this extension");
             }
             println!("dry run:          nothing was extended");
+        }
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
         }
     }
 }
@@ -88,6 +93,9 @@ impl Styled for ExtendOutput {
         if self.dry_run {
             rows.extend(self.charge.rows());
             facts.push("nothing was extended".to_string());
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt { headline: headline.to_string(), facts, rows };
         if self.dry_run {
@@ -145,6 +153,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
         expiry: clock.expiry(new_expiry),
         charge,
         dry_run: args.dry_run,
+        explorer: None,
     };
     if args.dry_run {
         return Ok(output);
@@ -156,5 +165,6 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
     output.added_epochs = tape.expiry_epoch.saturating_sub(old_expiry).as_u64();
     output.new_expiry_epoch = tape.expiry_epoch.as_u64();
     output.expiry = clock.expiry(tape.expiry_epoch);
+    output.explorer = ctx.explorer_account_url(&output.address);
     Ok(output)
 }

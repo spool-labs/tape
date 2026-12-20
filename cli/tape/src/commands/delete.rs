@@ -21,21 +21,33 @@ use crate::ui::theme::Theme;
 pub struct DeleteOutput {
     pub tape_address: String,
     pub track_address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for DeleteOutput {
     fn print_text(&self) {
         println!("deleted track:    {}", self.track_address);
         println!("from tape:        {}", self.tape_address);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for DeleteOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = vec![
+            Row::text("address", &self.track_address),
+            Row::text("tape", &self.tape_address),
+        ];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: "track deleted".to_string(),
             facts: Vec::new(),
-            rows: vec![Row::text("address", &self.track_address), Row::text("tape", &self.tape_address)],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -60,8 +72,12 @@ pub async fn run(
     };
     sdk.delete_object_as(&tape_key, addr).await?;
 
+    let tape_address = tape_key.address().to_string();
+    let explorer = ctx.explorer_account_url(&tape_address);
+
     Ok(DeleteOutput {
-        tape_address: tape_key.address().to_string(),
+        tape_address,
         track_address: addr.to_string(),
+        explorer,
     })
 }

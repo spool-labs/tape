@@ -48,6 +48,8 @@ pub struct ResizeOutput {
     #[serde(flatten)]
     pub charge: Charge,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for ResizeOutput {
@@ -62,6 +64,9 @@ impl CliOutput for ResizeOutput {
                 println!("                   not enough to pay for this resize");
             }
             println!("dry run:           nothing was resized");
+        }
+        if let Some(url) = &self.explorer {
+            println!("explorer:          {url}");
         }
     }
 }
@@ -79,6 +84,9 @@ impl Styled for ResizeOutput {
         if self.dry_run {
             rows.extend(self.charge.rows());
             facts.push("nothing was resized".to_string());
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt { headline: headline.to_string(), facts, rows };
         if self.dry_run {
@@ -108,6 +116,7 @@ pub async fn run(ctx: &Context, args: ResizeArgs) -> Result<ResizeOutput> {
         new_capacity_bytes: current.capacity.to_bytes().saturating_add(extra_bytes),
         charge,
         dry_run: args.dry_run,
+        explorer: None,
     };
     if args.dry_run {
         return Ok(output);
@@ -117,6 +126,7 @@ pub async fn run(ctx: &Context, args: ResizeArgs) -> Result<ResizeOutput> {
     let tape = sdk.extend_capacity(&tape_key.address(), extra).await?;
 
     output.new_capacity_bytes = tape.capacity.to_bytes();
+    output.explorer = ctx.explorer_account_url(&output.address);
     Ok(output)
 }
 

@@ -54,6 +54,8 @@ pub struct DeployOutput {
     pub unchanged: usize,
     pub pruned: Vec<String>,
     pub bytes_written: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for DeployOutput {
@@ -69,6 +71,9 @@ impl CliOutput for DeployOutput {
         }
         println!("Tape: {}", self.tape_address);
         println!("URL:  {}", style::id(&self.url));
+        if let Some(url) = &self.explorer {
+            println!("explorer: {url}");
+        }
     }
 }
 
@@ -78,6 +83,9 @@ impl Styled for DeployOutput {
         let mut rows = vec![Row::text("url", &self.url), Row::text("tape", &self.tape_address)];
         if !self.pruned.is_empty() {
             rows.push(Row::text("pruned", &format_count(self.pruned.len())));
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt {
             headline: "site published".to_string(),
@@ -116,6 +124,7 @@ pub async fn run(ctx: &Context, args: DeployArgs) -> Result<DeployOutput> {
         unchanged: output.skipped,
         pruned: output.pruned,
         bytes_written: output.bytes_written,
+        explorer: output.explorer,
     })
 }
 

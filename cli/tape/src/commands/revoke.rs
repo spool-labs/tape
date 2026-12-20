@@ -16,20 +16,29 @@ use crate::ui::theme::Theme;
 #[derive(Serialize)]
 pub struct RevokeOutput {
     pub tape_address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for RevokeOutput {
     fn print_text(&self) {
         println!("revoked delegate on tape: {}", self.tape_address);
+        if let Some(url) = &self.explorer {
+            println!("explorer:                 {url}");
+        }
     }
 }
 
 impl Styled for RevokeOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = vec![Row::text("tape", &self.tape_address)];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: "delegate removed".to_string(),
             facts: Vec::new(),
-            rows: vec![Row::text("tape", &self.tape_address)],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -42,7 +51,11 @@ pub async fn run(ctx: &Context, cassette_flag: Option<&Path>) -> Result<RevokeOu
     let sdk = ctx.sdk()?;
     sdk.revoke_tape_delegate(&tape_key).await?;
 
+    let tape_address = tape_key.address().to_string();
+    let explorer = ctx.explorer_account_url(&tape_address);
+
     Ok(RevokeOutput {
-        tape_address: tape_key.address().to_string(),
+        tape_address,
+        explorer,
     })
 }

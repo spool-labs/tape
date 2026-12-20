@@ -11,7 +11,6 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use tape_cli_common::{ErrorReportContext, present_error_with_advice};
-use tape_core::track::types::TrackFlags;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_sdk::config::WriteOptions;
@@ -27,7 +26,7 @@ use crate::ui::receipt::{Receipt, Row};
 use crate::ui::styled::Styled;
 use crate::ui::theme::Theme;
 use super::bucket::{validate_name, write_client};
-use super::upload::{get_write_size, infer_content_type, put_file_object, track_flags, SHARE_HINT};
+use super::upload::{get_write_size, infer_content_type, put_file_object, track_flags};
 
 /// How long put-many waits for the next line before it sends what it holds
 const PUT_MANY_GATHER: Duration = Duration::from_millis(50);
@@ -38,16 +37,16 @@ pub struct PutManyOutput {
     pub total: usize,
     pub ok: usize,
     pub failed: usize,
-    #[serde(skip_serializing)]
-    pub is_private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for PutManyOutput {
     fn print_text(&self) {
         println!("bucket address:   {}", self.bucket_address);
         println!("objects:          {} ok, {} failed of {}", self.ok, self.failed, self.total);
-        if self.is_private {
-            println!("share:            {SHARE_HINT}");
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
         }
     }
 }
@@ -58,8 +57,8 @@ impl Styled for PutManyOutput {
         if self.failed > 0 {
             rows.push(Row::text("failed", &format_count(self.failed)));
         }
-        if self.is_private {
-            rows.push(Row::text("share", SHARE_HINT));
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt {
             headline: format!("{} of {} objects", format_count(self.ok), format_count(self.total)),
@@ -144,12 +143,15 @@ pub async fn run_put_many(
     }
     batch.flush(&sdk, &key, &mut tally).await?;
 
+    let bucket_address = key.address().to_string();
+    let explorer = ctx.explorer_account_url(&bucket_address);
+
     Ok(PutManyOutput {
-        bucket_address: key.address().to_string(),
+        bucket_address,
         total: tally.total,
         ok: tally.ok,
         failed: tally.total - tally.ok,
-        is_private: TrackFlags::is_private(flags),
+        explorer,
     })
 }
 

@@ -111,6 +111,8 @@ pub struct CreateOutput {
     #[serde(flatten)]
     pub charge: Charge,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
     #[serde(skip_serializing)]
     pub set_active: bool,
 }
@@ -145,6 +147,9 @@ impl CliOutput for CreateOutput {
         } else if !self.set_active {
             println!("active tape:      unchanged");
         }
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
@@ -171,6 +176,9 @@ impl Styled for CreateOutput {
             rows.extend(self.charge.rows());
         } else if !self.set_active {
             rows.push(Row::text("active", "unchanged"));
+        }
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
 
         let headline = match self.dry_run {
@@ -225,6 +233,7 @@ pub async fn run(ctx: &mut Context, args: CreateArgs) -> Result<CreateOutput> {
         expiry: clock.expiry(expiry_epoch),
         charge,
         dry_run: args.dry_run,
+        explorer: None,
         set_active,
     };
     if args.dry_run {
@@ -248,7 +257,9 @@ pub async fn run(ctx: &mut Context, args: CreateArgs) -> Result<CreateOutput> {
         ctx.save_config()?;
     }
 
-    output.tape_address = Some(key.address().to_string());
+    let tape_address = key.address().to_string();
+    output.explorer = ctx.explorer_account_url(&tape_address);
+    output.tape_address = Some(tape_address);
     output.label = Some(key.address().to_subdomain_label());
     output.delegate = (tape.delegate != Address::default()).then(|| tape.delegate.to_string());
     output.capacity_bytes = tape.capacity.to_bytes();
@@ -423,6 +434,7 @@ mod tests {
                 wallet: Address::default(),
             },
             dry_run: false,
+            explorer: None,
             set_active: true,
         };
 

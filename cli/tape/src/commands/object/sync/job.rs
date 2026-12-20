@@ -25,7 +25,7 @@ use tape_sdk::track::plan::{content_etag_named, private_content_etag, UploadPlan
 use crate::cassette;
 use crate::commands::object::bucket::write_client;
 use crate::commands::object::upload::{
-    content_type_from_path, get_write_size, put_file_object, SHARE_HINT,
+    content_type_from_path, get_write_size, put_file_object,
 };
 use crate::commands::sync_cache::SyncCache;
 use crate::context::{CliSdk, Context};
@@ -49,8 +49,8 @@ pub struct SyncOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pruned: Vec<String>,
     pub bytes_written: u64,
-    #[serde(skip_serializing)]
-    pub is_private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for SyncOutput {
@@ -67,8 +67,8 @@ impl CliOutput for SyncOutput {
             println!("pruned:           {}", self.pruned.len());
         }
         println!("bytes written:    {}", self.bytes_written);
-        if self.is_private {
-            println!("share:            {SHARE_HINT}");
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
         }
     }
 }
@@ -79,8 +79,8 @@ impl Styled for SyncOutput {
         if !self.pruned.is_empty() {
             rows.push(Row::text("pruned", &format_count(self.pruned.len())));
         }
-        if self.is_private {
-            rows.push(Row::text("share", SHARE_HINT));
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt {
             headline: format!("{} files", format_count(self.uploaded.len())),
@@ -368,15 +368,18 @@ async fn sync_files(
         }
     }
 
+    let bucket_address = bucket.to_string();
+    let explorer = ctx.explorer_account_url(&bucket_address);
+
     Ok(SyncOutput {
-        bucket_address: bucket.to_string(),
+        bucket_address,
         subdomain_label: bucket.to_subdomain_label(),
         url: ctx.site_url(bucket, &prefix),
         uploaded,
         skipped,
         pruned,
         bytes_written,
-        is_private,
+        explorer,
     })
 }
 

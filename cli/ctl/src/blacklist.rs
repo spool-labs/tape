@@ -69,6 +69,8 @@ pub struct BlacklistOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub txid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl BlacklistOutput {
@@ -80,6 +82,7 @@ impl BlacklistOutput {
             track: None,
             target: Some(target.to_string()),
             txid: txid.to_string(),
+            explorer: None,
         }
     }
 
@@ -91,6 +94,7 @@ impl BlacklistOutput {
             track: Some(track.to_string()),
             target: None,
             txid: txid.to_string(),
+            explorer: None,
         }
     }
 
@@ -102,7 +106,13 @@ impl BlacklistOutput {
             track: None,
             target: Some(proof_file.display().to_string()),
             txid: txid.to_string(),
+            explorer: None,
         }
+    }
+
+    pub fn with_explorer(mut self, explorer: Option<String>) -> Self {
+        self.explorer = explorer;
+        self
     }
 }
 
@@ -114,6 +124,9 @@ impl CliOutput for BlacklistOutput {
             println!("added {kind} {target} to blacklist (tx {})", self.txid);
         } else {
             println!("removed entry from blacklist (tx {})", self.txid);
+        }
+        if let Some(url) = &self.explorer {
+            println!("explorer: {url}");
         }
     }
 }
@@ -136,6 +149,9 @@ impl Styled for BlacklistOutput {
             rows.push(Row::text("target", target));
         }
         rows.push(Row::text("tx", &self.txid));
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         Receipt {
             headline: headline.to_string(),
             facts: Vec::new(),
@@ -403,6 +419,7 @@ mod tests {
             track: None,
             target: Some("Tape111".to_string()),
             txid: "TxAdd111".to_string(),
+            explorer: Some("https://explorer.tape.network/account/NodePda111".to_string()),
         };
         let added_lines: Vec<String> = added
             .styled(&Theme::bare())
@@ -414,10 +431,11 @@ mod tests {
             added_lines,
             [
                 "  ✓ blacklist entry added",
-                "    node    NodePda111",
-                "    kind    tape",
-                "    target  Tape111",
-                "    tx      TxAdd111",
+                "    node      NodePda111",
+                "    kind      tape",
+                "    target    Tape111",
+                "    tx        TxAdd111",
+                "    explorer  https://explorer.tape.network/account/NodePda111",
             ]
         );
 
@@ -428,6 +446,7 @@ mod tests {
             track: Some("Track111".to_string()),
             target: None,
             txid: "TxRem111".to_string(),
+            explorer: None,
         };
         let removed_lines: Vec<String> = removed
             .styled(&Theme::bare())

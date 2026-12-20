@@ -16,7 +16,6 @@ use tape_api::program::tapedrive::TrackAddress;
 use tape_api::prelude::CompressedTrack;
 use tape_api::state::Tape;
 use tape_core::thresholds::NetworkParams;
-use tape_core::track::types::TrackFlags;
 use tape_core::types::StorageUnits;
 use tape_rpc::RpcError;
 use tape_sdk::error::TapedriveError;
@@ -44,10 +43,6 @@ const MESSAGE_TITLE: &str = "message";
 /// The title of a write whose bytes came on stdin
 const STDIN_TITLE: &str = "stdin";
 
-/// What a private unnamed write's output says about sharing it
-const SHARE_HINT: &str =
-    "unnamed private tracks are owner-only; use `tape object put` to share named files or folders";
-
 #[derive(Serialize)]
 pub struct WriteOutput {
     #[serde(skip_serializing)]
@@ -61,16 +56,16 @@ pub struct WriteOutput {
     pub elapsed: Duration,
     pub address: String,
     pub bytes_written: u64,
-    #[serde(skip_serializing)]
-    pub is_private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl Styled for WriteOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
         let size = StorageUnits::from_bytes(self.bytes_written);
         let mut rows = vec![Row::text("address", &self.address)];
-        if self.is_private {
-            rows.push(Row::text("share", SHARE_HINT));
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt {
             headline: self.title.to_string(),
@@ -85,8 +80,8 @@ impl CliOutput for WriteOutput {
     fn print_text(&self) {
         println!("address:          {}", style::id(&self.address));
         println!("bytes written:    {}", self.bytes_written);
-        if self.is_private {
-            println!("share:            {SHARE_HINT}");
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
         }
     }
 }
@@ -146,6 +141,7 @@ pub async fn run(ctx: &Context, args: Args<'_>) -> Result<WriteOutput> {
 
     let started = Instant::now();
     let address = write_job(ctx, sdk, &tape_key, &job).await?;
+    let explorer = ctx.explorer_account_url(&address);
 
     Ok(WriteOutput {
         tape_keypair: cassette_path,
@@ -154,7 +150,7 @@ pub async fn run(ctx: &Context, args: Args<'_>) -> Result<WriteOutput> {
         elapsed: started.elapsed(),
         address,
         bytes_written: job.size,
-        is_private: TrackFlags::is_private(flags),
+        explorer,
     })
 }
 
@@ -296,7 +292,7 @@ fn track_address(track: &CompressedTrack) -> String {
 mod tests {
     use super::*;
 
-    fn write_output(is_private: bool) -> WriteOutput {
+    fn write_output(explorer: Option<&str>) -> WriteOutput {
         WriteOutput {
             tape_keypair: PathBuf::new(),
             tape_address: String::new(),
@@ -304,7 +300,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             address: "HHzp6JUyPR3Zx7c8AmAFWBibKABfnPg2NYVd5j5JutM5".to_string(),
             bytes_written: StorageUnits::MB,
-            is_private,
+            explorer: explorer.map(str::to_string),
         }
     }
 
@@ -316,23 +312,26 @@ mod tests {
         lines
     }
 
-    // a private write's receipt ends with how to share the track, and a public write's has no such line
+    // a write's receipt shows the explorer row when configured and omits it otherwise
     #[test]
-    fn share_line() {
-        let private = lines(write_output(true).styled(&Theme::bare()));
-        let public = lines(write_output(false).styled(&Theme::bare()));
+    fn explorer_line() {
+        let url = "https://explorer.tape.network/account/HHzp6JUyPR3Zx7c8AmAFWBibKABfnPg2NYVd5j5JutM5";
+        let with = lines(write_output(Some(url)).styled(&Theme::bare()));
+        let without = lines(write_output(None).styled(&Theme::bare()));
 
-        assert_eq!(public.len(), 2);
-        assert_eq!(private[..2], public[..]);
-        assert_eq!(private[2..], [format!("    share    {SHARE_HINT}")]);
+        assert_eq!(without.len(), 2);
+        assert_eq!(with.len(), 3);
+        assert_eq!(with[2], format!("    explorer  {url}"));
     }
 
-    // the share line stays out of the JSON, which is the same for a private write and a public one
+    // explorer is serialized in JSON only when present
     #[test]
-    fn same_json() {
-        let private = serde_json::to_string(&write_output(true)).expect("encode the private write");
-        let public = serde_json::to_string(&write_output(false)).expect("encode the public write");
+    fn explorer_json() {
+        let url = "https://explorer.tape.network/account/HHzp6JUyPR3Zx7c8AmAFWBibKABfnPg2NYVd5j5JutM5";
+        let with = serde_json::to_value(write_output(Some(url))).expect("encode with explorer");
+        let without = serde_json::to_value(write_output(None)).expect("encode without explorer");
 
-        assert_eq!(private, public);
+        assert_eq!(with["explorer"], url);
+        assert!(without.get("explorer").is_none());
     }
 }

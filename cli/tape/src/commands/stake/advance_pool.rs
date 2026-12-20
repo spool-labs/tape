@@ -16,21 +16,30 @@ use crate::ui::theme::Theme;
 pub struct AdvancePoolOutput {
     pub pool: String,
     pub epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for AdvancePoolOutput {
     fn print_text(&self) {
         println!("pool:             {}", style::id(&self.pool));
         println!("epoch:            {}", self.epoch);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for AdvancePoolOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = vec![Row::text("pool", &self.pool)];
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: "pool advanced".to_string(),
             facts: vec![format!("epoch {}", self.epoch)],
-            rows: vec![Row::text("pool", &self.pool)],
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -46,9 +55,13 @@ pub async fn run_advance_pool(ctx: &Context, pool_raw: &str) -> Result<AdvancePo
 
     sdk.advance_pool(pool).await?;
 
+    let pool_str = pool.to_string();
+    let explorer = ctx.explorer_account_url(&pool_str);
+
     Ok(AdvancePoolOutput {
-        pool: pool.to_string(),
+        pool: pool_str,
         epoch: current_epoch.as_u64(),
+        explorer,
     })
 }
 
@@ -61,6 +74,7 @@ mod tests {
         let out = AdvancePoolOutput {
             pool: "Pool111".to_string(),
             epoch: 27,
+            explorer: Some("https://explorer.tape.network/account/Pool111".to_string()),
         };
         let lines: Vec<String> = out
             .styled(&Theme::bare())
@@ -72,7 +86,8 @@ mod tests {
             lines,
             [
                 "  ✓ pool advanced   epoch 27",
-                "    pool  Pool111",
+                "    pool      Pool111",
+                "    explorer  https://explorer.tape.network/account/Pool111",
             ]
         );
     }

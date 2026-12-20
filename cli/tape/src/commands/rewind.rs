@@ -35,6 +35,8 @@ pub struct RewindOutput {
     pub tracks: u64,
     pub used_bytes: u64,
     pub rewound: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for RewindOutput {
@@ -44,6 +46,9 @@ impl CliOutput for RewindOutput {
         println!("used:             {} bytes", self.used_bytes);
         if self.rewound {
             println!("rewound:          every track is gone and every share is revoked");
+            if let Some(url) = &self.explorer {
+                println!("explorer:         {url}");
+            }
         } else {
             println!("dry run:          nothing was rewound; pass --yes to rewind the tape");
         }
@@ -57,6 +62,9 @@ impl Styled for RewindOutput {
         let mut rows = vec![Row::text("address", &self.address)];
         if self.rewound {
             rows.push(Row::text("shares", "every share is revoked"));
+            if let Some(url) = &self.explorer {
+                rows.push(Row::text("explorer", url));
+            }
             let facts = vec![format!("{tracks} deleted"), used];
             return Receipt { headline: "tape rewound".to_string(), facts, rows }.to_text(theme);
         }
@@ -90,11 +98,18 @@ pub async fn run(ctx: &Context, args: RewindArgs) -> Result<RewindOutput> {
         sdk.rewind_tape(&tape_key).await?;
     }
 
+    let address_str = address.to_string();
+    let explorer = args
+        .is_confirmed
+        .then(|| ctx.explorer_account_url(&address_str))
+        .flatten();
+
     Ok(RewindOutput {
-        address: address.to_string(),
+        address: address_str,
         tracks: tape.tracks.num_tracks(),
         used_bytes: tape.used.to_bytes(),
         rewound: args.is_confirmed,
+        explorer,
     })
 }
 
@@ -116,6 +131,7 @@ mod tests {
             tracks: 36,
             used_bytes: StorageUnits::GB,
             rewound,
+            explorer: None,
         }
     }
 

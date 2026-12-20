@@ -115,6 +115,8 @@ pub struct ClusterStatus {
     pub low_quorum_next: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_preferences: Option<ActivePreferences>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for ClusterStatus {
@@ -156,6 +158,9 @@ impl CliOutput for ClusterStatus {
         println!("  holders (next):     {}", fmt_opt_u64(self.holders_next));
         println!("  low quorum now:     {}", yes_no(self.low_quorum_now));
         println!("  low quorum next:    {}", yes_no(self.low_quorum_next));
+        if let Some(url) = &self.explorer {
+            println!("  explorer:           {url}");
+        }
         if let Some(prefs) = &self.active_preferences {
             println!("active preferences:");
             println!("  {:<23}{}", "committee size:", prefs.committee_size);
@@ -303,6 +308,10 @@ impl Styled for ClusterStatus {
             ));
         }
 
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
+
         Receipt {
             headline: "cluster".to_string(),
             facts,
@@ -331,6 +340,12 @@ pub async fn cluster(ctx: &Context) -> Result<ClusterStatus> {
     let joined = current_epoch_account.as_ref().map(|epoch| epoch.joined_count);
     let joined_next = next_epoch_account.as_ref().map(|epoch| epoch.joined_count);
     let least = u64::from(params.profile.n());
+
+    let explorer = if current_epoch.0 > 0 {
+        ctx.explorer_epoch_url(current_epoch.0)
+    } else {
+        ctx.explorer_url.clone()
+    };
 
     Ok(ClusterStatus {
         rpc: ctx.rpc_url.clone(),
@@ -365,6 +380,7 @@ pub async fn cluster(ctx: &Context) -> Result<ClusterStatus> {
         active_preferences: current_epoch_account
             .as_ref()
             .map(|epoch| ActivePreferences::from(&epoch.preferences)),
+        explorer,
     })
 }
 
@@ -665,6 +681,8 @@ pub struct NodeShow {
     pub leader_window_slots: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_stats: Option<LiveNodeStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for NodeShow {
@@ -692,6 +710,9 @@ impl CliOutput for NodeShow {
         println!("{:<21}{}", "registered epoch:", self.registered_epoch);
         println!("{:<21}{}", "suspended until:", self.suspended_until);
         println!("{:<21}{}", "latest sync epoch:", self.latest_sync_epoch);
+        if let Some(url) = &self.explorer {
+            println!("{:<21}{url}", "explorer:");
+        }
         println!("pool:");
         println!("  {:<23}{}", "stake:", TAPE(self.stake_flux).as_string());
         println!("  {:<23}{}", "rewards:", TAPE(self.rewards_flux).as_string());
@@ -903,6 +924,10 @@ impl Styled for NodeShow {
             ));
         }
 
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
+
         Receipt {
             headline: "node".to_string(),
             facts,
@@ -940,9 +965,12 @@ pub async fn show_node_by_address(
         None => None,
     };
 
+    let node_addr_str = node_address.to_string();
+    let explorer = ctx.explorer_account_url(&node_addr_str);
+
     Ok(NodeShow {
         id: node.id.0,
-        node_address: node_address.to_string(),
+        node_address: node_addr_str,
         kind: node_kind_label(&node),
         authority: node.authority.to_string(),
         authority_sol_lamports,
@@ -973,6 +1001,7 @@ pub async fn show_node_by_address(
         challenge_cadence: node.preferences.challenge_cadence,
         leader_window_slots: node.preferences.leader_window_slots,
         live_stats,
+        explorer,
     })
 }
 
@@ -1171,6 +1200,7 @@ mod tests {
                 challenge_cadence: 64,
                 leader_window_slots: 8,
             }),
+            explorer: Some("https://explorer.tape.network/account/epoch/42".to_string()),
         }
     }
 
@@ -1181,6 +1211,7 @@ mod tests {
         assert!(with_phase.iter().any(|l| l.contains("rpc") && l.contains("rpc.devnet.tape.network")));
         assert!(with_phase.iter().any(|l| l.contains("epoch duration") && l.contains("1h")));
         assert!(with_phase.iter().any(|l| l.contains("storage price") && l.contains("10")));
+        assert!(with_phase.iter().any(|l| l.contains("explorer") && l.contains("/account/epoch/42")));
 
         let no_phase = drawn(sample_cluster(None).styled(&Theme::bare()));
         assert_eq!(no_phase[0], "  cluster   epoch 42");
@@ -1238,6 +1269,7 @@ mod tests {
                 scanning_spools: Some(0),
                 missing_tracks: Some(0),
             }),
+            explorer: Some("https://explorer.tape.network/account/NodePda111".to_string()),
         };
 
         let lines = drawn(show.styled(&Theme::bare()));
@@ -1247,6 +1279,7 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("identity balance") && l.contains("SOL")));
         assert!(lines.iter().any(|l| l.contains("live stats") && l.contains("/v1/stats")));
         assert!(lines.iter().any(|l| l.contains("bootstrap") && l.contains("ready")));
+        assert!(lines.iter().any(|l| l.contains("explorer") && l.contains("/account/NodePda111")));
     }
 
     #[test]

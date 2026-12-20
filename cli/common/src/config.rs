@@ -53,6 +53,10 @@ pub struct CliConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_domain: Option<String>,
 
+    /// Explorer base URL (overridden by `TAPE_EXPLORER_URL` env var).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
+
     /// Print plain text with no live progress, as `--plain` does (user CLI only).
     #[serde(default, rename = "plain", skip_serializing_if = "Not::not")]
     pub is_plain: bool,

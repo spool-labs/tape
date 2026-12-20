@@ -13,10 +13,6 @@ use tape_sdk::keys::tape_key::TapeKey;
 use crate::context::CliSdk;
 use crate::error::{Error, Result};
 
-/// What a private object's output says about sharing it
-pub const SHARE_HINT: &str =
-    "`tape share <PATH> --reader <KEY>` shares on-chain with a `tape reader` key";
-
 /// Get the track flags a write command asks for, which are private unless it was passed `--public`
 pub fn track_flags(is_public: bool, is_immutable: bool) -> u64 {
     let mut flags = TrackFlags::NONE;

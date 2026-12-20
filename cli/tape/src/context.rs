@@ -51,6 +51,7 @@ pub struct Context {
     pub active_cassette: Option<PathBuf>,
     pub encryption_key_path: Option<PathBuf>,
     pub site_domain: String,
+    pub explorer_url: Option<String>,
     pub output: OutputFormat,
     pub console: Console,
     pub metrics: Option<Arc<InMemory>>,
@@ -106,6 +107,8 @@ impl Context {
             .or_else(|| cfg.site_domain.clone())
             .unwrap_or_else(|| cluster::site_domain(&rpc_url).to_string());
 
+        let explorer_url = cluster::resolve_explorer_url(&rpc_url, cfg.explorer_url.as_deref());
+
         Ok(Self {
             rpc_endpoints,
             gateway_url: cli_gateway_url,
@@ -116,6 +119,7 @@ impl Context {
             active_cassette,
             encryption_key_path,
             site_domain,
+            explorer_url,
             output,
             console,
             metrics: timings.then(|| Arc::new(InMemory::new())),
@@ -264,6 +268,14 @@ impl Context {
     /// Public URL of a site published on `tape` under a normalized `prefix`.
     pub fn site_url(&self, tape: Address, prefix: &str) -> String {
         format!("https://{}.{}/{prefix}", tape.to_subdomain_label(), self.site_domain)
+    }
+
+    /// Explorer URL for an on-chain account (tape, track, or node), when the
+    /// active cluster has a known Explorer.
+    pub fn explorer_account_url(&self, address: &str) -> Option<String> {
+        self.explorer_url
+            .as_deref()
+            .map(|base| cluster::explorer_account_url(base, address))
     }
 
     /// Persist the current in-memory config back to disk.

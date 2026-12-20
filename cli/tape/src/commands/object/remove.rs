@@ -11,7 +11,7 @@ use tape_sdk::keys::tape_key::TapeKey;
 use crate::context::Context;
 use crate::error::Result;
 use crate::output::CliOutput;
-use crate::ui::receipt::Receipt;
+use crate::ui::receipt::{Receipt, Row};
 use crate::ui::styled::Styled;
 use crate::ui::theme::Theme;
 use super::bucket::{is_private_tape, validate_name};
@@ -21,21 +21,30 @@ pub struct RemoveOutput {
     pub bucket_address: String,
     pub name: String,
     pub removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
 }
 
 impl CliOutput for RemoveOutput {
     fn print_text(&self) {
         println!("removed object:   {}", self.name);
         println!("bucket address:   {}", self.bucket_address);
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
+        }
     }
 }
 
 impl Styled for RemoveOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = Vec::new();
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         let receipt = Receipt {
             headline: self.name.to_string(),
             facts: vec!["deleted".to_string()],
-            rows: Vec::new(),
+            rows,
         };
         receipt.to_text(theme)
     }
@@ -47,10 +56,14 @@ pub async fn run_remove(ctx: &Context, name: String, tape: Option<&Path>) -> Res
     let key = ctx.load_cassette(&path)?;
     remove_object(ctx, &key, &name).await?;
 
+    let bucket_address = key.address().to_string();
+    let explorer = ctx.explorer_account_url(&bucket_address);
+
     Ok(RemoveOutput {
-        bucket_address: key.address().to_string(),
+        bucket_address,
         name,
         removed: true,
+        explorer,
     })
 }
 

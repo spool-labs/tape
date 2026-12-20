@@ -98,6 +98,7 @@ mod tests {
             active_cassette: Some(cassette_path),
             encryption_key_path,
             site_domain: String::new(),
+            explorer_url: None,
             output: OutputFormat::Text,
             console: Console::detect(true),
             metrics: None,

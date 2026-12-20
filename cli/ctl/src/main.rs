@@ -13,8 +13,8 @@ use tape_cli_common::ui::receipt::{Receipt, Row};
 use tape_cli_common::ui::styled::Styled;
 use tape_cli_common::ui::theme::Theme;
 use tape_cli_common::{
-    CliConfig, CliOutput, ErrorReportContext, GlobalArgs, OkMessage, OutputFormat, cluster,
-    load_signing_key, report_failure,
+    CliConfig, CliOutput, ErrorReportContext, GlobalArgs, OutputFormat, cluster, load_signing_key,
+    report_failure,
 };
 use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::coin::{Coin, CoinError, TAPE};
@@ -413,6 +413,8 @@ struct BlacklistRemoveSource {
 struct ActionReceipt {
     ok: bool,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explorer: Option<String>,
     #[serde(skip_serializing)]
     headline: String,
     #[serde(skip_serializing)]
@@ -426,6 +428,7 @@ impl ActionReceipt {
         Self {
             ok: true,
             message: message.into(),
+            explorer: None,
             headline: headline.into(),
             facts: Vec::new(),
             rows: Vec::new(),
@@ -441,21 +444,32 @@ impl ActionReceipt {
         self.rows.push((label.into(), value.into()));
         self
     }
+
+    fn with_explorer(mut self, explorer: Option<String>) -> Self {
+        self.explorer = explorer;
+        self
+    }
 }
 
 impl CliOutput for ActionReceipt {
     fn print_text(&self) {
         println!("{}", self.message);
+        if let Some(url) = &self.explorer {
+            println!("explorer: {url}");
+        }
     }
 }
 
 impl Styled for ActionReceipt {
     fn styled(&self, theme: &Theme) -> Text<'static> {
-        let rows = self
+        let mut rows: Vec<Row> = self
             .rows
             .iter()
             .map(|(label, value)| Row::text(label, value))
             .collect();
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
+        }
         Receipt {
             headline: self.headline.clone(),
             facts: self.facts.clone(),
@@ -716,6 +730,7 @@ async fn run_node(
 
             let name_for_reg = name.clone();
             let addr_for_reg = address.clone();
+            let id_for_reg = identity_path.clone();
             waiting(&ctx.console, wait, async {
                 let config = preset.resolve_config(ctx).await?;
                 node::register_with_config(
@@ -723,7 +738,7 @@ async fn run_node(
                     RegisterParams {
                         kind,
                         name: name_for_reg,
-                        identity_path,
+                        identity_path: id_for_reg,
                         vote_path,
                         tls_path,
                         address: addr_for_reg,
@@ -735,6 +750,7 @@ async fn run_node(
             })
             .await?;
 
+            let node_address = resolve_node_address(&identity_path, None)?;
             let kind_label = if gateway { "gateway" } else { "storage node" };
             let mut receipt = ActionReceipt::new(
                 format!("registered {kind_label} {name} at {address}"),
@@ -745,22 +761,28 @@ async fn run_node(
             if !gateway {
                 receipt = receipt.with_row("commission", format!("{commission_bp} bps"));
             }
+            let receipt =
+                receipt.with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
         NodeOp::JoinCommittee { identity, node } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             waiting(
                 &ctx.console,
                 wait,
                 node::join_committee_for_node(ctx, &identity_path, node),
             )
             .await?;
-            show_output(&OkMessage::new("join_committee submitted"), ctx)
+            let receipt = ActionReceipt::new("join_committee submitted", "joined committee")
+                .with_row("node", node_address.to_string())
+                .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
+            show_output(&receipt, ctx)
         }
 
         NodeOp::AdvancePool { identity, node } => {
-            match (identity, node) {
+            let node_address = match (identity, node) {
                 (Some(id_path), Some(node_addr)) => {
                     let signer = load_signing_key(&tape_cli_common::config::expand(&id_path))?;
                     waiting(
@@ -769,10 +791,13 @@ async fn run_node(
                         node::advance_pool_for_node(ctx, &signer, node_addr),
                     )
                     .await?;
+                    node_addr
                 }
                 (Some(id_path), None) => {
                     let expanded = tape_cli_common::config::expand(&id_path);
+                    let node_addr = resolve_node_address(&expanded, None)?;
                     waiting(&ctx.console, wait, node::advance_pool(ctx, &expanded)).await?;
+                    node_addr
                 }
                 (None, Some(node_addr)) => {
                     // Permissionless advance: prefer explicit --node-config identity if
@@ -794,17 +819,24 @@ async fn run_node(
                         )
                         .await?;
                     }
+                    node_addr
                 }
                 (None, None) => {
                     let identity_path = resolve_identity_path(None, explicit_node_config)?;
+                    let node_addr = resolve_node_address(&identity_path, None)?;
                     waiting(&ctx.console, wait, node::advance_pool(ctx, &identity_path)).await?;
+                    node_addr
                 }
-            }
-            show_output(&OkMessage::new("advance_pool submitted"), ctx)
+            };
+            let receipt = ActionReceipt::new("advance_pool submitted", "pool advanced")
+                .with_row("node", node_address.to_string())
+                .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
+            show_output(&receipt, ctx)
         }
 
         NodeOp::ClaimCommission { identity, node } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             let claimed = waiting(
                 &ctx.console,
                 wait,
@@ -816,7 +848,8 @@ async fn run_node(
                 format!("claimed {amount} TAPE commission"),
                 "commission claimed",
             )
-            .with_fact(format!("{} TAPE", group_amount(&amount)));
+            .with_fact(format!("{} TAPE", group_amount(&amount)))
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -826,6 +859,7 @@ async fn run_node(
             new_authority,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             waiting(
                 &ctx.console,
                 wait,
@@ -836,7 +870,8 @@ async fn run_node(
                 format!("authority rotated to {new_authority}"),
                 "authority rotated",
             )
-            .with_row("authority", new_authority.to_string());
+            .with_row("authority", new_authority.to_string())
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -846,6 +881,7 @@ async fn run_node(
             target,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             let vote_authority = match (target.vote_authority, target.vote_keypair) {
                 (Some(addr), None) => addr,
                 (None, Some(path)) => {
@@ -864,7 +900,8 @@ async fn run_node(
                 format!("vote_authority updated to {vote_authority}"),
                 "vote authority updated",
             )
-            .with_row("vote authority", vote_authority.to_string());
+            .with_row("vote authority", vote_authority.to_string())
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -874,6 +911,7 @@ async fn run_node(
             name,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             waiting(
                 &ctx.console,
                 wait,
@@ -884,7 +922,8 @@ async fn run_node(
                 format!("name updated to {name}"),
                 "node name updated",
             )
-            .with_row("name", name);
+            .with_row("name", name)
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -894,6 +933,7 @@ async fn run_node(
             address,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             waiting(
                 &ctx.console,
                 wait,
@@ -904,7 +944,8 @@ async fn run_node(
                 format!("network_address updated to {address}"),
                 "network address updated",
             )
-            .with_row("address", address);
+            .with_row("address", address)
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -914,6 +955,7 @@ async fn run_node(
             target,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             let tls_pubkey = match (target.tls, target.tls_pubkey) {
                 (Some(path), None) => node::load_tls_pubkey(&path)?,
                 (None, Some(raw)) => node::parse_tls_pubkey(&raw)?,
@@ -938,7 +980,8 @@ async fn run_node(
                 format!("network_tls updated to {tls_pubkey}"),
                 "TLS key updated",
             )
-            .with_row("tls", tls_pubkey.to_string());
+            .with_row("tls", tls_pubkey.to_string())
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -948,6 +991,7 @@ async fn run_node(
             bps,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             waiting(
                 &ctx.console,
                 wait,
@@ -959,7 +1003,8 @@ async fn run_node(
                 "commission rate scheduled",
             )
             .with_fact("+2 epochs")
-            .with_row("rate", format!("{bps} bps"));
+            .with_row("rate", format!("{bps} bps"))
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&receipt, ctx)
         }
 
@@ -981,6 +1026,7 @@ async fn run_node(
             leader_window_slots,
         } => {
             let identity_path = resolve_identity_path(identity, explicit_node_config)?;
+            let node_address = resolve_node_address(&identity_path, node)?;
             let patch = build_preference_patch(
                 storage_price.as_deref(),
                 access_threshold.as_deref(),
@@ -996,6 +1042,7 @@ async fn run_node(
                 leader_window_slots,
             )?;
 
+            let explorer = ctx.explorer_account_url(&node_address.to_string());
             if let Some(preset) = preset {
                 waiting(&ctx.console, wait, async {
                     let config = preset.resolve_config(ctx).await?;
@@ -1003,10 +1050,13 @@ async fn run_node(
                     node::set_preferences_for_node(ctx, &identity_path, node, prefs).await
                 })
                 .await?;
-                show_output(
-                    &OkMessage::new("all 12 node preferences updated from preset"),
-                    ctx,
+                let receipt = ActionReceipt::new(
+                    "all 12 node preferences updated from preset",
+                    "preferences updated",
                 )
+                .with_fact("all 12 from preset")
+                .with_explorer(explorer);
+                show_output(&receipt, ctx)
             } else {
                 let updated = waiting(
                     &ctx.console,
@@ -1014,13 +1064,16 @@ async fn run_node(
                     node::apply_preference_patch_for_node(ctx, &identity_path, node, &patch),
                 )
                 .await?;
-                show_output(
-                    &OkMessage::new(format!(
+                let receipt = ActionReceipt::new(
+                    format!(
                         "updated {updated} node preference{}",
                         if updated == 1 { "" } else { "s" }
-                    )),
-                    ctx,
+                    ),
+                    "preferences updated",
                 )
+                .with_fact(format!("{updated} updated"))
+                .with_explorer(explorer);
+                show_output(&receipt, ctx)
             }
         }
 
@@ -1108,7 +1161,8 @@ async fn run_blacklist(
                 blacklist::add(ctx, &identity_path, node, entry),
             )
             .await?;
-            let out = BlacklistOutput::added(node_address, kind, target, txid);
+            let out = BlacklistOutput::added(node_address, kind, target, txid)
+                .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&out, ctx)
         }
         BlacklistOp::Remove {
@@ -1141,7 +1195,8 @@ async fn run_blacklist(
                 )
                 .await?;
                 BlacklistOutput::removed_track(node_address, track, txid)
-            };
+            }
+            .with_explorer(ctx.explorer_account_url(&node_address.to_string()));
             show_output(&out, ctx)
         }
     }
@@ -1632,7 +1687,10 @@ mod tests {
         )
         .with_fact("alpha-1")
         .with_row("address", "10.0.0.1:3420")
-        .with_row("commission", "500 bps");
+        .with_row("commission", "500 bps")
+        .with_explorer(Some(
+            "https://explorer.tape.network/account/Node111".to_string(),
+        ));
 
         let lines: Vec<String> = receipt
             .styled(&Theme::bare())
@@ -1646,6 +1704,7 @@ mod tests {
                 "  ✓ storage node registered   alpha-1",
                 "    address     10.0.0.1:3420",
                 "    commission  500 bps",
+                "    explorer    https://explorer.tape.network/account/Node111",
             ]
         );
 
@@ -1655,6 +1714,14 @@ mod tests {
             json["message"],
             "registered storage node alpha-1 at 10.0.0.1:3420"
         );
+        assert_eq!(
+            json["explorer"],
+            "https://explorer.tape.network/account/Node111"
+        );
         assert!(json.get("headline").is_none());
+
+        let without = ActionReceipt::new("join_committee submitted", "joined committee");
+        let without_json = serde_json::to_value(&without).expect("serialize without explorer");
+        assert!(without_json.get("explorer").is_none());
     }
 }

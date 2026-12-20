@@ -8,7 +8,6 @@ use serde::Serialize;
 use tokio::fs::metadata;
 use tokio::io::{stdin, AsyncReadExt};
 
-use tape_core::track::types::TrackFlags;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
 use tape_sdk::config::WriteOptions;
@@ -23,7 +22,7 @@ use crate::ui::receipt::{transfer_facts, Receipt, Row};
 use crate::ui::styled::Styled;
 use crate::ui::theme::Theme;
 use super::bucket::{validate_name, write_client};
-use super::upload::{infer_content_type, put_file_object, SHARE_HINT};
+use super::upload::{infer_content_type, put_file_object};
 
 #[derive(Serialize)]
 pub struct PutOutput {
@@ -32,10 +31,10 @@ pub struct PutOutput {
     pub address: String,
     pub content_type: String,
     pub bytes_written: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer: Option<String>,
     #[serde(skip_serializing)]
     pub elapsed: Duration,
-    #[serde(skip_serializing)]
-    pub is_private: bool,
 }
 
 impl Styled for PutOutput {
@@ -45,8 +44,8 @@ impl Styled for PutOutput {
             Row::text("address", &self.address),
             Row::text("type", &self.content_type),
         ];
-        if self.is_private {
-            rows.push(Row::text("share", SHARE_HINT));
+        if let Some(url) = &self.explorer {
+            rows.push(Row::text("explorer", url));
         }
         let receipt = Receipt {
             headline: self.name.to_string(),
@@ -64,8 +63,8 @@ impl CliOutput for PutOutput {
         println!("address:          {}", style::id(&self.address));
         println!("content type:     {}", self.content_type);
         println!("bytes written:    {}", self.bytes_written);
-        if self.is_private {
-            println!("share:            {SHARE_HINT}");
+        if let Some(url) = &self.explorer {
+            println!("explorer:         {url}");
         }
     }
 }
@@ -88,7 +87,6 @@ pub async fn run_put(
     validate_source(file, message, from_stdin)?;
     let content_type = infer_content_type(content_type, file, &name, message.is_some());
     let (key, sdk) = write_client(ctx, tape, options, is_public).await?;
-    let is_private = TrackFlags::is_private(sdk.write_options.flags);
     let source = match file {
         Some(path) => PutSource::File(path.to_path_buf()),
         None => PutSource::Bytes(read_buffered_source(message, from_stdin).await?),
@@ -108,15 +106,17 @@ pub async fn run_put(
     let watcher = is_watched.then_some(feed.as_ref());
     let work = put_source(&sdk, &key, &name, &source, content_type, watcher);
     let (address, bytes_written) = transfer.screen.follow(&feed, work).await?;
+    let address = address.to_string();
+    let explorer = ctx.explorer_account_url(&address);
 
     Ok(PutOutput {
         bucket_address: key.address().to_string(),
         name,
-        address: address.to_string(),
+        address,
         content_type: content_type.to_str().to_string(),
         bytes_written,
+        explorer,
         elapsed: started.elapsed(),
-        is_private,
     })
 }
 
@@ -227,22 +227,22 @@ mod tests {
         lines
     }
 
-    fn put_output(is_private: bool) -> PutOutput {
+    fn put_output(explorer: Option<&str>) -> PutOutput {
         PutOutput {
             bucket_address: String::new(),
             name: "report.pdf".to_string(),
             address: "HHzp6JUyPR3Zx7c8AmAFWBibKABfnPg2NYVd5j5JutM5".to_string(),
             content_type: "application/pdf".to_string(),
             bytes_written: 16 * StorageUnits::MB,
+            explorer: explorer.map(str::to_string),
             elapsed: Duration::from_secs(4),
-            is_private,
         }
     }
 
     // a put's receipt is its name, how much moved and how fast, then where it is
     #[test]
     fn put_receipt() {
-        let output = put_output(false);
+        let output = put_output(None);
 
         assert_eq!(
             lines(output.styled(&Theme::bare())),
@@ -254,19 +254,21 @@ mod tests {
         );
     }
 
-    // a private put's receipt ends with how to share the object, and its JSON is a public put's
+    // explorer appears in receipt and JSON only when configured
     #[test]
-    fn private_receipt() {
-        let private = put_output(true);
-        let public = put_output(false);
+    fn explorer_receipt() {
+        let url = "https://explorer.tape.network/account/HHzp6JUyPR3Zx7c8AmAFWBibKABfnPg2NYVd5j5JutM5";
+        let with = put_output(Some(url));
+        let without = put_output(None);
 
-        let receipt = lines(private.styled(&Theme::bare()));
-        let private_json = serde_json::to_string(&private).expect("encode the private put");
-        let public_json = serde_json::to_string(&public).expect("encode the public put");
+        let receipt = lines(with.styled(&Theme::bare()));
+        let with_json = serde_json::to_value(&with).expect("encode with explorer");
+        let without_json = serde_json::to_value(&without).expect("encode without explorer");
 
         assert_eq!(receipt.len(), 4);
-        assert_eq!(receipt[3], format!("    share    {SHARE_HINT}"));
-        assert_eq!(private_json, public_json);
+        assert_eq!(receipt[3], format!("    explorer  {url}"));
+        assert_eq!(with_json["explorer"], url);
+        assert!(without_json.get("explorer").is_none());
     }
 
     // a put given only a path uploads that file under the file's name
