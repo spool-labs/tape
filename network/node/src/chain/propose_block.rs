@@ -16,7 +16,6 @@ use crate::context::NodeContext;
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_propose_block<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
-    current_epoch: EpochNumber,
     target_epoch: EpochNumber,
     group: GroupIndex,
     turn: u64,
@@ -34,11 +33,11 @@ pub async fn submit_propose_block<Db: Store, Cluster: Api, Blockchain: Rpc>(
         track_count: tracks.len() as u64,
     };
 
-    let ix = build_propose_block_ix(vote_authority, current_epoch, header, parents, tracks)
+    let ix = build_propose_block_ix(vote_authority, header, parents, tracks)
         .map_err(|e| RpcError::Request(format!("build propose_block ix: {e}")))?;
 
-    // `vote_keypair` pays its own fee so `ProposeBlock` stays single-signer
-    // (required for SIMD-0759 ML-DSA-44 V2 transactions under the 8,192 B cap).
+    // The vote keypair pays its own fee so block proposals stay single-signer
+    // and fit within the V2 transaction size limit for ML-DSA-44 signers.
     ctx.rpc
         .simulate_then_send_with_compute_unit_limit(
             ctx.vote_keypair(),
@@ -114,7 +113,6 @@ mod tests {
 
         submit_propose_block(
             &leader_ctx,
-            epoch,
             epoch,
             group,
             turn,

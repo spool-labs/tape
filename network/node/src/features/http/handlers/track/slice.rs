@@ -15,12 +15,13 @@ use tape_crypto::address::Address;
 use tape_crypto::merkle::verify_proof_hash;
 use tape_protocol::Api;
 use tape_protocol::api::{BINARY_CONTENT, SliceBody, encode_slice_window};
-use tape_store::ops::{ObjectInfoOps, SliceOps, SpoolOps, TrackDataOps};
+use tape_store::ops::{track_has_left, ObjectInfoOps, SliceOps, SpoolOps, TapeOps, TrackDataOps};
 use tape_store::types::slice::fuse;
 use tape_store::types::ObjectInfo;
 use tracing::{debug, trace};
 
 use crate::features::blacklist::refuses_object;
+use crate::features::block::{is_stored_track_certifiable, min_certifiable_epoch};
 use crate::features::http::auth::{
     local_access_threshold, ActivePeer, MaybeActivePeer, MaybeStakedPeer, StakedPeer,
 };
@@ -226,10 +227,8 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Err(RouteError::NotResponsible);
     }
 
-    // Idempotent check BEFORE closed-epoch lockout: a retry for a slice we
-    // already hold returns 200 OK even after the epoch turns, but only signs
-    // and broadcasts a receipt while the track is still `Registered` in the
-    // current epoch (never for already-certified or prior-epoch tracks).
+    // Check already-held slices before window lockout so retries stay idempotent,
+    // signing a receipt only while the track is still certifiable in this epoch.
     if state
         .context
         .store
@@ -249,8 +248,8 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Ok(StatusCode::OK);
     }
 
-    // Enforce epoch-turn lockout before reading the body.
-    if is_upload_window_expired(&state, epoch, track_key)? {
+    // Enforce upload window and terminal-track lockout before reading the body.
+    if is_upload_window_expired(&state, epoch, track_key, &track)? {
         return Err(RouteError::UploadWindowExpired);
     }
 
@@ -319,6 +318,20 @@ pub async fn put_slice<Db: Store, Cluster: Api, Blockchain: Rpc>(
     Ok(StatusCode::OK)
 }
 
+fn is_tape_live<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    state: &AppState<Db, Cluster, Blockchain>,
+    current_epoch: tape_core::types::EpochNumber,
+    track: &tape_core::track::types::CompressedTrack,
+) -> Result<bool, RouteError> {
+    let tape = state
+        .context
+        .store
+        .get_tape(track.tape)
+        .map_err(store_error)?;
+    Ok(!track_has_left(tape.as_ref(), track)
+        && tape.is_some_and(|info| info.end_epoch > current_epoch))
+}
+
 fn is_track_certifiable_in_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     state: &AppState<Db, Cluster, Blockchain>,
     current_epoch: tape_core::types::EpochNumber,
@@ -329,6 +342,30 @@ fn is_track_certifiable_in_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
         return Ok(false);
     }
 
+    if state
+        .context
+        .store
+        .has_object_info(track_key)
+        .map_err(store_error)?
+    {
+        return is_stored_track_certifiable(
+            state.context.store.as_ref(),
+            track_key,
+            track,
+            current_epoch,
+        )
+        .map_err(store_error);
+    }
+
+    Ok(state.context.pending.apply_to_track(track_key, None).is_some())
+}
+
+fn is_upload_window_expired<Db: Store, Cluster: Api, Blockchain: Rpc>(
+    state: &AppState<Db, Cluster, Blockchain>,
+    current_epoch: tape_core::types::EpochNumber,
+    track_key: Address,
+    track: &tape_core::track::types::CompressedTrack,
+) -> Result<bool, RouteError> {
     match state
         .context
         .store
@@ -339,29 +376,17 @@ fn is_track_certifiable_in_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
             registered_epoch,
             certified_epoch: None,
             ..
-        }) => Ok(registered_epoch == current_epoch),
-        Some(_) => Ok(false),
-        None => Ok(state.context.pending.apply_to_track(track_key, None).is_some()),
+        }) => Ok(registered_epoch < min_certifiable_epoch(current_epoch)
+            || !is_tape_live(state, current_epoch, track)?),
+        // Allow straggler uploads and epoch-change retries on live tapes;
+        // receipt signing is skipped once certified.
+        Some(ObjectInfo::Valid {
+            certified_epoch: Some(_),
+            ..
+        }) => Ok(!is_tape_live(state, current_epoch, track)?),
+        Some(ObjectInfo::Deleted { .. }) | Some(ObjectInfo::Invalid { .. }) => Ok(true),
+        Some(ObjectInfo::System { .. } | ObjectInfo::Blacklisted) | None => Ok(false),
     }
-}
-
-fn is_upload_window_expired<Db: Store, Cluster: Api, Blockchain: Rpc>(
-    state: &AppState<Db, Cluster, Blockchain>,
-    current_epoch: tape_core::types::EpochNumber,
-    track_key: Address,
-) -> Result<bool, RouteError> {
-    let Some(ObjectInfo::Valid {
-        registered_epoch, ..
-    }) = state
-        .context
-        .store
-        .get_object_info(track_key)
-        .map_err(store_error)?
-    else {
-        return Ok(false);
-    };
-
-    Ok(registered_epoch < current_epoch)
 }
 
 fn store_error(error: impl Display) -> RouteError {
@@ -1131,7 +1156,7 @@ mod tests {
         let tape = Address::new_unique();
         let track = CompressedTrack {
             tape,
-            tape_number: TapeNumber(1),
+            tape_number: TapeNumber(7),
             key_hash: Hash::from([0x22; 32]),
             track_number,
             key_kind: KeyKind::Name as u8,
@@ -1197,9 +1222,9 @@ mod tests {
         )
     }
 
-    // 7. put_slice returns 200 OK, signs a local PQ receipt, checks idempotent has_slice
-    // BEFORE 410 Gone, rejects closed-epoch uploads with 410 Gone, and rejects non-current
-    // owners immediately after AdvanceEpoch
+    // put_slice accepts current-epoch and prev-epoch (E-1) uploads for Registered tracks,
+    // rejects epoch-2 uploads with 410 Gone (while still returning 200 OK idempotently if
+    // the slice is already held), and rejects non-current owners immediately on AdvanceEpoch.
     #[tokio::test]
     async fn put_slice_lockout() {
         let ctx = test_context().await;
@@ -1208,7 +1233,7 @@ mod tests {
         let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
         let body = wincode::serialize(&payload).expect("serialize payload");
 
-        // Initial upload -> 200 OK (empty body) and signs a local PQ receipt.
+        // Initial upload in epoch E -> 200 OK (empty body) and signs a local receipt.
         let response = put_slice(
             State(AppState { context: ctx.clone() }),
             Path((track_address.to_string(), owned_spool)),
@@ -1235,31 +1260,60 @@ mod tests {
                 .is_some());
         }
 
-        // AdvanceEpoch: an idempotent retry for an already-held slice MUST still
-        // return 200 OK (checked before 410), and MUST NOT sign a receipt for the new epoch!
+        // AdvanceEpoch (E -> E+1): track registered in E == (E+1).prev() is still certifiable.
         let mut next_state = (*ctx.state()).clone();
         next_state.current.epoch.id = epoch.next();
-        ctx.set_state(next_state).expect("advance state epoch");
+        ctx.set_state(next_state).expect("advance to E+1");
+
+        // Drop the local slice and re-upload in E+1: MUST return 200 OK and sign an E+1 receipt.
+        ctx.store
+            .delete_slice(owned_spool, track_address)
+            .expect("drop slice");
+        let carryover = put_slice(
+            State(AppState { context: ctx.clone() }),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body.clone())),
+        )
+        .await
+        .expect("cross-epoch upload in E+1")
+        .into_response();
+        assert_eq!(carryover.status(), StatusCode::OK);
+        {
+            let cache = ctx.blocks.cache().lock().unwrap();
+            assert!(
+                cache
+                    .get_sig(epoch.next(), live_group, &track_address, leaf_pos as u8)
+                    .is_some(),
+                "prev-epoch uncertified track must sign an E+1 receipt"
+            );
+        }
+
+        // AdvanceEpoch (E+1 -> E+2): E is now < (E+2).prev().
+        // Idempotent retry for already-held slice still returns 200 OK, without signing an E+2 receipt.
+        let e2 = epoch.next().next();
+        let mut e2_state = (*ctx.state()).clone();
+        e2_state.current.epoch.id = e2;
+        ctx.set_state(e2_state).expect("advance to E+2");
         let retry = put_slice(
             State(AppState { context: ctx.clone() }),
             Path((track_address.to_string(), owned_spool)),
             Request::new(Body::from(body.clone())),
         )
         .await
-        .expect("idempotent retry after epoch advance")
+        .expect("idempotent retry after window expires")
         .into_response();
         assert_eq!(retry.status(), StatusCode::OK);
         {
             let cache = ctx.blocks.cache().lock().unwrap();
             assert!(
                 cache
-                    .get_sig(epoch.next(), live_group, &track_address, leaf_pos as u8)
+                    .get_sig(e2, live_group, &track_address, leaf_pos as u8)
                     .is_none(),
-                "prior-epoch held slice must not sign a receipt for the new epoch"
+                "expired-window held slice must not sign a receipt for E+2"
             );
         }
 
-        // Drop the local slice on the previous-epoch track: now upload MUST return 410 Gone.
+        // Drop the local slice in E+2: upload MUST return 410 Gone.
         ctx.store
             .delete_slice(owned_spool, track_address)
             .expect("drop slice");
@@ -1429,6 +1483,83 @@ mod tests {
         assert!(
             cache.drain_outbound().is_empty(),
             "certified track must not queue an outbound peer receipt"
+        );
+    }
+
+    // Certified tracks on live tapes still allow straggler uploads, while
+    // expired, rewound, or closed tapes reject with 410 Gone.
+    #[tokio::test]
+    async fn certified_track_upload_window_follows_tape_liveness() {
+        let ctx = test_context().await;
+        let epoch = ctx.state().epoch();
+        let (track_address, owned_spool, payload) = seed_writable_track(&ctx);
+        let body = wincode::serialize(&payload).expect("serialize payload");
+
+        let mut track_row = ctx.store.get_track(track_address).unwrap().unwrap();
+        track_row.state = TrackState::Certified as u8;
+        ctx.store
+            .put_track(track_address, track_row)
+            .expect("mark track certified");
+        ctx.store
+            .put_object_info(
+                track_address,
+                ObjectInfo::Valid {
+                    track_address,
+                    registered_epoch: epoch,
+                    certified_epoch: Some(epoch),
+                    slot: SlotNumber(10),
+                },
+            )
+            .expect("mark object certified");
+
+        let app = AppState { context: ctx.clone() };
+        assert!(
+            !is_upload_window_expired(&app, epoch, track_address, &track_row)
+                .expect("live tape check"),
+            "certified track on live tape must not expire upload window"
+        );
+
+        // Straggler PUT for missing slice on a live certified track succeeds with 200 OK
+        // and does not sign a receipt.
+        let resp = put_slice(
+            State(app.clone()),
+            Path((track_address.to_string(), owned_spool)),
+            Request::new(Body::from(body)),
+        )
+        .await
+        .expect("straggler PUT on live certified track")
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
+
+        // Expired tape -> expired upload window (410 Gone).
+        let mut expired_tape = ctx.store.get_tape(track_row.tape).unwrap().unwrap();
+        expired_tape.end_epoch = epoch;
+        ctx.store
+            .put_tape(track_row.tape, expired_tape)
+            .expect("expire tape");
+        assert!(
+            is_upload_window_expired(&app, epoch, track_address, &track_row)
+                .expect("expired tape check")
+        );
+
+        // Rewound tape -> expired upload window (410 Gone).
+        let mut rewound_tape = ctx.store.get_tape(track_row.tape).unwrap().unwrap();
+        rewound_tape.end_epoch = EpochNumber(u64::MAX);
+        rewound_tape.tree_start = TrackNumber(track_row.track_number.0 + 1);
+        ctx.store
+            .put_tape(track_row.tape, rewound_tape)
+            .expect("rewind tape");
+        assert!(
+            is_upload_window_expired(&app, epoch, track_address, &track_row)
+                .expect("rewound tape check")
+        );
+
+        // Closed tape -> expired upload window (410 Gone).
+        ctx.store.delete_tape(track_row.tape).expect("close tape");
+        assert!(
+            is_upload_window_expired(&app, epoch, track_address, &track_row)
+                .expect("closed tape check")
         );
     }
 

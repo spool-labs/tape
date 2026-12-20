@@ -1,4 +1,4 @@
-use tape_store_api::Store;
+use tape_store_api::{Column, Store, WriteBatch};
 use tape_api::program::tapedrive::{blacklist_pda, history_pda, TrackAddress, SYSTEM_ADDRESS};
 use tape_core::block::BlockTrackEntry;
 use tape_core::encoding::ErasureCode;
@@ -16,10 +16,11 @@ use tape_core::types::{EpochNumber, SlotNumber, TapeNumber, TrackNumber, WallTim
 use tape_crypto::address::Address;
 use tape_crypto::Hash;
 use tape_blocks::{ingest_block, seal_epoch_lineage, BlockInput, EpochLineage};
+use tape_store::columns::ObjectInfoCol;
 use tape_store::ops::{
-    track_has_left, BlockOps, MetaOps, ObjectInfoOps, ObjectListOps, ObjectMetadataOps,
-    PendingOverwriteOps, RemovalOps, ShareOps, StagedBlockStore, TapeBlockStore, TapeOps,
-    TrackDataOps, TrackOps,
+    batch_delete_uncertified_track, batch_put_uncertified_track, track_has_left, BlockOps,
+    MetaOps, ObjectInfoOps, ObjectListOps, ObjectMetadataOps, PendingOverwriteOps, RemovalOps,
+    ShareOps, StagedBlockStore, TapeBlockStore, TapeOps, TrackDataOps, TrackOps,
 };
 use tape_store::types::{
     CountedTrack, ObjectInfo, ObjectListEntry, ObjectMetadata, PendingObjectOverwrite, ShareKey,
@@ -345,8 +346,14 @@ pub fn apply_event_with_seq<Db: Store>(
                 }
             }
         }
-        ReplayableEvent::AdvanceEpoch { .. }
-        | ReplayableEvent::SyncSpool { .. }
+        ReplayableEvent::AdvanceEpoch { old_epoch, .. } => {
+            // Seal the completed epoch's lineage immediately so next-epoch root blocks
+            // observe its finalized tips without waiting for SnapshotFinalized.
+            if old_epoch.0 >= 1 {
+                ensure_epoch_lineage_sealed(store, *old_epoch)?;
+            }
+        }
+        ReplayableEvent::SyncSpool { .. }
         | ReplayableEvent::JoinCommittee { .. }
         | ReplayableEvent::NodeEvicted { .. }
         | ReplayableEvent::StandbyVoted { .. }
@@ -426,6 +433,7 @@ fn close_tape<Db: Store>(
     };
 
     record_live_removal(store, tape, &info, epoch, deletes)?;
+    prune_uncertified_for_tape(store, tape, id, None)?;
     store.delete_tape(tape).map_err(store_error)
 }
 
@@ -454,6 +462,7 @@ fn rewind_tape<Db: Store>(
     info.next_track_number = info.next_track_number.max(tree_start);
     info.rewind_count = rewind_count;
     info.encryption_index = 0;
+    prune_uncertified_for_tape(store, tape, id, Some(info.tree_start))?;
     store.put_tape(tape, info).map_err(store_error)
 }
 
@@ -476,7 +485,71 @@ fn renew_tape<Db: Store>(
     info.next_track_number = info.next_track_number.max(tree_start);
     info.rewind_count = rewind_count;
     info.encryption_index = 0;
+    prune_uncertified_for_tape(store, tape, id, Some(info.tree_start))?;
     store.put_tape(tape, info).map_err(store_error)
+}
+
+fn prune_uncertified_for_tape<Db: Store>(
+    store: &TapeStore<Db>,
+    tape: Address,
+    id: TapeNumber,
+    below_track_number: Option<TrackNumber>,
+) -> Result<(), NodeError> {
+    let entries = store
+        .iter_uncertified_tracks_up_to(EpochNumber(u64::MAX))
+        .map_err(store_error)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let addresses: Vec<Address> = entries.iter().map(|&(_, addr)| addr).collect();
+    let tracks = store.get_tracks(&addresses).map_err(store_error)?;
+    let mut to_delete = Vec::new();
+    for ((reg_epoch, addr), track) in entries.into_iter().zip(tracks) {
+        let Some(track) = track else {
+            continue;
+        };
+        if track.tape == tape
+            && track.tape_number == id
+            && below_track_number.is_none_or(|limit| track.track_number < limit)
+        {
+            to_delete.push((reg_epoch, addr));
+        }
+    }
+
+    if !to_delete.is_empty() {
+        store
+            .delete_uncertified_tracks(&to_delete)
+            .map_err(store_error)?;
+    }
+
+    Ok(())
+}
+
+fn put_object_info_with_uncertified<Db: Store>(
+    store: &TapeStore<Db>,
+    track: Address,
+    info: &ObjectInfo,
+    put_uncertified: Option<EpochNumber>,
+    delete_uncertified: Option<EpochNumber>,
+) -> Result<(), NodeError> {
+    if put_uncertified.is_none() && delete_uncertified.is_none() {
+        return store
+            .put_object_info(track, info.clone())
+            .map_err(store_error);
+    }
+
+    let key = wincode::serialize(&track).map_err(store_error)?;
+    let value = wincode::serialize(info).map_err(store_error)?;
+    let mut batch = WriteBatch::new();
+    batch.put_owned(ObjectInfoCol::CF_NAME, key, value);
+    if let Some(epoch) = put_uncertified {
+        batch_put_uncertified_track(&mut batch, epoch, track);
+    }
+    if let Some(epoch) = delete_uncertified {
+        batch_delete_uncertified_track(&mut batch, epoch, track);
+    }
+    store.inner().inner().write_batch(batch).map_err(store_error)
 }
 
 fn put_track_object<Db: Store>(
@@ -548,12 +621,13 @@ fn put_track_object<Db: Store>(
         }
     };
 
-    store
-        .put_object_info(
-            track,
-            object_info,
-        )
-        .map_err(store_error)?;
+    let uncertified_epoch = (!is_system
+        && replay.state.is_coded()
+        && replay.state.is_registered()
+        && certified_epoch.is_none())
+    .then_some(replay.epoch);
+
+    put_object_info_with_uncertified(store, track, &object_info, uncertified_epoch, None)?;
 
     if !is_system {
         put_named_object_entry(store, replay, track, block_time, slot)?;
@@ -878,17 +952,13 @@ fn set_certified<Db: Store>(
         } => {
             track_info.state = TrackState::Certified as u8;
             store.put_track(track, track_info).map_err(store_error)?;
-            store
-                .put_object_info(
-                    track,
-                    ObjectInfo::Valid {
-                        track_address,
-                        registered_epoch,
-                        certified_epoch: Some(epoch),
-                        slot,
-                    },
-                )
-                .map_err(store_error)?;
+            let updated = ObjectInfo::Valid {
+                track_address,
+                registered_epoch,
+                certified_epoch: Some(epoch),
+                slot,
+            };
+            put_object_info_with_uncertified(store, track, &updated, None, Some(registered_epoch))?;
 
             // Promote any parked named-object overwrite if it is at least as new as the
             // currently listed entry for `(bucket, name)`.
@@ -965,7 +1035,7 @@ fn queue_uploaded_track<Db: Store>(
 
     for position in 0..usize::from(profile.n()) {
         let spool = info.group.spool_at(position);
-        add_uploaded_track(store, spool, track, info, now).map_err(store_error)?;
+        let _ = add_uploaded_track(store, spool, track, info, now).map_err(store_error)?;
     }
 
     Ok(())
@@ -1059,7 +1129,17 @@ fn invalidate_track<Db: Store>(
     profile: ErasureCode,
     deletes: DeletePolicy,
 ) -> Result<(), NodeError> {
-    let counted = match store.get_object_info(track).map_err(store_error)? {
+    let existing = store.get_object_info(track).map_err(store_error)?;
+    let uncertified_epoch = match &existing {
+        Some(ObjectInfo::Valid {
+            registered_epoch,
+            certified_epoch: None,
+            ..
+        }) => Some(*registered_epoch),
+        _ => None,
+    };
+
+    let counted = match existing {
         // A block applied twice after a crash finds the record already written.
         Some(ObjectInfo::Invalid { .. }) => return Ok(()),
         // The chain has no leaf left to invalidate once a track is deleted.
@@ -1100,9 +1180,8 @@ fn invalidate_track<Db: Store>(
         store.delete_track_data(track).map_err(store_error)?;
     }
 
-    store
-        .put_object_info(track, ObjectInfo::Invalid { epoch, slot, counted })
-        .map_err(store_error)
+    let invalid = ObjectInfo::Invalid { epoch, slot, counted };
+    put_object_info_with_uncertified(store, track, &invalid, None, uncertified_epoch)
 }
 
 fn store_error(error: impl std::fmt::Display) -> NodeError {
@@ -2713,5 +2792,153 @@ mod tests {
         assert_eq!(e2_lineage.group_count, 2);
         assert_eq!(e2_lineage.group_tips[0].len(), 1);
         assert_eq!(e2_lineage.group_tips[1], vec![e1_b2]);
+    }
+
+    #[test]
+    fn advance_epoch_eagerly_seals_lineage() {
+        let store = test_store();
+        let params = ApplyParams {
+            profile: TAPENET_PROFILE,
+            finality_leaders: 1,
+        };
+
+        let (e1_b1, e1_ev1) =
+            block_proposal_event(EpochNumber(1), GroupIndex(0), 1, 0, vec![], vec![]);
+        apply_slot(&store, SlotNumber(10), None, &[e1_ev1], params, DeletePolicy::AtOnce).unwrap();
+        assert!(store.get_epoch_lineage(EpochNumber(1)).unwrap().is_none());
+
+        let advance = ReplayableEvent::AdvanceEpoch {
+            old_epoch: EpochNumber(1),
+            new_epoch: EpochNumber(2),
+            timestamp: 0,
+            total_stake: TAPE(0),
+            committee_count: 20,
+            preferences: tape_core::system::NodePreferences::zeroed(),
+            subsidy: TAPE(0),
+            nonce: Hash::default(),
+        };
+        apply_slot(&store, SlotNumber(50), None, &[advance], params, DeletePolicy::AtOnce).unwrap();
+
+        let sealed = store
+            .get_epoch_lineage(EpochNumber(1))
+            .unwrap()
+            .expect("AdvanceEpoch must eagerly seal old_epoch lineage");
+        assert_eq!(sealed.group_count, 1);
+        assert_eq!(sealed.group_tips, vec![vec![e1_b1]]);
+    }
+
+    #[test]
+    fn uncertified_index_tracks_full_lifecycle() {
+        let store = test_store();
+        let tape = Address::new_unique();
+        let epoch = EpochNumber(4);
+
+        let reserve = ReplayableEvent::ReserveTape {
+            tape,
+            id: TapeNumber(1),
+            flags: 0,
+            authority: Address::new_unique(),
+            capacity: StorageUnits::mb(16),
+            active_epoch: EpochNumber(1),
+            expiry_epoch: EpochNumber(20),
+            cost: TAPE(0),
+            burned: TAPE(0),
+            scheduled: TAPE(0),
+        };
+        apply(&store, SlotNumber(1), None, &[reserve]).unwrap();
+
+        // Inline (raw) certified track must NOT enter TrackUncertifiedCol.
+        let raw_ev = make_raw_track(tape, TrackNumber(0), epoch);
+        let raw_addr = track_address(&raw_ev);
+
+        // Coded Registered tracks enter TrackUncertifiedCol.
+        let cert_ev = make_blob_track(tape, TrackNumber(1), epoch);
+        let cert_addr = track_address(&cert_ev);
+        let del_ev = make_blob_track(tape, TrackNumber(2), epoch);
+        let del_addr = track_address(&del_ev);
+        let inv_ev = make_blob_track(tape, TrackNumber(3), epoch);
+        let inv_addr = track_address(&inv_ev);
+        let rewind_ev = make_blob_track(tape, TrackNumber(4), epoch);
+        let rewind_addr = track_address(&rewind_ev);
+        let close_ev = make_blob_track(tape, TrackNumber(5), epoch);
+        let close_addr = track_address(&close_ev);
+
+        apply(
+            &store,
+            SlotNumber(2),
+            None,
+            &[raw_ev, cert_ev, del_ev, inv_ev, rewind_ev, close_ev],
+        )
+        .unwrap();
+
+        assert!(!store.has_uncertified_track(epoch, raw_addr).unwrap());
+        for addr in [cert_addr, del_addr, inv_addr, rewind_addr, close_addr] {
+            assert!(store.has_uncertified_track(epoch, addr).unwrap());
+        }
+
+        // 1. set_certified removes entry.
+        set_certified(&store, cert_addr, epoch.next(), TAPENET_PROFILE).unwrap();
+        assert!(!store.has_uncertified_track(epoch, cert_addr).unwrap());
+
+        // 2. DeleteTrack removes entry.
+        apply(
+            &store,
+            SlotNumber(3),
+            None,
+            &[ReplayableEvent::DeleteTrack {
+                track: del_addr,
+                epoch,
+            }],
+        )
+        .unwrap();
+        assert!(!store.has_uncertified_track(epoch, del_addr).unwrap());
+
+        // 3. InvalidateTrack removes entry.
+        apply(
+            &store,
+            SlotNumber(4),
+            None,
+            &[ReplayableEvent::InvalidateTrack {
+                track: inv_addr,
+                epoch,
+            }],
+        )
+        .unwrap();
+        assert!(!store.has_uncertified_track(epoch, inv_addr).unwrap());
+
+        // 4. RewindTape removes tracks below new tree_start (5), keeping track 5.
+        apply(
+            &store,
+            SlotNumber(5),
+            None,
+            &[ReplayableEvent::RewindTape {
+                tape,
+                id: TapeNumber(1),
+                epoch,
+                tree_start: TrackNumber(5),
+                rewind_count: 1,
+            }],
+        )
+        .unwrap();
+        assert!(!store.has_uncertified_track(epoch, rewind_addr).unwrap());
+        assert!(store.has_uncertified_track(epoch, close_addr).unwrap());
+
+        // 5. CloseTape removes remaining uncertified tracks on the tape.
+        apply(
+            &store,
+            SlotNumber(6),
+            None,
+            &[ReplayableEvent::CloseTape {
+                tape,
+                id: TapeNumber(1),
+                epoch,
+            }],
+        )
+        .unwrap();
+        assert!(!store.has_uncertified_track(epoch, close_addr).unwrap());
+        assert!(store
+            .iter_uncertified_tracks_up_to(EpochNumber(u64::MAX))
+            .unwrap()
+            .is_empty());
     }
 }

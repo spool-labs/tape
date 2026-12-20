@@ -17,6 +17,7 @@
 //! - `tape`: Tape metadata
 //! - `track`: Track metadata
 //! - `track_group_index`: Tracks by virtual group
+//! - `track_uncertified`: Uncertified registered coded tracks by registration epoch
 //! - `track_data`: Track payload data
 //! - `object_info`: Object metadata
 //!

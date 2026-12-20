@@ -49,16 +49,6 @@ pub fn process_vote_snapshot(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
         return Err(TapeError::BadEpochState.into());
     }
 
-    if voting_epoch_id.0 > 1 {
-        let cutoff = voting_epoch
-            .start_slot
-            .0
-            .saturating_add(system.effective_close_grace_slots());
-        if Clock::get()?.slot <= cutoff {
-            return Err(TapeError::TooSoon.into());
-        }
-    }
-
     let target_epoch = target_epoch_info
         .is_writable()?
         .is_epoch(target_epoch_id)?
@@ -217,8 +207,7 @@ mod tests {
             group_id,
             0,
         );
-        let mut env = test_env();
-        env.set_slot(system.effective_close_grace_slots() + 1);
+        let env = test_env();
         env.process_instruction(
             &bad_ix,
             &bad_accounts,
@@ -294,8 +283,7 @@ mod tests {
         let step_refs: Vec<(&Instruction, &[Check])> =
             steps.iter().map(|(ix, c)| (*ix, c.as_slice())).collect();
 
-        let mut env = test_env();
-        env.set_slot(system.effective_close_grace_slots() + 1);
+        let env = test_env();
         env.process_chain(&step_refs, &accounts);
         assert_eq!(env.events_of(EventType::VoteRecorded).len(), 1);
     }

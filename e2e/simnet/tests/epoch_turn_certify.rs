@@ -19,8 +19,8 @@ fn epoch_turn_certify() {
 }
 
 /// A coded batch uploaded during an epoch certifies asynchronously via blocks
-/// (and/or close-out during `close_grace`) and stays certified and readable
-/// across the epoch turn.
+/// (in the same epoch or across the epoch boundary) and stays certified and
+/// readable after the epoch turn.
 async fn epoch_turn_certify_inner() {
     let node_count = TAPENET_GROUP_SIZE;
     let mut harness = SimnetBuilder::new()
@@ -95,22 +95,22 @@ async fn epoch_turn_certify_inner() {
         .expect("put batch during active epoch");
     assert_eq!(receipts.len(), BATCH_ITEMS, "every object gets a receipt");
 
-    // Advance across the epoch turn (including close-out grace before Snapshot).
+    // Advance across the epoch turn.
     let next_epoch = scenario
         .self_advance_epoch(epoch_timeout)
         .await
-        .expect("turn the epoch across close-out grace");
+        .expect("advance to next epoch");
     assert_eq!(
         next_epoch,
         stored_epoch + 1,
-        "epoch should advance cleanly after close-out grace"
+        "epoch should advance cleanly"
     );
     scenario
         .wait_nodes_active(&all, active_timeout)
         .await
         .expect("all nodes active after the turn");
 
-    // Snapshot for `stored_epoch` must commit after close-out grace.
+    // Snapshot for `stored_epoch` must commit after the epoch turn.
     let sealed = scenario
         .read_epoch_at(EpochNumber(stored_epoch))
         .await

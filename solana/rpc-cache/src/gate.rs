@@ -20,7 +20,7 @@ const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// Little-endian tag for `SystemInstruction::Transfer`
 const SYSTEM_TRANSFER_TAG: [u8; 4] = 2u32.to_le_bytes();
 
-/// Ceiling on one decoded transaction, with headroom above SIMD-0742's 8,192 B limit
+/// Ceiling on one decoded transaction, with headroom above the V2 transaction size limit
 const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// Agave's own cap on one `getMultipleAccounts`
@@ -270,8 +270,8 @@ fn check_list_len(params: &Value, max: usize, refusal: Refusal) -> Result<(), Re
 
 /// Decode a base64 or base58 transaction payload.
 ///
-/// Base64 supports Legacy, V0, V1, and SIMD-0759 V2 transactions up to
-/// `MAX_TRANSACTION_BYTES`. Base58 stays Legacy/V0/V1 only, matching Agave.
+/// Base64 supports Legacy, V0, V1, and V2 transactions up to the decoder
+/// ceiling. Base58 stays Legacy/V0/V1 only, matching Agave.
 fn decode_binary(blob: &str, encoding: TransactionBinaryEncoding) -> Result<WireTransaction, Refusal> {
     match encoding {
         TransactionBinaryEncoding::Base64 => {
@@ -582,7 +582,7 @@ mod tests {
         }
     }
 
-    /// A SIMD-0759 V2 ML-DSA-44 transaction encoded as base64
+    /// A V2 ML-DSA-44 transaction encoded as base64
     fn v2_ml_dsa_44(payer: Address, instructions: &[Instruction]) -> String {
         let message = V1Message::try_compile_with_config(
             &(*payer.as_bytes()).into(),

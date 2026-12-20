@@ -20,7 +20,7 @@ use solana_transaction_status::{
 use tape_crypto::address::Address;
 use tape_tx_v2::WireTransaction;
 
-/// Ceiling on one decoded transaction, with headroom above SIMD-0742's 8,192 B limit
+/// Ceiling on one decoded transaction, with headroom above the V2 transaction size limit
 const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// Bump when the filter keeps different data, so the stored blocks are fetched again
@@ -460,7 +460,7 @@ mod tests {
         assert_ne!(fingerprint, block_fingerprint("genesis", &[first]));
     }
 
-    /// A one-instruction SIMD-0759 V2 transaction signed with ML-DSA-44
+    /// A one-instruction V2 transaction signed with ML-DSA-44
     fn v2_ml_dsa_44_transaction(
         program: Address,
         data: &[u8],
@@ -538,9 +538,9 @@ mod tests {
         assert_eq!(raw.instructions.len(), 1);
     }
 
-    // an oversized SIMD-0742 V2 ML-DSA-44 transaction (> 4,096 B, <= 8,192 B) decodes and filters cleanly
+    // a large V2 ML-DSA-44 transaction (above V1 limit, within V2 limit) decodes and filters cleanly
     #[test]
-    fn keeps_large_simd_0742_v2_transaction() {
+    fn keeps_large_v2_transaction() {
         let tracked = pid();
         let (large_tx, large_v2) = v2_ml_dsa_44_transaction(tracked, &[0xcd; 3500]);
         let wire_len = large_v2.len().expect("wire len");

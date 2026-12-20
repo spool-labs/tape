@@ -11,12 +11,12 @@ use crate::error::TxV2Error;
 use crate::v2::{V2Transaction, WINCODE_PREALLOCATION_LIMIT};
 use crate::V2_VERSION_PREFIX;
 
-/// Wire-level Solana transaction supporting Legacy/V0/V1 and SIMD-0759 V2
+/// Wire-level Solana transaction supporting Legacy, V0, V1, and V2
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WireTransaction {
     /// Legacy, V0, or V1 transaction handled natively by `solana-transaction`
     LegacyOrV1(VersionedTransaction),
-    /// SIMD-0759 V2 transaction with typed signatures
+    /// V2 transaction with typed signatures
     V2(V2Transaction),
 }
 
@@ -113,7 +113,7 @@ impl WireTransaction {
         }
     }
 
-    /// Return whether this transaction uses the SIMD-0759 V2 format
+    /// Return whether this transaction uses the V2 format
     pub fn is_v2(&self) -> bool {
         matches!(self, Self::V2(_))
     }

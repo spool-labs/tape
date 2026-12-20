@@ -193,7 +193,7 @@ impl TapeError {
             Self::BadSchedule => "Invalid schedule",
             Self::BadEpochId => "Invalid epoch ID",
             Self::EpochChanged => "Epoch advanced during operation",
-            Self::TooLate => "Close-out grace window has elapsed",
+            Self::TooLate => "Epoch has already ended",
             Self::NoQuorum => "Quorum not reached",
             Self::NoSigners => "No signers provided",
             Self::BadMember => "Invalid committee member",

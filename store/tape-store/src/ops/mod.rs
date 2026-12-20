@@ -64,6 +64,9 @@ pub use snapshot::SnapshotOps;
 pub use slice::SliceOps;
 pub use spool::{SpoolOps, STORED_SPOOL_COUNT};
 pub use tape::TapeOps;
-pub use track::{TrackOps, tape_numbers_at, tape_track_numbers};
+pub use track::{
+    TrackOps, batch_delete_uncertified_track, batch_put_uncertified_track, tape_numbers_at,
+    tape_track_numbers,
+};
 pub use track_data::TrackDataOps;
 pub use track_scan::{ScannedTrack, TapeTrackScan};

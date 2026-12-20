@@ -45,6 +45,7 @@ const TOTAL_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// - `track` - 32-byte Address keys, packed compressed-track values
 /// - `track_lookup` - 48-byte ordered tape track index with 32-byte tape prefix
 /// - `track_group_index` - 34-byte key, virtual group then track
+/// - `track_uncertified` - 40-byte key, registered epoch then track
 /// - `track_data` - 32-byte Address keys, local track payload values
 /// - `object_info` - 32-byte Address keys
 /// - `object_metadata` - 32-byte Address keys, named object reverse lookup
@@ -260,6 +261,11 @@ pub fn tape_store_column_configs(cache: &Cache) -> Vec<ColumnFamilyConfig> {
 
         // Parked coded named-object overwrites awaiting block certification (32-byte track key).
         ColumnFamilyConfig::new("pending_object_overwrite")
+            .with_block_based(cache),
+
+        // Uncertified registered coded tracks - 40-byte key ([registered_epoch 8B][track 32B]).
+        // Total-order epoch range scans require no prefix extractor.
+        ColumnFamilyConfig::new("track_uncertified")
             .with_block_based(cache),
     ]
 }

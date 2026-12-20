@@ -1226,8 +1226,8 @@ mod tests {
     #[test]
     fn chunking_splits_oversized_batches_automatically() {
         let signer = SigningKey::generate(SignatureScheme::MlDsa44).expect("ml-dsa signer");
-        // Each dummy instruction carries 2,500 bytes of data: 1 fits inside the
-        // 8,192 B V2 cap (~3.8 KB sig + 2.5 KB data ~ 6.3 KB), 2 exceed it (~8.8 KB).
+        // Each dummy instruction carries 2,500 bytes of data so one fits within
+        // the V2 transaction size limit with an ML-DSA-44 signer, while two exceed it.
         let make_ix = || Instruction {
             program_id: tape_api::program::tapedrive::ID,
             accounts: vec![],

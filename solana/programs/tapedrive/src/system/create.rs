@@ -71,7 +71,6 @@ pub fn process_create_system(accounts: &[AccountInfo<'_>], data: &[u8]) -> Progr
     system.max_epoch_duration = max_epoch_duration;
     system.profile = args.profile;
     system.trust_model = args.trust_model;
-    system.close_grace_slots = args.close_grace_slots;
 
     Ok(())
 }
@@ -90,7 +89,6 @@ mod tests {
             max_epoch_duration: config.max_epoch_duration,
             profile: config.profile.into(),
             trust_model: config.trust_model.into(),
-            close_grace_slots: config.close_grace_slots,
         }
     }
 
@@ -154,7 +152,6 @@ mod tests {
                         target_group_count: config.spool_groups,
                         min_epoch_duration: config.min_epoch_duration,
                         max_epoch_duration: config.max_epoch_duration,
-                        close_grace_slots: config.close_grace_slots,
                         ..permissionless_system()
                     }.pack().as_ref())
                     .build(),
@@ -177,7 +174,6 @@ mod tests {
                     target_group_count: config.spool_groups,
                     min_epoch_duration: config.min_epoch_duration,
                     max_epoch_duration: config.max_epoch_duration,
-                    close_grace_slots: config.close_grace_slots,
                     ..trusted_system(profile)
                 }.pack().as_ref())
                 .build(),

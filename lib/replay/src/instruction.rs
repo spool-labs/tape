@@ -1319,7 +1319,6 @@ mod tests {
         let (ix, keys) = compiled_instruction(
             &build_propose_block_ix(
                 Address::new_unique(),
-                EpochNumber(7),
                 header,
                 &parents,
                 &tracks,

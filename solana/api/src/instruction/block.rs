@@ -101,24 +101,21 @@ pub fn parse_propose_block(
 
 /// Build a `ProposeBlock` instruction signed by the scheduled leader's `vote_authority`.
 ///
-/// Accounts (fixed 7, all read-only):
+/// Accounts (fixed 6, all read-only):
 /// 0. `signer` (read-only, signer) — `vote_authority`
 /// 1. `system` (read-only)
-/// 2. `curr_epoch` (read-only) — `Epoch(current_epoch)`
-/// 3. `target_epoch` (read-only) — `Epoch(header.epoch)`
-/// 4. `group` (read-only) — `Group(header.epoch, header.group)`
-/// 5. `event` (read-only)
-/// 6. `program` (read-only)
+/// 2. `epoch` (read-only) — `Epoch(header.epoch)`
+/// 3. `group` (read-only) — `Group(header.epoch, header.group)`
+/// 4. `event` (read-only)
+/// 5. `program` (read-only)
 pub fn build_propose_block_ix(
     signer: Address,
-    current_epoch: EpochNumber,
     header: ProposeBlockHeader,
     parents: &[Hash],
     tracks: &[BlockTrackEntry],
 ) -> Result<Instruction, ProgramError> {
     let (system_address, _) = system_pda();
-    let (curr_epoch_address, _) = epoch_pda(current_epoch);
-    let (target_epoch_address, _) = epoch_pda(header.epoch);
+    let (epoch_address, _) = epoch_pda(header.epoch);
     let (group_address, _) = group_pda(header.epoch, header.group);
     let (event_address, _) = event_pda();
 
@@ -127,8 +124,7 @@ pub fn build_propose_block_ix(
         accounts: vec![
             AccountMeta::new_readonly(signer.into(), true),
             AccountMeta::new_readonly(system_address.into(), false),
-            AccountMeta::new_readonly(curr_epoch_address.into(), false),
-            AccountMeta::new_readonly(target_epoch_address.into(), false),
+            AccountMeta::new_readonly(epoch_address.into(), false),
             AccountMeta::new_readonly(group_address.into(), false),
             AccountMeta::new_readonly(event_address.into(), false),
             AccountMeta::new_readonly(tapedrive::ID, false),
@@ -165,16 +161,15 @@ mod tests {
 
         let ix = build_propose_block_ix(
             Address::new_unique(),
-            EpochNumber(3),
             header,
             &parents,
             &tracks,
         )
         .expect("build");
         assert_eq!(ix.data[0], TapeInstruction::ProposeBlock as u8);
-        assert_eq!(ix.accounts.len(), 7);
+        assert_eq!(ix.accounts.len(), 6);
         assert!(ix.accounts[0].is_signer);
-        assert!(!ix.accounts[4].is_writable);
+        assert!(!ix.accounts[3].is_writable);
 
         let (parsed_header, parsed_parents, parsed_tracks) =
             parse_propose_block(&ix.data[1..]).expect("parse");

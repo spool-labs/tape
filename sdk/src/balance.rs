@@ -60,7 +60,7 @@ pub fn parse_rent(data: &[u8]) -> Result<Rent, TapedriveError> {
         .ok_or_else(|| TapedriveError::Encoding("rent sysvar too short".to_string()))?;
 
     // The threshold and burn fields are deprecated but still decide the
-    // exempt minimum on clusters that have not adopted SIMD-0194.
+    // exempt minimum on clusters still using the legacy rent formula.
     #[allow(deprecated)]
     let rent = Rent {
         lamports_per_byte: u64::from_le_bytes(lamports_per_byte),

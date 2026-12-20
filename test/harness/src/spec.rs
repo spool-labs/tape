@@ -15,8 +15,6 @@ pub struct HarnessSpec {
     pub profile: ErasureCode,
     /// What the network assumes about its nodes.
     pub trust_model: TrustModel,
-    /// Grace slots after `AdvanceEpoch` for previous-epoch block close-out.
-    pub close_grace_slots: u64,
     pub epoch: EpochNumber,
     pub phase: EpochPhase,
     pub last_epoch: i64,

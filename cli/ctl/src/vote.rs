@@ -3,8 +3,8 @@
 //!
 //! - `propose` is signed & fee-paid by the node's `identity` keypair.
 //! - `cast` (alias `vote`) is strictly single-signer signed & fee-paid by the
-//!   node's hot `vote` keypair (required for SIMD-0759 ML-DSA-44 V2
-//!   transactions under the 8,192 B wire cap).
+//!   node's hot `vote` keypair so ML-DSA-44 V2 transactions stay within the
+//!   transaction size limit.
 
 use std::fs;
 use std::future::Future;
@@ -712,9 +712,8 @@ async fn cast_vote(
 
     let mut votes = Vec::with_capacity(owned_positions.len());
 
-    // `vote_keypair` pays its own fee so governance `Vote*` transactions stay
-    // single-signer (required for SIMD-0759 ML-DSA-44 V2 transactions under
-    // the 8,192 B cap).
+    // The vote keypair pays its own fee so governance votes stay single-signer
+    // and fit within the V2 transaction size limit for ML-DSA-44 signers.
     for (group, spool_index) in owned_positions {
         if let (
             VoteTarget::Invalidate {

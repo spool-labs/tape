@@ -14,6 +14,7 @@
 //! - SpoolStateKey: (position, virtual group BE) (3 bytes)
 //! - OwnerKey: (epoch BE, stored spool BE) (10 bytes)
 //! - TrackGroupKey: (virtual group BE, track) (34 bytes)
+//! - UncertifiedTrackKey: (registered_epoch BE, track) (40 bytes)
 //! - ShareKey: (tape, reader, key_hash) (96 bytes)
 //! - ShareByReaderKey: (reader, tape, key_hash) (96 bytes)
 
@@ -1347,6 +1348,85 @@ impl TrackGroupKey {
     }
 }
 
+/// Key for the uncertified registered coded-track index: big-endian epoch then track address.
+///
+/// Big-endian epoch order allows single-epoch prefix scans and total-order epoch range scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UncertifiedTrackKey {
+    pub registered_epoch: EpochNumber,
+    pub track: Address,
+}
+
+impl UncertifiedTrackKey {
+    pub const SIZE: usize = 40;
+    pub const EPOCH_PREFIX_SIZE: usize = 8;
+
+    pub fn new(registered_epoch: EpochNumber, track: Address) -> Self {
+        Self {
+            registered_epoch,
+            track,
+        }
+    }
+
+    /// Leading 8-byte epoch prefix for single-epoch scans.
+    pub fn epoch_prefix(epoch: EpochNumber) -> [u8; Self::EPOCH_PREFIX_SIZE] {
+        epoch.as_u64().to_be_bytes()
+    }
+
+    /// Encode the key in its lexicographic sort order.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0u8; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.registered_epoch.as_u64().to_be_bytes());
+        bytes[8..].copy_from_slice(self.track.as_ref());
+        bytes
+    }
+
+    /// Decode a key from its 40-byte representation.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TapeStoreError> {
+        let bytes = <[u8; Self::SIZE]>::try_from(bytes)
+            .map_err(|_| TapeStoreError::Serialization("uncertified track key length".into()))?;
+        let mut epoch_bytes = [0u8; 8];
+        epoch_bytes.copy_from_slice(&bytes[..8]);
+        let mut track_bytes = [0u8; 32];
+        track_bytes.copy_from_slice(&bytes[8..]);
+        Ok(Self {
+            registered_epoch: EpochNumber(u64::from_be_bytes(epoch_bytes)),
+            track: Address::new(track_bytes),
+        })
+    }
+}
+
+impl SchemaWrite for UncertifiedTrackKey {
+    type Src = Self;
+
+    fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+        Ok(Self::SIZE)
+    }
+
+    fn write(writer: &mut Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write_exact(&src.to_bytes())?;
+        Ok(())
+    }
+}
+
+impl<'de> SchemaRead<'de> for UncertifiedTrackKey {
+    type Dst = Self;
+
+    fn read(
+        reader: &mut Reader<'de>,
+        dst: &mut MaybeUninit<UncertifiedTrackKey>,
+    ) -> ReadResult<()> {
+        // SAFETY: get_t reads a fixed 8-byte epoch and 32-byte address for the known 40-byte key.
+        let epoch_bytes: [u8; 8] = unsafe { reader.get_t()? };
+        let track_bytes: [u8; 32] = unsafe { reader.get_t()? };
+        dst.write(UncertifiedTrackKey {
+            registered_epoch: EpochNumber(u64::from_be_bytes(epoch_bytes)),
+            track: Address::from(track_bytes),
+        });
+        Ok(())
+    }
+}
+
 /// A stored spool's position in its group, one byte
 fn get_position_byte(spool: SpoolIndex) -> u8 {
     leaf_position(spool).as_u64() as u8
@@ -1740,5 +1820,34 @@ mod tests {
             wincode::deserialize(&rb).expect("deserialize ShareByReaderKey");
         assert_eq!(decoded_rb, by_reader);
         assert_eq!(decoded_rb.to_share_key(), key);
+    }
+
+    #[test]
+    fn uncertified_track_key_encoding_and_order() {
+        let track_a = Address::new([0x01; 32]);
+        let track_b = Address::new([0xFF; 32]);
+        let key = UncertifiedTrackKey::new(EpochNumber(256), track_a);
+
+        let raw = key.to_bytes();
+        let encoded = wincode::serialize(&key).expect("serialize");
+        assert_eq!(raw.len(), UncertifiedTrackKey::SIZE);
+        assert_eq!(encoded.as_slice(), &raw);
+        assert_eq!(&raw[..8], &UncertifiedTrackKey::epoch_prefix(EpochNumber(256)));
+        assert_eq!(UncertifiedTrackKey::from_bytes(&raw).expect("from_bytes"), key);
+        assert_eq!(
+            wincode::deserialize::<UncertifiedTrackKey>(&encoded).expect("deserialize"),
+            key
+        );
+
+        let keys = [
+            UncertifiedTrackKey::new(EpochNumber(1), track_b),
+            UncertifiedTrackKey::new(EpochNumber(255), track_b),
+            UncertifiedTrackKey::new(EpochNumber(256), track_a),
+            UncertifiedTrackKey::new(EpochNumber(256), track_b),
+        ];
+        let encoded_keys: Vec<[u8; UncertifiedTrackKey::SIZE]> =
+            keys.iter().map(UncertifiedTrackKey::to_bytes).collect();
+        assert!(encoded_keys.is_sorted());
+        assert!(UncertifiedTrackKey::from_bytes(&[0u8; 39]).is_err());
     }
 }

@@ -8,6 +8,7 @@
 //! - `track`: Canonical compressed-track catalog (Address -> PackedTrack)
 //! - `track_lookup`: Tape-local ordered index ((tape, tape_number, track_number) -> Address)
 //! - `track_group_index`: Tracks by virtual group ((group, track) -> ())
+//! - `track_uncertified`: Uncertified registered coded tracks ((registered_epoch, track) -> ())
 //! - `track_data`: Local track payload data (Address -> BlobData)
 //! - `object_info`: Object metadata (Address -> ObjectInfo)
 //! - `object_metadata`: Named-object reverse lookup (Address -> ObjectMetadata)
@@ -74,6 +75,7 @@ pub mod track;
 pub mod track_data;
 pub mod track_group_index;
 pub mod track_lookup;
+pub mod track_uncertified;
 
 // Re-export all column types
 pub use audit_log::AuditLogCol;
@@ -101,6 +103,7 @@ pub use track::TrackCol;
 pub use track_data::TrackDataCol;
 pub use track_group_index::TrackGroupIndexCol;
 pub use track_lookup::TrackLookupCol;
+pub use track_uncertified::TrackUncertifiedCol;
 
 /// List of all column family names in the store.
 pub const ALL_COLUMN_FAMILIES: &[&str] = &[
@@ -138,4 +141,5 @@ pub const ALL_COLUMN_FAMILIES: &[&str] = &[
     "block_proposal",
     "block_turn",
     "pending_object_overwrite",
+    "track_uncertified",
 ];

@@ -4,15 +4,15 @@ use std::ops::Range;
 
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::types::{CompressedTrack, PackedTrack};
-use tape_store_api::{Column, Store, WriteBatch};
+use tape_store_api::{Column, Direction, Store, WriteBatch};
 use tape_crypto::address::Address;
-use tape_core::types::{TapeNumber, TrackNumber};
+use tape_core::types::{EpochNumber, TapeNumber, TrackNumber};
 
-use crate::columns::{TrackCol, TrackGroupIndexCol, TrackLookupCol};
+use crate::columns::{TrackCol, TrackGroupIndexCol, TrackLookupCol, TrackUncertifiedCol};
 use crate::error::{Result, TapeStoreError};
 use crate::ops::range::{read_range, KeyRange};
 use crate::types::keys::TrackGroupKey;
-use crate::types::TrackLookupKey;
+use crate::types::{TrackLookupKey, UncertifiedTrackKey};
 use crate::TapeStore;
 
 /// Operations for the compressed-track catalog.
@@ -80,6 +80,34 @@ pub trait TrackOps {
         after_track_number: Option<TrackNumber>,
         limit: usize,
     ) -> Result<Vec<CompressedTrack>>;
+
+    /// Index an uncertified registered coded track by its registration epoch.
+    fn put_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<()>;
+
+    /// Remove an uncertified track entry.
+    fn delete_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<()>;
+
+    /// Remove multiple uncertified track entries in one batch.
+    fn delete_uncertified_tracks(&self, entries: &[(EpochNumber, Address)]) -> Result<()>;
+
+    /// Check whether an uncertified track entry exists.
+    fn has_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<bool>;
+
+    /// List uncertified tracks registered in one epoch, ordered by track address.
+    fn iter_uncertified_tracks_in_epoch(&self, epoch: EpochNumber) -> Result<Vec<Address>>;
+
+    /// List uncertified tracks registered within an inclusive epoch range.
+    fn iter_uncertified_tracks_in_epoch_range(
+        &self,
+        min_epoch: EpochNumber,
+        max_epoch: EpochNumber,
+    ) -> Result<Vec<(EpochNumber, Address)>>;
+
+    /// List all uncertified tracks registered through `max_epoch`.
+    fn iter_uncertified_tracks_up_to(
+        &self,
+        max_epoch: EpochNumber,
+    ) -> Result<Vec<(EpochNumber, Address)>>;
 }
 
 impl<S: Store> TrackOps for TapeStore<S> {
@@ -248,6 +276,111 @@ impl<S: Store> TrackOps for TapeStore<S> {
 
         Ok(results)
     }
+
+    fn put_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<()> {
+        let key = UncertifiedTrackKey::new(registered_epoch, track).to_bytes();
+        self.inner()
+            .inner()
+            .put(TrackUncertifiedCol::CF_NAME, &key, &[])?;
+        Ok(())
+    }
+
+    fn delete_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<()> {
+        let key = UncertifiedTrackKey::new(registered_epoch, track).to_bytes();
+        self.inner()
+            .inner()
+            .delete(TrackUncertifiedCol::CF_NAME, &key)?;
+        Ok(())
+    }
+
+    fn delete_uncertified_tracks(&self, entries: &[(EpochNumber, Address)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        for &(registered_epoch, track) in entries {
+            batch_delete_uncertified_track(&mut batch, registered_epoch, track);
+        }
+        self.inner().inner().write_batch(batch)?;
+        Ok(())
+    }
+
+    fn has_uncertified_track(&self, registered_epoch: EpochNumber, track: Address) -> Result<bool> {
+        let key = UncertifiedTrackKey::new(registered_epoch, track).to_bytes();
+        Ok(self
+            .inner()
+            .inner()
+            .contains(TrackUncertifiedCol::CF_NAME, &key)?)
+    }
+
+    fn iter_uncertified_tracks_in_epoch(&self, epoch: EpochNumber) -> Result<Vec<Address>> {
+        let prefix = UncertifiedTrackKey::epoch_prefix(epoch);
+        let iter = self
+            .inner()
+            .inner()
+            .iter_prefix(TrackUncertifiedCol::CF_NAME, &prefix)?;
+        let mut tracks = Vec::new();
+        for (key_bytes, _) in iter {
+            let key = UncertifiedTrackKey::from_bytes(&key_bytes)?;
+            tracks.push(key.track);
+        }
+        Ok(tracks)
+    }
+
+    fn iter_uncertified_tracks_in_epoch_range(
+        &self,
+        min_epoch: EpochNumber,
+        max_epoch: EpochNumber,
+    ) -> Result<Vec<(EpochNumber, Address)>> {
+        if min_epoch > max_epoch {
+            return Ok(Vec::new());
+        }
+
+        let start = UncertifiedTrackKey::new(min_epoch, Address::default()).to_bytes();
+        let raw = self.inner().inner();
+        let iter = match max_epoch.as_u64().checked_add(1) {
+            Some(next_epoch) => {
+                let end = UncertifiedTrackKey::new(EpochNumber(next_epoch), Address::default())
+                    .to_bytes();
+                raw.iter_range(TrackUncertifiedCol::CF_NAME, &start, &end)?
+            }
+            None => raw.iter_from(TrackUncertifiedCol::CF_NAME, &start, Direction::Asc)?,
+        };
+
+        let mut results = Vec::new();
+        for (key_bytes, _) in iter {
+            let key = UncertifiedTrackKey::from_bytes(&key_bytes)?;
+            results.push((key.registered_epoch, key.track));
+        }
+        Ok(results)
+    }
+
+    fn iter_uncertified_tracks_up_to(
+        &self,
+        max_epoch: EpochNumber,
+    ) -> Result<Vec<(EpochNumber, Address)>> {
+        self.iter_uncertified_tracks_in_epoch_range(EpochNumber(0), max_epoch)
+    }
+}
+
+/// Stage an uncertified-track index insert into `batch`.
+pub fn batch_put_uncertified_track(
+    batch: &mut WriteBatch,
+    registered_epoch: EpochNumber,
+    track: Address,
+) {
+    let key = UncertifiedTrackKey::new(registered_epoch, track).to_bytes();
+    batch.put_owned(TrackUncertifiedCol::CF_NAME, key.to_vec(), Vec::new());
+}
+
+/// Stage an uncertified-track index delete into `batch`.
+pub fn batch_delete_uncertified_track(
+    batch: &mut WriteBatch,
+    registered_epoch: EpochNumber,
+    track: Address,
+) {
+    let key = UncertifiedTrackKey::new(registered_epoch, track).to_bytes();
+    batch.delete_owned(TrackUncertifiedCol::CF_NAME, key.to_vec());
 }
 
 /// Addresses of a tape's tracks in track-number order, after an optional track number
@@ -688,5 +821,143 @@ mod tests {
         let after = store.get_group_tracks(&runs, None, 10).expect("page");
         assert!(before.is_empty());
         assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn uncertified_track_insert_idempotent_and_delete() {
+        let store = test_store();
+        let epoch = EpochNumber(5);
+        let track_a = Address::new([0x01; 32]);
+        let track_b = Address::new([0x02; 32]);
+
+        assert!(!store.has_uncertified_track(epoch, track_a).unwrap());
+        // Deleting a missing entry is a no-op.
+        store.delete_uncertified_track(epoch, track_a).unwrap();
+
+        // Insert and idempotent re-insert leave a single row.
+        store.put_uncertified_track(epoch, track_a).unwrap();
+        store.put_uncertified_track(epoch, track_a).unwrap();
+        store.put_uncertified_track(epoch, track_b).unwrap();
+
+        assert!(store.has_uncertified_track(epoch, track_a).unwrap());
+        assert!(store.has_uncertified_track(epoch, track_b).unwrap());
+        assert_eq!(
+            store.iter_uncertified_tracks_in_epoch(epoch).unwrap(),
+            vec![track_a, track_b]
+        );
+
+        // Delete removes only the targeted entry; deleting again is a no-op.
+        store.delete_uncertified_track(epoch, track_a).unwrap();
+        store.delete_uncertified_track(epoch, track_a).unwrap();
+        assert!(!store.has_uncertified_track(epoch, track_a).unwrap());
+        assert_eq!(
+            store.iter_uncertified_tracks_in_epoch(epoch).unwrap(),
+            vec![track_b]
+        );
+    }
+
+    #[test]
+    fn uncertified_track_epoch_range_and_up_to_scans() {
+        let store = test_store();
+        let t1 = Address::new([0x10; 32]);
+        let t2 = Address::new([0x05; 32]);
+        let t3 = Address::new([0x20; 32]);
+        let t4 = Address::new([0x01; 32]);
+        let t_max = Address::new([0xFF; 32]);
+
+        // Insert out of order across multi-byte epoch boundaries.
+        store.put_uncertified_track(EpochNumber(256), t3).unwrap();
+        store.put_uncertified_track(EpochNumber(255), t1).unwrap();
+        store.put_uncertified_track(EpochNumber(256), t2).unwrap();
+        store.put_uncertified_track(EpochNumber(257), t4).unwrap();
+        store.put_uncertified_track(EpochNumber(1), t1).unwrap();
+        store.put_uncertified_track(EpochNumber(u64::MAX), t_max).unwrap();
+
+        // Single-epoch prefix scan orders by track address.
+        assert_eq!(
+            store.iter_uncertified_tracks_in_epoch(EpochNumber(256)).unwrap(),
+            vec![t2, t3]
+        );
+        assert!(store
+            .iter_uncertified_tracks_in_epoch(EpochNumber(99))
+            .unwrap()
+            .is_empty());
+
+        // Carryover window epoch.prev()..=epoch (255..=256).
+        assert_eq!(
+            store
+                .iter_uncertified_tracks_in_epoch_range(EpochNumber(255), EpochNumber(256))
+                .unwrap(),
+            vec![
+                (EpochNumber(255), t1),
+                (EpochNumber(256), t2),
+                (EpochNumber(256), t3),
+            ]
+        );
+
+        // Inverted range returns empty.
+        assert!(store
+            .iter_uncertified_tracks_in_epoch_range(EpochNumber(257), EpochNumber(255))
+            .unwrap()
+            .is_empty());
+
+        // GC sweep scan ..=max_epoch.
+        assert_eq!(
+            store.iter_uncertified_tracks_up_to(EpochNumber(255)).unwrap(),
+            vec![(EpochNumber(1), t1), (EpochNumber(255), t1)]
+        );
+
+        // Inclusive range up to u64::MAX includes the max-epoch key.
+        assert_eq!(
+            store
+                .iter_uncertified_tracks_in_epoch_range(EpochNumber(257), EpochNumber(u64::MAX))
+                .unwrap(),
+            vec![(EpochNumber(257), t4), (EpochNumber(u64::MAX), t_max)]
+        );
+    }
+
+    #[test]
+    fn uncertified_track_batch_atomicity_and_typed_interop() {
+        let store = test_store();
+        let e1 = EpochNumber(10);
+        let e2 = EpochNumber(11);
+        let track_a = Address::new([0x0A; 32]);
+        let track_b = Address::new([0x0B; 32]);
+        let track_c = Address::new([0x0C; 32]);
+
+        let mut batch = WriteBatch::new();
+        batch_put_uncertified_track(&mut batch, e1, track_a);
+        batch_put_uncertified_track(&mut batch, e1, track_b);
+        batch_put_uncertified_track(&mut batch, e2, track_c);
+        store.inner().inner().write_batch(batch).unwrap();
+
+        // TypedStore::iter reads rows written via raw batch helpers.
+        let typed_rows = store.iter::<TrackUncertifiedCol>().unwrap();
+        assert_eq!(
+            typed_rows,
+            vec![
+                (UncertifiedTrackKey::new(e1, track_a), ()),
+                (UncertifiedTrackKey::new(e1, track_b), ()),
+                (UncertifiedTrackKey::new(e2, track_c), ()),
+            ]
+        );
+
+        // Atomic batch combining delete and put.
+        let mut update = WriteBatch::new();
+        batch_delete_uncertified_track(&mut update, e1, track_a);
+        batch_put_uncertified_track(&mut update, e2, track_a);
+        store.inner().inner().write_batch(update).unwrap();
+
+        assert!(!store.has_uncertified_track(e1, track_a).unwrap());
+        assert!(store.has_uncertified_track(e2, track_a).unwrap());
+
+        // Batch delete helper.
+        store
+            .delete_uncertified_tracks(&[(e1, track_b), (e2, track_c)])
+            .unwrap();
+        assert_eq!(
+            store.iter_uncertified_tracks_up_to(e2).unwrap(),
+            vec![(e2, track_a)]
+        );
     }
 }

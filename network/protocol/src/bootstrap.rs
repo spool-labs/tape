@@ -117,13 +117,10 @@ pub async fn discover_missing_snapshot_epochs<R: Rpc>(
     Ok((start.0..=newest.0).map(EpochNumber).collect())
 }
 
-/// Compute the first block slot live replay should scan after applying
-/// `snapshot_epoch` (whose log ended at `snapshot_end_slot`).
+/// First slot live replay should scan after applying a finalized snapshot.
 ///
-/// Close-out blocks for `snapshot_epoch` can push `snapshot_end_slot` past
-/// `Epoch(snapshot_epoch + 1).start_slot`, so the handoff starts at
-/// `min(snapshot_end_slot, Epoch(snapshot_epoch + 1).start_slot)` to guarantee
-/// early `snapshot_epoch + 1` events are never skipped.
+/// Starts at or before the next epoch's start slot so events sharing the
+/// epoch-transition slot are not skipped.
 pub async fn post_snapshot_start_slot<R: Rpc>(
     rpc: &RpcClient<R>,
     state: &ProtocolState,
@@ -145,12 +142,8 @@ pub async fn post_snapshot_start_slot<R: Rpc>(
     Ok(snapshot_end_slot.min(next_start))
 }
 
-/// Return `Some(snapshot_epoch)` while `slot` is inside the snapshot-to-live
-/// overlap window (`slot <= snapshot_end`), and `None` past `snapshot_end`.
-///
-/// Mirrors the overlap rule used by the explorer and node ingestors so events
-/// already covered by `snapshot_epoch` are skipped across
-/// `[next_epoch.start_slot, snapshot_end]`.
+/// Returns the replayed snapshot epoch while live replay is still at or before
+/// the snapshot's end slot so events already covered by the snapshot are skipped.
 pub fn snapshot_filter_epoch(
     snapshot_epoch: Option<EpochNumber>,
     snapshot_end: Option<SlotNumber>,

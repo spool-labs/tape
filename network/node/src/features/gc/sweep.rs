@@ -221,6 +221,19 @@ async fn sweep_uncertified_tracks<Db: Store>(
         yield_now().await;
     }
 
+    // Remove all expired and stale uncertified index entries past retention.
+    if current_epoch.as_u64() >= retention {
+        let cutoff_epoch = EpochNumber(current_epoch.as_u64() - retention);
+        let stale = store
+            .iter_uncertified_tracks_up_to(cutoff_epoch)
+            .map_err(store_error)?;
+        if !stale.is_empty() {
+            store
+                .delete_uncertified_tracks(&stale)
+                .map_err(store_error)?;
+        }
+    }
+
     Ok(stats)
 }
 
@@ -1299,5 +1312,81 @@ mod tests {
         assert_eq!(store.get_share(k_wrong_num).unwrap(), None);
         assert_eq!(store.get_share(k_missing_tape).unwrap(), None);
         assert_eq!(store.iter_shares_by_reader(reader).unwrap(), vec![(k_active, base)]);
+    }
+
+    #[tokio::test]
+    async fn sweep_cleans_expired_uncertified_index_and_keeps_certifiable_window() {
+        let store = test_store();
+        let config = test_config();
+        let tape = Address::new_unique();
+        let current_epoch = EpochNumber(5);
+
+        store
+            .put_tape(
+                tape,
+                TapeInfo {
+                    id: TapeNumber(1),
+                    flags: 0,
+                    end_epoch: EpochNumber(50),
+                    next_track_number: TrackNumber(3),
+                    tree_start: TrackNumber(0),
+                    authority: Address::default(),
+                    delegate: Address::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
+                },
+            )
+            .unwrap();
+
+        // Expired (epoch 3 == current - 2) uncertified track.
+        let mut old = track_info(tape, TrackNumber(0), VirtualGroup(1));
+        old.state = TrackState::Registered as u8;
+        let old_addr = old.address();
+        store.put_track(old_addr, old).unwrap();
+        store
+            .put_object_info(old_addr, valid_object(old_addr, EpochNumber(3), SlotNumber(10)))
+            .unwrap();
+        store.put_uncertified_track(EpochNumber(3), old_addr).unwrap();
+
+        // Orphan stale index row at epoch 2 (no TrackCol row).
+        let stale_addr = Address::new_unique();
+        store.put_uncertified_track(EpochNumber(2), stale_addr).unwrap();
+
+        // Carryover (epoch 4 == current.prev()) uncertified track must be kept.
+        let mut prev = track_info(tape, TrackNumber(1), VirtualGroup(1));
+        prev.state = TrackState::Registered as u8;
+        let prev_addr = prev.address();
+        store.put_track(prev_addr, prev).unwrap();
+        store
+            .put_object_info(prev_addr, valid_object(prev_addr, EpochNumber(4), SlotNumber(20)))
+            .unwrap();
+        store.put_uncertified_track(EpochNumber(4), prev_addr).unwrap();
+
+        // Current-epoch (epoch 5) uncertified track must be kept.
+        let mut curr = track_info(tape, TrackNumber(2), VirtualGroup(1));
+        curr.state = TrackState::Registered as u8;
+        let curr_addr = curr.address();
+        store.put_track(curr_addr, curr).unwrap();
+        store
+            .put_object_info(curr_addr, valid_object(curr_addr, EpochNumber(5), SlotNumber(30)))
+            .unwrap();
+        store.put_uncertified_track(EpochNumber(5), curr_addr).unwrap();
+
+        sweep_epoch(
+            &store,
+            &config,
+            current_epoch,
+            &owned_spools(&[]),
+            &PendingTracks::new(),
+            true,
+            TAPENET_PROFILE,
+        )
+        .await
+        .unwrap();
+
+        assert!(!store.has_uncertified_track(EpochNumber(2), stale_addr).unwrap());
+        assert!(!store.has_uncertified_track(EpochNumber(3), old_addr).unwrap());
+        assert!(store.has_uncertified_track(EpochNumber(4), prev_addr).unwrap());
+        assert!(store.has_uncertified_track(EpochNumber(5), curr_addr).unwrap());
     }
 }

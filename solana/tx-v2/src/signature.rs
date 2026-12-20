@@ -1,4 +1,4 @@
-//! SIMD-0759 typed signature schemes and wire encoding
+//! V2 typed signature schemes and wire encoding
 
 use solana_signature::Signature;
 
@@ -8,7 +8,7 @@ use crate::{
     ML_DSA_44_SIGNATURE_BYTES,
 };
 
-/// Signature scheme identifier byte for SIMD-0759 typed signatures
+/// Signature scheme identifier byte for typed signatures
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SignatureScheme {
@@ -77,7 +77,7 @@ impl From<SignatureScheme> for u8 {
     }
 }
 
-/// Owned SIMD-0759 typed signature entry
+/// Owned typed signature entry
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TypedSignature {
     /// Native 64-byte Ed25519 signature (public key lives in `message.account_keys`)
@@ -230,7 +230,7 @@ impl TypedSignature {
     }
 }
 
-/// Sequence of SIMD-0759 typed signatures trailing a V2 transaction message
+/// Sequence of typed signatures trailing a V2 transaction message
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TypedSignatures(pub Vec<TypedSignature>);
 
@@ -315,7 +315,7 @@ impl TypedSignatures {
 mod tests {
     use super::*;
 
-    // Scheme byte lengths match the SIMD-0759 specification table
+    // Scheme byte lengths match the V2 wire specification
     #[test]
     fn scheme_lengths() {
         assert_eq!(SignatureScheme::Ed25519.as_u8(), 0x00);

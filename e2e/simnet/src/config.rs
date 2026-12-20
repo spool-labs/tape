@@ -1,7 +1,6 @@
 use std::time::Duration;
 use solana_pubkey::Pubkey;
 use tape_api::genesis::GenesisConfig;
-use tape_core::block::SIMNET_CLOSE_GRACE_SLOTS;
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
 use tape_node::config::challenge::ChallengeConfig;
@@ -65,8 +64,6 @@ pub struct SimnetConfig {
     pub challenge: ChallengeConfig,
     /// Leader turn window in slots for block proposals.
     pub leader_window_slots: u64,
-    /// Close-out grace slots after `AdvanceEpoch` for previous-epoch blocks.
-    pub close_grace_slots: u64,
 }
 
 impl SimnetConfig {
@@ -81,7 +78,6 @@ impl SimnetConfig {
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
             leader_window_slots: self.leader_window_slots,
-            close_grace_slots: self.close_grace_slots,
             ..GenesisConfig::simnet()
         })
     }
@@ -100,7 +96,6 @@ impl Default for SimnetConfig {
             seed_accounts: Vec::new(),
             challenge: ChallengeConfig { enabled: force_challenge() },
             leader_window_slots: GenesisConfig::simnet().leader_window_slots,
-            close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
         }
     }
 }

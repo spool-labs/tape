@@ -153,7 +153,7 @@ pub async fn run_merge(ctx: &Context, args: MergeArgs) -> Result<MergeOutput> {
             rpc.tx_version(),
         ) {
             return Err(Error::Invalid(
-                "merge transaction with these signers exceeds the 8,192-byte wire size limit"
+                "merge transaction with these signers exceeds the transaction size limit"
                     .into(),
             ));
         }

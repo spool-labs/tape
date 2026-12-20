@@ -1357,7 +1357,7 @@ mod tests {
         assert!(wire::Block::try_from(malformed_inner).is_err());
     }
 
-    // Base64 V2 transactions (Ed25519 0x00 and ML-DSA-44 0x01 >5 KB) parse instructions, events, and V2 Txids.
+    // Base64 V2 transactions (Ed25519 0x00 and large ML-DSA-44 0x01) parse instructions, events, and V2 Txids.
     #[test]
     fn parse_v2_base64_transactions_and_events() {
         use solana_message::v1::{Message as V1Message, TransactionConfig};
@@ -1442,12 +1442,12 @@ mod tests {
         let (ed_entry, ed_txid, _) =
             build_v2_entry(ed_payload, 0, 1, TypedSignature::ed25519([0x44; 64]));
 
-        // >5 KB ML-DSA-44 V2 transaction (3,734 B sig + TrackWrite + padding ix, under 8,192 B).
+        // Large ML-DSA-44 V2 transaction (above V1 size limit, within V2 limit).
         let pq_payload = vec![0x7b; 256];
         let pq_sig = TypedSignature::try_ml_dsa_44(254, vec![0x11; 1312], vec![0x22; 2420])
             .expect("valid ml-dsa-44 signature");
         let (pq_entry, pq_txid, pq_wire_len) = build_v2_entry(&pq_payload, 2048, 2, pq_sig);
-        assert!(pq_wire_len > 5 * 1024, "expected >5 KB tx, got {pq_wire_len}");
+        assert!(pq_wire_len > 5 * 1024, "expected large V2 tx, got {pq_wire_len}");
         assert!(pq_wire_len <= MAX_V2_TRANSACTION_SIZE);
 
         let block_json = serde_json::json!({

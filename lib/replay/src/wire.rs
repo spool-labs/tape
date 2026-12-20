@@ -20,8 +20,8 @@ use tape_crypto::address::Address;
 use tape_crypto::tx::Txid;
 use tape_tx_v2::{TxV2Error, WireTransaction};
 
-/// Ceiling on one decoded transaction, above SIMD-0742's 8,192-byte limit so a
-/// larger limit upstream does not silently start failing here.
+/// Ceiling on one decoded transaction, with headroom above the V2 transaction
+/// size limit so a larger limit upstream does not silently start failing here.
 const MAX_TRANSACTION_BYTES: usize = 10 * 1024;
 
 /// A confirmed block, carrying only what the parser consumes.
@@ -581,9 +581,9 @@ mod tests {
         assert_eq!(tx.transaction.message.instructions[0].data, vec![0xca, 0xfe, 0xba, 0xbe]);
     }
 
-    // V2 base64 transaction with ML-DSA-44 (0x01) typed signature up to 8,192 B decodes cleanly
+    // V2 base64 transaction with ML-DSA-44 (0x01) typed signature at the V2 size limit decodes cleanly
     #[test]
-    fn deserialises_v2_mldsa44_8kb_transaction() {
+    fn deserialises_v2_mldsa44_max_size_transaction() {
         use solana_message::v1::{Message as V1Message, TransactionConfig};
         use tape_tx_v2::{v2_message_hash, TypedSignature, V2Transaction, MAX_V2_TRANSACTION_SIZE};
 
@@ -610,20 +610,23 @@ mod tests {
             solana_hash::Hash::default(),
             TransactionConfig::empty(),
         )
-        .expect("compile 8kb v1 message");
-        let v2_tx = V2Transaction::try_from_parts(message, vec![pq_sig]).expect("build 8kb v2 tx");
+        .expect("compile max-size v1 message");
+        let v2_tx =
+            V2Transaction::try_from_parts(message, vec![pq_sig]).expect("build max-size v2 tx");
         assert_eq!(v2_tx.len().expect("len"), MAX_V2_TRANSACTION_SIZE);
         assert!(v2_tx.len().expect("len") > 5 * 1024);
 
         let expected_hash = v2_message_hash(&v2_tx.message_bytes().expect("v2 message bytes"));
         let expected_txid = Txid::from_v2_hash(expected_hash);
-        let encoded = WireTransaction::from(v2_tx).to_base64().expect("encode 8kb v2 base64");
+        let encoded = WireTransaction::from(v2_tx)
+            .to_base64()
+            .expect("encode max-size v2 base64");
 
         let json = RESPONSE
             .replace("__TX_B64__", &encoded)
             .replace("__WRITABLE__", &bs58::encode([3u8; 32]).into_string())
             .replace("__READONLY__", &bs58::encode([4u8; 32]).into_string());
-        let block: Block = serde_json::from_str(&json).expect("valid 8kb v2 block");
+        let block: Block = serde_json::from_str(&json).expect("valid max-size v2 block");
 
         let tx = &block.transactions.expect("transactions")[0];
         assert_eq!(tx.transaction.txid, Some(expected_txid));

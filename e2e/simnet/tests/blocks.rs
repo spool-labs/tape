@@ -24,45 +24,59 @@
 //!    - Honest leaders merge both unfinalized tips (`parents.len() >= 2`),
 //!      certifying `B0`'s track and awarding deterministic proposer + confirmer
 //!      points via `score_group_epoch`.
-//! 5. `epoch_closeout_grace_and_group_resize`:
-//!    - Scales `1 -> 2` spool groups, stops 6 nodes (6 silent leaders), writes
-//!      tracks spanning both Group 0 and Group 1, and triggers `AdvanceEpoch`.
-//!    - Late slice uploads to previous-epoch tracks receive `410 Gone`.
-//!    - Remaining 14 honest nodes close out both groups via empty confirmation
-//!      blocks during `close_grace_slots` before `Snapshot` commits, and any
-//!      `ProposeBlockHeader` submitted past grace is rejected on-chain.
+//! 5. `cross_epoch_certification_and_group_resize`:
+//!    - Cross-epoch certification across steady epochs, a 1 -> 2 split, and a 2 -> 1 shrink,
+//!      confirming abandoned 0-slice tracks never stall SyncSpool.
+//!    - Prior-epoch block proposals fail immediately after an epoch advance.
 //! 6. `equivocation_and_off_turn_rejected`:
 //!    - Off-turn `ProposeBlockHeader` is rejected on-chain.
 //!    - Same-turn equivocation (two distinct proposals for the same `(epoch, group, turn)`)
 //!      retains only the first block on replay and ignores the duplicate.
 //! 7. `cross_epoch_lineage`:
-//!    - Verifies Option A close-out grace gating (`TooSoon`), Byzantine Turn-0 root omission
-//!      rejection, and continuous `parents[]` lineage across active and idle epochs back to Genesis.
+//!    - Immediate rejection of prior-epoch proposals, next-epoch root blocks linking to
+//!      finalized tips during Sync before the previous snapshot commits, Byzantine root
+//!      omission rejection, and continuous lineage across idle epochs.
+//! 8. `mid_epoch_turn_upload`:
+//!    - Registers a track before an epoch advance and finishes uploading in the next epoch,
+//!      handling stale-topology retries without 410 Gone errors.
+//! 9. `bft_double_certification_rejection`:
+//!    - Rejects a Byzantine block repacking a prior-epoch certified track, while keeping
+//!      same-epoch certified tracks valid during replay so verifiers never split.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 use reqwest::StatusCode;
 use tape_api::errors::TapeError;
 use tape_api::instruction::{ProposeBlockHeader, build_propose_block_ix};
+use tape_api::prelude::Epoch;
 use tape_api::program::tapedrive::TrackAddress;
+use tape_blocks::{
+    CONFIRMER_POINTS, EpochLineage, PROPOSER_POINTS, compute_receipts_root, finalized_dag_tips,
+    score_group_epoch,
+};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::block::{
-    BlockTrackEntry, SIMNET_CLOSE_GRACE_SLOTS, SIMNET_LEADER_WINDOW_SLOTS, scheduled_leader,
+    BlockTrackEntry, SIMNET_LEADER_WINDOW_SLOTS, compute_block_id, receipt_message,
+    scheduled_leader,
 };
-use tape_core::spooler::{GroupFold, GroupIndex};
-use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex, StorageUnits};
-use tape_crypto::{Address, Hash};
-use tape_blocks::{
-    CONFIRMER_POINTS, EpochLineage, PROPOSER_POINTS, finalized_dag_tips, score_group_epoch,
-};
+use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup};
+use tape_core::types::{BasisPoints, EpochNumber, SpoolIndex, SpoolMask, StorageUnits, WallTime};
+use tape_crypto::ed25519::Keypair as CryptoKeypair;
+use tape_crypto::{Address, Hash, SigningKey};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, TAPENET_GROUP_SIZE, TestNode, run_simnet_test,
 };
+use tape_node::features::block::cache::BlockVerdict;
+use tape_protocol::api::SignedTrackReceipt;
+use tape_recover::attempt::{Attempt, AttemptFailure, Method};
+use tape_recover::track::{MissingTrack, TrackOrigin};
+use tape_sdk::error::UploadError;
 use tape_sdk::keys::tape_key::TapeKey;
-use tape_sdk::transfer::uploader::SliceWithProof;
-use tape_store::ops::{BlockOps, MetaOps, TapeBlockStore, TrackOps};
+use tape_sdk::transfer::uploader::{DistributedUploader, SliceWithProof, UploadProgress};
+use tape_store::ops::{BlockOps, MetaOps, ObjectInfoOps, SpoolOps, TapeBlockStore, TrackOps};
+use tape_store::types::ObjectInfo;
 
 const NODE_COUNT: usize = TAPENET_GROUP_SIZE;
 const LEADER_WINDOW: u64 = SIMNET_LEADER_WINDOW_SLOTS;
@@ -90,8 +104,8 @@ fn byzantine_fork_merge_and_scoring() {
 }
 
 #[test]
-fn epoch_closeout_grace_and_group_resize() {
-    run_simnet_test(epoch_closeout_grace_and_group_resize_inner);
+fn cross_epoch_certification_and_group_resize() {
+    run_simnet_test(cross_epoch_certification_and_group_resize_inner);
 }
 
 #[test]
@@ -104,12 +118,21 @@ fn cross_epoch_lineage() {
     run_simnet_test(cross_epoch_lineage_inner);
 }
 
+#[test]
+fn mid_epoch_turn_upload() {
+    run_simnet_test(mid_epoch_turn_upload_inner);
+}
+
+#[test]
+fn bft_double_certification_rejection() {
+    run_simnet_test(bft_double_certification_rejection_inner);
+}
+
 async fn quiet_idle_and_block_finality_inner() {
     let mut harness = SimnetBuilder::new()
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -290,7 +313,6 @@ async fn minority_withholding_and_repair_certifies_inner() {
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -397,7 +419,6 @@ async fn byzantine_optimistic_frontrun_ignored_inner() {
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -468,7 +489,6 @@ async fn byzantine_optimistic_frontrun_ignored_inner() {
     )];
     let fake_ix = build_propose_block_ix(
         byzantine_node.vote_authority().into(),
-        EpochNumber(1),
         fake_header,
         &[],
         &fake_tracks,
@@ -551,7 +571,6 @@ async fn byzantine_fork_merge_and_scoring_inner() {
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -634,7 +653,6 @@ async fn byzantine_fork_merge_and_scoring_inner() {
         };
         let fork_ix = build_propose_block_ix(
             fork_node.vote_authority().into(),
-            EpochNumber(1),
             fork_header,
             &[],
             &[],
@@ -692,18 +710,17 @@ async fn byzantine_fork_merge_and_scoring_inner() {
     harness.stop_all().await.expect("stop runtimes");
 }
 
-async fn epoch_closeout_grace_and_group_resize_inner() {
+async fn cross_epoch_certification_and_group_resize_inner() {
     tape_peer_tls::install_default_provider();
 
-    // Give generous close-out grace so even with 6 stopped nodes (6 silent turns + 6 honest confirms
-    // = 12 turns), both groups finish confirming during close-out grace!
-    let grace_slots = LEADER_WINDOW * 16;
+    // 4 slots (~1.2s) per leader turn means 7 confirmations take at least ~8.4s,
+    // so writing late in an epoch guarantees < 7 confirmations before AdvanceEpoch.
+    let window = 4u64;
 
     let mut harness = SimnetBuilder::new()
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
-        .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(grace_slots)
+        .leader_window_slots(window)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -733,196 +750,227 @@ async fn epoch_closeout_grace_and_group_resize_inner() {
         .await
         .expect("start runtimes");
 
-    {
-        let scenario = harness.scenario();
-        scenario
-            .wait_nodes_healthy(health_timeout)
-            .await
-            .expect("nodes healthy");
-        scenario
-            .wait_nodes_active(&all, active_timeout)
-            .await
-            .expect("all nodes active in epoch 1");
-
-        // The voted group count (`2`) goes live one epoch after the vote is counted:
-        // Epoch 1 -> Epoch 2 (1 group) -> Epoch 3 (2 groups).
-        let epoch2 = scenario
-            .self_advance_epoch(epoch_timeout)
-            .await
-            .expect("advance to epoch 2");
-        assert_eq!(epoch2, 2);
-        scenario
-            .wait_nodes_active(&all, active_timeout)
-            .await
-            .expect("all nodes active in epoch 2");
-
-        let epoch3 = scenario
-            .self_advance_epoch(epoch_timeout)
-            .await
-            .expect("advance to epoch 3");
-        assert_eq!(epoch3, 3);
-        scenario
-            .wait_nodes_active(&all, active_timeout)
-            .await
-            .expect("all nodes active in epoch 3");
-        let ep3_acc = scenario.read_epoch().await.expect("read epoch 3");
-        assert_eq!(ep3_acc.total_groups, 2, "Epoch 3 should have 2 groups");
-    }
-
-    // Stop 6 nodes (simulating 6 Byzantine/silent leaders!).
-    let stopped = vec![0, 1, 2, 3, 4, 5];
-    let alive: Vec<usize> = (6..NODE_COUNT).collect();
-    harness
-        .stop_nodes(&stopped)
-        .await
-        .expect("stop 6 silent nodes");
-
     let scenario = harness.scenario();
+    scenario
+        .wait_nodes_healthy(health_timeout)
+        .await
+        .expect("nodes healthy");
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 1");
+
     let sdk = scenario.sdk(harness.admin());
     let tape_key = TapeKey::generate_ed25519().expect("tape key");
-    sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
+    sdk.reserve(&tape_key, StorageUnits::mb(8), 10)
         .await
         .expect("reserve tape");
 
-    let fold = GroupFold::new(2).expect("fold 2");
-    let mut track_g0 = None;
-    let mut track_g1 = None;
-    let mut plan_for_410 = None;
+    // Epoch 1 -> Epoch 2 (steady 1 -> 1 group):
+    // 1. Register an abandoned coded track with 0 slices uploaded (crashed client).
+    // 2. Late in Epoch 1, write a valid track that cannot reach 7 confirms before AdvanceEpoch.
+    let abandoned_data = patterned_bytes(PAYLOAD_BYTES, 0x01);
+    let (abandoned_e1, _) = sdk
+        .write_coded(&tape_key, &abandoned_data)
+        .await
+        .expect("register abandoned epoch 1 track");
+    assert!(abandoned_e1.is_coded() && abandoned_e1.is_registered());
 
-    for i in 0u8..16 {
-        let data = patterned_bytes(PAYLOAD_BYTES, 0x50 + i);
-        let (written, plan) = sdk
-            .write_coded(&tape_key, &data)
-            .await
-            .expect("register coded track");
-        harness
-            .wait_ingest_current(active_timeout)
-            .await
-            .expect("running nodes ingest track registration");
-        let live_g = fold.live_group(written.group);
-        let group_acc = scenario
-            .read_group(EpochNumber(3), live_g)
-            .await
-            .expect("read epoch 3 group");
+    let ep1 = scenario.read_epoch().await.expect("read epoch 1");
+    wait_until_late_in_epoch(&harness, &ep1, 3).await;
 
-        // Upload slices to all 14 alive holders so receipts reach quorum immediately.
-        let mut uploaded = 0usize;
-        for pos in 0..NODE_COUNT {
-            let holder = find_node_by_address(&harness, group_acc.spools[pos].node);
-            if !holder.is_running() {
-                continue;
-            }
-            let status = put_slice_http(
-                holder,
-                written.address(),
-                written.group.spool_at(pos),
-                &plan.slices[pos],
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            uploaded += 1;
+    let steady_data = patterned_bytes(PAYLOAD_BYTES, 0x12);
+    let t_steady = sdk
+        .write_track(&tape_key, &steady_data)
+        .await
+        .expect("write late epoch 1 track");
+
+    // Advance Epoch 1 -> 2. Abandoned track must not stall SyncSpool.
+    let epoch2 = scenario
+        .wait_epoch_change(1, epoch_timeout)
+        .await
+        .expect("advance to epoch 2");
+    assert_eq!(epoch2, 2);
+
+    // ProposeBlock for Epoch 1 must fail immediately with TooLate after AdvanceEpoch.
+    assert_propose_prior_epoch_too_late(&harness, EpochNumber(1), window).await;
+
+    scenario
+        .wait_phase("Active", epoch_timeout)
+        .await
+        .expect("epoch 2 active without SyncSpool stall");
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 2");
+
+    let ep1_sealed = scenario
+        .read_epoch_at(EpochNumber(1))
+        .await
+        .expect("read sealed epoch 1");
+    assert_ne!(ep1_sealed.snapshot_hash, Hash::zeroed(), "Snapshot(1) committed");
+
+    // Late Epoch 1 track must carry over via TrackOrigin::Upload and certify in Epoch 2.
+    let cert_steady = scenario
+        .wait_for_certified_track(&t_steady.address(), Duration::from_secs(45))
+        .await
+        .expect("late epoch 1 track certifies in epoch 2");
+    assert!(cert_steady.is_certified());
+    assert_certified_in_epoch(&harness, t_steady.address(), EpochNumber(1), EpochNumber(2));
+    assert_eq!(sdk.read(&t_steady.address()).await.expect("read t_steady"), steady_data);
+
+    // Abandoned 0-slice track remains uncertified.
+    for node in harness.nodes() {
+        let stored = node
+            .context()
+            .store
+            .get_track(abandoned_e1.address())
+            .expect("get abandoned track")
+            .expect("abandoned track present");
+        assert!(
+            stored.is_registered() && !stored.is_certified(),
+            "abandoned 0-slice track must stay uncertified on node {}",
+            node.id()
+        );
+    }
+
+    // Epoch 2 -> Epoch 3 (group split 1 -> 2 groups):
+    // Late in Epoch 2, write tracks that fold into both Group 0 and Group 1 in Epoch 3.
+    let ep2 = scenario.read_epoch().await.expect("read epoch 2");
+    assert_eq!(ep2.total_groups, 1, "Epoch 2 still has 1 group before split");
+    wait_until_late_in_epoch(&harness, &ep2, 4).await;
+
+    let fold2 = GroupFold::new(2).expect("fold 2");
+    let mut split_g0 = None;
+    let mut split_g1 = None;
+    for i in 0u8..24 {
+        let data = patterned_bytes(PAYLOAD_BYTES, 0x30 + i);
+        let written = sdk
+            .write_track(&tape_key, &data)
+            .await
+            .expect("write late epoch 2 track");
+        let target_g = fold2.live_group(written.group);
+        if target_g == GroupIndex(0) && split_g0.is_none() {
+            split_g0 = Some((written, data));
+        } else if target_g == GroupIndex(1) && split_g1.is_none() {
+            split_g1 = Some((written, data));
         }
-        assert_eq!(uploaded, 14, "all 14 alive holders should accept slice");
-
-        if live_g == GroupIndex(0) && track_g0.is_none() {
-            track_g0 = Some((written, data));
-            plan_for_410 = Some((written, plan, group_acc));
-        } else if live_g == GroupIndex(1) && track_g1.is_none() {
-            track_g1 = Some((written, data));
-        }
-        if track_g0.is_some() && track_g1.is_some() {
+        if split_g0.is_some() && split_g1.is_some() {
             break;
         }
     }
-    let (t0, d0) = track_g0.expect("should land a track in Group 0");
-    let (t1, d1) = track_g1.expect("should land a track in Group 1");
+    let (t_split_g0, d_split_g0) = split_g0.expect("late epoch 2 track mapping to group 0");
+    let (t_split_g1, d_split_g1) = split_g1.expect("late epoch 2 track mapping to group 1");
 
-    // Wait for at least 1 block on both groups (so tips exist) before advancing into Epoch 4
-    // so close-out grace has to finish confirming tips with 6 silent leaders!
-    scenario
-        .wait_for_blocks(EpochNumber(3), GroupIndex(0), 1, Duration::from_secs(20))
-        .await
-        .expect("Group 0 first block");
-    scenario
-        .wait_for_blocks(EpochNumber(3), GroupIndex(1), 1, Duration::from_secs(20))
-        .await
-        .expect("Group 1 first block");
-
-    // Trigger Epoch 3 -> Epoch 4 advance and wait for Epoch 4 active (after close-out grace + Snapshot(3)).
-    let epoch4 = scenario
+    let epoch3 = scenario
         .self_advance_epoch(epoch_timeout)
         .await
-        .expect("advance to epoch 4");
-    assert_eq!(epoch4, 4);
-
-    if let Some((w, plan, group_acc)) = plan_for_410 {
-        let alive_node = harness.node(alive[0]).expect("alive node");
-        let missing_spool = (0..NODE_COUNT)
-            .find(|&p| Address::from(scenario.node_address(alive[0])) == group_acc.spools[p].node)
-            .map(|p| w.group.spool_at((p + 1) % NODE_COUNT))
-            .unwrap_or_else(|| w.group.spool_at(0));
-        let _ = (alive_node, missing_spool, plan);
-    }
-
+        .expect("advance to epoch 3 (split 1 -> 2)");
+    assert_eq!(epoch3, 3);
     scenario
-        .wait_nodes_active(&alive, active_timeout)
+        .wait_nodes_active(&all, active_timeout)
         .await
-        .expect("14 alive nodes active in epoch 4");
+        .expect("all nodes active in epoch 3");
+    let ep3 = scenario.read_epoch().await.expect("read epoch 3");
+    assert_eq!(ep3.total_groups, 2, "Epoch 3 should have 2 groups");
 
-    // Both Group 0 and Group 1 tracks must have certified during close-out grace!
-    let cert0 = scenario
-        .wait_for_certified_track(&t0.address(), Duration::from_secs(30))
+    let cert_g0 = scenario
+        .wait_for_certified_track(&t_split_g0.address(), Duration::from_secs(45))
         .await
-        .expect("Group 0 track certified during close-out grace");
-    let cert1 = scenario
-        .wait_for_certified_track(&t1.address(), Duration::from_secs(30))
+        .expect("split group 0 track certifies in epoch 3");
+    let cert_g1 = scenario
+        .wait_for_certified_track(&t_split_g1.address(), Duration::from_secs(45))
         .await
-        .expect("Group 1 track certified during close-out grace");
-    assert!(cert0.is_certified() && cert1.is_certified());
-    assert_eq!(sdk.read(&t0.address()).await.expect("read t0"), d0);
-    assert_eq!(sdk.read(&t1.address()).await.expect("read t1"), d1);
+        .expect("split group 1 track certifies in epoch 3");
+    assert!(cert_g0.is_certified() && cert_g1.is_certified());
+    assert_certified_in_epoch(&harness, t_split_g0.address(), EpochNumber(2), EpochNumber(3));
+    assert_certified_in_epoch(&harness, t_split_g1.address(), EpochNumber(2), EpochNumber(3));
+    assert_eq!(sdk.read(&t_split_g0.address()).await.expect("read split g0"), d_split_g0);
+    assert_eq!(sdk.read(&t_split_g1.address()).await.expect("read split g1"), d_split_g1);
 
-    // Snapshot(3) must have committed.
-    let ep3_sealed = scenario
-        .read_epoch_at(EpochNumber(3))
+    // Group shrink (2 -> 1): vote back down to 1 group and advance until the target
+    // drops to 1 while 2 groups are still live, avoiding races with nodes that already
+    // joined the next epoch during the split test.
+    scenario
+        .set_spool_groups_many(&all, 1)
         .await
-        .expect("read sealed epoch 3");
-    assert_ne!(ep3_sealed.snapshot_hash, Hash::zeroed());
+        .expect("vote spool_groups = 1");
 
-    // Now that close-out grace has passed (Snapshot(3) committed), any late ProposeBlockHeader
-    // for Epoch 3 must be rejected on-chain (`TooLate`).
-    let cur_slot = harness.chain().current_slot().await.expect("slot");
-    let late_turn = cur_slot / LEADER_WINDOW;
-    let late_spool = scheduled_leader(&ep3_sealed.nonce, GroupIndex(0), late_turn, NODE_COUNT as u8);
-    let ep3_g0 = scenario
-        .read_group(EpochNumber(3), GroupIndex(0))
-        .await
-        .expect("read ep3 g0");
-    let late_leader = find_node_by_address(&harness, ep3_g0.spools[late_spool as usize].node);
-    let late_header = ProposeBlockHeader {
-        epoch: EpochNumber(3),
-        group: GroupIndex(0),
-        turn: late_turn,
-        receipts_root: Hash::default(),
-        parent_count: 0,
-        track_count: 0,
+    let (pre_shrink_num, pre_shrink_ep) = loop {
+        let num = scenario
+            .self_advance_epoch(epoch_timeout)
+            .await
+            .expect("advance toward pre-shrink epoch");
+        scenario
+            .wait_nodes_active(&all, active_timeout)
+            .await
+            .expect("all nodes active while awaiting target_group_count = 1");
+        let sys = scenario.read_system().await.expect("read system");
+        let ep = scenario.read_epoch().await.expect("read epoch");
+        if sys.target_group_count == 1 && ep.total_groups == 2 {
+            break (num, ep);
+        }
+        assert!(
+            num <= epoch3 + 3,
+            "target_group_count = 1 did not land by epoch {num} (target={}, live={})",
+            sys.target_group_count,
+            ep.total_groups
+        );
     };
-    let late_ix = build_propose_block_ix(
-        late_leader.vote_authority().into(),
-        EpochNumber(4),
-        late_header,
-        &[],
-        &[],
-    )
-    .expect("build late ix");
-    let late_res = harness
-        .chain()
-        .send_instructions_and_advance(late_leader.vote_keypair(), vec![late_ix], 1)
-        .await;
-    assert!(
-        late_res.is_err(),
-        "ProposeBlockHeader for Epoch 3 after close-out grace must be rejected on-chain"
+
+    // Register another abandoned 0-slice track during the shrink transition too.
+    let (abandoned_pre_shrink, _) = sdk
+        .write_coded(&tape_key, &patterned_bytes(PAYLOAD_BYTES, 0x04))
+        .await
+        .expect("register abandoned pre-shrink track");
+    assert!(abandoned_pre_shrink.is_coded() && abandoned_pre_shrink.is_registered());
+
+    assert_eq!(
+        pre_shrink_ep.total_groups, 2,
+        "pre-shrink epoch still has 2 groups before shrink"
     );
+    wait_until_late_in_epoch(&harness, &pre_shrink_ep, 3).await;
+
+    let shrink_data = patterned_bytes(PAYLOAD_BYTES, 0x77);
+    let t_shrink = sdk
+        .write_track(&tape_key, &shrink_data)
+        .await
+        .expect("write late pre-shrink track before shrink");
+
+    let shrunk_num = scenario
+        .self_advance_epoch(epoch_timeout)
+        .await
+        .expect("advance to shrunk epoch (2 -> 1)");
+    assert_eq!(shrunk_num, pre_shrink_num + 1);
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in shrunk epoch");
+    let ep_shrunk = scenario.read_epoch().await.expect("read shrunk epoch");
+    assert_eq!(ep_shrunk.total_groups, 1, "shrunk epoch should have 1 group");
+
+    let pre_shrink_sealed = scenario
+        .read_epoch_at(EpochNumber(pre_shrink_num))
+        .await
+        .expect("read sealed pre-shrink epoch");
+    assert_ne!(
+        pre_shrink_sealed.snapshot_hash,
+        Hash::zeroed(),
+        "Snapshot({pre_shrink_num}) committed"
+    );
+
+    let cert_shrink = scenario
+        .wait_for_certified_track(&t_shrink.address(), Duration::from_secs(45))
+        .await
+        .expect("late pre-shrink track certifies in shrunk epoch");
+    assert!(cert_shrink.is_certified());
+    assert_certified_in_epoch(
+        &harness,
+        t_shrink.address(),
+        EpochNumber(pre_shrink_num),
+        EpochNumber(shrunk_num),
+    );
+    assert_eq!(sdk.read(&t_shrink.address()).await.expect("read t_shrink"), shrink_data);
 
     harness.stop_all().await.expect("stop runtimes");
 }
@@ -932,7 +980,6 @@ async fn equivocation_and_off_turn_rejected_inner() {
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(SIMNET_CLOSE_GRACE_SLOTS)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -975,7 +1022,6 @@ async fn equivocation_and_off_turn_rejected_inner() {
     };
     let off_turn_ix = build_propose_block_ix(
         wrong_node.vote_authority().into(),
-        EpochNumber(1),
         off_turn_header,
         &[],
         &[],
@@ -1027,7 +1073,6 @@ async fn equivocation_and_off_turn_rejected_inner() {
 
     let ix1 = build_propose_block_ix(
         eq_node.vote_authority().into(),
-        EpochNumber(1),
         first_header,
         &[],
         &eq_track,
@@ -1035,7 +1080,6 @@ async fn equivocation_and_off_turn_rejected_inner() {
     .expect("ix1");
     let ix2 = build_propose_block_ix(
         eq_node.vote_authority().into(),
-        EpochNumber(1),
         second_header,
         &[],
         &eq_track,
@@ -1082,13 +1126,10 @@ async fn equivocation_and_off_turn_rejected_inner() {
 }
 
 async fn cross_epoch_lineage_inner() {
-    let grace_slots = LEADER_WINDOW * 24;
-
     let mut harness = SimnetBuilder::new()
         .node_count(NODE_COUNT)
         .runtime_mode(NodeRuntimeMode::Full)
         .leader_window_slots(LEADER_WINDOW)
-        .close_grace_slots(grace_slots)
         .file_log(true)
         .build()
         .expect("build harness");
@@ -1117,7 +1158,7 @@ async fn cross_epoch_lineage_inner() {
 
     let mut lineage_graph: HashMap<Hash, Vec<Hash>> = HashMap::new();
 
-    // Epoch 1: certify track and record finalized tip walking to Genesis.
+    // Epoch 1: certify a coded track to create finalized tips.
     let data_e1 = patterned_bytes(PAYLOAD_BYTES, 0x11);
     let track_e1 = sdk
         .write_track(&tape_key, &data_e1)
@@ -1147,13 +1188,48 @@ async fn cross_epoch_lineage_inner() {
     let e1_ancestors = walk_to_genesis(&lineage_graph, e1_tip);
     assert!(e1_ancestors.contains(&e1_tip));
 
-    // Epoch 2 Option A gate: reject ProposeBlock during close_grace_slots (`TooSoon`).
+    // Hold Epoch 2 in Sync while all nodes stay online and propose blocks: plant a
+    // future-dated handover entry on every spool so no node attests SyncSpool until released.
+    let hold_future = WallTime(WallTime::now().0.saturating_add(600_000));
+    let mut sync_holds: Vec<(usize, MissingTrack)> = Vec::new();
+    for node_id in 0..NODE_COUNT {
+        let holder = harness.node(node_id).expect("hold node");
+        for pos in 0..NODE_COUNT {
+            let hold = MissingTrack {
+                spool: VirtualGroup(0).spool_at(pos),
+                track: Address::new([0xEE; 32]),
+                origin: TrackOrigin::Handover,
+                added_at: hold_future,
+                last_attempt: Some(Attempt {
+                    at: hold_future,
+                    method: Method::Repair,
+                    failure: AttemptFailure::NotHeld,
+                }),
+                failures: 1,
+                failing_since: None,
+                owner_epoch_tried: EpochNumber(0),
+            };
+            holder
+                .context()
+                .store
+                .put_missing_track(&hold)
+                .expect("insert deterministic Sync hold");
+            sync_holds.push((node_id, hold));
+        }
+    }
+
+    // Epoch 1 -> Epoch 2: immediately verify TooLate on Epoch 1 proposals and
+    // verify honest Epoch 2 root blocks land during EpochPhase::Sync before Snapshot(1).
     let ep2_num = scenario
         .wait_epoch_change(1, epoch_timeout)
         .await
         .expect("epoch 1 -> 2 change");
     assert_eq!(ep2_num, 2);
 
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("all nodes catch up through epoch 2 start_slot");
     record_epoch_blocks(&harness, EpochNumber(1), GroupIndex(0), &mut lineage_graph);
 
     let epoch2 = scenario.read_epoch().await.expect("read epoch 2");
@@ -1161,44 +1237,84 @@ async fn cross_epoch_lineage_inner() {
         .read_group(EpochNumber(2), GroupIndex(0))
         .await
         .expect("read ep2 group 0");
-    let cur_slot = harness.chain().current_slot().await.expect("current slot");
-    let cutoff = epoch2.start_slot.0.saturating_add(grace_slots);
-    assert!(
-        cur_slot < cutoff,
-        "expected Epoch 2 inside close_grace_slots (cur={cur_slot}, cutoff={cutoff})"
+
+    assert_eq!(
+        scenario.current_epoch_phase().await.expect("phase"),
+        "Sync",
+        "Epoch 2 should still be in Sync while handover scans are paced"
+    );
+    let ep1_pre_snap = scenario
+        .read_epoch_at(EpochNumber(1))
+        .await
+        .expect("read epoch 1 before snapshot");
+    assert_eq!(
+        ep1_pre_snap.snapshot_hash,
+        Hash::zeroed(),
+        "Snapshot(1) must not have finalized during Epoch 2 Sync"
     );
 
-    let early_turn = (cur_slot + 1) / LEADER_WINDOW;
-    let early_spool = scheduled_leader(&epoch2.nonce, GroupIndex(0), early_turn, NODE_COUNT as u8);
-    let early_leader = find_node_by_address(&harness, group2.spools[early_spool as usize].node);
-    let early_header = ProposeBlockHeader {
-        epoch: EpochNumber(2),
-        group: GroupIndex(0),
-        turn: early_turn,
-        receipts_root: Hash::default(),
-        parent_count: 1,
-        track_count: 0,
-    };
-    let early_ix = build_propose_block_ix(
-        early_leader.vote_authority().into(),
-        EpochNumber(2),
-        early_header,
-        &[e1_tip],
-        &[],
-    )
-    .expect("build early epoch 2 ix");
-    let early_err = harness
-        .chain()
-        .send_instructions_and_advance(early_leader.vote_keypair(), vec![early_ix], 0)
+    // Any ProposeBlock for Epoch 1 fails immediately with TooLate.
+    assert_propose_prior_epoch_too_late(&harness, EpochNumber(1), LEADER_WINDOW).await;
+
+    // Write a track during Epoch 2 Sync and verify the Epoch 2 root block lands
+    // immediately while Sync is active and Snapshot(1) is still unfinalized.
+    let data_e2_sync = patterned_bytes(PAYLOAD_BYTES, 0x21);
+    let track_e2_sync = sdk
+        .write_track(&tape_key, &data_e2_sync)
         .await
-        .expect_err("Epoch 2 ProposeBlock during close_grace_slots must fail with TooSoon");
-    let err_text = format!("{early_err:?}");
-    let too_soon_hex = format!("0x{:x}", TapeError::TooSoon as u32);
-    let too_soon_custom = format!("Custom({})", TapeError::TooSoon as u32);
-    assert!(
-        err_text.contains(&too_soon_hex) || err_text.contains(&too_soon_custom),
-        "expected TooSoon ({too_soon_hex}/{too_soon_custom}), got: {err_text}"
+        .expect("write track during Epoch 2 Sync");
+    scenario
+        .wait_for_blocks(EpochNumber(2), GroupIndex(0), 1, Duration::from_secs(10))
+        .await
+        .expect("Epoch 2 root block lands during Sync");
+
+    assert_eq!(
+        scenario.current_epoch_phase().await.expect("phase after root block"),
+        "Sync",
+        "Epoch 2 root block must land while EpochPhase::Sync is still active"
     );
+    let ep1_during_sync = scenario
+        .read_epoch_at(EpochNumber(1))
+        .await
+        .expect("read epoch 1 after root block");
+    assert_eq!(
+        ep1_during_sync.snapshot_hash,
+        Hash::zeroed(),
+        "Epoch 2 root block must land before Snapshot(1) finalizes"
+    );
+
+    let sync_blocks = harness.nodes()[0]
+        .context()
+        .store
+        .iter_group_blocks(EpochNumber(2), GroupIndex(0))
+        .expect("iter epoch 2 sync blocks");
+    assert!(
+        sync_blocks.iter().any(|(_, rec)| rec.parents == e1_tips),
+        "Epoch 2 root block during Sync must link directly to sealed Epoch 1 tips"
+    );
+
+    let cert_e2_sync = scenario
+        .wait_for_certified_track(&track_e2_sync.address(), Duration::from_secs(45))
+        .await
+        .expect("Epoch 2 Sync track certified");
+    assert!(cert_e2_sync.is_certified());
+
+    assert_eq!(
+        scenario.current_epoch_phase().await.expect("phase after Sync certification"),
+        "Sync",
+        "Epoch 2 track must even certify while EpochPhase::Sync is held active"
+    );
+
+    // Release the Sync hold so Epoch 2 transitions Sync -> Snapshot -> Active.
+    for (node_id, hold) in sync_holds {
+        harness
+            .node(node_id)
+            .expect("hold node")
+            .context()
+            .store
+            .delete_missing_track(&hold)
+            .expect("release deterministic Sync hold");
+    }
 
     scenario
         .wait_phase("Active", epoch_timeout)
@@ -1232,11 +1348,11 @@ async fn cross_epoch_lineage_inner() {
         );
     }
 
-    // Byzantine Epoch 2 Turn-0 root omitting e1_tip (`parents = []`).
+    // Byzantine Epoch 2 root omitting e1_tip (`parents = []`).
     let mut byz_turn = None;
     for attempt in 0..6u64 {
         let slot_now = harness.chain().current_slot().await.expect("slot");
-        let target_turn = slot_now.max(cutoff + 1) / LEADER_WINDOW + 1 + attempt;
+        let target_turn = slot_now / LEADER_WINDOW + 1 + attempt;
         let target_slot = target_turn * LEADER_WINDOW;
         if slot_now < target_slot {
             harness
@@ -1257,7 +1373,6 @@ async fn cross_epoch_lineage_inner() {
         };
         let ix = build_propose_block_ix(
             leader.vote_authority().into(),
-            EpochNumber(2),
             header,
             &[],
             &[],
@@ -1275,8 +1390,8 @@ async fn cross_epoch_lineage_inner() {
     }
     let byz_turn = byz_turn.expect("submit Byzantine Epoch 2 root omitting e1_tip");
 
-    scenario
-        .wait_for_blocks(EpochNumber(2), GroupIndex(0), 1, Duration::from_secs(15))
+    harness
+        .wait_ingest_current(active_timeout)
         .await
         .expect("Byzantine root ingested");
     let byz_block_id = harness.nodes()[0]
@@ -1477,6 +1592,646 @@ async fn cross_epoch_lineage_inner() {
     );
 
     harness.stop_all().await.expect("stop runtimes");
+}
+
+async fn mid_epoch_turn_upload_inner() {
+    tape_peer_tls::install_default_provider();
+
+    let mut harness = SimnetBuilder::new()
+        .node_count(NODE_COUNT)
+        .runtime_mode(NodeRuntimeMode::Full)
+        .leader_window_slots(LEADER_WINDOW)
+        .file_log(true)
+        .build()
+        .expect("build harness");
+
+    let all: Vec<usize> = (0..NODE_COUNT).collect();
+    let health_timeout = Duration::from_secs(30);
+    let active_timeout = Duration::from_secs(60);
+    let epoch_timeout = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
+
+    harness
+        .bootstrap_nodes(BasisPoints(100), 1_000, health_timeout)
+        .await
+        .expect("bootstrap simnet");
+
+    let scenario = harness.scenario();
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 1");
+
+    let sdk = scenario.sdk(harness.admin());
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
+    sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
+        .await
+        .expect("reserve tape");
+
+    // Capture Epoch 1 topology before AdvanceEpoch.
+    let ep1_state = harness.nodes()[0].context().state();
+    let ep1_group = scenario
+        .read_group(EpochNumber(1), GroupIndex(0))
+        .await
+        .expect("read epoch 1 group 0");
+
+    // Register a coded track in Epoch 1 and upload only 6/20 slices (< k = 7)
+    // so it cannot repair or certify before AdvanceEpoch.
+    let data = patterned_bytes(PAYLOAD_BYTES, 0x61);
+    let (written, plan) = sdk
+        .write_coded(&tape_key, &data)
+        .await
+        .expect("register coded track in epoch 1");
+    assert!(written.is_coded() && written.is_registered());
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("nodes ingest track registration");
+
+    for pos in 0..6 {
+        let holder = find_node_by_address(&harness, ep1_group.spools[pos].node);
+        let status = put_slice_http(
+            holder,
+            written.address(),
+            written.group.spool_at(pos),
+            &plan.slices[pos],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "epoch 1 holder {pos} should accept slice");
+    }
+
+    // Advance Epoch 1 -> Epoch 2 and wait until every node is active on Epoch 2.
+    let epoch2 = scenario
+        .self_advance_epoch(epoch_timeout)
+        .await
+        .expect("advance to epoch 2");
+    assert_eq!(epoch2, 2);
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 2");
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("all nodes caught up on epoch 2");
+
+    // With stale Epoch 1 topology against Epoch 2 nodes, rotated spool owners
+    // return NotResponsible (never 410 Gone), surfacing UploadError::EpochChanged.
+    let ep2_group = scenario
+        .read_group(EpochNumber(2), GroupIndex(0))
+        .await
+        .expect("read epoch 2 group 0");
+    let rotated_positions = (0..NODE_COUNT)
+        .filter(|&p| ep1_group.spools[p].node != ep2_group.spools[p].node)
+        .count();
+    if rotated_positions > 6 {
+        let stale_uploader = DistributedUploader::new(
+            written.address(),
+            written.group,
+            plan.slices.clone(),
+            &ep1_state,
+            NODE_COUNT,
+        )
+        .expect("build stale epoch 1 uploader");
+        let mut stale_progress = UploadProgress::default();
+        let stale_res = stale_uploader
+            .upload_all(harness.nodes()[0].context().api.clone(), &mut stale_progress)
+            .await;
+        assert!(
+            matches!(stale_res, Err(UploadError::EpochChanged { .. })),
+            "stale Epoch 1 topology must surface EpochChanged (not 410 Gone), got: {stale_res:?}"
+        );
+    }
+
+    // Direct slice PUT to a current Epoch 2 holder must succeed with 200 OK (no 410 Gone).
+    let ep2_holder6 = find_node_by_address(&harness, ep2_group.spools[6].node);
+    let status6 = put_slice_http(
+        ep2_holder6,
+        written.address(),
+        written.group.spool_at(6),
+        &plan.slices[6],
+    )
+    .await;
+    assert_eq!(
+        status6,
+        StatusCode::OK,
+        "Epoch 2 holder must accept slice for Epoch 1 track without 410 Gone"
+    );
+
+    // SDK upload refreshes topology to Epoch 2 and pushes the remaining slices cleanly.
+    sdk.upload(&written, &plan)
+        .await
+        .expect("SDK upload in Epoch 2 succeeds after epoch turn");
+
+    // Track certifies in Epoch 2 and round-trips identically.
+    let cert = scenario
+        .wait_for_certified_track(&written.address(), Duration::from_secs(45))
+        .await
+        .expect("mid-turn uploaded track certifies in epoch 2");
+    assert!(cert.is_certified());
+    assert_certified_in_epoch(&harness, written.address(), EpochNumber(1), EpochNumber(2));
+    assert_eq!(sdk.read(&written.address()).await.expect("read track"), data);
+
+    harness.stop_all().await.expect("stop runtimes");
+}
+
+async fn bft_double_certification_rejection_inner() {
+    let mut harness = SimnetBuilder::new()
+        .node_count(NODE_COUNT)
+        .runtime_mode(NodeRuntimeMode::Full)
+        .leader_window_slots(LEADER_WINDOW)
+        .file_log(true)
+        .build()
+        .expect("build harness");
+
+    let all: Vec<usize> = (0..NODE_COUNT).collect();
+    let health_timeout = Duration::from_secs(30);
+    let active_timeout = Duration::from_secs(60);
+    let epoch_timeout = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
+
+    harness
+        .bootstrap_nodes(BasisPoints(100), 1_000, health_timeout)
+        .await
+        .expect("bootstrap simnet");
+
+    let scenario = harness.scenario();
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 1");
+
+    let sdk = scenario.sdk(harness.admin());
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
+    sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
+        .await
+        .expect("reserve tape");
+
+    // Epoch 1: write and certify track_e1 (`certified_epoch == Some(1)`).
+    let data_e1 = patterned_bytes(PAYLOAD_BYTES, 0x81);
+    let track_e1 = sdk
+        .write_track(&tape_key, &data_e1)
+        .await
+        .expect("write epoch 1 track");
+    let cert_e1 = scenario
+        .wait_for_certified_track(&track_e1.address(), Duration::from_secs(45))
+        .await
+        .expect("epoch 1 track certified");
+    assert!(cert_e1.is_certified());
+    assert_certified_in_epoch(&harness, track_e1.address(), EpochNumber(1), EpochNumber(1));
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 1 blocks");
+    let e1_tips = finalized_dag_tips(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(1),
+        GroupIndex(0),
+    )
+    .expect("epoch 1 finalized tips");
+    assert!(!e1_tips.is_empty());
+
+    // Advance to Epoch 2 and wait until active.
+    let epoch2_num = scenario
+        .self_advance_epoch(epoch_timeout)
+        .await
+        .expect("advance to epoch 2");
+    assert_eq!(epoch2_num, 2);
+    scenario
+        .wait_nodes_active(&all, active_timeout)
+        .await
+        .expect("all nodes active in epoch 2");
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("nodes caught up on epoch 2");
+
+    let epoch2 = scenario.read_epoch().await.expect("read epoch 2");
+    let group2 = scenario
+        .read_group(EpochNumber(2), GroupIndex(0))
+        .await
+        .expect("read epoch 2 group 0");
+
+    // Part A: a Byzantine leader in Epoch 2 packs a track already certified in Epoch 1.
+    let byz_mask = SpoolMask::first_n(14);
+    let byz_tracks = vec![BlockTrackEntry::new(track_e1.address(), byz_mask)];
+    let (byz_root, byz_receipts) = build_signed_receipts(
+        &harness,
+        EpochNumber(2),
+        GroupIndex(0),
+        &group2,
+        track_e1.address(),
+        track_e1.value_hash,
+        byz_mask,
+    );
+
+    let (byz_block_id, byz_proposer_id) = submit_signed_block_on_next_turn(
+        &harness,
+        &epoch2,
+        &group2,
+        &e1_tips,
+        byz_root,
+        &byz_tracks,
+        byz_receipts,
+        LEADER_WINDOW,
+    )
+    .await;
+
+    // Every honest peer must reject the prior-epoch double-certification block as Invalid.
+    wait_for_peer_verdict(
+        &harness,
+        EpochNumber(2),
+        GroupIndex(0),
+        byz_block_id,
+        byz_proposer_id,
+        BlockVerdict::Invalid,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    // Certify a genuine Epoch 2 track (`certified_epoch == Some(2)`) and verify
+    // no honest block cites `byz_block_id`.
+    let data_e2 = patterned_bytes(PAYLOAD_BYTES, 0x82);
+    let track_e2 = sdk
+        .write_track(&tape_key, &data_e2)
+        .await
+        .expect("write epoch 2 track");
+    let cert_e2 = scenario
+        .wait_for_certified_track(&track_e2.address(), Duration::from_secs(45))
+        .await
+        .expect("epoch 2 track certified");
+    assert!(cert_e2.is_certified());
+    assert_certified_in_epoch(&harness, track_e2.address(), EpochNumber(2), EpochNumber(2));
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest epoch 2 blocks");
+
+    let e2_blocks = harness.nodes()[0]
+        .context()
+        .store
+        .iter_group_blocks(EpochNumber(2), GroupIndex(0))
+        .expect("iter epoch 2 blocks");
+    for (bid, rec) in &e2_blocks {
+        if *bid == byz_block_id {
+            assert!(
+                !rec.finalized && rec.leader_count() == 1,
+                "prior-epoch double-cert block must stay unfinalized (depth={}, finalized={})",
+                rec.leader_count(),
+                rec.finalized
+            );
+        } else {
+            assert!(
+                !rec.parents.contains(&byz_block_id),
+                "honest Epoch 2 block at turn {} must not cite Invalid double-cert block",
+                rec.turn
+            );
+        }
+    }
+
+    // Part B: re-evaluating a valid Epoch 2 block carrying a track already certified
+    // earlier in Epoch 2 must stay Valid so replay never splits verifier views.
+    let e2_tips = finalized_dag_tips(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(2),
+        GroupIndex(0),
+    )
+    .expect("epoch 2 finalized tips");
+    assert!(!e2_tips.is_empty());
+
+    let replay_mask = SpoolMask::first_n(14);
+    let replay_tracks = vec![BlockTrackEntry::new(track_e2.address(), replay_mask)];
+    let (replay_root, replay_receipts) = build_signed_receipts(
+        &harness,
+        EpochNumber(2),
+        GroupIndex(0),
+        &group2,
+        track_e2.address(),
+        track_e2.value_hash,
+        replay_mask,
+    );
+
+    let (replay_block_id, replay_proposer_id) = submit_signed_block_on_next_turn(
+        &harness,
+        &epoch2,
+        &group2,
+        &e2_tips,
+        replay_root,
+        &replay_tracks,
+        replay_receipts,
+        LEADER_WINDOW,
+    )
+    .await;
+
+    wait_for_peer_verdict(
+        &harness,
+        EpochNumber(2),
+        GroupIndex(0),
+        replay_block_id,
+        replay_proposer_id,
+        BlockVerdict::Valid,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    // Wait briefly for any confirming turns, then verify deterministic scoring matches on all nodes.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    harness
+        .wait_ingest_current(active_timeout)
+        .await
+        .expect("ingest settled epoch 2 blocks");
+
+    let score0 = score_group_epoch(
+        &TapeBlockStore::new(&harness.nodes()[0].context().store),
+        EpochNumber(2),
+        GroupIndex(0),
+    )
+    .expect("score node 0");
+    for node in &harness.nodes()[1..] {
+        let s = score_group_epoch(
+            &TapeBlockStore::new(&node.context().store),
+            EpochNumber(2),
+            GroupIndex(0),
+        )
+        .expect("score peer node");
+        assert_eq!(s, score0, "node {} score must match node 0", node.id());
+    }
+
+    harness.stop_all().await.expect("stop runtimes");
+}
+
+async fn wait_until_late_in_epoch(
+    harness: &SimnetHarness,
+    epoch: &Epoch,
+    seconds_before_close: i64,
+) {
+    let target =
+        epoch.start_time + (epoch.preferences.epoch_duration.0 as i64) - seconds_before_close;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while harness
+        .chain()
+        .rpc()
+        .unix_timestamp()
+        .expect("unix_timestamp")
+        < target
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until late in epoch {}",
+            epoch.id.0
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn assert_certified_in_epoch(
+    harness: &SimnetHarness,
+    track: Address,
+    expected_registered: EpochNumber,
+    expected_certified: EpochNumber,
+) {
+    for node in harness.nodes() {
+        if !node.is_running() {
+            continue;
+        }
+        let info = node
+            .context()
+            .store
+            .get_object_info(track)
+            .expect("get_object_info")
+            .expect("object info present");
+        match info {
+            ObjectInfo::Valid {
+                registered_epoch,
+                certified_epoch,
+                ..
+            } => {
+                assert_eq!(
+                    registered_epoch, expected_registered,
+                    "node {} registered_epoch mismatch for {track}",
+                    node.id()
+                );
+                assert_eq!(
+                    certified_epoch,
+                    Some(expected_certified),
+                    "node {} certified_epoch mismatch for {track}",
+                    node.id()
+                );
+            }
+            other => panic!("node {} expected Valid ObjectInfo, got {other:?}", node.id()),
+        }
+    }
+}
+
+async fn assert_propose_prior_epoch_too_late(
+    harness: &SimnetHarness,
+    prior_epoch: EpochNumber,
+    window: u64,
+) {
+    let scenario = harness.scenario();
+    let prior = scenario
+        .read_epoch_at(prior_epoch)
+        .await
+        .expect("read prior epoch");
+    let prior_group = scenario
+        .read_group(prior_epoch, GroupIndex(0))
+        .await
+        .expect("read prior group 0");
+    let cur_slot = harness.chain().current_slot().await.expect("current slot");
+    let turn = cur_slot / window;
+    let spool = scheduled_leader(&prior.nonce, GroupIndex(0), turn, NODE_COUNT as u8);
+    let leader = find_node_by_address(harness, prior_group.spools[spool as usize].node);
+    let header = ProposeBlockHeader {
+        epoch: prior_epoch,
+        group: GroupIndex(0),
+        turn,
+        receipts_root: Hash::default(),
+        parent_count: 0,
+        track_count: 0,
+    };
+    let ix = build_propose_block_ix(
+        leader.vote_authority().into(),
+        header,
+        &[],
+        &[],
+    )
+    .expect("build prior epoch propose_block ix");
+    let err = harness
+        .chain()
+        .send_instructions_and_advance(leader.vote_keypair(), vec![ix], 0)
+        .await
+        .expect_err("ProposeBlock for prior epoch must fail immediately with TooLate");
+    let err_text = format!("{err:?}");
+    let too_late_hex = format!("0x{:x}", TapeError::TooLate as u32);
+    let too_late_custom = format!("Custom({})", TapeError::TooLate as u32);
+    assert!(
+        err_text.contains(&too_late_hex) || err_text.contains(&too_late_custom),
+        "expected TooLate ({too_late_hex}/{too_late_custom}), got: {err_text}"
+    );
+}
+
+fn build_signed_receipts(
+    harness: &SimnetHarness,
+    epoch: EpochNumber,
+    group_id: GroupIndex,
+    group: &tape_api::prelude::Group,
+    track: Address,
+    value_hash: Hash,
+    mask: SpoolMask,
+) -> (Hash, Vec<SignedTrackReceipt>) {
+    let msg = receipt_message(epoch, group_id, &track);
+    let mut receipts = Vec::new();
+    let mut sig_by_spool: HashMap<u8, Vec<u8>> = HashMap::new();
+    for spool in mask.iter_spools() {
+        let holder = find_node_by_address(harness, group.spools[usize::from(spool)].node);
+        let vote_key = SigningKey::Ed25519(
+            CryptoKeypair::from_solana_keypair(holder.vote_keypair()).expect("vote keypair"),
+        );
+        let signature = vote_key.sign_typed_deterministic(msg.as_ref());
+        sig_by_spool.insert(spool, signature.to_bytes());
+        receipts.push(SignedTrackReceipt {
+            epoch,
+            group: group_id,
+            spool_index: spool,
+            track,
+            value_hash,
+            signature,
+        });
+    }
+    let entries = [BlockTrackEntry::new(track, mask)];
+    let root = compute_receipts_root(&entries, |_, spool| sig_by_spool.get(&spool).cloned())
+        .expect("compute receipts_root");
+    (root, receipts)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_signed_block_on_next_turn(
+    harness: &SimnetHarness,
+    epoch: &Epoch,
+    group: &tape_api::prelude::Group,
+    parents: &[Hash],
+    receipts_root: Hash,
+    tracks: &[BlockTrackEntry],
+    receipts: Vec<SignedTrackReceipt>,
+    window: u64,
+) -> (Hash, usize) {
+    for attempt in 0..8u64 {
+        let slot_now = harness.chain().current_slot().await.expect("slot");
+        let turn = slot_now / window + 1 + attempt;
+        let target_slot = turn * window;
+        if slot_now < target_slot {
+            harness
+                .chain()
+                .rpc()
+                .warp_to_slot(target_slot)
+                .expect("warp to target turn slot");
+        }
+        let spool = scheduled_leader(&epoch.nonce, GroupIndex(0), turn, NODE_COUNT as u8);
+        let leader_addr = group.spools[usize::from(spool)].node;
+        let leader = find_node_by_address(harness, leader_addr);
+        let block_id = compute_block_id(
+            epoch.id,
+            GroupIndex(0),
+            turn,
+            spool,
+            &leader_addr,
+            &receipts_root,
+            parents,
+            tracks,
+        );
+        {
+            let ctx = leader.context();
+            let mut cache = ctx
+                .blocks
+                .cache()
+                .lock()
+                .expect("block cert cache lock");
+            cache.store_block_receipts(epoch.id, block_id, receipts.clone());
+            cache.set_block_verdict(epoch.id, GroupIndex(0), block_id, BlockVerdict::Valid);
+        }
+        let header = ProposeBlockHeader {
+            epoch: epoch.id,
+            group: GroupIndex(0),
+            turn,
+            receipts_root,
+            parent_count: parents.len() as u64,
+            track_count: tracks.len() as u64,
+        };
+        let ix = build_propose_block_ix(
+            leader.vote_authority().into(),
+            header,
+            parents,
+            tracks,
+        )
+        .expect("build propose_block ix");
+        if harness
+            .chain()
+            .send_instructions_and_advance(leader.vote_keypair(), vec![ix], 1)
+            .await
+            .is_ok()
+        {
+            return (block_id, leader.id());
+        }
+    }
+    panic!("failed to submit signed block on next turn");
+}
+
+async fn wait_for_peer_verdict(
+    harness: &SimnetHarness,
+    epoch: EpochNumber,
+    group: GroupIndex,
+    block_id: Hash,
+    proposer_id: usize,
+    expected: BlockVerdict,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut all_match = true;
+        for node in harness.nodes() {
+            if !node.is_running() || node.id() == proposer_id {
+                continue;
+            }
+            let verdict = node
+                .context()
+                .blocks
+                .cache()
+                .lock()
+                .expect("block cert cache lock")
+                .block_verdict(epoch, group, &block_id);
+            if verdict != Some(expected) {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let summary: Vec<String> = harness
+                .nodes()
+                .iter()
+                .filter(|n| n.is_running() && n.id() != proposer_id)
+                .map(|n| {
+                    let v = n
+                        .context()
+                        .blocks
+                        .cache()
+                        .lock()
+                        .expect("cache lock")
+                        .block_verdict(epoch, group, &block_id);
+                    format!("n{}={v:?}", n.id())
+                })
+                .collect();
+            panic!(
+                "timed out waiting for peers to reach {expected:?} for {block_id}: {}",
+                summary.join(", ")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn record_epoch_blocks(

@@ -31,7 +31,7 @@ use tape_recover::fetch::{FetchPool, FetchRes, FetchTrack};
 use tape_recover::limits::SpoolLimits;
 use tape_recover::track::{MissingTrack, TrackOrigin};
 use tape_rpc::Rpc;
-use tape_store::ops::SpoolOps;
+use tape_store::ops::{MetaOps, SpoolOps};
 use tape_store_api::Store;
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::sleep;
@@ -41,13 +41,14 @@ use tracing::{debug, warn};
 use crate::config::recovery::RecoveryConfig;
 use crate::context::NodeContext;
 use crate::core::error::NodeError;
-use crate::core::ingest::SLOT_MS;
+use crate::core::ingest::{store_caught_up_slot, SLOT_MS};
 use crate::features::spool::advance::{
     get_owned_and_warm_spools, get_warm_spools, get_worked_live_spools,
     start_new_epoch, sync_spool_states,
 };
 use crate::features::spool::error::SpoolError;
 use crate::features::spool::history::{hand_off_evicted, record_epoch_owners};
+use crate::features::spool::scan::{is_upload_live, scan_uploads};
 use crate::features::store::apply::REPAIR_GRACE_SLOTS;
 
 /// The spool manager's one task
@@ -61,6 +62,7 @@ pub struct SpoolManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     pub tasks: JoinSet<FetchRes>,
     pub cursors: HashMap<SpoolIndex, MissingTrack>,
     pub epoch: Option<EpochNumber>,
+    pub uploads_scanned: Option<EpochNumber>,
     pub warm_spools: Vec<SpoolIndex>,
     pub last_state: Option<Arc<ProtocolState>>,
     pub next_spool: usize,
@@ -96,6 +98,7 @@ where
             tasks,
             cursors,
             epoch: None,
+            uploads_scanned: None,
             warm_spools: Vec::new(),
             last_state: None,
             next_spool: 0,
@@ -153,7 +156,40 @@ where
         }
         self.last_state = Some(Arc::clone(&state));
         if self.context.is_at_tip() {
+            self.scan_epoch_uploads(&state);
             self.take_turns(&state, fold);
+        }
+    }
+
+    /// Once per epoch after the store catches up to the new epoch's start slot,
+    /// enqueue missing slices for uncertified carryover uploads on owned spools.
+    fn scan_epoch_uploads(&mut self, state: &ProtocolState) {
+        let epoch = state.epoch();
+        if self.uploads_scanned == Some(epoch) {
+            return;
+        }
+        if epoch.0 > 1 {
+            let progress = self.context.ingest.progress();
+            let caught_up = store_caught_up_slot(&progress, || {
+                self.context.store.get_sync_cursor()
+            });
+            match caught_up {
+                Ok(Some((_, slot))) if slot >= state.current.epoch.start_slot => {}
+                Ok(_) => return,
+                Err(error) => {
+                    warn!(%error, "spool: sync cursor read failed");
+                    return;
+                }
+            }
+        }
+        match scan_uploads(
+            &self.context.store,
+            state,
+            self.context.node_address(),
+            self.context.params().profile,
+        ) {
+            Ok(_) => self.uploads_scanned = Some(epoch),
+            Err(error) => warn!(%error, "spool: carryover upload scan failed"),
         }
     }
 
@@ -231,19 +267,19 @@ where
         let mut missing = track.missing_track;
         let failure = match outcome {
             Ok(()) => {
-                if missing.origin == TrackOrigin::Upload
-                    && track.track.is_coded()
-                    && track.track.is_registered()
-                {
+                if missing.origin == TrackOrigin::Upload {
                     let state = self.context.state();
-                    self.context.blocks.record_local_slice(
-                        &state,
-                        state.epoch(),
-                        missing.track,
-                        track.track.group,
-                        leaf_position(missing.spool).as_usize(),
-                        track.track.value_hash,
-                    );
+                    let epoch = state.epoch();
+                    if is_upload_live(store, missing.track, &track.track, epoch)? {
+                        self.context.blocks.record_local_slice(
+                            &state,
+                            epoch,
+                            missing.track,
+                            track.track.group,
+                            leaf_position(missing.spool).as_usize(),
+                            track.track.value_hash,
+                        );
+                    }
                 }
                 return Ok(store.delete_missing_track(&missing)?);
             }

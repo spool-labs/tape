@@ -1,4 +1,4 @@
-//! SIMD-0759 V2 transaction representation, wire codec, and txid hashing
+//! V2 transaction representation, wire codec, and txid hashing
 
 use solana_hash::Hash;
 use solana_message::compiled_instruction::CompiledInstruction;
@@ -42,7 +42,7 @@ pub fn encode_v2_message(message: &Message) -> Result<Vec<u8>, TxV2Error> {
         .map_err(|err| TxV2Error::MessageEncode(err.to_string()))
 }
 
-/// SIMD-0759 V2 transaction pairing a V1-layout message with typed signatures
+/// V2 transaction pairing a V1-layout message with typed signatures
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct V2Transaction {
     /// Transaction message (identical wire body to V1, prefixed with `0x82`)
@@ -52,11 +52,10 @@ pub struct V2Transaction {
 }
 
 impl V2Transaction {
-    /// Sign `message` into a SIMD-0759 V2 transaction using the supplied typed signers
+    /// Sign a message into a V2 transaction using the supplied typed signers
     ///
-    /// Matches every required signer slot `0..message.header.num_required_signatures` against
-    /// `message.account_keys`, signs the `0x82`-prefixed message bytes, and enforces the
-    /// `MAX_V2_TRANSACTION_SIZE` (8,192 B) SIMD-0742 wire limit.
+    /// Matches every required signer slot against the message account keys, signs
+    /// the 0x82-prefixed message bytes, and enforces the V2 transaction size limit.
     pub fn try_new(
         message: Message,
         signers: &[&dyn Signer],
@@ -225,9 +224,9 @@ impl V2Transaction {
 
     /// Construct a validated V2 transaction from a message and typed signatures
     ///
-    /// Checks that the signature count matches `message.header.num_required_signatures`,
-    /// every signature has valid byte lengths, and the total wire length fits within
-    /// `MAX_V2_TRANSACTION_SIZE` (8,192 bytes).
+    /// Checks that the signature count matches the message header, every signature
+    /// has valid byte lengths, and the total wire length fits within the V2
+    /// transaction size limit.
     pub fn try_from_parts(
         message: Message,
         signatures: Vec<TypedSignature>,
@@ -364,7 +363,7 @@ impl V2Transaction {
         Ok(self.len()? == 0)
     }
 
-    /// Derive the SIMD-0759 V2 transaction identifier (`[blake3_hash || 0xff * 32]`)
+    /// Derive the V2 transaction identifier (32-byte BLAKE3 hash followed by 32 0xff bytes)
     pub fn txid(&self) -> Result<Txid, TxV2Error> {
         let message_bytes = self.message_bytes()?;
         Ok(Txid::from_v2_hash(v2_message_hash(&message_bytes)))
@@ -627,7 +626,7 @@ mod tests {
         let exact_ix = Instruction::new_with_bytes(program, &vec![0xaa; exact_payload_len], vec![]);
         let exact_msg = sample_message(&payer, TransactionConfig::empty(), &[exact_ix]);
         let exact_tx =
-            V2Transaction::try_from_parts(exact_msg, vec![pq.clone()]).expect("exact 8192 B fits");
+            V2Transaction::try_from_parts(exact_msg, vec![pq.clone()]).expect("max-size V2 tx fits");
         assert_eq!(exact_tx.len().expect("len"), MAX_V2_TRANSACTION_SIZE);
 
         let exact_raw = exact_tx.to_bytes().expect("encode exact");
@@ -669,7 +668,7 @@ mod tests {
         ));
     }
 
-    // Domain-separated BLAKE3 hash matches explicit SIMD-0759 formula
+    // Domain-separated BLAKE3 hash matches the V2 message hash formula
     #[test]
     fn message_hash() {
         let sample = [0x82, 0x01, 0x00, 0x00];
@@ -868,7 +867,7 @@ mod tests {
         ));
     }
 
-    // try_new rejects V2 transactions exceeding MAX_V2_TRANSACTION_SIZE (8,192 B)
+    // try_new rejects V2 transactions exceeding the V2 transaction size limit
     #[test]
     fn try_new_rejects_oversized_transaction() {
         let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 payer");
@@ -882,9 +881,9 @@ mod tests {
 
         let exact_ix = Instruction::new_with_bytes(program, &vec![0xaa; exact_payload], vec![]);
         let exact_msg = sample_message(&payer_pubkey, TransactionConfig::empty(), &[exact_ix]);
-        let exact_tx = V2Transaction::try_new(exact_msg, &[&payer]).expect("8192 B tx fits");
+        let exact_tx = V2Transaction::try_new(exact_msg, &[&payer]).expect("max-size V2 tx fits");
         assert_eq!(exact_tx.len().expect("len"), MAX_V2_TRANSACTION_SIZE);
-        exact_tx.verify().expect("verify 8192 B tx");
+        exact_tx.verify().expect("verify max-size V2 tx");
 
         let over_ix = Instruction::new_with_bytes(program, &vec![0xaa; exact_payload + 1], vec![]);
         let over_msg = sample_message(&payer_pubkey, TransactionConfig::empty(), &[over_ix]);

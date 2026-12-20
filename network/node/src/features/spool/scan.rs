@@ -16,11 +16,13 @@
 //!   add it to the list as an upload
 //! ```
 
+use tape_core::encoding::ErasureCode;
 use tape_core::erasure::leaf_position;
 use tape_core::spooler::{GroupFold, VirtualGroup};
 use tape_core::track::types::CompressedTrack;
-use tape_core::types::{SpoolIndex, WallTime};
+use tape_core::types::{EpochNumber, SpoolIndex, WallTime};
 use tape_crypto::address::Address;
+use tape_protocol::ProtocolState;
 use tape_recover::limits::SpoolLimits;
 use tape_recover::state::{
     get_groups_to_scan, get_scan_position, get_states_after_page,
@@ -32,6 +34,9 @@ use tape_store::ops::{
 use tape_store::TapeStore;
 use tape_store_api::Store;
 
+use crate::features::block::{
+    is_stored_track_certifiable, min_certifiable_epoch, owned_group_positions,
+};
 use crate::features::spool::error::SpoolError;
 
 /// Add one page of a live spool's tracks to its missing_list, while any of
@@ -64,25 +69,26 @@ pub fn scan_next_page<Db: Store>(
 
 /// Upload-repair hook: when we own the spool and lack the track's `track_data`
 /// or our slice, enqueue a `TrackOrigin::Upload` missing-track entry at `now`.
-/// A missing track the scan already added stays as it is.
+/// Returns `true` when a new entry was inserted.
 pub fn add_uploaded_track<Db: Store>(
     store: &TapeStore<Db>,
     spool: SpoolIndex,
     address: Address,
     track: &CompressedTrack,
     now: WallTime,
-) -> Result<(), SpoolError> {
+) -> Result<bool, SpoolError> {
     let Some(state) = store.get_spool_state(spool)? else {
-        return Ok(());
+        return Ok(false);
     };
     if state.is_lost() || !is_track_missing(store, spool, address, track)? {
-        return Ok(());
+        return Ok(false);
     }
     if store.has_missing_track(spool, address)? {
-        return Ok(());
+        return Ok(false);
     }
     let uploaded = MissingTrack::new_upload(spool, address, now);
-    Ok(store.put_missing_track(&uploaded)?)
+    store.put_missing_track(&uploaded)?;
+    Ok(true)
 }
 
 /// Whether this node lacks a track's track_data or, for a coded track, the
@@ -112,6 +118,57 @@ pub fn is_track_live<Db: Store>(
     }
     let tape = store.get_tape(track.tape)?;
     Ok(!track_has_left(tape.as_ref(), track))
+}
+
+/// Whether an uncertified coded upload is still certifiable in `epoch`.
+pub fn is_upload_live<Db: Store>(
+    store: &TapeStore<Db>,
+    address: Address,
+    track: &CompressedTrack,
+    epoch: EpochNumber,
+) -> Result<bool, SpoolError> {
+    Ok(is_stored_track_certifiable(store, address, track, epoch)?)
+}
+
+/// Enqueue missing slices for uncertified carryover tracks on owned spools as
+/// uploads so abandoned uploads never block handover readiness.
+pub fn scan_uploads<Db: Store>(
+    store: &TapeStore<Db>,
+    state: &ProtocolState,
+    me: Address,
+    profile: ErasureCode,
+) -> Result<usize, SpoolError> {
+    let epoch = state.epoch();
+    let Some(fold) = (!epoch.is_zero()).then(|| state.fold()).flatten() else {
+        return Ok(0);
+    };
+
+    let owned = owned_group_positions(state, me, profile);
+    if owned.is_empty() {
+        return Ok(0);
+    }
+
+    let now = WallTime::now();
+    let mut enqueued = 0usize;
+    let min_epoch = min_certifiable_epoch(epoch);
+    for (_, address) in store.iter_uncertified_tracks_in_epoch_range(min_epoch, epoch)? {
+        let Some(track) = store.get_track(address)? else {
+            continue;
+        };
+        let Some(positions) = owned.get(&fold.live_group(track.group)) else {
+            continue;
+        };
+        if !is_upload_live(store, address, &track, epoch)? {
+            continue;
+        }
+        for &pos in positions {
+            if add_uploaded_track(store, track.group.spool_at(pos), address, &track, now)? {
+                enqueued += 1;
+            }
+        }
+    }
+
+    Ok(enqueued)
 }
 
 /// Handover missing tracks, added at `now`, for the page's tracks that are
@@ -293,9 +350,9 @@ mod tests {
         let held = track_of(&store, tracks[1]);
 
         let added = add_uploaded_track(&store, spool, tracks[0], &lacking, now);
-        added.expect("hook");
+        assert!(added.expect("hook"));
         let added = add_uploaded_track(&store, spool, tracks[1], &held, now);
-        added.expect("hook");
+        assert!(!added.expect("hook"));
 
         let page = listed(&store);
         assert_eq!(page.len(), 1);
@@ -307,7 +364,94 @@ mod tests {
         let lost = SpoolState { lost_at, ..SpoolState::new_scanning() };
         store.put_spool_states(&[(spool, lost)]).expect("lose");
         let later = track_of(&store, tracks[2]);
-        add_uploaded_track(&store, spool, tracks[2], &later, now).expect("hook");
+        assert!(!add_uploaded_track(&store, spool, tracks[2], &later, now).expect("hook"));
         assert!(!store.has_missing_track(spool, tracks[2]).expect("listed"));
+    }
+
+    #[tokio::test]
+    async fn carryover_enqueues_upload_never_handover() {
+        use tape_core::track::types::TrackState;
+        use tape_core::types::SlotNumber;
+        use tape_store::ops::ObjectInfoOps;
+        use tape_store::types::ObjectInfo;
+
+        use crate::features::spool::fixture::{lacking, Peers};
+
+        let lacking = lacking(Peers::Serve).await;
+        let state = lacking.ctx.state();
+        let current_epoch = state.epoch();
+        let stored_spool = lacking.stored();
+
+        lacking
+            .ctx
+            .store
+            .put_spool_states(&[(stored_spool, SpoolState::new_scanning())])
+            .expect("mark spool owned");
+
+        let mut reg_track = lacking.track.track;
+        reg_track.state = TrackState::Registered as u8;
+        lacking
+            .ctx
+            .store
+            .put_track(lacking.address, reg_track)
+            .expect("put registered track");
+        lacking
+            .ctx
+            .store
+            .put_object_info(
+                lacking.address,
+                ObjectInfo::Valid {
+                    track_address: lacking.address,
+                    registered_epoch: current_epoch.prev(),
+                    certified_epoch: None,
+                    slot: SlotNumber(95),
+                },
+            )
+            .expect("put object info");
+        lacking
+            .ctx
+            .store
+            .put_uncertified_track(current_epoch.prev(), lacking.address)
+            .expect("index uncertified track");
+
+        let enqueued = scan_uploads(
+            &lacking.ctx.store,
+            &state,
+            lacking.ctx.node_address(),
+            TAPENET_PROFILE,
+        )
+        .expect("enqueue carryover");
+        assert_eq!(enqueued, 1);
+
+        let missing = lacking
+            .ctx
+            .store
+            .get_missing_track(stored_spool, lacking.address)
+            .expect("read missing track")
+            .expect("carryover track enqueued");
+        assert_eq!(
+            missing.origin,
+            TrackOrigin::Upload,
+            "carryover uncertified tracks must never be enqueued as Handover"
+        );
+        assert!(
+            !lacking
+                .ctx
+                .store
+                .has_handover_tracks(lacking.spool, lacking.fold)
+                .expect("check handover"),
+            "carryover uncertified tracks must not block SyncSpool handover readiness"
+        );
+
+        assert_eq!(
+            scan_uploads(
+                &lacking.ctx.store,
+                &state,
+                lacking.ctx.node_address(),
+                TAPENET_PROFILE,
+            )
+            .expect("second scan"),
+            0
+        );
     }
 }

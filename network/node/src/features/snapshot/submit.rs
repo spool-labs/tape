@@ -460,17 +460,11 @@ mod tests {
             .build()
             .await
             .expect("build harness");
-        let state = harness.ctx_for(0).state();
-        let grace_end = state
-            .current
-            .epoch
-            .start_slot
-            .0
-            .saturating_add(state.system.effective_close_grace_slots());
+        let start_slot = harness.ctx_for(0).state().current.epoch.start_slot;
         harness
             .rpc()
-            .warp_to_slot(grace_end + 1)
-            .expect("warp past close grace");
+            .warp_to_slot(start_slot.0)
+            .expect("warp to epoch start slot");
         harness
     }
 

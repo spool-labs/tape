@@ -1,4 +1,4 @@
-//! Live end-to-end SIMD-0759 (ML-DSA-44 V2) + SIMD-0742 (>4 KiB) smoke test
+//! Live end-to-end V2 (ML-DSA-44) and large-transaction smoke test
 //! against Solana Edgenet (`https://edgenet.solana.com`).
 //!
 //! Marked `#[ignore]` so offline `cargo test` never hits the network.
@@ -116,7 +116,7 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
     let funded = wait_for_balance(&rpc, &payer_addr, 50_000_000).await;
     println!("ML-DSA-44 payer funded: {funded} lamports");
 
-    // 3. Standard ML-DSA-44 V2 transfer (< 4 KiB)
+    // 3. Standard ML-DSA-44 V2 transfer (within V1 size limit)
     let latest = rpc.get_latest_blockhash().await.expect("get_latest_blockhash");
     let ix = system_transfer_ix(payer_pubkey, recipient_pubkey, 10_000_000, 0);
     let msg = V1Message::try_compile_with_config(
@@ -182,7 +182,7 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
     );
     println!("tape-replay decoded V2 ML-DSA-44 tx #1 from live Edgenet block {}", confirmed.slot);
 
-    // 4. Oversized (> 4,096 B, SIMD-0742) ML-DSA-44 V2 transfer (~5.2 KiB)
+    // 4. Large ML-DSA-44 V2 transfer (above V1 size limit, within V2 limit)
     let latest2 = rpc.get_latest_blockhash().await.expect("get_latest_blockhash #2");
     let big_ix = system_transfer_ix(payer_pubkey, recipient_pubkey, 5_000_000, 42);
     let big_msg = V1Message::try_compile_with_config(
@@ -200,10 +200,10 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
     let big_len = big_wire.len().expect("big len");
     assert!(
         big_len > 4096 && big_len <= 8192,
-        "expected SIMD-0742 size in (4096, 8192], got {big_len}"
+        "expected V2 transaction size between V1 and V2 limits, got {big_len}"
     );
     let expected_big_txid = big_wire.txid().expect("expected big txid");
-    println!("V2 ML-DSA-44 SIMD-0742 tx #2: {big_len} bytes, hex txid: {expected_big_txid}");
+    println!("Large V2 ML-DSA-44 tx #2: {big_len} bytes, hex txid: {expected_big_txid}");
 
     let landed_big = rpc
         .send_and_confirm_wire_transaction(
@@ -213,7 +213,7 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
             false,
         )
         .await
-        .expect("send_and_confirm_wire_transaction #2 (>4 KiB)");
+        .expect("send_and_confirm_wire_transaction #2 (large V2 tx)");
     assert_eq!(landed_big, expected_big_txid);
     assert_eq!(Txid::parse_str(&landed_big.to_string()), Some(expected_big_txid));
 
@@ -224,18 +224,18 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
     let block2 = rpc
         .get_block(confirmed2.slot)
         .await
-        .expect("get_block #2 (>4 KiB V2 tx)");
+        .expect("get_block #2 (large V2 tx)");
     let found2 = block2
         .transactions
         .as_deref()
         .unwrap_or_default()
         .iter()
         .any(|tx| tx.transaction.txid == Some(landed_big));
-    assert!(found2, "tape-replay did not find >4 KiB V2 txid in slot {}", confirmed2.slot);
+    assert!(found2, "tape-replay did not find large V2 txid in slot {}", confirmed2.slot);
     let final_bal = get_lamports(&rpc, &recipient_addr).await;
     assert_eq!(final_bal, 15_000_000);
     println!(
-        "SUCCESS: >4 KiB ({big_len} B) ML-DSA-44 V2 tx confirmed & replayed from live Edgenet slot {} (recipient balance: {final_bal} lamports)",
+        "SUCCESS: large ({big_len} B) ML-DSA-44 V2 tx confirmed & replayed from live Edgenet slot {} (recipient balance: {final_bal} lamports)",
         confirmed2.slot
     );
 }

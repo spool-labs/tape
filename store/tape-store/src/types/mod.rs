@@ -20,7 +20,7 @@ pub use keys::{
     AuditKey, BlockKey, BlockTurnKey, EpochKey, EventLogKey, LedgerReservationKey,
     MultipartPartChunkKey, MultipartPartKey, ObjectListKey, PendingWriteChunkKey, PendingWriteKey,
     PolicyRuleKey, RemovalKey, ShareByReaderKey, ShareKey, SliceKey, SnapshotArtifactKey,
-    TrackLookupKey, UnitKey,
+    TrackLookupKey, UncertifiedTrackKey, UnitKey,
 };
 
 // Re-export value types

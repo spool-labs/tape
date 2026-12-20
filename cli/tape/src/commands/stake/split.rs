@@ -187,7 +187,7 @@ pub async fn run_split(ctx: &Context, args: SplitArgs) -> Result<SplitOutput> {
             rpc.tx_version(),
         ) {
             return Err(Error::Invalid(
-                "split transaction with these signers exceeds the 8,192-byte wire size limit"
+                "split transaction with these signers exceeds the transaction size limit"
                     .into(),
             ));
         }

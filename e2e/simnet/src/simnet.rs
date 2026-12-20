@@ -65,11 +65,6 @@ impl SimnetBuilder {
         self
     }
 
-    pub fn close_grace_slots(mut self, close_grace_slots: u64) -> Self {
-        self.config.close_grace_slots = close_grace_slots;
-        self
-    }
-
     pub fn file_log(mut self, enabled: bool) -> Self {
         self.config.file_log = enabled;
         self

@@ -112,6 +112,13 @@ impl TestNode {
         self.app_config.challenge.enabled = enabled;
     }
 
+    /// Override recovery scan pacing for this node alone. Takes effect on start.
+    pub fn set_recovery_pacing(&mut self, wake_secs: u64, scan_page: usize, turns_per_wake: usize) {
+        self.app_config.recovery.wake_secs = wake_secs;
+        self.app_config.recovery.scan_page = scan_page;
+        self.app_config.recovery.turns_per_wake = turns_per_wake;
+    }
+
     pub fn id(&self) -> usize {
         self.id
     }

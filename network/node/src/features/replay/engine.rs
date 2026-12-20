@@ -20,10 +20,7 @@ pub type ReplayPersistFn<Db> =
 pub struct ReplayEngine<'a, Db: Store> {
     store: &'a TapeStore<Db>,
     current_epoch: EpochNumber,
-    // The newest epoch the store took from a snapshot. A replayed block's
-    // events of that epoch and earlier are already in the store.
     snapshot_epoch: Option<EpochNumber>,
-    // The network's profile, certification quorum, and close-out grace window.
     params: ApplyParams,
 }
 

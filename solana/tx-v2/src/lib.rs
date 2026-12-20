@@ -1,6 +1,6 @@
-//! Solana SIMD-0759 V2 transaction wire codec
+//! Solana V2 transaction wire codec
 //!
-//! Provides wire encoding, decoding, and txid derivation for SIMD-0759 V2
+//! Provides wire encoding, decoding, and txid derivation for V2
 //! transactions with typed signatures alongside Legacy, V0, and V1
 //! `VersionedTransaction` payloads.
 
@@ -14,16 +14,16 @@ pub use signature::{SignatureScheme, TypedSignature, TypedSignatures};
 pub use v2::{encode_v2_message, v2_message_hash, V2Transaction};
 pub use wire::WireTransaction;
 
-/// Wire version prefix byte for SIMD-0385 V1 messages (129)
+/// Wire version prefix byte for V1 messages (129)
 pub const V1_VERSION_PREFIX: u8 = 0x81;
 
-/// Wire version prefix byte for SIMD-0759 V2 messages (130)
+/// Wire version prefix byte for V2 messages (130)
 pub const V2_VERSION_PREFIX: u8 = 0x82;
 
 /// Maximum serialized size of a V1 transaction in bytes
 pub const MAX_V1_TRANSACTION_SIZE: usize = 4096;
 
-/// Maximum serialized size of a V2 transaction in bytes (SIMD-0742)
+/// Maximum serialized size of a V2 transaction in bytes
 pub const MAX_V2_TRANSACTION_SIZE: usize = 8192;
 
 /// Serialized size of an Ed25519 signature in bytes

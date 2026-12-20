@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use tape_api::genesis::GenesisConfig;
-use tape_core::block::LOCALNET_CLOSE_GRACE_SLOTS;
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::thresholds::{validate_profile, ThresholdError, TrustModel};
 
@@ -37,7 +36,6 @@ impl LocalnetConfig {
             trust_model: self.trust_model,
             committee_size: u64::from(profile.n()),
             leader_window_slots: localnet.leader_window_slots,
-            close_grace_slots: LOCALNET_CLOSE_GRACE_SLOTS,
             ..localnet
         })
     }

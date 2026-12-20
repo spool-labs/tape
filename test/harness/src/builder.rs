@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use tape_api::program::tapedrive;
-use tape_core::block::SIMNET_CLOSE_GRACE_SLOTS;
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::system::EpochPhase;
 use tape_core::thresholds::TrustModel;
@@ -92,7 +91,6 @@ impl ChainHarness {
 pub struct ChainHarnessBuilder {
     profile: ErasureCode,
     trust_model: TrustModel,
-    close_grace_slots: u64,
     node_count: usize,
     epoch: EpochNumber,
     phase: EpochPhase,
@@ -117,7 +115,6 @@ impl Default for ChainHarnessBuilder {
         Self {
             profile: TAPENET_PROFILE,
             trust_model: TrustModel::Permissionless,
-            close_grace_slots: SIMNET_CLOSE_GRACE_SLOTS,
             node_count: DEFAULT_NODES,
             epoch: DEFAULT_EPOCH,
             phase: EpochPhase::Active,
@@ -362,7 +359,6 @@ impl ChainHarnessBuilder {
         Ok(HarnessSpec {
             profile: self.profile,
             trust_model: self.trust_model,
-            close_grace_slots: self.close_grace_slots,
             epoch: self.epoch,
             phase: self.phase,
             last_epoch: self.last_epoch.unwrap_or_else(default_last_epoch),

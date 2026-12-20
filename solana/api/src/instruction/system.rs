@@ -25,7 +25,6 @@ pub struct CreateSystem {
     pub max_epoch_duration: EpochDuration,
     pub profile: EncodingProfile,
     pub trust_model: u64,
-    pub close_grace_slots: u64,
 }
 
 #[repr(C)]
@@ -83,7 +82,6 @@ pub fn build_create_system_ix(
             max_epoch_duration: config.max_epoch_duration,
             profile: config.profile.into(),
             trust_model: config.trust_model.into(),
-            close_grace_slots: config.close_grace_slots,
         }.to_bytes(),
     }
 }

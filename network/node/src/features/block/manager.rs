@@ -20,15 +20,15 @@
 //! Responsibilities:
 //! 1. Flush locally signed slice receipts (signed with `vote_authority`)
 //!    in 100ms batches to the 19 group peers.
-//! 2. Admit incoming peer receipts only for current-epoch `Registered` coded tracks
+//! 2. Admit incoming peer receipts only for certifiable registered coded tracks
 //!    (isolating not-yet-ingested track addresses in a small evictable staging buffer).
-//! 3. Verify incoming `BlockProposed` `receipts_root` commitments (local fast path,
-//!    falling back to `GET /v1/blocks/{block_id}` from the proposer and endorsing peers).
-//! 4. On each scheduled leader turn (`turn = curr_slot / leader_window_slots`):
-//!    - Merge up to 8 locally-valid block tips (`unfinalized_tips`).
-//!    - Pack up to 36 uncertified ready tracks (`>= certify` valid receipts) in active epochs.
-//!    - Emit empty confirmation blocks ONLY when `has_unfinalized_tracks` is true (including
-//!      during previous-epoch close-out grace) and emit zero transactions when idle.
+//! 3. Verify incoming block receipts commitments (local fast path, falling back
+//!    to fetching bundles from the proposer and endorsing peers).
+//! 4. On each scheduled leader turn:
+//!    - Merge up to 8 locally-valid block tips.
+//!    - Pack up to 36 uncertified ready tracks.
+//!    - Emit empty confirmation blocks only while unfinalized tracks remain,
+//!      and emit zero transactions when idle.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -36,7 +36,6 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use tape_api::errors::TapeError;
-use tape_api::program::TrackAddress;
 use tape_blocks::{
     compute_receipts_root, fold_cross_epoch_parents, has_unfinalized_tracks, seal_epoch_lineage,
     tracks_in_ancestors, unfinalized_tips, EpochLineage,
@@ -45,7 +44,6 @@ use tape_core::block::{
     compute_block_id, receipt_message, scheduled_leader, BlockTrackEntry,
     DEFAULT_LEADER_WINDOW_SLOTS, MAX_TRACKS_PER_BLOCK,
 };
-use tape_core::snapshot::replay::ReplayableEvent;
 use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::types::{EpochNumber, SlotNumber};
 use tape_crypto::{Address, Hash};
@@ -53,7 +51,9 @@ use tape_protocol::api::{GetBlockReq, SignedTrackReceipt, SubmitBlockReceiptsReq
 use tape_protocol::{Api, EpochBundle, ProtocolState};
 use tape_replay::ParsedInstruction;
 use tape_rpc::Rpc;
-use tape_store::ops::{BlockOps, EventLogOps, MetaOps, ObjectInfoOps, SliceOps, TapeBlockStore, TrackOps};
+use tape_store::ops::{
+    BlockOps, MetaOps, ObjectInfoOps, SliceOps, TapeBlockStore, TrackOps,
+};
 use tape_store::types::ObjectInfo;
 use tape_store_api::Store;
 use tokio::sync::{broadcast, mpsc};
@@ -68,11 +68,16 @@ use crate::core::error::NodeError;
 use crate::core::ingest::store_caught_up_slot;
 use crate::features::block::cache::{BlockVerdict, MAX_OUTBOUND_QUEUE, MAX_TRACKS_PER_GROUP};
 use crate::features::block::handle::IncomingReceipts;
+use crate::features::block::{
+    is_certifiable_epoch, is_stored_track_certifiable, min_certifiable_epoch,
+    owned_group_positions,
+};
 use crate::features::ingest::ingestor::ParsedBlock;
 
 const BLOCK_MANAGER_TICK: Duration = Duration::from_millis(200);
 const OUTBOUND_FLUSH_TICK: Duration = Duration::from_millis(100);
 const PULL_PEER_COOLDOWN: Duration = Duration::from_secs(10);
+
 /// Maximum receipts per outbound batch push so ML-DSA-44 batches stay well under the HTTP body limit.
 const MAX_RECEIPTS_PER_PUSH: usize = 512;
 
@@ -83,7 +88,7 @@ pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     cancel: CancellationToken,
     submitted_turns: HashSet<(EpochNumber, GroupIndex, u64)>,
     pull_attempts: HashMap<(EpochNumber, Hash, Address), Instant>,
-    reseeded_local_receipts: bool,
+    receipts_emitted: Option<EpochNumber>,
 }
 
 impl<Db, Cluster, Blockchain> BlockManager<Db, Cluster, Blockchain>
@@ -105,7 +110,7 @@ where
             cancel,
             submitted_turns: HashSet::new(),
             pull_attempts: HashMap::new(),
-            reseeded_local_receipts: false,
+            receipts_emitted: None,
         }
     }
 
@@ -251,9 +256,10 @@ where
             if spool_idx >= width {
                 continue;
             }
-            let Some(bundle) = bundle_for_epoch(&state, receipt.epoch) else {
+            if receipt.epoch != state.current.epoch.id {
                 continue;
-            };
+            }
+            let bundle = &state.current;
             let Some(group) = bundle.groups().iter().find(|g| g.id == receipt.group) else {
                 continue;
             };
@@ -267,7 +273,8 @@ where
                 }
             }
 
-            let admission = self.track_admission(receipt.epoch, receipt.track, receipt.value_hash);
+            let admission =
+                self.track_admission(receipt.epoch, receipt.group, receipt.track, receipt.value_hash);
             if matches!(admission, TrackAdmission::Reject) {
                 continue;
             }
@@ -433,16 +440,6 @@ where
             return Ok(());
         }
 
-        // Once after startup catch-up (when the durable store has caught up to all
-        // produced blocks dispatched by ingest), re-seed in-memory receipts for any
-        // uncertified `Registered` tracks whose local slice is already persisted on disk.
-        if !self.reseeded_local_receipts && sync_slot.0 >= progress.last_produced_dispatched_slot()
-        {
-            self.reseed_local_receipts(&state, curr_slot)?;
-            self.reseeded_local_receipts = true;
-        }
-
-        let close_grace = state.system.effective_close_grace_slots();
         let min_retained_epoch = state
             .previous
             .as_ref()
@@ -457,35 +454,20 @@ where
             cache.prune_before_epoch(min_retained_epoch);
         }
 
-        let grace_end = state
-            .current
-            .epoch
-            .start_slot
-            .0
-            .saturating_add(close_grace);
-
-        // Previous epoch close-out grace: keep packing any remaining ready previous-epoch
-        // tracks and confirming unfinalized tips until grace ends.
-        if let Some(prev) = state.previous.as_ref() {
-            if !prev.epoch.id.is_zero() && curr_slot.0 <= grace_end {
-                self.process_epoch_turn(&state, prev, curr_slot, caught_up_slot, true)
-                    .await?;
+        // Wait until the store has caught up through the new epoch's start slot so
+        // all previous-epoch blocks and the epoch advance have been applied.
+        if current_epoch.0 <= 1 || caught_up_slot >= state.current.epoch.start_slot {
+            if self.receipts_emitted != Some(current_epoch)
+                && sync_slot.0 >= progress.last_produced_dispatched_slot()
+            {
+                let (_, completed) = self.emit_local_receipts(&state)?;
+                if completed {
+                    self.receipts_emitted = Some(current_epoch);
+                }
             }
-        }
 
-        // Current epoch: gate Epoch > 1 proposals until close-out grace has passed and
-        // the durable store has caught up through `grace_end`.
-        let can_propose_current =
-            current_epoch.0 <= 1 || (curr_slot.0 > grace_end && caught_up_slot.0 >= grace_end);
-        if current_epoch.0 <= 1 || caught_up_slot.0 >= grace_end {
-            self.process_epoch_turn(
-                &state,
-                &state.current,
-                curr_slot,
-                caught_up_slot,
-                can_propose_current,
-            )
-            .await?;
+            self.process_epoch_turn(&state, &state.current, curr_slot, caught_up_slot)
+                .await?;
         }
 
         Ok(())
@@ -497,14 +479,11 @@ where
         bundle: &EpochBundle,
         curr_slot: SlotNumber,
         caught_up_slot: SlotNumber,
-        can_propose: bool,
     ) -> Result<(), NodeError> {
-        let current_epoch = state.current.epoch.id;
         let epoch = bundle.epoch.id;
         let width = self.context.params().n();
         let certify = self.context.params().thresholds.certify as u32;
         let me = self.context.node_address();
-        let is_closeout = epoch != current_epoch;
 
         let leader_window = effective_leader_window(bundle.epoch.preferences.leader_window_slots);
         let turn = curr_slot.0 / leader_window;
@@ -557,10 +536,6 @@ where
                         )
                         .await;
                 }
-            }
-
-            if !can_propose {
-                continue;
             }
 
             let leader_spool = scheduled_leader(&bundle.epoch.nonce, group.id, turn, width as u8);
@@ -630,7 +605,7 @@ where
                 if already_covered.contains(&track) {
                     continue;
                 }
-                match self.track_packability(epoch, track, receipt_vh)? {
+                match self.track_packability(epoch, group.id, track, receipt_vh)? {
                     TrackPackability::Packable => {
                         tracks.push(BlockTrackEntry::new(track, mask));
                     }
@@ -697,7 +672,6 @@ where
                 "propose_block",
                 submit_propose_block(
                     &self.context,
-                    current_epoch,
                     epoch,
                     group.id,
                     turn,
@@ -718,7 +692,6 @@ where
                         leader_spool,
                         parents = parents.len(),
                         tracks = tracks.len(),
-                        closeout = is_closeout,
                         %txid,
                         "block proposed"
                     );
@@ -891,8 +864,6 @@ where
         let Some(bundle) = bundle_for_epoch(&state, block_epoch) else {
             return ParentCheck::Pending;
         };
-        let close_grace = state.system.effective_close_grace_slots();
-        let block_grace_end = bundle.epoch.start_slot.0.saturating_add(close_grace);
 
         let caught_up_slot = match caught_up_slot_override {
             Some(slot) => slot,
@@ -905,7 +876,7 @@ where
         };
 
         if caught_up_slot < block_slot
-            || (block_epoch.0 > 1 && caught_up_slot.0 < block_grace_end)
+            || (block_epoch.0 > 1 && caught_up_slot < bundle.epoch.start_slot)
         {
             return ParentCheck::Pending;
         }
@@ -1046,7 +1017,7 @@ where
                 self.clear_pull_attempts(block_id);
                 return false;
             }
-            match self.track_epoch_status(epoch, entry.track) {
+            match self.track_epoch_status(epoch, group, entry.track) {
                 TrackEpochStatus::ValidForEpoch => {}
                 TrackEpochStatus::UnknownYet => {
                     has_unknown_track = true;
@@ -1241,7 +1212,7 @@ where
         // Pre-classify admission outside the cache lock.
         let admissions: Vec<TrackAdmission> = canonical_bundle
             .iter()
-            .map(|r| self.track_admission(epoch, r.track, r.value_hash))
+            .map(|r| self.track_admission(epoch, group, r.track, r.value_hash))
             .collect();
 
         let mut newly_flagged = Vec::new();
@@ -1289,7 +1260,7 @@ where
         let mut to_promote = Vec::new();
         let mut to_drop = Vec::new();
         for (track, value_hash) in staged {
-            match self.track_admission(epoch, track, value_hash) {
+            match self.track_admission(epoch, group, track, value_hash) {
                 TrackAdmission::CurrentRegistered => to_promote.push(track),
                 TrackAdmission::Reject => to_drop.push(track),
                 TrackAdmission::UnknownYet => {}
@@ -1325,50 +1296,52 @@ where
             .map(|t| t.value_hash)
     }
 
+    fn fold_for_epoch(&self, epoch: EpochNumber) -> Option<GroupFold> {
+        let state = self.context.state();
+        let bundle = bundle_for_epoch(&state, epoch)?;
+        GroupFold::new(effective_total_groups(bundle))
+    }
+
     fn track_admission(
         &self,
         epoch: EpochNumber,
+        group: GroupIndex,
         track: Address,
         receipt_vh: Hash,
     ) -> TrackAdmission {
-        if let Ok(Some(track_info)) = self.context.store.get_track(track) {
-            if !track_info.is_coded()
-                || !track_info.is_registered()
-                || track_info.value_hash != receipt_vh
-            {
-                return TrackAdmission::Reject;
-            }
-            return match self.context.store.get_object_info(track) {
-                Ok(Some(ObjectInfo::Valid {
-                    registered_epoch,
-                    certified_epoch: None,
-                    ..
-                })) if registered_epoch == epoch => TrackAdmission::CurrentRegistered,
-                _ => TrackAdmission::Reject,
-            };
+        match self.track_packability(epoch, group, track, receipt_vh) {
+            Ok(TrackPackability::Packable) => TrackAdmission::CurrentRegistered,
+            Ok(TrackPackability::NotReadyYet) => TrackAdmission::UnknownYet,
+            Ok(TrackPackability::Obsolete) | Err(_) => TrackAdmission::Reject,
         }
-
-        if let Some(pending) = self.context.pending.apply_to_track(track, None) {
-            if pending.is_coded() && pending.is_registered() && pending.value_hash == receipt_vh {
-                return TrackAdmission::CurrentRegistered;
-            }
-            return TrackAdmission::Reject;
-        }
-
-        TrackAdmission::UnknownYet
     }
 
-    fn track_epoch_status(&self, epoch: EpochNumber, track: Address) -> TrackEpochStatus {
+    fn track_epoch_status(
+        &self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        track: Address,
+    ) -> TrackEpochStatus {
+        let Some(fold) = self.fold_for_epoch(epoch) else {
+            return TrackEpochStatus::UnknownYet;
+        };
+
         if let Ok(Some(track_info)) = self.context.store.get_track(track) {
-            if !track_info.is_coded() {
+            if !track_info.is_coded() || fold.live_group(track_info.group) != group {
                 return TrackEpochStatus::InvalidForEpoch;
             }
         }
         match self.context.store.get_object_info(track) {
             Ok(Some(ObjectInfo::Valid {
-                registered_epoch, ..
+                registered_epoch,
+                certified_epoch,
+                ..
             })) => {
-                if registered_epoch == epoch {
+                // Reject tracks already certified in an earlier epoch, while keeping
+                // same-epoch certifications valid so replay never splits verifier views.
+                if is_certifiable_epoch(registered_epoch, epoch)
+                    && certified_epoch.is_none_or(|ce| ce >= epoch)
+                {
                     TrackEpochStatus::ValidForEpoch
                 } else {
                     TrackEpochStatus::InvalidForEpoch
@@ -1376,7 +1349,11 @@ where
             }
             Ok(Some(_)) => TrackEpochStatus::InvalidForEpoch,
             Ok(None) | Err(_) => match self.context.pending.apply_to_track(track, None) {
-                Some(pending) if pending.is_coded() => TrackEpochStatus::ValidForEpoch,
+                Some(pending)
+                    if pending.is_coded() && fold.live_group(pending.group) == group =>
+                {
+                    TrackEpochStatus::ValidForEpoch
+                }
                 Some(_) => TrackEpochStatus::InvalidForEpoch,
                 None => TrackEpochStatus::UnknownYet,
             },
@@ -1386,44 +1363,43 @@ where
     fn track_packability(
         &self,
         epoch: EpochNumber,
+        group: GroupIndex,
         track: Address,
         receipt_vh: Hash,
     ) -> Result<TrackPackability, NodeError> {
+        let Some(fold) = self.fold_for_epoch(epoch) else {
+            return Ok(TrackPackability::NotReadyYet);
+        };
+
         if let Some(track_info) = self
             .context
             .store
             .get_track(track)
             .map_err(|e| NodeError::Store(format!("get_track: {e}")))?
         {
-            if !track_info.is_coded() || !track_info.is_registered() {
+            if track_info.value_hash != receipt_vh
+                || fold.live_group(track_info.group) != group
+                || !is_stored_track_certifiable(
+                    self.context.store.as_ref(),
+                    track,
+                    &track_info,
+                    epoch,
+                )
+                .map_err(|e| NodeError::Store(format!("is_stored_track_certifiable: {e}")))?
+            {
                 return Ok(TrackPackability::Obsolete);
             }
-            if track_info.value_hash != receipt_vh {
-                return Ok(TrackPackability::Obsolete);
-            }
-            let Some(ObjectInfo::Valid {
-                registered_epoch,
-                certified_epoch: None,
-                ..
-            }) = self
-                .context
-                .store
-                .get_object_info(track)
-                .map_err(|e| NodeError::Store(format!("get_object_info: {e}")))?
-            else {
-                return Ok(TrackPackability::Obsolete);
-            };
-            return Ok(if registered_epoch == epoch {
-                TrackPackability::Packable
-            } else {
-                TrackPackability::Obsolete
-            });
+            return Ok(TrackPackability::Packable);
         }
 
         // Fallback: track was confirmed on-chain and slices were already uploaded,
         // while finalized store replay hasn't reached its registration slot yet.
         if let Some(pending) = self.context.pending.apply_to_track(track, None) {
-            if pending.is_coded() && pending.is_registered() && pending.value_hash == receipt_vh {
+            if pending.is_coded()
+                && pending.is_registered()
+                && pending.value_hash == receipt_vh
+                && fold.live_group(pending.group) == group
+            {
                 return Ok(TrackPackability::Packable);
             }
             return Ok(TrackPackability::Obsolete);
@@ -1432,18 +1408,16 @@ where
         Ok(TrackPackability::NotReadyYet)
     }
 
-    /// Re-sign and enqueue local slice receipts for `Registered` coded tracks whose
-    /// local slice is already persisted on disk, recovering from restarts that wipe
-    /// the in-memory [`BlockCertCache`].
+    /// Sign and queue local slice receipts for stored uncertified tracks in the
+    /// certifiable epoch window whose local slice is already on disk.
     ///
-    /// Scans only the per-epoch `event_log` prefix for the current epoch (plus the
-    /// previous epoch while its close-out grace window is active), avoiding any scan
-    /// of historical tracks or slices from earlier epochs.
-    pub(crate) fn reseed_local_receipts(
+    /// Runs after startup catch-up and after each epoch advance, prioritizing the
+    /// current epoch first. Returns whether the full scan finished without hitting
+    /// the outbound queue cap so a partial pass resumes on the next tick.
+    pub(crate) fn emit_local_receipts(
         &self,
         state: &ProtocolState,
-        curr_slot: SlotNumber,
-    ) -> Result<usize, NodeError> {
+    ) -> Result<(usize, bool), NodeError> {
         let outbound_len = self
             .context
             .blocks
@@ -1453,163 +1427,156 @@ where
             .outbound_len();
         let mut remaining_outbound = MAX_OUTBOUND_QUEUE.saturating_sub(outbound_len);
         if remaining_outbound == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
 
-        let mut reseeded = 0usize;
-        let close_grace = state.system.effective_close_grace_slots();
-        let grace_end = state
-            .current
-            .epoch
-            .start_slot
-            .0
-            .saturating_add(close_grace);
+        let (emitted, completed) =
+            self.emit_epoch_receipts(state, &mut remaining_outbound)?;
 
-        // Prioritise an active previous-epoch close-out window because its grace
-        // deadline is short; skip once grace has ended.
-        if let Some(prev) = state.previous.as_ref() {
-            if !prev.epoch.id.is_zero() && curr_slot.0 <= grace_end {
-                reseeded += self.reseed_epoch_receipts(prev, &mut remaining_outbound)?;
-            }
-        }
-
-        if remaining_outbound > 0 && !state.current.epoch.id.is_zero() {
-            reseeded += self.reseed_epoch_receipts(&state.current, &mut remaining_outbound)?;
-        }
-
-        if reseeded > 0 {
+        if emitted > 0 {
             info!(
                 epoch = state.current.epoch.id.0,
-                reseeded,
-                "re-seeded local receipts for stored uncertified tracks"
+                emitted,
+                completed,
+                "emitted local receipts for stored uncertified tracks"
             );
         } else {
             debug!(
                 epoch = state.current.epoch.id.0,
-                "startup receipt re-seed found no stored uncertified tracks"
+                "local receipt scan found no stored uncertified tracks"
             );
         }
 
-        Ok(reseeded)
+        Ok((emitted, completed))
     }
 
-    fn reseed_epoch_receipts(
+    fn emit_epoch_receipts(
         &self,
-        bundle: &EpochBundle,
+        state: &ProtocolState,
         remaining_outbound: &mut usize,
-    ) -> Result<usize, NodeError> {
+    ) -> Result<(usize, bool), NodeError> {
         if *remaining_outbound == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
 
+        let bundle = &state.current;
         let epoch = bundle.epoch.id;
         if epoch.is_zero() {
-            return Ok(0);
+            return Ok((0, true));
         }
-        let Some(fold) = GroupFold::new(bundle.epoch.total_groups) else {
-            return Ok(0);
+        let Some(fold) = GroupFold::new(effective_total_groups(bundle)) else {
+            return Ok((0, true));
         };
 
-        let width = self.context.params().n();
-        let me = self.context.node_address();
-        let mut owned_positions: HashMap<GroupIndex, Vec<usize>> = HashMap::new();
-        for group in bundle.groups() {
-            let positions: Vec<usize> = group
-                .spools
-                .iter()
-                .take(width)
-                .enumerate()
-                .filter_map(|(pos, spool)| (spool.node == me).then_some(pos))
-                .collect();
-            if !positions.is_empty() {
-                owned_positions.insert(group.id, positions);
-            }
-        }
+        let owned_positions = owned_group_positions(
+            state,
+            self.context.node_address(),
+            self.context.params().profile,
+        );
         if owned_positions.is_empty() {
-            return Ok(0);
+            return Ok((0, true));
         }
+
+        let min_epoch = min_certifiable_epoch(epoch);
+        let candidates = self
+            .context
+            .store
+            .iter_uncertified_tracks_in_epoch_range(min_epoch, epoch)
+            .map_err(|e| NodeError::Store(format!("iter_uncertified_tracks_in_epoch_range: {e}")))?;
 
         let mut group_tracks: HashMap<GroupIndex, usize> =
             HashMap::with_capacity(owned_positions.len());
         let mut active_groups = owned_positions.len();
         let mut emitted = 0usize;
+        let mut completed = true;
 
-        self.context
-            .store
-            .for_each_epoch_event(epoch, |record| {
-                let ReplayableEvent::Track(replay) = &record.event else {
-                    return Ok(true);
-                };
-                if replay.epoch != epoch
-                    || !replay.state.is_coded()
-                    || !replay.state.is_registered()
+        // Prioritize the current epoch ahead of carryover previous-epoch tracks so a
+        // burst of abandoned prior-epoch uploads cannot starve fresh tracks.
+        let ordered = candidates
+            .iter()
+            .filter(|&&(reg_epoch, _)| reg_epoch == epoch)
+            .chain(
+                candidates
+                    .iter()
+                    .filter(|&&(reg_epoch, _)| reg_epoch != epoch),
+            );
+
+        for &(_, track_addr) in ordered {
+            if active_groups == 0 {
+                break;
+            }
+            if *remaining_outbound == 0 {
+                completed = false;
+                break;
+            }
+            let Some(current_track) = self
+                .context
+                .store
+                .get_track(track_addr)
+                .map_err(|e| NodeError::Store(format!("get_track: {e}")))?
+            else {
+                continue;
+            };
+
+            let live_group = fold.live_group(current_track.group);
+            let Some(positions) = owned_positions.get(&live_group) else {
+                continue;
+            };
+            if group_tracks.get(&live_group).copied().unwrap_or(0) >= MAX_TRACKS_PER_GROUP {
+                continue;
+            }
+            if !is_stored_track_certifiable(
+                self.context.store.as_ref(),
+                track_addr,
+                &current_track,
+                epoch,
+            )
+            .map_err(|e| NodeError::Store(format!("is_stored_track_certifiable: {e}")))?
+            {
+                continue;
+            }
+
+            let mut emitted_for_track = false;
+            for &leaf_pos in positions {
+                if *remaining_outbound == 0 {
+                    completed = false;
+                    break;
+                }
+                let stored_spool = current_track.group.spool_at(leaf_pos);
+                if !self
+                    .context
+                    .store
+                    .has_slice(stored_spool, track_addr)
+                    .map_err(|e| NodeError::Store(format!("has_slice: {e}")))?
                 {
-                    return Ok(true);
+                    continue;
                 }
-
-                let live_group = fold.live_group(replay.state.group);
-                let Some(positions) = owned_positions.get(&live_group) else {
-                    return Ok(true);
-                };
-                if group_tracks.get(&live_group).copied().unwrap_or(0) >= MAX_TRACKS_PER_GROUP {
-                    return Ok(true);
+                if self.context.blocks.record_local_slice_for_bundle(
+                    bundle,
+                    track_addr,
+                    current_track.group,
+                    leaf_pos,
+                    current_track.value_hash,
+                ) {
+                    emitted += 1;
+                    *remaining_outbound = remaining_outbound.saturating_sub(1);
+                    emitted_for_track = true;
                 }
+            }
 
-                let track_addr = replay.state.address();
-                let Some(current_track) = self.context.store.get_track(track_addr)? else {
-                    return Ok(true);
-                };
-                if !current_track.is_coded() || !current_track.is_registered() {
-                    return Ok(true);
+            if emitted_for_track {
+                let count = group_tracks.entry(live_group).or_insert(0);
+                *count += 1;
+                if *count >= MAX_TRACKS_PER_GROUP {
+                    active_groups = active_groups.saturating_sub(1);
                 }
+            }
+            if !completed {
+                break;
+            }
+        }
 
-                let is_registered_in_epoch = matches!(
-                    self.context.store.get_object_info(track_addr)?,
-                    Some(ObjectInfo::Valid {
-                        registered_epoch,
-                        certified_epoch: None,
-                        ..
-                    }) if registered_epoch == epoch
-                );
-                if !is_registered_in_epoch {
-                    return Ok(true);
-                }
-
-                let mut emitted_for_track = false;
-                for &leaf_pos in positions {
-                    if *remaining_outbound == 0 {
-                        break;
-                    }
-                    let stored_spool = current_track.group.spool_at(leaf_pos);
-                    if !self.context.store.has_slice(stored_spool, track_addr)? {
-                        continue;
-                    }
-                    if self.context.blocks.record_local_slice_for_bundle(
-                        bundle,
-                        track_addr,
-                        current_track.group,
-                        leaf_pos,
-                        current_track.value_hash,
-                    ) {
-                        emitted += 1;
-                        *remaining_outbound = remaining_outbound.saturating_sub(1);
-                        emitted_for_track = true;
-                    }
-                }
-
-                if emitted_for_track {
-                    let count = group_tracks.entry(live_group).or_insert(0);
-                    *count += 1;
-                    if *count >= MAX_TRACKS_PER_GROUP {
-                        active_groups = active_groups.saturating_sub(1);
-                    }
-                }
-
-                Ok(*remaining_outbound > 0 && active_groups > 0)
-            })
-            .map_err(|e| NodeError::Store(format!("for_each_epoch_event: {e}")))?;
-
-        Ok(emitted)
+        Ok((emitted, completed))
     }
 }
 
@@ -1721,6 +1688,7 @@ mod tests {
     use curve25519_dalek::scalar::Scalar;
     use peer_memory::MemoryApi;
     use sha2::{Digest, Sha512};
+    use tape_api::program::TrackAddress;
     use tape_api::state::{Epoch, Group, System};
     use tape_blocks::{BlockRecord, BlockStore};
     use tape_core::erasure::MAX_GROUP_SIZE;
@@ -1780,7 +1748,6 @@ mod tests {
 
             let mut sys = System::zeroed();
             sys.current_epoch = epoch;
-            sys.close_grace_slots = 48;
 
             let state = ProtocolState::new(sys, EpochBundle::new(ep, vec![grp]));
 
@@ -1895,6 +1862,28 @@ mod tests {
         }
     }
 
+    fn seed_live_tape(ctx: &TestCtx, tape: Address, next_track_number: TrackNumber) {
+        use tape_store::ops::TapeOps;
+        use tape_store::types::TapeInfo;
+
+        ctx.store
+            .put_tape(
+                tape,
+                TapeInfo {
+                    id: TapeNumber(1),
+                    flags: 0,
+                    end_epoch: EpochNumber(u64::MAX),
+                    next_track_number,
+                    tree_start: TrackNumber(0),
+                    authority: Address::default(),
+                    delegate: Address::default(),
+                    rewind_count: 0,
+                    encryption_index: 0,
+                },
+            )
+            .expect("put tape");
+    }
+
     fn seed_track(
         ctx: &TestCtx,
         group: GroupIndex,
@@ -1905,8 +1894,10 @@ mod tests {
         let mut vh_bytes = [0u8; 32];
         vh_bytes[..8].copy_from_slice(&n.to_le_bytes());
         let value_hash = Hash::from(vh_bytes);
+        let tape = Address::new_unique();
+        seed_live_tape(ctx, tape, TrackNumber(n + 1));
         let track = CompressedTrack {
-            tape: Address::new_unique(),
+            tape,
             tape_number: TapeNumber(1),
             key_hash: Hash::from(vh_bytes),
             track_number: TrackNumber(n),
@@ -1936,6 +1927,11 @@ mod tests {
                 },
             )
             .expect("put object info");
+        if certified_epoch.is_none() {
+            ctx.store
+                .put_uncertified_track(registered_epoch, addr)
+                .expect("put uncertified track");
+        }
         (addr, value_hash)
     }
 
@@ -1944,20 +1940,20 @@ mod tests {
         BlockManager::new(Arc::clone(ctx), rx, CancellationToken::new())
     }
 
-    // Issue 1: peer receipts for certified / prior-epoch tracks are rejected, unknown
-    // addresses stay isolated in the tiny staging buffer, and 4,096 incomplete tracks
-    // are evicted so a new track can still reach quorum and broadcast its local receipt.
+    // Peer receipts for certified and expired-window (`epoch - 2`) tracks are rejected,
+    // unknown addresses stay isolated in the tiny staging buffer, and 4,096 incomplete
+    // tracks are evicted so a new track can still reach quorum and broadcast its local receipt.
     #[tokio::test]
     async fn cache_evicts_stale_entries() {
         let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
         let ctx = fixture.build_node(19, MemoryApi::noop()).await;
         let mgr = new_manager(&ctx);
 
-        // 1. Already-certified current-epoch track & prior-epoch track must be rejected.
+        // 1. Already-certified current-epoch track & epoch-2 track must be rejected.
         let (cert_track, cert_vh) =
             seed_track(&ctx, fixture.group, fixture.epoch, Some(fixture.epoch), 1);
         let (old_track, old_vh) =
-            seed_track(&ctx, fixture.group, EpochNumber(4), None, 2);
+            seed_track(&ctx, fixture.group, EpochNumber(3), None, 2);
         let rejected = mgr
             .ingest_peer_receipts(
                 Some(fixture.nodes[0]),
@@ -1967,7 +1963,7 @@ mod tests {
                 ],
             )
             .await;
-        assert_eq!(rejected, 0, "certified and prior-epoch receipts must be rejected");
+        assert_eq!(rejected, 0, "certified and expired-window receipts must be rejected");
         assert_eq!(
             ctx.blocks
                 .cache()
@@ -2657,7 +2653,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closeout_grace_verify() {
+    async fn start_slot_barrier_verify() {
         let curr_fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
         let verifier = curr_fixture.build_node(18, MemoryApi::noop()).await;
 
@@ -2671,61 +2667,35 @@ mod tests {
         state.previous = Some(EpochBundle::new(prev_epoch, prev_groups));
         verifier.set_state(state).expect("set state");
 
-        let e3_last = Hash::from([0xE3; 32]);
+        let e4_last = Hash::from([0xE4; 32]);
         verifier
             .store
             .set_epoch_lineage(
-                EpochNumber(3),
+                EpochNumber(4),
                 &EpochLineage {
                     group_count: 1,
-                    group_tips: vec![vec![e3_last]],
+                    group_tips: vec![vec![e4_last]],
                 },
             )
-            .expect("seed e3 lineage");
+            .expect("seed e4 lineage");
 
-        // Caught up to 510: past Epoch 4's grace_end (148), inside Epoch 5's grace_end (548).
+        // Caught up to 499 (before Epoch 5 start_slot 500): Epoch 5 verification stays Pending.
         verifier
             .store
-            .set_sync_cursor(SlotNumber(510), None)
+            .set_sync_cursor(SlotNumber(499), None)
             .expect("set sync cursor");
 
         let mut mgr = new_manager(&verifier);
 
-        let closeout_id = Hash::from([0xC4; 32]);
-        assert!(
-            mgr.verify_block_receipts(
-                EpochNumber(4),
-                GroupIndex(0),
-                closeout_id,
-                1,
-                SlotNumber(505),
-                &[e3_last],
-                Hash::default(),
-                &[],
-                &[],
-                None,
-            )
-            .await
-        );
-        assert_eq!(
-            verifier
-                .blocks
-                .cache()
-                .lock()
-                .unwrap()
-                .block_verdict(EpochNumber(4), GroupIndex(0), &closeout_id),
-            Some(BlockVerdict::Valid)
-        );
-
-        let early_e5_id = Hash::from([0xC5; 32]);
+        let e5_id = Hash::from([0xC5; 32]);
         assert!(
             !mgr.verify_block_receipts(
                 EpochNumber(5),
                 GroupIndex(0),
-                early_e5_id,
+                e5_id,
                 1,
-                SlotNumber(510),
-                &[],
+                SlotNumber(500),
+                &[e4_last],
                 Hash::default(),
                 &[],
                 &[],
@@ -2739,33 +2709,124 @@ mod tests {
                 .cache()
                 .lock()
                 .unwrap()
-                .block_verdict(EpochNumber(5), GroupIndex(0), &early_e5_id),
+                .block_verdict(EpochNumber(5), GroupIndex(0), &e5_id),
             Some(BlockVerdict::Pending)
+        );
+
+        // Once caught up to start_slot (500), Epoch 5 root verifies immediately with no grace delay.
+        verifier
+            .store
+            .set_sync_cursor(SlotNumber(500), None)
+            .expect("advance sync cursor to start_slot");
+        assert!(
+            mgr.verify_block_receipts(
+                EpochNumber(5),
+                GroupIndex(0),
+                e5_id,
+                1,
+                SlotNumber(500),
+                &[e4_last],
+                Hash::default(),
+                &[],
+                &[],
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .block_verdict(EpochNumber(5), GroupIndex(0), &e5_id),
+            Some(BlockVerdict::Valid)
         );
     }
 
-    fn journal_track_event(
-        ctx: &TestCtx,
-        epoch: EpochNumber,
-        slot: SlotNumber,
-        track: CompressedTrack,
-    ) {
-        use tape_core::snapshot::replay::{ReplayRecord, ReplayTrack};
-        use tape_crypto::tx::Txid;
+    #[tokio::test]
+    async fn cross_epoch_packability_and_double_cert_guard() {
+        let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+        let ctx = fixture.build_node(18, MemoryApi::noop()).await;
+        let mgr = new_manager(&ctx);
 
-        let record = ReplayRecord {
-            tx_id: Txid::default(),
-            actor: None,
-            event: ReplayableEvent::Track(ReplayTrack {
-                state: track,
-                epoch,
-                blob: None,
-                object: None,
-            }),
-        };
-        ctx.store
-            .journal_slot(slot, None, &[(epoch, &record)])
-            .expect("journal track");
+        // 1. Registered in epoch.prev() (4) and uncertified -> admitted, packable, and valid for epoch 5.
+        let (prev_track, prev_vh) = seed_track(&ctx, fixture.group, EpochNumber(4), None, 1);
+        assert!(matches!(
+            mgr.track_admission(EpochNumber(5), fixture.group, prev_track, prev_vh),
+            TrackAdmission::CurrentRegistered
+        ));
+        assert!(matches!(
+            mgr.track_packability(EpochNumber(5), fixture.group, prev_track, prev_vh)
+                .expect("packability"),
+            TrackPackability::Packable
+        ));
+        assert!(matches!(
+            mgr.track_epoch_status(EpochNumber(5), fixture.group, prev_track),
+            TrackEpochStatus::ValidForEpoch
+        ));
+
+        // 2. Registered in epoch - 2 (3) and uncertified -> rejected everywhere (outside {4, 5}).
+        let (stale_track, stale_vh) = seed_track(&ctx, fixture.group, EpochNumber(3), None, 2);
+        assert!(matches!(
+            mgr.track_admission(EpochNumber(5), fixture.group, stale_track, stale_vh),
+            TrackAdmission::Reject
+        ));
+        assert!(matches!(
+            mgr.track_packability(EpochNumber(5), fixture.group, stale_track, stale_vh)
+                .expect("packability"),
+            TrackPackability::Obsolete
+        ));
+        assert!(matches!(
+            mgr.track_epoch_status(EpochNumber(5), fixture.group, stale_track),
+            TrackEpochStatus::InvalidForEpoch
+        ));
+
+        // 3. BFT double-cert guard: certified in prior epoch (4 < 5) MUST be rejected by verifier.
+        let (prior_cert, prior_vh) =
+            seed_track(&ctx, fixture.group, EpochNumber(4), Some(EpochNumber(4)), 3);
+        assert!(matches!(
+            mgr.track_packability(EpochNumber(5), fixture.group, prior_cert, prior_vh)
+                .expect("packability"),
+            TrackPackability::Obsolete
+        ));
+        assert!(matches!(
+            mgr.track_epoch_status(EpochNumber(5), fixture.group, prior_cert),
+            TrackEpochStatus::InvalidForEpoch
+        ));
+
+        // 4. BFT replay view consistency: registered in 4, already certified in 5 (ce == 5 >= 5)
+        //    is no longer packable for new blocks, but MUST stay ValidForEpoch for epoch 5 verification.
+        let (same_epoch_cert, same_vh) =
+            seed_track(&ctx, fixture.group, EpochNumber(4), Some(EpochNumber(5)), 4);
+        assert!(matches!(
+            mgr.track_packability(EpochNumber(5), fixture.group, same_epoch_cert, same_vh)
+                .expect("packability"),
+            TrackPackability::Obsolete
+        ));
+        assert!(matches!(
+            mgr.track_epoch_status(EpochNumber(5), fixture.group, same_epoch_cert),
+            TrackEpochStatus::ValidForEpoch
+        ));
+
+        // 5. Wrong group check when total_groups > 1.
+        let mut two_group_state = (*ctx.state()).clone();
+        two_group_state.current.epoch.total_groups = 2;
+        ctx.set_state(two_group_state).expect("set 2 groups");
+        let (group1_track, group1_vh) = seed_track(&ctx, GroupIndex(1), EpochNumber(4), None, 5);
+        assert!(matches!(
+            mgr.track_admission(EpochNumber(5), GroupIndex(0), group1_track, group1_vh),
+            TrackAdmission::Reject
+        ));
+        assert!(matches!(
+            mgr.track_packability(EpochNumber(5), GroupIndex(0), group1_track, group1_vh)
+                .expect("packability"),
+            TrackPackability::Obsolete
+        ));
+        assert!(matches!(
+            mgr.track_epoch_status(EpochNumber(5), GroupIndex(0), group1_track),
+            TrackEpochStatus::InvalidForEpoch
+        ));
     }
 
     fn make_coded_track(vgroup: VirtualGroup, state: TrackState, n: u64) -> CompressedTrack {
@@ -2789,7 +2850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reseed_emits_stored_current_epoch_registered_track_once() {
+    async fn emit_local_receipts_once_for_stored_current_epoch_track() {
         let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
         let my_leaf_pos = 18usize;
         let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
@@ -2800,7 +2861,7 @@ mod tests {
         let track = make_coded_track(vgroup, TrackState::Registered, 42);
         let track_addr = track.address();
 
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(20), track);
+        seed_live_tape(&ctx, track.tape, TrackNumber(43));
         ctx.store.put_track(track_addr, track).expect("put track");
         ctx.store
             .put_object_info(
@@ -2813,6 +2874,9 @@ mod tests {
                 },
             )
             .expect("put object info");
+        ctx.store
+            .put_uncertified_track(fixture.epoch, track_addr)
+            .expect("put uncertified");
         ctx.store
             .put_slice(vgroup.spool_at(my_leaf_pos), track_addr, vec![0xAB; 64])
             .expect("put local slice");
@@ -2828,7 +2892,7 @@ mod tests {
             0
         );
 
-        mgr.tick().await.expect("first tick reseeds");
+        mgr.tick().await.expect("first tick emits receipts");
 
         let outbound = {
             let mut cache = ctx.blocks.cache().lock().unwrap();
@@ -2859,7 +2923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reseed_skips_certified_invalidated_deleted_raw_past_and_missing_slice() {
+    async fn emit_local_receipts_skips_certified_invalidated_deleted_raw_past_and_missing_slice() {
         use tape_store::types::SystemObjectKind;
 
         let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
@@ -2871,7 +2935,7 @@ mod tests {
         // 1. Valid current-epoch Registered coded track WITH local slice (SHOULD emit).
         let good = make_coded_track(vgroup, TrackState::Registered, 1);
         let good_addr = good.address();
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(10), good);
+        seed_live_tape(&ctx, good.tape, TrackNumber(2));
         ctx.store.put_track(good_addr, good).expect("put good");
         ctx.store
             .put_object_info(
@@ -2885,15 +2949,17 @@ mod tests {
             )
             .expect("put good info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, good_addr)
+            .expect("put good uncertified");
+        ctx.store
             .put_slice(my_spool, good_addr, vec![1u8; 32])
             .expect("put good slice");
 
         // 2. Certified coded track WITH local slice (must NOT emit).
-        let cert_journal = make_coded_track(vgroup, TrackState::Registered, 2);
-        let cert_addr = cert_journal.address();
-        let mut cert_stored = cert_journal;
+        let mut cert_stored = make_coded_track(vgroup, TrackState::Registered, 2);
+        let cert_addr = cert_stored.address();
         cert_stored.state = TrackState::Certified as u8;
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(11), cert_journal);
+        seed_live_tape(&ctx, cert_stored.tape, TrackNumber(3));
         ctx.store
             .put_track(cert_addr, cert_stored)
             .expect("put cert");
@@ -2909,15 +2975,17 @@ mod tests {
             )
             .expect("put cert info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, cert_addr)
+            .expect("seed stale uncertified row");
+        ctx.store
             .put_slice(my_spool, cert_addr, vec![2u8; 32])
             .expect("put cert slice");
 
         // 3. Invalidated track WITH local slice (must NOT emit).
-        let inv_journal = make_coded_track(vgroup, TrackState::Registered, 3);
-        let inv_addr = inv_journal.address();
-        let mut inv_stored = inv_journal;
+        let mut inv_stored = make_coded_track(vgroup, TrackState::Registered, 3);
+        let inv_addr = inv_stored.address();
         inv_stored.state = TrackState::Invalidated as u8;
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(12), inv_journal);
+        seed_live_tape(&ctx, inv_stored.tape, TrackNumber(4));
         ctx.store.put_track(inv_addr, inv_stored).expect("put inv");
         ctx.store
             .put_object_info(
@@ -2930,13 +2998,15 @@ mod tests {
             )
             .expect("put inv info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, inv_addr)
+            .expect("seed stale uncertified row");
+        ctx.store
             .put_slice(my_spool, inv_addr, vec![3u8; 32])
             .expect("put inv slice");
 
         // 4. Deleted track (absent from TrackCol, ObjectInfo::Deleted) WITH local slice (must NOT emit).
         let del = make_coded_track(vgroup, TrackState::Registered, 4);
         let del_addr = del.address();
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(13), del);
         ctx.store
             .put_object_info(
                 del_addr,
@@ -2950,13 +3020,16 @@ mod tests {
             )
             .expect("put del info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, del_addr)
+            .expect("seed stale uncertified row");
+        ctx.store
             .put_slice(my_spool, del_addr, vec![4u8; 32])
             .expect("put del slice");
 
-        // 5. Current-epoch Registered coded track WITHOUT local slice (only peer spool has slice) (must NOT emit).
+        // 5. Current-epoch Registered coded track WITHOUT local slice (must NOT emit).
         let no_slice = make_coded_track(vgroup, TrackState::Registered, 5);
         let no_slice_addr = no_slice.address();
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(14), no_slice);
+        seed_live_tape(&ctx, no_slice.tape, TrackNumber(6));
         ctx.store
             .put_track(no_slice_addr, no_slice)
             .expect("put no_slice");
@@ -2972,13 +3045,16 @@ mod tests {
             )
             .expect("put no_slice info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, no_slice_addr)
+            .expect("put no_slice uncertified");
+        ctx.store
             .put_slice(vgroup.spool_at(0), no_slice_addr, vec![5u8; 32])
             .expect("put peer slice only");
 
         // 6. System track WITH local slice (must NOT emit).
         let sys_track = make_coded_track(vgroup, TrackState::Registered, 6);
         let sys_addr = sys_track.address();
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(15), sys_track);
+        seed_live_tape(&ctx, sys_track.tape, TrackNumber(7));
         ctx.store
             .put_track(sys_addr, sys_track)
             .expect("put sys");
@@ -2995,6 +3071,9 @@ mod tests {
             )
             .expect("put sys info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, sys_addr)
+            .expect("seed stale uncertified row");
+        ctx.store
             .put_slice(my_spool, sys_addr, vec![6u8; 32])
             .expect("put sys slice");
 
@@ -3002,7 +3081,7 @@ mod tests {
         let mut raw_track = make_coded_track(vgroup, TrackState::Registered, 7);
         raw_track.value_kind = ValueKind::Inline as u8;
         let raw_addr = raw_track.address();
-        journal_track_event(&ctx, fixture.epoch, SlotNumber(16), raw_track);
+        seed_live_tape(&ctx, raw_track.tape, TrackNumber(8));
         ctx.store.put_track(raw_addr, raw_track).expect("put raw");
         ctx.store
             .put_object_info(
@@ -3016,13 +3095,16 @@ mod tests {
             )
             .expect("put raw info");
         ctx.store
+            .put_uncertified_track(fixture.epoch, raw_addr)
+            .expect("seed stale uncertified row");
+        ctx.store
             .put_slice(my_spool, raw_addr, vec![7u8; 32])
             .expect("put raw slice");
 
-        // 8. Past-epoch (non-closeout, epoch 3) Registered track WITH local slice (must NOT emit).
+        // 8. Epoch-2 (epoch 3) Registered track WITH local slice (must NOT emit in epoch 5).
         let old = make_coded_track(vgroup, TrackState::Registered, 8);
         let old_addr = old.address();
-        journal_track_event(&ctx, EpochNumber(3), SlotNumber(5), old);
+        seed_live_tape(&ctx, old.tape, TrackNumber(9));
         ctx.store.put_track(old_addr, old).expect("put old");
         ctx.store
             .put_object_info(
@@ -3035,6 +3117,9 @@ mod tests {
                 },
             )
             .expect("put old info");
+        ctx.store
+            .put_uncertified_track(EpochNumber(3), old_addr)
+            .expect("put old uncertified");
         ctx.store
             .put_slice(my_spool, old_addr, vec![8u8; 32])
             .expect("put old slice");
@@ -3049,65 +3134,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reseed_previous_epoch_respects_closeout_grace_window() {
-        let fixture = GroupFixture::new(EpochNumber(5), GroupIndex(0));
+    async fn emit_local_receipts_across_advance_epoch() {
+        let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
         let my_leaf_pos = 18usize;
         let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
 
-        let mut state = (*ctx.state()).clone();
-        state.current.epoch.start_slot = SlotNumber(500);
-        let mut prev_epoch = state.current.epoch;
-        prev_epoch.id = EpochNumber(4);
-        prev_epoch.start_slot = SlotNumber(100);
-        let mut prev_groups = state.current.groups().to_vec();
-        prev_groups[0].epoch = EpochNumber(4);
-        state.previous = Some(EpochBundle::new(prev_epoch, prev_groups));
-        ctx.set_state(state.clone()).expect("set state");
-
         let vgroup = VirtualGroup(0);
-        let prev_track = make_coded_track(vgroup, TrackState::Registered, 99);
-        let prev_addr = prev_track.address();
-        journal_track_event(&ctx, EpochNumber(4), SlotNumber(495), prev_track);
-        ctx.store
-            .put_track(prev_addr, prev_track)
-            .expect("put prev track");
+        let track = make_coded_track(vgroup, TrackState::Registered, 99);
+        let track_addr = track.address();
+        seed_live_tape(&ctx, track.tape, TrackNumber(100));
+        ctx.store.put_track(track_addr, track).expect("put track");
         ctx.store
             .put_object_info(
-                prev_addr,
+                track_addr,
                 ObjectInfo::Valid {
-                    track_address: prev_addr,
+                    track_address: track_addr,
                     registered_epoch: EpochNumber(4),
                     certified_epoch: None,
-                    slot: SlotNumber(495),
+                    slot: SlotNumber(95),
                 },
             )
-            .expect("put prev info");
+            .expect("put info");
         ctx.store
-            .put_slice(vgroup.spool_at(my_leaf_pos), prev_addr, vec![0xCC; 32])
-            .expect("put prev slice");
+            .put_uncertified_track(EpochNumber(4), track_addr)
+            .expect("put uncertified");
+        ctx.store
+            .put_slice(vgroup.spool_at(my_leaf_pos), track_addr, vec![0xCC; 32])
+            .expect("put slice");
 
-        // Outside close-out grace (`curr_slot = 560 > grace_end = 548`): must NOT re-emit Epoch 4.
-        let mgr_past = new_manager(&ctx);
-        let emitted_past = mgr_past
-            .reseed_local_receipts(&state, SlotNumber(560))
-            .expect("reseed past grace");
-        assert_eq!(emitted_past, 0);
+        let mut mgr = new_manager(&ctx);
+        mgr.tick().await.expect("epoch 4 tick");
+        let out_e4 = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(out_e4.len(), 1);
+        assert_eq!(out_e4[0].epoch, EpochNumber(4));
+        assert_eq!(out_e4[0].track, track_addr);
+
+        // AdvanceEpoch(4 -> 5) in Sync phase with start_slot = 500.
+        let mut next_state = (*ctx.state()).clone();
+        next_state.previous = Some(next_state.current.clone());
+        next_state.current.epoch.id = EpochNumber(5);
+        next_state.current.epoch.start_slot = SlotNumber(500);
+        next_state.current.epoch.state.phase = EpochPhase::Sync as u64;
+        let mut groups = next_state.current.groups().to_vec();
+        groups[0].epoch = EpochNumber(5);
+        next_state.current = EpochBundle::new(next_state.current.epoch, groups);
+        ctx.set_state(next_state).expect("advance to epoch 5");
+
+        // Before store reaches start_slot 500, local receipt emission waits for the barrier.
+        mgr.tick().await.expect("epoch 5 pre-barrier tick");
         assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
 
-        // Inside close-out grace (`curr_slot = 520 <= grace_end = 548`): MUST re-emit Epoch 4.
-        let mgr_in = new_manager(&ctx);
-        let emitted_in = mgr_in
-            .reseed_local_receipts(&state, SlotNumber(520))
-            .expect("reseed inside grace");
-        assert_eq!(emitted_in, 1);
-        let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
-        assert_eq!(outbound.len(), 1);
-        assert_eq!(outbound[0].epoch, EpochNumber(4));
-        assert_eq!(outbound[0].track, prev_addr);
+        // Once store reaches start_slot 500 (even during Sync), BlockManager emits
+        // an Epoch 5 receipt for the uncertified Epoch 4 track.
+        ctx.store
+            .set_sync_cursor(SlotNumber(500), None)
+            .expect("reach epoch 5 start_slot");
+        mgr.tick().await.expect("epoch 5 tick");
+        let out_e5 = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(out_e5.len(), 1);
+        assert_eq!(out_e5[0].epoch, EpochNumber(5));
+        assert_eq!(out_e5[0].track, track_addr);
+
+        // Next tick in Epoch 5 does not re-emit.
+        mgr.tick().await.expect("second epoch 5 tick");
+        assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
+
+        // AdvanceEpoch(5 -> 6): Epoch 4 track is now epoch - 2 and MUST NOT re-emit in Epoch 6.
+        let mut e6_state = (*ctx.state()).clone();
+        e6_state.previous = Some(e6_state.current.clone());
+        e6_state.current.epoch.id = EpochNumber(6);
+        e6_state.current.epoch.start_slot = SlotNumber(900);
+        let mut e6_groups = e6_state.current.groups().to_vec();
+        e6_groups[0].epoch = EpochNumber(6);
+        e6_state.current = EpochBundle::new(e6_state.current.epoch, e6_groups);
+        ctx.set_state(e6_state).expect("advance to epoch 6");
+        ctx.store
+            .set_sync_cursor(SlotNumber(900), None)
+            .expect("reach epoch 6 start_slot");
+        mgr.tick().await.expect("epoch 6 tick");
+        assert!(ctx.blocks.cache().lock().unwrap().drain_outbound().is_empty());
     }
 
     #[tokio::test]
-    async fn reseed_respects_outbound_queue_bound() {
+    async fn emit_local_receipts_respects_outbound_queue_bound_and_resumes() {
         let fixture = GroupFixture::new(EpochNumber(4), GroupIndex(0));
         let my_leaf_pos = 18usize;
         let ctx = fixture.build_node(my_leaf_pos, MemoryApi::noop()).await;
@@ -3125,35 +3234,96 @@ mod tests {
             assert_eq!(cache.outbound_len(), MAX_OUTBOUND_QUEUE - 1);
         }
 
-        for n in 1..=3u64 {
-            let track = make_coded_track(vgroup, TrackState::Registered, n);
-            let addr = track.address();
-            journal_track_event(&ctx, fixture.epoch, SlotNumber(20 + n), track);
-            ctx.store.put_track(addr, track).expect("put track");
-            ctx.store
-                .put_object_info(
-                    addr,
-                    ObjectInfo::Valid {
-                        track_address: addr,
-                        registered_epoch: fixture.epoch,
-                        certified_epoch: None,
-                        slot: SlotNumber(20 + n),
-                    },
-                )
-                .expect("put info");
-            ctx.store
-                .put_slice(my_spool, addr, vec![n as u8; 32])
-                .expect("put slice");
-        }
+        // Put an older prev-epoch track and a fresher current-epoch track to verify
+        // freshest-epoch prioritization and non-latching resume under the outbound bound.
+        let prev_track = make_coded_track(vgroup, TrackState::Registered, 1);
+        let prev_addr = prev_track.address();
+        seed_live_tape(&ctx, prev_track.tape, TrackNumber(2));
+        ctx.store
+            .put_track(prev_addr, prev_track)
+            .expect("put prev track");
+        ctx.store
+            .put_object_info(
+                prev_addr,
+                ObjectInfo::Valid {
+                    track_address: prev_addr,
+                    registered_epoch: fixture.epoch.prev(),
+                    certified_epoch: None,
+                    slot: SlotNumber(15),
+                },
+            )
+            .expect("put prev info");
+        ctx.store
+            .put_uncertified_track(fixture.epoch.prev(), prev_addr)
+            .expect("put prev uncertified");
+        ctx.store
+            .put_slice(my_spool, prev_addr, vec![1u8; 32])
+            .expect("put prev slice");
 
-        let mgr = new_manager(&ctx);
-        let emitted = mgr
-            .reseed_local_receipts(&ctx.state(), SlotNumber(100))
-            .expect("reseed bounded");
-        assert_eq!(emitted, 1);
+        let curr_track = make_coded_track(vgroup, TrackState::Registered, 2);
+        let curr_addr = curr_track.address();
+        seed_live_tape(&ctx, curr_track.tape, TrackNumber(3));
+        ctx.store
+            .put_track(curr_addr, curr_track)
+            .expect("put curr track");
+        ctx.store
+            .put_object_info(
+                curr_addr,
+                ObjectInfo::Valid {
+                    track_address: curr_addr,
+                    registered_epoch: fixture.epoch,
+                    certified_epoch: None,
+                    slot: SlotNumber(22),
+                },
+            )
+            .expect("put curr info");
+        ctx.store
+            .put_uncertified_track(fixture.epoch, curr_addr)
+            .expect("put curr uncertified");
+        ctx.store
+            .put_slice(my_spool, curr_addr, vec![2u8; 32])
+            .expect("put curr slice");
+
+        let mut mgr = new_manager(&ctx);
+
+        // First tick hits the outbound cap after emitting only curr_addr and must not latch.
+        mgr.tick().await.expect("first bounded tick");
+        assert_eq!(
+            mgr.receipts_emitted, None,
+            "partial emission must not latch receipts_emitted"
+        );
 
         let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
         assert_eq!(outbound.len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(
+            outbound.last().expect("last receipt").track,
+            curr_addr,
+            "current-epoch track must be prioritized ahead of prev-epoch carryover"
+        );
+
+        // Once the outbound queue drains, the next tick finishes prev_addr and latches the epoch.
+        mgr.tick().await.expect("resumed tick");
+        assert_eq!(mgr.receipts_emitted, Some(fixture.epoch));
+        let resumed = ctx.blocks.cache().lock().unwrap().drain_outbound();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].track, prev_addr);
+    }
+
+    #[test]
+    fn certifiable_epoch_clamps_floor_at_epoch_one() {
+        assert_eq!(min_certifiable_epoch(EpochNumber(0)), EpochNumber(1));
+        assert_eq!(min_certifiable_epoch(EpochNumber(1)), EpochNumber(1));
+        assert_eq!(min_certifiable_epoch(EpochNumber(2)), EpochNumber(1));
+        assert_eq!(min_certifiable_epoch(EpochNumber(5)), EpochNumber(4));
+
+        assert!(!is_certifiable_epoch(EpochNumber(0), EpochNumber(0)));
+        assert!(!is_certifiable_epoch(EpochNumber(0), EpochNumber(1)));
+        assert!(is_certifiable_epoch(EpochNumber(1), EpochNumber(1)));
+        assert!(is_certifiable_epoch(EpochNumber(1), EpochNumber(2)));
+        assert!(is_certifiable_epoch(EpochNumber(2), EpochNumber(2)));
+        assert!(!is_certifiable_epoch(EpochNumber(3), EpochNumber(5)));
+        assert!(is_certifiable_epoch(EpochNumber(4), EpochNumber(5)));
+        assert!(is_certifiable_epoch(EpochNumber(5), EpochNumber(5)));
     }
 
     // Mixed Ed25519 + ML-DSA-44 group: receipts signed by off-curve ML-DSA-44 vote_authority PDAs

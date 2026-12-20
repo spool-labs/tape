@@ -97,6 +97,7 @@ const fn tape_columns(track_data_codec: Codec) -> [ColumnSpec; ALL_COLUMN_FAMILI
     plain(47, "block_proposal"),
     plain(48, "block_turn"),
     plain(49, "pending_object_overwrite"),
+    plain(50, "track_uncertified"),
     ]
 }
 

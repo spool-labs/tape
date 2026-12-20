@@ -100,7 +100,6 @@ pub fn build_seeded_world(spec: &HarnessSpec) -> Result<SeededWorld> {
         max_epoch_duration: TEST_MAX_EPOCH_DURATION,
         profile: spec.profile.into(),
         trust_model: spec.trust_model.into(),
-        close_grace_slots: spec.close_grace_slots,
     };
 
     let current_epoch_account = Epoch {

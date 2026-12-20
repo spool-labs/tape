@@ -1,7 +1,5 @@
 use tape_solana::*;
-use tape_core::block::{
-    DEFAULT_CLOSE_GRACE_SLOTS, MAX_LEADER_WINDOW_SLOTS,
-};
+use tape_core::block::MAX_LEADER_WINDOW_SLOTS;
 use tape_core::encoding::{EncodingProfile, ErasureCode};
 use tape_core::spooler::{GroupFold, GroupIndex, VirtualGroup, MAX_LIVE_GROUPS};
 use tape_core::system::{NodePreferences, PreferenceBounds};
@@ -46,24 +44,9 @@ pub struct System {
 
     /// Whether this is a permissionless or trusted network.
     pub trust_model: u64,
-
-    /// Grace window (in slots after `AdvanceEpoch`) during which previous-epoch
-    /// members may still land `ProposeBlock` close-out confirmations. Zero falls back
-    /// to `DEFAULT_CLOSE_GRACE_SLOTS`.
-    pub close_grace_slots: u64,
 }
 
 impl System {
-    /// Effective close-out grace window in slots, falling back to
-    /// [`DEFAULT_CLOSE_GRACE_SLOTS`] when `close_grace_slots` is zero.
-    #[inline]
-    pub const fn effective_close_grace_slots(&self) -> u64 {
-        if self.close_grace_slots == 0 {
-            DEFAULT_CLOSE_GRACE_SLOTS
-        } else {
-            self.close_grace_slots
-        }
-    }
     /// The network's erasure code, parsed and checked.
     pub fn code(&self) -> Result<ErasureCode, ProgramError> {
         ErasureCode::try_from(self.profile)

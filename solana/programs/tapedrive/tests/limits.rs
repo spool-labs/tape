@@ -120,11 +120,8 @@ fn limits() {
     rows.extend(measure_flat(&mut env, &joined.map(advance_epoch)));
     rows.extend(measure_flat(&mut env, &joined.map(advance_pool)));
     rows.push(measure(&mut env, &set_vote_authority()));
-    let saved_slot = env.slot();
-    let propose_slot = tape_core::block::DEFAULT_CLOSE_GRACE_SLOTS + 1;
-    env.set_slot(propose_slot);
+    let propose_slot = env.slot();
     rows.push(measure(&mut env, &propose_block(propose_slot)));
-    env.set_slot(saved_slot);
     rows.push(measure(&mut env, &stage_genesis_node()));
     rows.push(measure(&mut env, &start_network()));
     rows.push(measure(&mut env, &create_permission_new(now)));
@@ -952,7 +949,7 @@ fn propose_block(slot: u64) -> Case {
         instruction: "ProposeBlock",
         name: format!("{MAX_BLOCK_PARENTS} parents, {MAX_TRACKS_PER_BLOCK} tracks"),
         budget: PROPOSE_BLOCK_CU,
-        ix: build_propose_block_ix(signer.address(), CURR, header, &parents, &tracks)
+        ix: build_propose_block_ix(signer.address(), header, &parents, &tracks)
             .expect("propose ix"),
         accounts,
         signers: vec![signer],

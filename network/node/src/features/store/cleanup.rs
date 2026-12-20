@@ -1,14 +1,16 @@
-use tape_store_api::Store;
+use tape_store_api::{Column, Store, WriteBatch};
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::encoding::ErasureCode;
 use tape_core::spooler::VirtualGroup;
 use tape_core::track::types::CompressedTrack;
 use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
+use tape_store::columns::ObjectInfoCol;
 use tape_store::ops::{
-    ObjectInfoOps, ObjectListOps, ObjectMetadataOps, PendingOverwriteOps, SpoolOps, TapeOps,
-    TrackDataOps, TrackOps,
+    batch_delete_uncertified_track, ObjectInfoOps, ObjectListOps, ObjectMetadataOps,
+    PendingOverwriteOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
 };
+use tape_store::types::ObjectInfo;
 use tape_store::TapeStore;
 
 use crate::core::error::NodeError;
@@ -35,13 +37,37 @@ pub fn delete_track_local<Db: Store>(
 
     store.delete_track(track).map_err(store_error)?;
     store.delete_track_data(track).map_err(store_error)?;
-    store.delete_object_info(track).map_err(store_error)?;
+    delete_object_info_and_uncertified(store, track)?;
     store.delete_object_metadata(track).map_err(store_error)?;
     store
         .delete_pending_object_overwrite(track)
         .map_err(store_error)?;
 
     Ok(stats)
+}
+
+fn delete_object_info_and_uncertified<Db: Store>(
+    store: &TapeStore<Db>,
+    track: Address,
+) -> Result<(), NodeError> {
+    let uncertified_epoch = match store.get_object_info(track).map_err(store_error)? {
+        Some(ObjectInfo::Valid {
+            registered_epoch,
+            certified_epoch: None,
+            ..
+        }) => Some(registered_epoch),
+        _ => None,
+    };
+
+    let Some(epoch) = uncertified_epoch else {
+        return store.delete_object_info(track).map_err(store_error);
+    };
+
+    let key = wincode::serialize(&track).map_err(store_error)?;
+    let mut batch = WriteBatch::new();
+    batch.delete_owned(ObjectInfoCol::CF_NAME, key);
+    batch_delete_uncertified_track(&mut batch, epoch, track);
+    store.inner().inner().write_batch(batch).map_err(store_error)
 }
 
 /// Delete the tracks of the tape at an address, if it has expired as of
@@ -90,7 +116,7 @@ pub fn delete_tape_tracks<Db: Store>(
             remove_track_entries(store, track, info.group, profile)?;
             store.delete_track(track).map_err(store_error)?;
             store.delete_track_data(track).map_err(store_error)?;
-            store.delete_object_info(track).map_err(store_error)?;
+            delete_object_info_and_uncertified(store, track)?;
             store.delete_object_metadata(track).map_err(store_error)?;
             store
                 .delete_pending_object_overwrite(track)

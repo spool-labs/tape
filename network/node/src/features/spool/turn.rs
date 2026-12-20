@@ -41,10 +41,7 @@ use tape_recover::limits::SpoolLimits;
 use tape_recover::track::{MissingTrack, TrackOrigin};
 use tape_rpc::Rpc;
 use tape_slicer::coded_slice_len;
-use tape_store::ops::{
-    track_has_left, ObjectInfoOps, SpoolOps, TapeOps, TrackDataOps, TrackOps,
-};
-use tape_store::types::ObjectInfo;
+use tape_store::ops::{SpoolOps, TrackDataOps, TrackOps};
 use tape_store::TapeStore;
 use tape_store_api::Store;
 use tracing::warn;
@@ -54,7 +51,7 @@ use crate::features::spool::fetch::start_fetch;
 use crate::features::spool::history::load_owner_history;
 use crate::features::spool::manager::SpoolManager;
 use crate::features::spool::scan::{
-    is_track_live, is_track_missing, scan_next_page,
+    is_track_live, is_track_missing, is_upload_live, scan_next_page,
 };
 
 impl<Db, Cluster, Blockchain> SpoolManager<Db, Cluster, Blockchain>
@@ -162,7 +159,7 @@ where
 
     /// The missing track's track and its encoding, or nothing when it was
     /// deleted, left its tape, has nothing missing, or (for an uncertified
-    /// `Upload`) has passed the epoch turn.
+    /// upload) has aged out of the certifiable epoch window.
     fn get_live_track(
         &self,
         turn: &Turn,
@@ -173,26 +170,14 @@ where
             return Ok(None);
         };
 
-        if track.is_certified() {
-            if !is_track_live(store, &track)? {
-                return Ok(None);
-            }
-        } else if missing.origin == TrackOrigin::Upload && track.is_registered() {
-            let tape = store.get_tape(track.tape)?;
-            if track_has_left(tape.as_ref(), &track) {
-                return Ok(None);
-            }
-            let Some(ObjectInfo::Valid {
-                registered_epoch, ..
-            }) = store.get_object_info(missing.track)?
-            else {
-                return Ok(None);
-            };
-            let current_epoch = turn.state.epoch();
-            if registered_epoch != current_epoch {
-                return Ok(None);
-            }
+        let is_live = if track.is_certified() {
+            is_track_live(store, &track)?
+        } else if missing.origin == TrackOrigin::Upload {
+            is_upload_live(store, missing.track, &track, turn.state.epoch())?
         } else {
+            false
+        };
+        if !is_live {
             return Ok(None);
         }
 
@@ -602,6 +587,8 @@ mod tests {
     async fn upload_origin_expiry() {
         use tape_core::track::types::TrackState;
         use tape_core::types::SlotNumber;
+        use tape_store::ops::ObjectInfoOps;
+        use tape_store::types::ObjectInfo;
 
         let lacking = lacking(Peers::Serve).await;
         let state = lacking.ctx.state();
@@ -650,7 +637,7 @@ mod tests {
             .expect("handover check")
             .is_none());
 
-        // Registered in a previous epoch -> None.
+        // Registered in current_epoch.prev() (carryover window): Upload stays live; Handover stays None.
         lacking
             .ctx
             .store
@@ -666,7 +653,30 @@ mod tests {
             .expect("put prev epoch info");
         assert!(manager
             .get_live_track(&turn, &upload_missing)
-            .expect("prev epoch check")
+            .expect("prev epoch upload check")
+            .is_some());
+        assert!(manager
+            .get_live_track(&turn, &handover_missing)
+            .expect("prev epoch handover check")
+            .is_none());
+
+        // Registered in current_epoch - 2 (aged out of certifiable window): None.
+        lacking
+            .ctx
+            .store
+            .put_object_info(
+                lacking.address,
+                ObjectInfo::Valid {
+                    track_address: lacking.address,
+                    registered_epoch: current_epoch.prev().prev(),
+                    certified_epoch: None,
+                    slot: SlotNumber(100),
+                },
+            )
+            .expect("put stale epoch info");
+        assert!(manager
+            .get_live_track(&turn, &upload_missing)
+            .expect("stale epoch check")
             .is_none());
 
         // Once certified, even across epochs, it remains live!

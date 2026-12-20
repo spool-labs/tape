@@ -423,7 +423,7 @@ where
         rpc.tx_version(),
     ) {
         return Err(Error::Invalid(
-            "transaction exceeds the 8,192-byte wire size limit with the selected signers".into(),
+            "transaction exceeds the transaction size limit with the selected signers".into(),
         ));
     }
 
@@ -576,7 +576,7 @@ mod tests {
         let pool = Address::new_unique();
         let rate = PoolRate::zeroed();
 
-        // Two distinct ML-DSA-44 signers + PoolRate exceed 8,192 B and trigger funded fallback
+        // Two distinct ML-DSA-44 signers + PoolRate exceed the transaction size limit and trigger funded fallback
         let unlock_2pq = build_request_stake_unlock_ix(
             pq_payer.address(),
             pq_stake.address(),
@@ -630,7 +630,7 @@ mod tests {
         let pool = Address::new_unique();
         let amount = TAPE(1_000_000_000);
 
-        // 3 distinct ML-DSA-44 signers overflow 8,192 B
+        // Three distinct ML-DSA-44 signers exceed the transaction size limit
         let split_3pq = build_split_pool_stake_ix(
             pq_payer.address(),
             pq_source.address(),

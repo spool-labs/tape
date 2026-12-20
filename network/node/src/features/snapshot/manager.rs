@@ -7,7 +7,7 @@ use tape_store_api::Store;
 use tape_api::program::tapedrive::snapshot_tape_pda;
 use tape_replay::ParsedInstruction;
 use tape_core::system::{EpochPhase, VoteKind};
-use tape_core::types::{EpochNumber, SlotNumber, TrackNumber};
+use tape_core::types::{EpochNumber, TrackNumber};
 use tape_crypto::Hash;
 use tape_protocol::{Api, ProtocolState, ReaderScores};
 use tape_store::ops::{EventLogOps, MetaOps, SnapshotOps, TapeOps, TrackDataOps, TrackOps};
@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 use crate::context::NodeContext;
 use crate::core::chain_tx::spawn_guarded;
 use crate::core::error::NodeError;
+use crate::core::ingest::store_caught_up_slot;
 use crate::core::types::ChannelName;
 use crate::features::ingest::ingestor::ParsedBlock;
 use crate::features::bootstrap::fetch::{fetch_and_decode_epoch, persist_snapshot_metadata};
@@ -313,27 +314,25 @@ where
             return Ok(());
         }
 
-        // Wait until the previous-epoch block close-out grace window has elapsed
-        // so all close-out BlockProposed events have been applied and journaled.
-        let close_grace = state.system.effective_close_grace_slots();
-        let grace_end = state
-            .current
-            .epoch
-            .start_slot
-            .0
-            .saturating_add(close_grace);
-        let curr_slot = self
-            .context
-            .store
-            .get_sync_cursor()
-            .map_err(|e| NodeError::Store(format!("get_sync_cursor: {e}")))?
-            .unwrap_or(SlotNumber(0));
-        if curr_slot.0 <= grace_end {
+        // Wait until the store has caught up through the new epoch's start slot
+        // before hashing the previous epoch's snapshot.
+        let start_slot = state.current.epoch.start_slot;
+        let progress = self.context.ingest.progress();
+        let Some((_, caught_up_slot)) = store_caught_up_slot(&progress, || {
+            self.context
+                .store
+                .get_sync_cursor()
+                .map_err(|e| NodeError::Store(format!("get_sync_cursor: {e}")))
+        })?
+        else {
+            return Ok(());
+        };
+        if caught_up_slot < start_slot {
             debug!(
                 epoch = snapshot_epoch.0,
-                curr_slot = curr_slot.0,
-                grace_end,
-                "snapshot: waiting for close-out grace window to pass"
+                caught_up_slot = caught_up_slot.0,
+                start_slot = start_slot.0,
+                "snapshot: waiting for store catch-up through epoch start slot"
             );
             return Ok(());
         }
@@ -549,20 +548,14 @@ mod tests {
         ctx.store
             .journal_slot(SlotNumber(9), None, &[(target, &record)])
             .expect("journal slot");
-        let grace_end = ctx
-            .state()
-            .current
-            .epoch
-            .start_slot
-            .0
-            .saturating_add(ctx.state().system.effective_close_grace_slots());
+        let start_slot = ctx.state().current.epoch.start_slot;
         ctx.store
-            .set_sync_cursor(SlotNumber(grace_end + 1), None)
-            .expect("advance sync cursor past close grace");
+            .set_sync_cursor(start_slot, None)
+            .expect("advance sync cursor to epoch start slot");
         harness
             .rpc()
-            .warp_to_slot(grace_end + 1)
-            .expect("warp litesvm past close grace");
+            .warp_to_slot(start_slot.0)
+            .expect("warp litesvm to epoch start slot");
 
         let candidate = build_snapshot(&ctx, ctx.state(), target, &cancel)
             .await
@@ -574,7 +567,7 @@ mod tests {
 
         let junk = Hash::new_unique();
         let block = ParsedBlock {
-            slot: SlotNumber(grace_end + 1),
+            slot: start_slot,
             blockhash: Hash::default(),
             previous_blockhash: Hash::default(),
             block_time: None,
@@ -612,5 +605,80 @@ mod tests {
             ctx.rpc.rpc().get_account(&vote).await.is_ok(),
             "the node's own hash has no vote account"
         );
+    }
+
+    // SnapshotManager waits while caught_up_slot < start_slot, and becomes eligible
+    // immediately once caught_up_slot == start_slot.
+    #[tokio::test]
+    async fn snapshot_eligible_at_start_slot_blocked_before() {
+        let harness = NodeHarness::builder()
+            .nodes(25)
+            .epoch(EPOCH)
+            .phase(EpochPhase::Snapshot)
+            .no_prev_snapshot_tape()
+            .build()
+            .await
+            .expect("build harness");
+        let ctx = harness.ctx_for(0);
+        ctx.ingest.publish(IngestState::AtTip);
+        let target = EPOCH.prev();
+        let cancel = CancellationToken::new();
+
+        let record = ReplayRecord {
+            tx_id: Txid::default(),
+            actor: None,
+            event: ReplayableEvent::BlockProposed {
+                block_id: Hash::from([0x22; 32]),
+                epoch: target,
+                group: tape_core::spooler::GroupIndex(0),
+                turn: 1,
+                leader_spool: 0,
+                node: Address::from([3u8; 32]),
+                receipts_root: Hash::default(),
+                parents: vec![],
+                tracks: vec![],
+            },
+        };
+        ctx.store
+            .journal_slot(SlotNumber(9), None, &[(target, &record)])
+            .expect("journal slot");
+
+        let mut state = (*ctx.state()).clone();
+        state.current.epoch.start_slot = SlotNumber(500);
+        ctx.set_state(state).expect("set start_slot");
+        harness
+            .rpc()
+            .warp_to_slot(500)
+            .expect("warp litesvm to start_slot");
+
+        let (_block_tx, block_rx) = mpsc::channel(1);
+        let mut manager = SnapshotManager::new(ctx.clone(), block_rx, cancel);
+
+        // Before start_slot (499 < 500): try_progress_snapshot must wait and NOT spawn a vote round.
+        ctx.store
+            .set_sync_cursor(SlotNumber(499), None)
+            .expect("set cursor before start_slot");
+        manager
+            .try_progress_snapshot()
+            .await
+            .expect("pre-barrier check");
+        assert!(
+            manager.vote_round.is_none(),
+            "snapshot must wait until caught_up_slot >= start_slot"
+        );
+
+        // At start_slot (500 == 500): eligible immediately with zero grace delay.
+        ctx.store
+            .set_sync_cursor(SlotNumber(500), None)
+            .expect("set cursor to start_slot");
+        manager
+            .try_progress_snapshot()
+            .await
+            .expect("at-barrier check");
+        let round = manager
+            .vote_round
+            .take()
+            .expect("snapshot must start immediately at start_slot");
+        round.await.expect("vote round joins");
     }
 }

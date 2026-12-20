@@ -99,20 +99,15 @@ pub struct ClusterStatus {
     pub total_nodes: u64,
     pub target_group_count: u64,
     pub live_group_count: u64,
-    pub close_grace_slots: u64,
     pub current_phase: Option<String>,
     pub current_total_groups: Option<u64>,
-    /// The spool size the committee voted for; zero means no preference.
     pub voted_spool_size_bytes: Option<u64>,
     pub voted_leader_window_slots: Option<u64>,
     pub largest_spool_bytes: Option<u64>,
-    /// Maximum active committee members for the next epoch.
     pub committee_size: u64,
-    /// Nodes that joined each epoch, from the Epoch account's counter.
     pub joined_prev: Option<u64>,
     pub joined: Option<u64>,
     pub joined_next: Option<u64>,
-    /// Nodes that hold a spool in each epoch's groups.
     pub holders_prev: Option<u64>,
     pub holders: Option<u64>,
     pub holders_next: Option<u64>,
@@ -136,7 +131,6 @@ impl CliOutput for ClusterStatus {
         println!("  total nodes:        {}", self.total_nodes);
         println!("  target groups:      {}", self.target_group_count);
         println!("  live groups:        {}", self.live_group_count);
-        println!("  close grace slots:  {}", self.close_grace_slots);
         println!(
             "  epoch groups:       {}",
             fmt_opt_u64(self.current_total_groups)
@@ -346,7 +340,6 @@ pub async fn cluster(ctx: &Context) -> Result<ClusterStatus> {
         total_nodes: system.total_nodes,
         target_group_count: system.target_group_count,
         live_group_count: system.live_group_count,
-        close_grace_slots: system.effective_close_grace_slots(),
         current_phase: current_epoch_account
             .as_ref()
             .map(|epoch| phase_label(epoch.state.phase)),
@@ -1150,7 +1143,6 @@ mod tests {
             total_nodes: 18,
             target_group_count: 4,
             live_group_count: 4,
-            close_grace_slots: 120,
             current_phase: phase.map(str::to_string),
             current_total_groups: Some(4),
             voted_spool_size_bytes: Some(StorageUnits::GB),

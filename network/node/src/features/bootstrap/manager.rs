@@ -305,11 +305,9 @@ where
     }
 
     let parent = match last_snapshot {
-        // Close-out blocks for `epoch` can land after `AdvanceEpoch(epoch -> epoch+1)`,
-        // pushing `end_slot` past `Epoch(epoch+1).start_slot`. Start block replay at
-        // `handoff_slot = min(end_slot, Epoch(epoch+1).start_slot)` so `AdvanceEpoch`
-        // and early `epoch+1` events are never skipped; `replay.snapshot_epoch` leaves
-        // out events `<= epoch` already applied from the snapshot.
+        // Start live replay at or before the next epoch's start slot so events
+        // sharing the epoch-transition slot are not skipped; earlier events
+        // already in the snapshot are filtered out during capture.
         Some((epoch, handoff_slot)) => {
             execute_block_phase(
                 context,
@@ -613,14 +611,11 @@ where
     Ok((epoch, handoff_slot))
 }
 
-/// First slot to replay after applying `snapshot_epoch`'s snapshot.
+/// First slot live replay should scan after applying a finalized snapshot.
 ///
-/// Close-out `BlockProposed` events for `snapshot_epoch` can land after
-/// `AdvanceEpoch(snapshot_epoch -> next_epoch)`, pushing `snapshot_end_slot`
-/// past `Epoch(next_epoch).start_slot`. Rewinding the tail start to
-/// `min(snapshot_end_slot, Epoch(next_epoch).start_slot)` ensures `AdvanceEpoch`
-/// and early `next_epoch` events are never skipped, while `snapshot_epoch`
-/// filtering in `capture_block` skips events `<= snapshot_epoch` already applied.
+/// Starts at or before the next epoch's start slot so events sharing the
+/// epoch-transition slot are not skipped, while snapshot filtering skips
+/// events already applied from the snapshot.
 async fn post_snapshot_start_slot<Db, Cluster, Blockchain>(
     context: &NodeContext<Db, Cluster, Blockchain>,
     snapshot_epoch: EpochNumber,
@@ -1230,11 +1225,10 @@ mod tests {
         assert_eq!(context.store.get_sync_cursor().unwrap(), end_slot.checked_prev());
     }
 
-    // When a snapshot's end_slot extends past Epoch(E+1).start_slot due to
-    // close-out blocks, post_snapshot_start_slot rewinds to Epoch(E+1).start_slot
-    // so AdvanceEpoch and early E+1 events are never skipped.
+    // Handoff clamps to the next epoch's start slot so events sharing the
+    // epoch-transition slot are never skipped.
     #[tokio::test]
-    async fn closeout_handoff_slot() {
+    async fn post_snapshot_handoff_slot() {
         let context = test_context().await; // seeded at Epoch 5
         let epoch4 = context
             .rpc
@@ -1242,19 +1236,19 @@ mod tests {
             .await
             .expect("epoch 4");
 
-        // Snapshot for epoch 3 had a close-out block 25 slots after epoch 4 started.
-        let closeout_end = SlotNumber(epoch4.start_slot.0 + 25);
+        // Any end_slot at or past Epoch(4).start_slot clamps to Epoch(4).start_slot.
+        let at_or_past = SlotNumber(epoch4.start_slot.0 + 25);
         let handoff = super::post_snapshot_start_slot(
             context.as_ref(),
             EpochNumber(3),
             EpochNumber(5),
-            closeout_end,
+            at_or_past,
         )
         .await
         .expect("handoff slot");
         assert_eq!(handoff, epoch4.start_slot);
 
-        // When no close-out block crossed into epoch 4, end_slot is preserved as-is.
+        // When end_slot precedes Epoch(4).start_slot, end_slot is preserved as-is.
         if let Some(before_epoch4) = epoch4.start_slot.checked_prev() {
             let unchanged = super::post_snapshot_start_slot(
                 context.as_ref(),
