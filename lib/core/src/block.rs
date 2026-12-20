@@ -22,16 +22,35 @@ pub const SIMNET_LEADER_WINDOW_SLOTS: u64 = 2;
 /// Maximum governable leader turn window in Solana slots (~60s at 400ms slots).
 pub const MAX_LEADER_WINDOW_SLOTS: u64 = 150;
 
-/// Default grace period (in slots after `AdvanceEpoch`) for previous-epoch block close-out
-/// (`>= 13 * DEFAULT_LEADER_WINDOW_SLOTS` to pack any late tracks and finalize to depth 7
-/// even across 6 silent Byzantine turns).
-pub const DEFAULT_CLOSE_GRACE_SLOTS: u64 = 140;
+/// Default finality depth in distinct leaders used for close-out sizing.
+pub const DEFAULT_FINALITY_LEADERS: u64 = 7;
 
-/// Localnet grace period (in slots after `AdvanceEpoch`) for previous-epoch block close-out.
-pub const LOCALNET_CLOSE_GRACE_SLOTS: u64 = 56;
+/// Default number of leader turns in a close-out grace window.
+pub const DEFAULT_CLOSE_GRACE_TURNS: u64 = 14;
 
-/// Simnet grace period (in slots after `AdvanceEpoch`) for previous-epoch block close-out.
-pub const SIMNET_CLOSE_GRACE_SLOTS: u64 = 28;
+/// Default close-out grace slots scaled to `leader_window_slots`.
+#[inline]
+pub const fn default_close_grace_slots(leader_window_slots: u64) -> u64 {
+    leader_window_slots.saturating_mul(DEFAULT_CLOSE_GRACE_TURNS)
+}
+
+/// Minimum safe close-out grace slots for `leader_window_slots`.
+#[inline]
+pub const fn min_close_grace_slots(leader_window_slots: u64) -> u64 {
+    leader_window_slots.saturating_mul(DEFAULT_FINALITY_LEADERS)
+}
+
+/// Default grace period in slots after epoch advance for previous-epoch close-out.
+pub const DEFAULT_CLOSE_GRACE_SLOTS: u64 =
+    default_close_grace_slots(DEFAULT_LEADER_WINDOW_SLOTS);
+
+/// Localnet grace period in slots after epoch advance for previous-epoch close-out.
+pub const LOCALNET_CLOSE_GRACE_SLOTS: u64 =
+    default_close_grace_slots(LOCALNET_LEADER_WINDOW_SLOTS);
+
+/// Simnet grace period in slots after epoch advance for previous-epoch close-out.
+pub const SIMNET_CLOSE_GRACE_SLOTS: u64 =
+    default_close_grace_slots(SIMNET_LEADER_WINDOW_SLOTS);
 
 /// Maximum number of parent block hashes in one block proposal (1 normal, up to 7 worst-case merge).
 pub const MAX_BLOCK_PARENTS: usize = 8;
@@ -170,9 +189,16 @@ mod tests {
         assert!(DEFAULT_LEADER_WINDOW_SLOTS >= 1 && DEFAULT_LEADER_WINDOW_SLOTS <= MAX_LEADER_WINDOW_SLOTS);
         assert!(SIMNET_LEADER_WINDOW_SLOTS <= LOCALNET_LEADER_WINDOW_SLOTS);
         assert!(LOCALNET_LEADER_WINDOW_SLOTS <= DEFAULT_LEADER_WINDOW_SLOTS);
-        assert!(DEFAULT_CLOSE_GRACE_SLOTS >= 13 * DEFAULT_LEADER_WINDOW_SLOTS);
-        assert!(LOCALNET_CLOSE_GRACE_SLOTS >= 13 * LOCALNET_LEADER_WINDOW_SLOTS);
-        assert!(SIMNET_CLOSE_GRACE_SLOTS >= 13 * SIMNET_LEADER_WINDOW_SLOTS);
+        assert_eq!(DEFAULT_CLOSE_GRACE_SLOTS, 140);
+        assert_eq!(LOCALNET_CLOSE_GRACE_SLOTS, 56);
+        assert_eq!(SIMNET_CLOSE_GRACE_SLOTS, 28);
+        assert_eq!(default_close_grace_slots(10), 140);
+        assert_eq!(default_close_grace_slots(50), 700);
+        assert_eq!(min_close_grace_slots(10), 70);
+        assert_eq!(min_close_grace_slots(50), 350);
+        assert!(DEFAULT_CLOSE_GRACE_SLOTS >= min_close_grace_slots(DEFAULT_LEADER_WINDOW_SLOTS));
+        assert!(LOCALNET_CLOSE_GRACE_SLOTS >= min_close_grace_slots(LOCALNET_LEADER_WINDOW_SLOTS));
+        assert!(SIMNET_CLOSE_GRACE_SLOTS >= min_close_grace_slots(SIMNET_LEADER_WINDOW_SLOTS));
         assert_eq!(size_of::<BlockTrackEntry>(), BlockTrackEntry::SIZE);
         assert_eq!(align_of::<BlockTrackEntry>(), 1);
     }

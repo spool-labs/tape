@@ -1,6 +1,7 @@
 use tape_core::block::{
-    DEFAULT_CLOSE_GRACE_SLOTS, DEFAULT_LEADER_WINDOW_SLOTS, LOCALNET_CLOSE_GRACE_SLOTS,
-    LOCALNET_LEADER_WINDOW_SLOTS, SIMNET_CLOSE_GRACE_SLOTS, SIMNET_LEADER_WINDOW_SLOTS,
+    default_close_grace_slots, min_close_grace_slots, DEFAULT_CLOSE_GRACE_SLOTS,
+    DEFAULT_LEADER_WINDOW_SLOTS, LOCALNET_CLOSE_GRACE_SLOTS, LOCALNET_LEADER_WINDOW_SLOTS,
+    MAX_LEADER_WINDOW_SLOTS, SIMNET_CLOSE_GRACE_SLOTS, SIMNET_LEADER_WINDOW_SLOTS,
 };
 use tape_core::encoding::{ErasureCode, TAPENET_PROFILE};
 use tape_core::system::NodePreferences;
@@ -13,6 +14,22 @@ use crate::program::tapedrive::{
     DEFAULT_BURN_FEE_BPS, DEFAULT_STORAGE_CAPACITY, DEFAULT_STORAGE_PRICE,
     DEFAULT_SUBSIDY_DECAY_BPS,
 };
+
+/// Validation errors for block timing parameters in [`GenesisConfig`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum GenesisConfigError {
+    #[error("leader_window_slots ({slots}) must be within 1..={max}")]
+    InvalidLeaderWindow { slots: u64, max: u64 },
+    #[error(
+        "close_grace_slots ({close_grace_slots}) is below minimum {min_close_grace_slots} \
+         for leader_window_slots ({leader_window_slots})"
+    )]
+    CloseGraceTooShort {
+        close_grace_slots: u64,
+        min_close_grace_slots: u64,
+        leader_window_slots: u64,
+    },
+}
 
 /// Genesis params for bringing up a fresh network.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +88,52 @@ impl GenesisConfig {
             committee_size: profile.n() as u64,
             ..DEVNET
         })
+    }
+
+    /// Override `leader_window_slots` and scale `close_grace_slots` to match.
+    #[inline]
+    pub const fn with_leader_window_slots(mut self, leader_window_slots: u64) -> Self {
+        self.leader_window_slots = leader_window_slots;
+        self.close_grace_slots = default_close_grace_slots(leader_window_slots);
+        self
+    }
+
+    /// Apply optional leader window and close-out grace overrides, scaling
+    /// `close_grace_slots` when only `leader_window_slots` is set, then validate.
+    pub fn apply_block_timing_overrides(
+        &mut self,
+        leader_window_slots: Option<u64>,
+        close_grace_slots: Option<u64>,
+    ) -> Result<(), GenesisConfigError> {
+        if let Some(window) = leader_window_slots {
+            self.leader_window_slots = window;
+            if close_grace_slots.is_none() {
+                self.close_grace_slots = default_close_grace_slots(window);
+            }
+        }
+        if let Some(grace) = close_grace_slots {
+            self.close_grace_slots = grace;
+        }
+        self.validate_block_timing()
+    }
+
+    /// Check that `leader_window_slots` and `close_grace_slots` are valid together.
+    pub fn validate_block_timing(&self) -> Result<(), GenesisConfigError> {
+        if self.leader_window_slots == 0 || self.leader_window_slots > MAX_LEADER_WINDOW_SLOTS {
+            return Err(GenesisConfigError::InvalidLeaderWindow {
+                slots: self.leader_window_slots,
+                max: MAX_LEADER_WINDOW_SLOTS,
+            });
+        }
+        let min = min_close_grace_slots(self.leader_window_slots);
+        if self.close_grace_slots < min {
+            return Err(GenesisConfigError::CloseGraceTooShort {
+                close_grace_slots: self.close_grace_slots,
+                min_close_grace_slots: min,
+                leader_window_slots: self.leader_window_slots,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -239,5 +302,75 @@ mod tests {
         assert!(GenesisConfig::try_custom(no_parity, TrustModel::Trusted).is_err());
         assert!(GenesisConfig::try_custom(too_wide, TrustModel::Trusted).is_err());
         assert!(GenesisConfig::try_custom(three_of_four, TrustModel::Permissionless).is_err());
+    }
+
+    // every preset passes block timing validation and scales close_grace_slots with leader_window_slots
+    #[test]
+    fn block_timing_scaling_and_validation() {
+        for preset in PRESETS {
+            assert_eq!(preset.validate_block_timing(), Ok(()));
+        }
+
+        let default_window = GenesisConfig::devnet().with_leader_window_slots(10);
+        assert_eq!(default_window.leader_window_slots, 10);
+        assert_eq!(default_window.close_grace_slots, 140);
+
+        let scaled = GenesisConfig::devnet().with_leader_window_slots(50);
+        assert_eq!(scaled.leader_window_slots, 50);
+        assert_eq!(scaled.close_grace_slots, 700);
+        assert_eq!(scaled.validate_block_timing(), Ok(()));
+
+        // Explicit leader window without grace override scales close_grace_slots.
+        let mut auto_scaled = GenesisConfig::devnet();
+        auto_scaled
+            .apply_block_timing_overrides(Some(50), None)
+            .expect("auto-scaled grace");
+        assert_eq!(auto_scaled.leader_window_slots, 50);
+        assert_eq!(auto_scaled.close_grace_slots, 700);
+
+        // Explicit grace at the exact minimum is allowed; below is rejected.
+        let mut min_ok = GenesisConfig::devnet();
+        min_ok
+            .apply_block_timing_overrides(Some(50), Some(350))
+            .expect("exact minimum grace");
+        assert_eq!(min_ok.close_grace_slots, 350);
+
+        let mut too_short = GenesisConfig::devnet();
+        assert_eq!(
+            too_short.apply_block_timing_overrides(Some(50), Some(140)),
+            Err(GenesisConfigError::CloseGraceTooShort {
+                close_grace_slots: 140,
+                min_close_grace_slots: 350,
+                leader_window_slots: 50,
+            }),
+        );
+
+        let mut grace_only_short = GenesisConfig::devnet();
+        assert_eq!(
+            grace_only_short.apply_block_timing_overrides(None, Some(69)),
+            Err(GenesisConfigError::CloseGraceTooShort {
+                close_grace_slots: 69,
+                min_close_grace_slots: 70,
+                leader_window_slots: 10,
+            }),
+        );
+
+        let mut zero_window = GenesisConfig::devnet();
+        assert_eq!(
+            zero_window.apply_block_timing_overrides(Some(0), None),
+            Err(GenesisConfigError::InvalidLeaderWindow {
+                slots: 0,
+                max: MAX_LEADER_WINDOW_SLOTS,
+            }),
+        );
+
+        let mut over_max_window = GenesisConfig::devnet();
+        assert_eq!(
+            over_max_window.apply_block_timing_overrides(Some(MAX_LEADER_WINDOW_SLOTS + 1), None),
+            Err(GenesisConfigError::InvalidLeaderWindow {
+                slots: MAX_LEADER_WINDOW_SLOTS + 1,
+                max: MAX_LEADER_WINDOW_SLOTS,
+            }),
+        );
     }
 }

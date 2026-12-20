@@ -108,13 +108,12 @@ where
     }
 
     let authority_ixs = build_instructions(authority_addr)?;
-    let (initial_balance, topup, sweep_fee) =
-        plan_authority_funding(rpc, &authority_addr, account_rent_bytes).await?;
+    let plan = plan_authority_funding(rpc, &authority_addr, account_rent_bytes).await?;
 
     let confirm_level = rpc.rpc().commitment();
-    if topup > 0 {
+    let plan = fund_authority_with_retry(plan, authority_addr, |amount| async move {
         let transfer_ix =
-            system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), topup);
+            system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), amount);
         rpc.send_instructions_with_signers_and_compute_unit_limit(
             payer,
             unique_transfer_cu(),
@@ -123,8 +122,10 @@ where
             confirm_level,
             false,
         )
-        .await?;
-    }
+        .await
+        .map_err(TapedriveError::from)
+    })
+    .await?;
 
     let main_result = rpc
         .send_instructions_with_signers_and_compute_unit_limit(
@@ -138,9 +139,15 @@ where
         .await
         .map_err(TapedriveError::from);
 
-    if let Err(sweep_err) =
-        sweep_surplus_rpc(rpc, authority, payer_addr, initial_balance, sweep_fee, confirm_level)
-            .await
+    if let Err(sweep_err) = sweep_surplus_rpc(
+        rpc,
+        authority,
+        payer_addr,
+        plan.initial_balance,
+        plan.sweep_fee,
+        confirm_level,
+    )
+    .await
     {
         warn!(
             authority = %authority_addr,
@@ -188,20 +195,26 @@ where
     }
 
     let authority_ixs = build_instructions(authority_addr)?;
-    let (initial_balance, topup, sweep_fee) =
-        plan_authority_funding(rpc, &authority_addr, None).await?;
+    let plan = plan_authority_funding(rpc, &authority_addr, None).await?;
 
-    if topup > 0 {
+    let plan = fund_authority_with_retry(plan, authority_addr, |amount| async move {
         let transfer_ix =
-            system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), topup);
-        submit_tapesvm_wire(rpc, payer, &[], unique_transfer_cu(), &[transfer_ix]).await?;
-    }
+            system_instruction::transfer(&payer_addr.into(), &authority_addr.into(), amount);
+        submit_tapesvm_wire(rpc, payer, &[], unique_transfer_cu(), &[transfer_ix]).await
+    })
+    .await?;
 
     let main_result =
         submit_tapesvm_wire(rpc, authority, &[], compute_unit_limit, &authority_ixs).await;
 
-    if let Err(sweep_err) =
-        sweep_surplus_tapesvm(rpc, authority, payer_addr, initial_balance, sweep_fee).await
+    if let Err(sweep_err) = sweep_surplus_tapesvm(
+        rpc,
+        authority,
+        payer_addr,
+        plan.initial_balance,
+        plan.sweep_fee,
+    )
+    .await
     {
         warn!(
             authority = %authority_addr,
@@ -247,11 +260,109 @@ async fn submit_tapesvm_wire<Blockchain: Rpc>(
     }
 }
 
+/// Planned lamport funding and sweep parameters for an authority fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AuthorityFundingPlan {
+    initial_balance: u64,
+    rent_min_0: u64,
+    extra_lamports: u64,
+    main_fee: u64,
+    sweep_fee: u64,
+    topup: u64,
+}
+
+impl AuthorityFundingPlan {
+    fn new(
+        initial_balance: u64,
+        rent_min_0: u64,
+        extra_lamports: u64,
+        main_fee: u64,
+        sweep_fee: u64,
+    ) -> Self {
+        let topup = compute_topup(
+            initial_balance,
+            rent_min_0,
+            extra_lamports,
+            main_fee,
+            sweep_fee,
+        );
+        Self {
+            initial_balance,
+            rent_min_0,
+            extra_lamports,
+            main_fee,
+            sweep_fee,
+            topup,
+        }
+    }
+
+    /// Recompute the plan assuming a zero authority balance when a cached
+    /// balance read caused the initial top-up transfer to fail.
+    fn stale_balance_retry(&self, err: &TapedriveError) -> Option<Self> {
+        if self.initial_balance == 0 {
+            return None;
+        }
+        if self.topup >= self.rent_min_0 && !is_insufficient_rent_error(err) {
+            return None;
+        }
+        Some(Self::new(
+            0,
+            self.rent_min_0,
+            self.extra_lamports,
+            self.main_fee,
+            self.sweep_fee,
+        ))
+    }
+}
+
+/// Return whether an error indicates an account lacked lamports for rent.
+fn is_insufficient_rent_error(err: &TapedriveError) -> bool {
+    let TapedriveError::Rpc(rpc_err) = err else {
+        return false;
+    };
+    let lower = format!("{rpc_err} {rpc_err:?}").to_lowercase();
+    lower.contains("insufficientfundsforrent") || lower.contains("insufficient funds for rent")
+}
+
+/// Send the top-up transfer, retrying once from zero authority balance if a
+/// cached balance read made the initial top-up too small.
+async fn fund_authority_with_retry<F, Fut>(
+    mut plan: AuthorityFundingPlan,
+    authority_addr: Address,
+    mut send_topup: F,
+) -> Result<AuthorityFundingPlan, TapedriveError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<SentTransaction, TapedriveError>>,
+{
+    if plan.topup == 0 {
+        return Ok(plan);
+    }
+
+    if let Err(err) = send_topup(plan.topup).await {
+        let Some(retry_plan) = plan.stale_balance_retry(&err) else {
+            return Err(err);
+        };
+        warn!(
+            authority = %authority_addr,
+            stale_balance = plan.initial_balance,
+            initial_topup = plan.topup,
+            retry_topup = retry_plan.topup,
+            error = %err,
+            "top-up failed with likely stale authority balance; retrying from zero"
+        );
+        send_topup(retry_plan.topup).await?;
+        plan = retry_plan;
+    }
+
+    Ok(plan)
+}
+
 async fn plan_authority_funding<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
     authority_addr: &Address,
     account_rent_bytes: Option<usize>,
-) -> Result<(u64, u64, u64), TapedriveError> {
+) -> Result<AuthorityFundingPlan, TapedriveError> {
     let initial_balance = sol_balance_of(rpc, authority_addr).await?.lamports();
     let rent = get_rent(rpc).await.unwrap_or_default();
     let rent_min_0 = rent_exempt_minimum(&rent, 0)?.lamports();
@@ -263,15 +374,14 @@ async fn plan_authority_funding<Blockchain: Rpc>(
     let priority_fee = rpc.priority_fee();
     let main_fee = estimated_tx_fee(priority_fee);
     let sweep_fee = estimated_tx_fee(priority_fee);
-    let topup = compute_topup(
+
+    Ok(AuthorityFundingPlan::new(
         initial_balance,
         rent_min_0,
         extra_lamports,
         main_fee,
         sweep_fee,
-    );
-
-    Ok((initial_balance, topup, sweep_fee))
+    ))
 }
 
 async fn sweep_surplus_rpc<Blockchain: Rpc>(
@@ -521,5 +631,78 @@ mod tests {
             &ixs,
             TxVersion::Auto,
         ));
+    }
+
+    #[tokio::test]
+    async fn fund_authority_retries_once_on_stale_balance_and_resets_initial_balance() {
+        use std::sync::{Arc, Mutex};
+        use tape_crypto::tx::Txid;
+        use tape_rpc::RpcError;
+
+        let rent_min_0 = 890_880;
+        let main_fee = 5_000;
+        let sweep_fee = 5_000;
+        let authority = Address::new_unique();
+
+        // Stale cached balance >= rent_min_0 causes initial topup to be only main_fee.
+        let plan = AuthorityFundingPlan::new(rent_min_0, rent_min_0, 0, main_fee, sweep_fee);
+        assert_eq!(plan.topup, main_fee);
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempts_ref = Arc::clone(&attempts);
+        let resolved = fund_authority_with_retry(plan, authority, move |amount| {
+            let attempts = Arc::clone(&attempts_ref);
+            async move {
+                let mut log = attempts.lock().unwrap();
+                log.push(amount);
+                if log.len() == 1 {
+                    Err(TapedriveError::Rpc(RpcError::Transaction {
+                        err: None,
+                        message: "Transaction results in an account (1) with insufficient funds for rent"
+                            .into(),
+                        simulated: true,
+                    }))
+                } else {
+                    Ok(SentTransaction {
+                        txid: Txid::default(),
+                        last_valid: tape_core::types::BlockHeight(0),
+                    })
+                }
+            }
+        })
+        .await
+        .expect("retry should succeed");
+
+        let expected_retry = rent_min_0 + main_fee + sweep_fee;
+        assert_eq!(*attempts.lock().unwrap(), vec![main_fee, expected_retry]);
+        assert_eq!(resolved.initial_balance, 0);
+        assert_eq!(resolved.topup, expected_retry);
+
+        // Sweep after the main tx drains the full surplus back to payer.
+        let post_balance = resolved.topup - main_fee;
+        let sweep = compute_sweep(post_balance, resolved.initial_balance, resolved.sweep_fee)
+            .expect("should sweep full surplus");
+        assert_eq!(post_balance - sweep - resolved.sweep_fee, 0);
+
+        // Zero initial balance does not retry even on a rent error.
+        let zero_plan = AuthorityFundingPlan::new(0, rent_min_0, 0, main_fee, sweep_fee);
+        let rent_err = TapedriveError::Rpc(RpcError::Request("InsufficientFundsForRent".into()));
+        assert_eq!(zero_plan.stale_balance_retry(&rent_err), None);
+
+        // Non-rent error with topup >= rent_min_0 does not retry.
+        let extra_plan =
+            AuthorityFundingPlan::new(rent_min_0, rent_min_0, 2_000_000, main_fee, sweep_fee);
+        let timeout_err = TapedriveError::Rpc(RpcError::Request("connection timed out".into()));
+        assert_eq!(extra_plan.stale_balance_retry(&timeout_err), None);
+
+        // Rent error with topup >= rent_min_0 still retries from zero balance.
+        let retried_extra = extra_plan
+            .stale_balance_retry(&rent_err)
+            .expect("rent error should trigger zero-balance retry");
+        assert_eq!(retried_extra.initial_balance, 0);
+        assert_eq!(
+            retried_extra.topup,
+            rent_min_0 + 2_000_000 + main_fee + sweep_fee
+        );
     }
 }
