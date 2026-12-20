@@ -116,13 +116,13 @@ async fn followed_blacklists_inner() {
         .expect("storage nodes active at epoch 3");
     eprintln!("gateway_blacklist: storage nodes active at epoch 3");
 
-    let content_key = TapeKey::generate();
-    let unlisted_key = TapeKey::generate();
-    let rack_a_key = TapeKey::generate();
-    let blacklist_a_key = TapeKey::generate();
-    let next_blacklist_a_key = TapeKey::generate();
-    let rack_b_key = TapeKey::generate();
-    let blacklist_b_key = TapeKey::generate();
+    let content_key = TapeKey::generate_ed25519().expect("tape key");
+    let unlisted_key = TapeKey::generate_ed25519().expect("tape key");
+    let rack_a_key = TapeKey::generate_ed25519().expect("tape key");
+    let blacklist_a_key = TapeKey::generate_ed25519().expect("tape key");
+    let next_blacklist_a_key = TapeKey::generate_ed25519().expect("tape key");
+    let rack_b_key = TapeKey::generate_ed25519().expect("tape key");
+    let blacklist_b_key = TapeKey::generate_ed25519().expect("tape key");
     let (content, unlisted) = (content_key.address(), unlisted_key.address());
 
     let writer = scenario.sdk(harness.admin());
@@ -296,7 +296,7 @@ async fn followed_blacklists_inner() {
     eprintln!("gateway_blacklist: new blacklist tape followed, unnamed tape dropped");
 
     // A blacklist tape stops counting once it expires.
-    let expiring_key = TapeKey::generate();
+    let expiring_key = TapeKey::generate_ed25519().expect("tape key");
     let expiring = put_text(&writer, &content_key, "expiring.txt", EXPIRING_BODY).await;
     let expiring_tape = writer
         .reserve(&expiring_key, StorageUnits::mb(1), EXPIRING_EPOCHS)

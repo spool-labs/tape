@@ -15,13 +15,12 @@ const KEY_FILE_MODE: u32 = 0o600;
 
 /// Generate a tape key and write it durably into `key_dir`
 pub fn persist_new_key(key_dir: &Path) -> Result<(Address, PathBuf), ChainError> {
-    let key = TapeKey::generate();
+    let key = TapeKey::generate_ed25519().map_err(|error| key_error(key_dir, error.to_string()))?;
     let address = key.address();
     let path = key_dir.join(format!("{address}.json"));
 
     fs::create_dir_all(key_dir).map_err(|error| key_error(key_dir, error.to_string()))?;
-    let json = serde_json::to_vec(&key.keypair().to_keypair_bytes().to_vec())
-        .map_err(|error| key_error(&path, error.to_string()))?;
+    let json = key.signing_key().to_json_bytes();
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -99,7 +99,7 @@ async fn upload_flow_inner() {
     ) + StorageUnits::mb(2);
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape_address = tape_key.address();
     sdk.reserve(&tape_key, reserve_capacity, 4)
         .await

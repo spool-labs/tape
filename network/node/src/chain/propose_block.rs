@@ -102,7 +102,7 @@ mod tests {
             .find(|ctx| ctx.vote_authority() == leader_vote)
             .expect("scheduled leader in harness");
 
-        let identity_addr: Address = leader_ctx.pubkey().into();
+        let identity_addr = leader_ctx.address();
         let vote_addr = leader_ctx.vote_authority();
         assert_ne!(
             identity_addr, vote_addr,

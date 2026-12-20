@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::Once;
 
 use anyhow::{Context, Result};
 use tape_core::encoding::TAPENET_PROFILE;
@@ -31,6 +32,20 @@ pub use scenario::SimnetScenario;
 pub use simnet::{SimnetBuilder, SimnetHarness};
 
 pub const SIMNET_TEST_STACK_SIZE: usize = 32 * 1024 * 1024;
+
+/// Target open-file soft limit for in-process multi-node simnet tests.
+///
+/// A 20-to-40 node simnet opens reel stores, listeners, and full-mesh peer mTLS
+/// sockets in one process, which exceeds macOS's default 256-FD soft limit.
+const SIMNET_MIN_FDS: u64 = 65_536;
+
+static RAISE_FD_LIMIT: Once = Once::new();
+
+pub(crate) fn ensure_simnet_fd_limit() {
+    RAISE_FD_LIMIT.call_once(|| {
+        let _ = tape_node::core::limits::raise_fd_limit(SIMNET_MIN_FDS);
+    });
+}
 
 /// Spools in a group on tapenet's profile, which a simnet runs on unless its
 /// builder is given another network
@@ -102,6 +117,8 @@ where
     T: FnOnce() -> F + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
+    ensure_simnet_fd_limit();
+
     let thread = std::thread::Builder::new()
         .name("simnet-test".into())
         .stack_size(SIMNET_TEST_STACK_SIZE)

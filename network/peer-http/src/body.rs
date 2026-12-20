@@ -30,7 +30,7 @@ pub(crate) const SMALL_ANSWER_LIMIT: usize = 1024 * 1024;
 /// Most bytes of a share listing answer (matches wincode's 4 MiB default vector cap).
 pub(crate) const SHARE_LIST_ANSWER_LIMIT: usize = 4 * 1024 * 1024;
 
-/// Most bytes of a block receipt-bundle answer (up to 36 tracks × 20 receipts ≈ 1.8 MiB).
+/// Most bytes of a block receipt-bundle answer, sized to hold a full block of ML-DSA-44 receipts.
 pub(crate) const BLOCK_ANSWER_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Most bytes of a slice, a window of one, or a repair's sub-chunks

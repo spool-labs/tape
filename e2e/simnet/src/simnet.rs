@@ -86,6 +86,8 @@ impl SimnetBuilder {
     }
 
     pub fn build(self) -> Result<SimnetHarness> {
+        crate::ensure_simnet_fd_limit();
+
         if self.config.node_count == 0 {
             return Err(anyhow!("node_count must be > 0"));
         }

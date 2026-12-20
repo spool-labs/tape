@@ -258,7 +258,7 @@ async fn write_tracks_per_group(
     harness: &SimnetHarness,
 ) -> (Vec<WrittenTrack>, Vec<WrittenTrack>) {
     let sdk = harness.scenario().sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(8), LEASE_EPOCHS)
         .await
         .expect("reserve tape");

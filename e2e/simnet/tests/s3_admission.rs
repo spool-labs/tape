@@ -227,7 +227,7 @@ async fn funded_writes_inner() {
     // Reserve the bucket tape and delegate its writes to the gateway keypair so
     // the on-chain precondition holds for the signed writes below.
     let put_body = deterministic_bytes(OBJECT_SIZE_BYTES);
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let bucket = tape_key.address();
     let gateway_delegate = Address::from(gateway.authority());
     {

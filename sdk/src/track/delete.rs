@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use tape_rpc::{Rpc, RpcError};
 use tape_rpc_client::parse_tape_error;
+use tape_api::compute::DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT;
 use tape_api::errors::TapeError;
 use tape_api::instruction::build_delete_track_ix;
 use tape_crypto::address::Address;
@@ -11,8 +12,10 @@ use tape_retry::{retry_if, RetryConfig, Retryable};
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::keys::tape_key::TapeKey;
+use crate::utils::send_or_fund_authority;
 use crate::tapedrive::Tapedrive;
 use crate::track::query;
+use crate::track::register::should_sign_with_payer_delegate;
 
 impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Delete a concrete track version and free its capacity on the tape.
@@ -45,7 +48,6 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         track: Address,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = operator.keypair();
         let proof = query::query_track_proof(self, &track).await?;
         // The program accepts a delegate's key on every tape that delegates to
         // it, so the operator's tape is the only bound on what the key deletes.
@@ -58,11 +60,26 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         if proof.state.is_immutable() {
             return Err(TapedriveError::Immutable);
         }
-        let ix = build_delete_track_ix(payer.pubkey().into(), operator.pubkey().into(), proof);
 
-        self.rpc()
-            .send_instructions_with_signers(payer, vec![ix], &[tape_signer])
-            .await?;
+        if should_sign_with_payer_delegate(self, operator).await? {
+            let ix = build_delete_track_ix(payer.address(), payer.address(), proof);
+            self.rpc().send_instructions(payer, vec![ix]).await?;
+            return Ok(());
+        }
+
+        let tape_signer = operator.signing_key();
+        let authority = operator.authority();
+        send_or_fund_authority(
+            self.rpc(),
+            payer,
+            tape_signer,
+            DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT,
+            None,
+            self.rpc().rpc().commitment(),
+            true,
+            |fee_payer| Ok(vec![build_delete_track_ix(fee_payer, authority, proof)]),
+        )
+        .await?;
 
         Ok(())
     }

@@ -326,7 +326,7 @@ mod tests {
     // an inline private write stores the hash of its encrypted bytes as its etag
     #[tokio::test]
     async fn inline_etag() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let encrypted = encrypt(&cassette, NOTE);
 
         let stored = encrypted.name.as_bytes();
@@ -341,7 +341,7 @@ mod tests {
     // a coded private write stores the commitment of its encrypted bytes as its etag
     #[tokio::test]
     async fn coded_etag() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let page = vec![0x5Au8; PAGE_BYTES];
         let encrypted = encrypt(&cassette, &page);
         let stored_name = encrypted.name.clone();
@@ -358,7 +358,7 @@ mod tests {
     // the same object gives the same etag, and other bytes, another name or another content type give another
     #[tokio::test]
     async fn follows_content() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
 
         let first = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
         let again = etag(&cassette, NAME, ContentType::TextPlain, NOTE).await;
@@ -375,8 +375,8 @@ mod tests {
     // another cassette gives another etag for the same object
     #[tokio::test]
     async fn follows_key() {
-        let first = etag(&TapeKey::generate(), NAME, ContentType::TextPlain, NOTE).await;
-        let second = etag(&TapeKey::generate(), NAME, ContentType::TextPlain, NOTE).await;
+        let first = etag(&TapeKey::generate_ed25519().expect("tape key"), NAME, ContentType::TextPlain, NOTE).await;
+        let second = etag(&TapeKey::generate_ed25519().expect("tape key"), NAME, ContentType::TextPlain, NOTE).await;
 
         assert_ne!(first, second);
     }

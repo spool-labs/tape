@@ -372,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn long_name() {
         let cluster = Cluster::new();
-        let bucket = TapeKey::generate();
+        let bucket = TapeKey::generate_ed25519().expect("tape key");
         let long = vec![b'a'; MAX_NAME_LEN + 1];
         let payload = vec![0x5Au8; 128];
         let size = StorageUnits::from_bytes(payload.len() as u64);

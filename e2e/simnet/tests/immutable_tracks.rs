@@ -15,7 +15,6 @@ use tape_core::tape::TapeFlags;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::hash;
 use tape_e2e_simnet::{NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test};
 use tape_peer_http::HybridApi;
@@ -102,7 +101,7 @@ async fn immutable_tracks_inner() {
     let draft = vec![0x11u8; 32 * 1024];
 
     // A plain tape: the flag comes from each write.
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let tape = bucket.address();
     owner
         .reserve(&bucket, StorageUnits::mb(8), EPOCHS)
@@ -165,7 +164,7 @@ async fn immutable_tracks_inner() {
     assert_eq!(read_stream(&owner, &stream.manifest).await, book);
 
     // A private, immutable tape: the writer sets the private flag, which encrypts its writes, and the tape adds the immutable one.
-    let vault = TapeKey::generate();
+    let vault = TapeKey::generate_ed25519().expect("tape key");
     let vault_tape = vault.address();
     let tape_flags = TapeFlags::PRIVATE | TapeFlags::IMMUTABLE;
     let reserved = owner
@@ -219,10 +218,7 @@ async fn immutable_tracks_inner() {
 
     // The tape's private flag gates the bytes the way a private write does.
     assert!(owner.get_object(&vault_tape, &stored_page).await.is_err());
-    let operator_identity = Arc::new(
-        CryptoKeypair::from_keypair_bytes(vault.keypair().to_keypair_bytes())
-            .expect("copy vault keypair"),
-    );
+    let operator_identity = Arc::new(vault.signing_key().clone());
     let reader = scenario
         .reader_sdk(operator_identity)
         .expect("operator reader sdk");
@@ -309,9 +305,9 @@ async fn immutable_tracks_inner() {
 /// Send a delete straight to the program, past the SDK's own check
 async fn raw_delete(client: &Client, bucket: &TapeKey, track: Address) -> Result<(), RpcError> {
     let payer = client.payer().expect("payer");
-    let tape_signer = bucket.keypair();
+    let tape_signer = bucket.signing_key();
     let proof = client.get_track_proof(&track).await.expect("track proof");
-    let ix = build_delete_track_ix(payer.pubkey().into(), bucket.pubkey().into(), proof);
+    let ix = build_delete_track_ix(payer.address(), bucket.authority(), proof);
 
     client
         .rpc()

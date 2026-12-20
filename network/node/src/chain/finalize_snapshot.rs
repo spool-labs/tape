@@ -16,7 +16,7 @@ pub async fn submit_finalize_snapshot<Db: Store, Cluster: Api, Blockchain: Rpc>(
     epoch: EpochNumber,
     tape: Tape,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let ix = build_finalize_snapshot_ix(fee_payer, epoch, tape);
 
     ctx.rpc

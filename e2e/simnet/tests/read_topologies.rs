@@ -219,7 +219,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
         "Flow #1 must exercise a bare Tapedrive::new client with no identity"
     );
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     client
         .reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -236,8 +236,8 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
         .await
         .expect("nodes ingested Flow #1 object");
 
-    let reader1 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader2 = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let reader1 = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("reader 1"));
+    let reader2 = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("reader 2"));
     client
         .register_reader(&reader1)
         .await
@@ -249,7 +249,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
 
     // First share creates K0.
     client
-        .share(&tape_key, b"notes/", reader1.pubkey().address(), SHARE_TTL)
+        .share(&tape_key, b"notes/", reader1.address(), SHARE_TTL)
         .await
         .expect("bare client shares notes/ with reader 1");
     harness
@@ -259,7 +259,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
 
     // Second share MUST read existing PRIVATE keyring K0 and update it using auto-signed ReadAuth.
     client
-        .share(&tape_key, b"notes/", reader2.pubkey().address(), SHARE_TTL)
+        .share(&tape_key, b"notes/", reader2.address(), SHARE_TTL)
         .await
         .expect("bare client adds reader 2 (reads + updates existing private K0)");
     harness
@@ -281,7 +281,7 @@ async fn flow_1_bare_direct_client(harness: &SimnetHarness) {
 
     // Bare client unshares reader 1 (reads K0, writes K1, commits ClosePermission + RotateTapeKey).
     client
-        .unshare(&tape_key, b"notes/", reader1.pubkey().address())
+        .unshare(&tape_key, b"notes/", reader1.address())
         .await
         .expect("bare client unshares reader 1");
     harness
@@ -325,9 +325,12 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
     let gw_url = gateway.base_url();
 
     // Unstaked owner builds hybrid client: reads via gateway, writes direct to storage nodes.
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
-    let owner_kp = Arc::new(copy_keypair(tape_key.keypair()));
+    let owner_kp = Arc::new(tape_key.signing_key().clone());
+    let owner_tls = Arc::new(copy_keypair(
+        tape_key.signing_key().as_ed25519().expect("ed25519 owner"),
+    ));
     let owner_hybrid = Tapedrive::new(rpc.clone(), admin_payer(harness))
         .with_identity(owner_kp.clone())
         .with_gateway(gw_url.clone())
@@ -427,13 +430,13 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
         harness,
         &small_track_addr,
         small_track.group,
-        Some(owner_kp.clone()),
+        Some(owner_tls.clone()),
     )
     .await
     .expect("unstaked owner direct storage-node slice read should be forbidden");
 
     let unstaked_direct_owner = Tapedrive::new_with_identity(rpc.clone(), owner_kp.clone())
-        .expect("unstaked direct owner client");
+        .with_tls_identity(owner_tls);
     assert!(
         is_forbidden(&read_private(&unstaked_direct_owner, &owner_read_key, "photos/small.bin").await),
         "unstaked owner direct SDK read must be rejected when local_access_threshold > 0"
@@ -441,10 +444,12 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
 
     // Unstaked owner shares `photos/` with unstaked reader Bob, then adds Carol
     // (proving existing private K0 read + update works end-to-end through the non-delegate gateway).
-    let bob_kp = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let bob_addr = bob_kp.pubkey().address();
-    let carol_kp = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let carol_addr = carol_kp.pubkey().address();
+    let bob_ed = CryptoKeypair::new(&mut rand::thread_rng());
+    let bob_tls = Arc::new(copy_keypair(&bob_ed));
+    let bob_kp = Arc::new(tape_sdk::SigningKey::Ed25519(bob_ed));
+    let bob_addr = bob_kp.address();
+    let carol_kp = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("carol"));
+    let carol_addr = carol_kp.address();
 
     owner_hybrid
         .register_reader(&bob_kp)
@@ -521,7 +526,7 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
         "unauthenticated raw gateway request for private track must be 403"
     );
 
-    let bob_auth = ReadAuth::issue_default(&bob_kp, tape);
+    let bob_auth = ReadAuth::issue_default(bob_kp.as_ref(), tape);
     let mut headers = HeaderMap::new();
     headers.insert(
         HeaderName::from_static(AUTHORIZATION_HEADER),
@@ -551,27 +556,19 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
 
     // Also verify Bob cannot bypass the gateway directly against storage nodes (unstaked mTLS).
     let bob_direct = Tapedrive::new_with_identity(rpc.clone(), bob_kp.clone())
-        .expect("bob direct client");
+        .with_tls_identity(bob_tls);
     assert!(
         is_forbidden(&read_private(&bob_direct, bob_key, "photos/small.bin").await),
         "unstaked Bob direct storage-node read must be rejected under local_access_threshold > 0"
     );
 
-    // ========================================================================
     // Flow #5: Staked peer mTLS + Bob's ReadAuth directly against storage nodes
-    // while `local_access_threshold > 0`!
-    //
-    // Use the staked gateway's TLS keypair: it satisfies `StakedPeer` (stake 2000 >= 1),
-    // is NOT an `ActivePeer` (holds zero storage spools), is NOT the tape owner/delegate,
-    // and is NOT Bob.
-    // ========================================================================
+    // while `local_access_threshold > 0`.
     let staked_peer_tls = Arc::new(copy_keypair(gateway.tls_keypair()));
 
-    // Without Bob's ReadAuth, the staked peer's own mTLS identity is rejected on private tracks
-    // (proving it is NOT bypassing private checks as a group peer or delegate!).
+    // Without Bob's ReadAuth, the staked peer's own mTLS identity is rejected on private tracks.
     let staked_without_bob_auth =
-        Tapedrive::new_with_identity(rpc.clone(), staked_peer_tls.clone())
-            .expect("staked peer direct client");
+        Tapedrive::new_read_only(rpc.clone()).with_tls_identity(staked_peer_tls.clone());
     assert!(
         is_forbidden(
             &read_private(&staked_without_bob_auth, bob_key, "photos/small.bin").await
@@ -579,13 +576,12 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
         "staked peer mTLS without Bob's ReadAuth must be refused on private track"
     );
 
-    // With Bob's ReadAuth attached via ReadOptions, the SAME staked peer mTLS client reads
-    // BOTH KeyKind::Name (`photos/small.bin`) and KeyKind::Chunk (`photos/large.bin`) directly
-    // from storage nodes under `local_access_threshold > 0`!
-    let staked_with_bob_auth = Tapedrive::new_with_identity(rpc.clone(), staked_peer_tls)
-        .expect("staked peer direct client with Bob auth")
+    // With Bob's ReadAuth attached via ReadOptions, the same staked peer mTLS client reads
+    // both KeyKind::Name and KeyKind::Chunk directly from storage nodes.
+    let staked_with_bob_auth = Tapedrive::new_read_only(rpc.clone())
+        .with_tls_identity(staked_peer_tls)
         .with_read_options(ReadOptions {
-            read_auth: Some(ReadAuth::issue_default(&bob_kp, tape)),
+            read_auth: Some(ReadAuth::issue_default(bob_kp.as_ref(), tape)),
             ..ReadOptions::default()
         });
     assert_eq!(
@@ -625,7 +621,7 @@ async fn flows_2_3_and_5_gated_network(harness: &SimnetHarness, gateway: &TestGa
         "Bob must be cut off from photos/small.bin via gateway after unshare"
     );
 
-    let fresh_bob_auth = ReadAuth::issue_default(&bob_kp, tape);
+    let fresh_bob_auth = ReadAuth::issue_default(bob_kp.as_ref(), tape);
     let mut post_unshare_headers = HeaderMap::new();
     post_unshare_headers.insert(
         HeaderName::from_static(AUTHORIZATION_HEADER),

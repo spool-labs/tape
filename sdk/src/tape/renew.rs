@@ -21,7 +21,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         epochs: u64,
     ) -> Result<Tape, TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = tape_key.keypair();
+        let tape_signer = tape_key.signing_key();
         let system = self.rpc().get_system().await?;
         let archive = self.rpc().get_archive().await?;
 
@@ -34,15 +34,15 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let cost = reservation_cost(archive.storage_price, capacity, reserved_epochs)?;
 
         let mut ixs = build_authority_with_tokens_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             cost,
         )
         .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?;
 
         ixs.push(build_renew_tape_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             tape_key.address(),
             capacity,
             expiry,

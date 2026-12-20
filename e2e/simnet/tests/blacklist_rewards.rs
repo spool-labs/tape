@@ -188,7 +188,7 @@ async fn start(
 async fn write_data(harness: &SimnetHarness, with_blacklist: bool) -> WrittenObject {
     let scenario = harness.scenario();
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     let data = vec![0x42; 512];
 

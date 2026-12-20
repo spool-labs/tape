@@ -3,9 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use solana_hash::Hash as Blockhash;
 use solana_instruction::Instruction;
-use tracing::warn;
 
 use tape_api::compute::{MAX_COMPUTE_UNIT_LIMIT, TRACK_WRITE_CU};
 use tape_api::event::TrackWritten;
@@ -20,23 +18,86 @@ use tape_core::track::data::{
 use tape_core::track::types::KeyKind;
 use tape_core::types::ContentType;
 use tape_crypto::prelude::{Address, Hash};
+use tape_crypto::{SignatureScheme, Signer, SigningKey};
 use tape_protocol::Api;
 use tape_retry::{retry, RetryConfig};
 use tape_rpc::{
     CommitmentLevel, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcError, SentTransaction,
     TransactionError,
 };
-use tape_rpc_client::{parse_tape_error, sign_transaction};
 
 use crate::error::TapedriveError;
 use crate::keys::operator::TapeOperator;
 use crate::metrics::{Operation, Phase};
 use crate::progress::Step;
+use crate::utils::{
+    fits_wire_size, send_or_fund_authority, send_tapesvm_or_fund_authority,
+};
 use crate::tapedrive::Tapedrive;
 use crate::track::plan::{plan_blob, UploadPlan};
 
 /// Most registers one transaction holds, by its compute budget
 const MAX_REGISTERS_PER_TRANSACTION: usize = (MAX_COMPUTE_UNIT_LIMIT / TRACK_WRITE_CU) as usize;
+
+/// Effective signer plan for track write and delete instructions.
+pub(crate) struct TrackWriteSigner<'a> {
+    pub(crate) payer: &'a SigningKey,
+    pub(crate) authority: Address,
+    pub(crate) extra_signer: Option<&'a SigningKey>,
+}
+
+impl<'a> TrackWriteSigner<'a> {
+    /// Resolve the signer plan for mutations on `operator`'s tape.
+    ///
+    /// When both `payer` and `operator` are ML-DSA-44 with distinct addresses
+    /// and the on-chain tape delegates to `payer`, signs with `payer` alone.
+    pub(crate) async fn resolve<Blockchain: Rpc, Cluster: Api>(
+        client: &'a Tapedrive<Blockchain, Cluster>,
+        operator: &'a impl TapeOperator,
+    ) -> Result<Self, TapedriveError> {
+        let payer = client.payer()?;
+        let use_payer_delegate = should_sign_with_payer_delegate(client, operator).await?;
+        Ok(Self::from_parts(payer, operator, use_payer_delegate))
+    }
+
+    pub(crate) fn from_parts(
+        payer: &'a SigningKey,
+        operator: &'a impl TapeOperator,
+        use_payer_delegate: bool,
+    ) -> Self {
+        if use_payer_delegate || payer.address() == operator.authority() {
+            Self {
+                payer,
+                authority: payer.address(),
+                extra_signer: None,
+            }
+        } else {
+            Self {
+                payer,
+                authority: operator.authority(),
+                extra_signer: Some(operator.signing_key()),
+            }
+        }
+    }
+}
+
+/// Return whether the payer alone should sign track writes/deletes as the tape's delegate.
+pub(crate) async fn should_sign_with_payer_delegate<Blockchain: Rpc, Cluster: Api>(
+    client: &Tapedrive<Blockchain, Cluster>,
+    operator: &impl TapeOperator,
+) -> Result<bool, TapedriveError> {
+    let payer = client.payer()?;
+    if payer.address() == operator.authority() {
+        return Ok(false);
+    }
+    if payer.scheme() != SignatureScheme::MlDsa44
+        || operator.signing_key().scheme() != SignatureScheme::MlDsa44
+    {
+        return Ok(false);
+    }
+    let tape = client.get_tape(&operator.address()).await?;
+    Ok(tape.delegate == payer.address())
+}
 
 /// A register transaction built against the tape and not yet sent.
 pub(crate) struct PreparedRegister {
@@ -135,8 +196,10 @@ pub(crate) async fn register_inline<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
     flags: u64,
 ) -> Result<CompressedTrack, TapedriveError> {
-    let register = prepare_inline_register(client, tape_key, key_input, raw, flags)?;
-    let sent = send_registers(client, tape_key, vec![register], operation).await?;
+    let signer = TrackWriteSigner::resolve(client, tape_key).await?;
+    let register =
+        prepare_inline_register_for_signer(client, tape_key, &signer, key_input, raw, flags)?;
+    let sent = send_registers_for_signer(client, &signer, vec![register], operation).await?;
     let resolved = resolve_registers(client, sent).await?;
 
     match resolved.into_iter().next() {
@@ -171,8 +234,10 @@ pub(crate) async fn register_coded_processed<Blockchain: Rpc, Cluster: Api>(
     operation: Operation,
     flags: u64,
 ) -> Result<SentCoded, TapedriveError> {
-    let register = prepare_coded_register(client, tape_key, key_input, plan, flags)?;
-    let sent = send_registers(client, tape_key, vec![register], operation).await?;
+    let signer = TrackWriteSigner::resolve(client, tape_key).await?;
+    let register =
+        prepare_coded_register_for_signer(client, tape_key, &signer, key_input, plan, flags)?;
+    let sent = send_registers_for_signer(client, &signer, vec![register], operation).await?;
 
     match sent.into_iter().next() {
         Some(SentRegister::Coded(sent)) => Ok(*sent),
@@ -182,20 +247,20 @@ pub(crate) async fn register_coded_processed<Blockchain: Rpc, Cluster: Api>(
     }
 }
 
-/// Build the register transaction for an inline track.
-pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
+/// Build the register transaction for an inline track using an explicit signer plan.
+pub(crate) fn prepare_inline_register_for_signer<Blockchain: Rpc, Cluster: Api>(
+    _client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    signer: &TrackWriteSigner<'_>,
     key_input: KeyInput,
     raw: &[u8],
     flags: u64,
 ) -> Result<PreparedRegister, TapedriveError> {
-    let payer = client.payer()?;
     let meta = TrackMeta::inline(raw);
     let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), meta.value_hash);
     let instruction = build_track_write_ix(
-        payer.pubkey().into(),
-        tape_key.pubkey().into(),
+        signer.payer.address(),
+        signer.authority,
         tape_key.address(),
         BlobInfo {
             key_input,
@@ -217,19 +282,26 @@ pub(crate) fn prepare_inline_register<Blockchain: Rpc, Cluster: Api>(
     })
 }
 
-/// Build the register transaction for an encoded blob.
-pub(crate) fn prepare_coded_register<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
+/// Build the register transaction for an encoded blob using an explicit signer plan.
+pub(crate) fn prepare_coded_register_for_signer<Blockchain: Rpc, Cluster: Api>(
+    _client: &Tapedrive<Blockchain, Cluster>,
     tape_key: &impl TapeOperator,
+    signer: &TrackWriteSigner<'_>,
     key_input: KeyInput,
     plan: UploadPlan,
     flags: u64,
 ) -> Result<PreparedRegister, TapedriveError> {
-    let payer = client.payer()?;
     let bytes = plan.storage_units.to_bytes();
     let blob = plan_blob(&plan);
     let (key_kind, key_hash) = get_key_hash(key_input.as_slice(), blob.get_hash());
-    let instruction = build_coded_write(payer.pubkey().into(), tape_key, key_input, blob, flags)?;
+    let instruction = build_coded_write(
+        signer.payer.address(),
+        signer.authority,
+        tape_key.address(),
+        key_input,
+        blob,
+        flags,
+    )?;
 
     Ok(PreparedRegister {
         instruction,
@@ -244,12 +316,10 @@ pub(crate) fn prepare_coded_register<Blockchain: Rpc, Cluster: Api>(
     })
 }
 
-/// Send the registers of one transaction, in order
-///
-/// The client's progress hears of each register that has a unit as it goes out.
-pub(crate) async fn send_registers<Blockchain: Rpc, Cluster: Api>(
+/// Send the registers of one transaction, in order, using an explicit signer plan.
+pub(crate) async fn send_registers_for_signer<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
+    signer: &TrackWriteSigner<'_>,
     registers: Vec<PreparedRegister>,
     operation: Operation,
 ) -> Result<Vec<SentRegister>, TapedriveError> {
@@ -274,7 +344,7 @@ pub(crate) async fn send_registers<Blockchain: Rpc, Cluster: Api>(
         .timer(operation, Phase::Register)
         .bytes(bytes)
         .chunks(count as u64);
-    let sent = submit_registers(client, tape_key, instructions).await;
+    let sent = submit_registers(client, signer, instructions).await;
     register.finish_result(&sent);
     let signature = sent?;
 
@@ -286,24 +356,30 @@ pub(crate) async fn send_registers<Blockchain: Rpc, Cluster: Api>(
     Ok(out)
 }
 
-/// Split a run of registers into transactions in order, each as full as its size and compute budget allow
+/// Split a run of registers into transactions in order, each as full as its size and compute budget allow.
 pub(crate) fn pack_registers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
+    signer: &TrackWriteSigner<'_>,
     registers: Vec<PreparedRegister>,
 ) -> Result<Vec<Vec<PreparedRegister>>, TapedriveError> {
-    let payer = client.payer()?;
-    let tape_signer = tape_key.keypair();
+    let extra_signers: &[&dyn Signer] = match signer.extra_signer {
+        Some(extra) => &[extra],
+        None => &[],
+    };
     let mut packed: Vec<Vec<PreparedRegister>> = Vec::new();
     let mut instructions = Vec::with_capacity(MAX_REGISTERS_PER_TRANSACTION);
     for register in registers {
         if let Some(open) = packed.last_mut() {
             instructions.push(register.instruction.clone());
             let units = register_units(instructions.len());
-            // The size check is all a sign needs, so any blockhash measures it.
             let is_fit = instructions.len() <= MAX_REGISTERS_PER_TRANSACTION
-                && sign_transaction(payer, &[tape_signer], units, &instructions, Blockhash::default())
-                    .is_ok();
+                && fits_wire_size(
+                    signer.payer,
+                    extra_signers,
+                    units,
+                    &instructions,
+                    client.rpc().tx_version(),
+                );
             if is_fit {
                 open.push(register);
                 continue;
@@ -404,15 +480,16 @@ fn inline_write_data_limit() -> usize {
 
 fn build_coded_write(
     payer: Address,
-    tape_key: &impl TapeOperator,
+    authority: Address,
+    tape: Address,
     key_input: KeyInput,
     blob: BlobEncoding,
     flags: u64,
 ) -> Result<Instruction, TapedriveError> {
     build_track_write_ix(
         payer,
-        tape_key.pubkey().into(),
-        tape_key.address(),
+        authority,
+        tape,
         BlobInfo {
             key_input,
             data: BlobData::Coded(blob),
@@ -422,62 +499,50 @@ fn build_coded_write(
     .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))
 }
 
-/// Submit one register transaction and return once it is processed
-async fn submit_registers<Blockchain: Rpc, Cluster: Api>(
-    client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
-    instructions: Vec<Instruction>,
-) -> Result<SentTransaction, TapedriveError> {
-    if client.rpc().rpc().is_tapesvm().await {
-        return tapesvm_submit_registers(client, tape_key, instructions).await;
-    }
-
-    let payer = client.payer()?;
-    let sent = client
-        .rpc()
-        .send_instructions_with_signers_and_compute_unit_limit(
-            payer,
-            register_units(instructions.len()),
-            instructions,
-            &[tape_key.keypair()],
-            CommitmentLevel::Processed,
-            true,
-        )
-        .await?;
-
-    Ok(sent)
+fn with_track_write_fee_payer(instructions: &[Instruction], fee_payer: Address) -> Vec<Instruction> {
+    instructions
+        .iter()
+        .map(|ix| {
+            let mut copy = ix.clone();
+            if let Some(first) = copy.accounts.first_mut() {
+                first.pubkey = fee_payer.into();
+            }
+            copy
+        })
+        .collect()
 }
 
-/// Submit one register transaction to tapesvm, which runs it before it answers
-async fn tapesvm_submit_registers<Blockchain: Rpc, Cluster: Api>(
+/// Submit one register transaction and return once it is processed.
+async fn submit_registers<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    tape_key: &impl TapeOperator,
+    signer: &TrackWriteSigner<'_>,
     instructions: Vec<Instruction>,
 ) -> Result<SentTransaction, TapedriveError> {
-    let payer = client.payer()?;
-    let blockhash = client.rpc().rpc().get_latest_blockhash().await?;
-    let transaction = sign_transaction(
-        payer,
-        &[tape_key.keypair()],
-        register_units(instructions.len()),
-        &instructions,
-        blockhash.hash,
-    )?;
+    let units = register_units(instructions.len());
+    let authority_signer = signer.extra_signer.unwrap_or(signer.payer);
 
-    let verdicts = client.rpc().rpc().send_transactions(&[transaction]).await?;
-    match verdicts.into_iter().next() {
-        Some(Ok(txid)) => Ok(SentTransaction {
-            txid,
-            last_valid: blockhash.last_valid,
-        }),
-        Some(Err(err)) => {
-            warn!(verdict = ?parse_tape_error(&err), %err, "register refused");
-            Err(TapedriveError::Rpc(err))
-        }
-        None => Err(TapedriveError::InvalidArgument(
-            "register send came back with no verdict".into(),
-        )),
+    if client.rpc().rpc().is_tapesvm().await {
+        return send_tapesvm_or_fund_authority(
+            client.rpc(),
+            signer.payer,
+            authority_signer,
+            units,
+            |fee_payer| Ok(with_track_write_fee_payer(&instructions, fee_payer)),
+        )
+        .await;
     }
+
+    send_or_fund_authority(
+        client.rpc(),
+        signer.payer,
+        authority_signer,
+        units,
+        None,
+        CommitmentLevel::Processed,
+        true,
+        |fee_payer| Ok(with_track_write_fee_payer(&instructions, fee_payer)),
+    )
+    .await
 }
 
 /// The compute budget of a transaction that holds `count` registers
@@ -618,27 +683,29 @@ mod tests {
 
     use bytemuck::Zeroable;
     use rpc_litesvm::LiteSvmRpc;
+    use solana_hash::Hash as Blockhash;
     use tape_api::instruction::parse_track_write;
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::track::types::{TrackFlags, TrackState, ValueKind};
     use tape_core::types::{BlockHeight, TapeNumber, TrackNumber};
-    use tape_crypto::ed25519::Keypair;
     use tape_crypto::hash::hash;
     use tape_crypto::tx::Txid;
+    use tape_crypto::{Signer, SigningKey};
     use tape_peer_http::HybridApi;
+    use tape_rpc_client::sign_transaction;
 
     use crate::keys::tape_key::TapeKey;
     use crate::testing::blob;
     use crate::track::plan::prepare_plan;
 
     use super::{
-        coded_written, build_track_write_ix, inline_write_fits, pack_registers, plan_blob,
-        prepare_coded_register, prepare_inline_register, inline_written, read_after_confirmation,
-        register_units, sign_transaction, to_key_input, Address, BlobData, BlobInfo, Blockhash,
+        build_track_write_ix, coded_written, inline_write_fits, inline_written, pack_registers,
+        plan_blob, prepare_coded_register_for_signer, prepare_inline_register_for_signer,
+        read_after_confirmation, register_units, to_key_input, Address, BlobData, BlobInfo,
         CompressedTrack, ContentType, Duration, Hash, KeyInput, KeyInputSlice, KeyKind,
         PreparedRegister, RegisterPayload, RpcError, SentCoded, SentInline, SentRegister,
-        SentTransaction, StorageUnits, TapedriveError, Tapedrive, TrackMeta, TrackWritten,
-        MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
+        SentTransaction, StorageUnits, Tapedrive, TapedriveError, TrackMeta, TrackWriteSigner,
+        TrackWritten, MAX_INLINE_WRITE, MAX_REGISTERS_PER_TRANSACTION,
     };
 
     // a register's event is read as soon as it confirms
@@ -755,27 +822,34 @@ mod tests {
     }
 
     fn packing_client() -> Tapedrive<LiteSvmRpc, HybridApi> {
-        Tapedrive::new(LiteSvmRpc::new(), Keypair::new(&mut rand::thread_rng()))
+        Tapedrive::new(
+            LiteSvmRpc::new(),
+            SigningKey::generate_ed25519().expect("ed25519 payer"),
+        )
     }
 
     // Each packed run signs into one transaction, in input order.
     fn check_packed(
         client: &Tapedrive<LiteSvmRpc, HybridApi>,
-        tape_key: &TapeKey,
+        signer: &TrackWriteSigner<'_>,
         packed: &[Vec<PreparedRegister>],
         count: usize,
     ) {
-        let payer = client.payer().expect("payer");
+        let extra: &[&dyn Signer] = match signer.extra_signer {
+            Some(extra) => &[extra],
+            None => &[],
+        };
         let mut units = Vec::new();
         for run in packed {
             assert!(run.len() <= MAX_REGISTERS_PER_TRANSACTION, "a run stays in the compute budget");
             let instructions: Vec<_> = run.iter().map(|register| register.instruction.clone()).collect();
             sign_transaction(
-                payer,
-                &[tape_key.keypair()],
+                signer.payer,
+                extra,
                 register_units(run.len()),
                 &instructions,
                 Blockhash::default(),
+                client.rpc().tx_version(),
             )
             .expect("a packed run fits one transaction");
             units.extend(run.iter().map(|register| register.unit().expect("unit")));
@@ -783,11 +857,12 @@ mod tests {
         assert_eq!(units, (0..count).collect::<Vec<_>>(), "packing keeps input order");
     }
 
-    // a full batch of small coded objects shares a few transactions
+    // a full batch of small coded objects shares a few transactions (Ed25519 2-signer)
     #[test]
     fn coded_registers_pack() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
+        let signer = TrackWriteSigner::from_parts(client.payer().expect("payer"), &tape_key, false);
         let registers = (0..32)
             .map(|index| {
                 let plan = prepare_plan(TAPENET_PROFILE, &blob(4 * 1024)).expect("plan");
@@ -796,29 +871,107 @@ mod tests {
                     ContentType::Unknown,
                     StorageUnits::from_bytes(4 * 1024),
                 );
-                prepare_coded_register(
+                prepare_coded_register_for_signer(
                     &client,
                     &tape_key,
+                    &signer,
                     key_input,
                     plan,
                     TrackFlags::NONE,
                 )
-                    .expect("register")
-                    .for_unit(index)
+                .expect("register")
+                .for_unit(index)
             })
             .collect();
 
-        let packed = pack_registers(&client, &tape_key, registers).expect("pack");
+        let packed = pack_registers(&client, &signer, registers).expect("pack");
 
-        check_packed(&client, &tape_key, &packed, 32);
+        check_packed(&client, &signer, &packed, 32);
         assert!(packed.len() < 32 / 3, "{} transactions for 32 registers", packed.len());
+    }
+
+    // ML-DSA-44 delegated 1-signer packs multiple coded registers into batched transactions
+    #[test]
+    fn coded_registers_pack_ml_dsa_44_delegated_vs_ed25519() {
+        let pq_client = Tapedrive::new(
+            LiteSvmRpc::new(),
+            SigningKey::generate_ml_dsa_44().expect("pq payer"),
+        );
+        let pq_tape = TapeKey::generate_ml_dsa_44().expect("pq tape");
+        let delegated_signer =
+            TrackWriteSigner::from_parts(pq_client.payer().expect("payer"), &pq_tape, true);
+        assert!(delegated_signer.extra_signer.is_none());
+        assert_eq!(
+            delegated_signer.authority,
+            pq_client.payer().expect("payer").address()
+        );
+
+        let pq_registers = (0..16)
+            .map(|index| {
+                let plan = prepare_plan(TAPENET_PROFILE, &blob(4 * 1024)).expect("plan");
+                let key_input = to_key_input(
+                    format!("pq/object-{index:02}.bin").as_bytes(),
+                    ContentType::Unknown,
+                    StorageUnits::from_bytes(4 * 1024),
+                );
+                prepare_coded_register_for_signer(
+                    &pq_client,
+                    &pq_tape,
+                    &delegated_signer,
+                    key_input,
+                    plan,
+                    TrackFlags::NONE,
+                )
+                .expect("register")
+                .for_unit(index)
+            })
+            .collect();
+
+        let pq_packed = pack_registers(&pq_client, &delegated_signer, pq_registers).expect("pack pq");
+        check_packed(&pq_client, &delegated_signer, &pq_packed, 16);
+        assert!(
+            pq_packed.len() < 16,
+            "1-signer ML-DSA-44 delegated writes should batch across multiple tracks (got {} txs)",
+            pq_packed.len()
+        );
+
+        let ed_client = packing_client();
+        let ed_tape = TapeKey::generate_ed25519().expect("ed tape");
+        let ed_signer =
+            TrackWriteSigner::from_parts(ed_client.payer().expect("payer"), &ed_tape, false);
+        assert!(ed_signer.extra_signer.is_some());
+        let ed_registers = (0..16)
+            .map(|index| {
+                let plan = prepare_plan(TAPENET_PROFILE, &blob(4 * 1024)).expect("plan");
+                let key_input = to_key_input(
+                    format!("ed/object-{index:02}.bin").as_bytes(),
+                    ContentType::Unknown,
+                    StorageUnits::from_bytes(4 * 1024),
+                );
+                prepare_coded_register_for_signer(
+                    &ed_client,
+                    &ed_tape,
+                    &ed_signer,
+                    key_input,
+                    plan,
+                    TrackFlags::NONE,
+                )
+                .expect("register")
+                .for_unit(index)
+            })
+            .collect();
+
+        let ed_packed = pack_registers(&ed_client, &ed_signer, ed_registers).expect("pack ed");
+        check_packed(&ed_client, &ed_signer, &ed_packed, 16);
+        assert!(ed_packed.len() < 16);
     }
 
     // the largest inline writes still pack more than one to a transaction
     #[test]
     fn inline_registers_pack() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
+        let signer = TrackWriteSigner::from_parts(client.payer().expect("payer"), &tape_key, false);
         let name = b"a.txt";
         let named = named_input(name);
         let size = (0..=MAX_INLINE_WRITE)
@@ -832,21 +985,22 @@ mod tests {
                     ContentType::TextPlain,
                     StorageUnits::from_bytes(size as u64),
                 );
-                prepare_inline_register(
+                prepare_inline_register_for_signer(
                     &client,
                     &tape_key,
+                    &signer,
                     key_input,
                     &blob(size),
                     TrackFlags::NONE,
                 )
-                    .expect("register")
-                    .for_unit(index)
+                .expect("register")
+                .for_unit(index)
             })
             .collect();
 
-        let packed = pack_registers(&client, &tape_key, registers).expect("pack");
+        let packed = pack_registers(&client, &signer, registers).expect("pack");
 
-        check_packed(&client, &tape_key, &packed, 8);
+        check_packed(&client, &signer, &packed, 8);
         assert!(packed.len() < 8, "{} transactions for 8 registers", packed.len());
     }
 
@@ -869,14 +1023,16 @@ mod tests {
         raw: &[u8],
     ) -> SentInline {
         let flags = TrackFlags::NONE;
-        let register = prepare_inline_register(
+        let signer = TrackWriteSigner::from_parts(client.payer().expect("payer"), tape_key, false);
+        let register = prepare_inline_register_for_signer(
             client,
             tape_key,
+            &signer,
             key_input.clone(),
             raw,
             flags,
         )
-            .expect("register");
+        .expect("register");
         check_sent(&register, &key_input);
 
         match register.payload.into_sent(sent_signature(), 0) {
@@ -894,14 +1050,16 @@ mod tests {
     ) -> SentCoded {
         let plan = prepare_plan(TAPENET_PROFILE, data).expect("plan");
         let flags = TrackFlags::NONE;
-        let register = prepare_coded_register(
+        let signer = TrackWriteSigner::from_parts(client.payer().expect("payer"), tape_key, false);
+        let register = prepare_coded_register_for_signer(
             client,
             tape_key,
+            &signer,
             key_input.clone(),
             plan,
             flags,
         )
-            .expect("register");
+        .expect("register");
         check_sent(&register, &key_input);
 
         match register.payload.into_sent(sent_signature(), 0) {
@@ -943,7 +1101,7 @@ mod tests {
     #[test]
     fn mismatched_event() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let meta = TrackMeta::inline(NOTE);
         let mut event = written_event(&tape_key);
         let mut leaf = expected_leaf(&event, KeyKind::Name, hash(NOTE_NAME), meta);
@@ -962,7 +1120,7 @@ mod tests {
     #[test]
     fn wide_flags() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let mut event = written_event(&tape_key);
         event.flags = 1 << u8::BITS;
 
@@ -975,7 +1133,7 @@ mod tests {
     #[test]
     fn inline_key_hashes() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let meta = TrackMeta::inline(NOTE);
         let given = hash(b"a large file");
         let size = StorageUnits::from_bytes(NOTE.len() as u64);
@@ -1004,7 +1162,7 @@ mod tests {
     #[test]
     fn coded_key_hashes() {
         let client = packing_client();
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let data = blob(MAX_INLINE_WRITE * 4);
         let plan = prepare_plan(TAPENET_PROFILE, &data).expect("plan");
         let encoding_hash = plan_blob(&plan).get_hash();

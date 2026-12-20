@@ -16,13 +16,16 @@
 //!   finality so every honest endorser can always serve `GET /v1/blocks/{B}` to peers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use tape_blocks::compute_receipts_root;
 use tape_core::block::BlockTrackEntry;
 use tape_core::erasure::MAX_GROUP_SIZE;
 use tape_core::spooler::GroupIndex;
 use tape_core::types::{EpochNumber, SpoolMask};
-use tape_crypto::{Address, Hash};
+use tape_crypto::ed25519::consts::{ED25519_SCHEME, ED25519_SIG_LEN};
+use tape_crypto::ml_dsa::consts::{ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SCHEME, ML_DSA_44_SIG_LEN};
+use tape_crypto::{Address, Hash, TypedSignatureData};
 use tape_protocol::api::SignedTrackReceipt;
 
 pub const MAX_TRACKS_PER_GROUP: usize = 4_096;
@@ -45,11 +48,88 @@ pub enum BlockVerdict {
     Invalid,
 }
 
+/// Compact in-memory representation of a verified receipt signature.
+///
+/// Shares each spool's ML-DSA-44 public key across cached tracks and block bundles
+/// via Arc so memory stays bounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedReceiptSig {
+    Ed25519([u8; ED25519_SIG_LEN]),
+    MlDsa44 {
+        bump: u8,
+        public_key: Arc<[u8; ML_DSA_44_PUBKEY_LEN]>,
+        signature: Box<[u8; ML_DSA_44_SIG_LEN]>,
+    },
+}
+
+impl CachedReceiptSig {
+    /// Reconstruct the wire [`TypedSignatureData`] for outbound responses.
+    pub fn to_typed_signature(&self) -> TypedSignatureData {
+        match self {
+            Self::Ed25519(sig) => TypedSignatureData::Ed25519(*sig),
+            Self::MlDsa44 {
+                bump,
+                public_key,
+                signature,
+            } => TypedSignatureData::MlDsa44 {
+                bump: *bump,
+                public_key: Box::new(**public_key),
+                signature: signature.clone(),
+            },
+        }
+    }
+
+    /// Encode to canonical wire bytes matching TypedSignatureData::to_bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Ed25519(sig) => {
+                let mut out = Vec::with_capacity(1 + ED25519_SIG_LEN);
+                out.push(ED25519_SCHEME);
+                out.extend_from_slice(sig);
+                out
+            }
+            Self::MlDsa44 {
+                bump,
+                public_key,
+                signature,
+            } => {
+                let mut out =
+                    Vec::with_capacity(2 + ML_DSA_44_PUBKEY_LEN + ML_DSA_44_SIG_LEN);
+                out.push(ML_DSA_44_SCHEME);
+                out.push(*bump);
+                out.extend_from_slice(public_key.as_slice());
+                out.extend_from_slice(signature.as_slice());
+                out
+            }
+        }
+    }
+
+    /// Check equality against a TypedSignatureData without allocating.
+    pub fn matches_typed(&self, other: &TypedSignatureData) -> bool {
+        match (self, other) {
+            (Self::Ed25519(a), TypedSignatureData::Ed25519(b)) => a == b,
+            (
+                Self::MlDsa44 {
+                    bump: ba,
+                    public_key: pka,
+                    signature: sa,
+                },
+                TypedSignatureData::MlDsa44 {
+                    bump: bb,
+                    public_key: pkb,
+                    signature: sb,
+                },
+            ) => ba == bb && pka.as_ref() == pkb.as_ref() && sa.as_ref() == sb.as_ref(),
+            _ => false,
+        }
+    }
+}
+
 /// Verified receipts collected for one uncertified track in `(epoch, group)`.
 #[derive(Clone, Debug)]
 pub struct TrackReceiptBook {
     pub value_hash: Hash,
-    pub sigs: [Option<[u8; 64]>; MAX_GROUP_SIZE],
+    pub sigs: [Option<CachedReceiptSig>; MAX_GROUP_SIZE],
     pub signer_mask: SpoolMask,
     pub last_touched: u64,
 }
@@ -58,13 +138,13 @@ impl TrackReceiptBook {
     fn new(value_hash: Hash, touch_seq: u64) -> Self {
         Self {
             value_hash,
-            sigs: [None; MAX_GROUP_SIZE],
+            sigs: std::array::from_fn(|_| None),
             signer_mask: SpoolMask::empty(),
             last_touched: touch_seq,
         }
     }
 
-    fn insert(&mut self, spool_index: u8, signature: [u8; 64], touch_seq: u64) -> bool {
+    fn insert(&mut self, spool_index: u8, signature: CachedReceiptSig, touch_seq: u64) -> bool {
         let idx = usize::from(spool_index);
         if idx >= MAX_GROUP_SIZE {
             return false;
@@ -80,15 +160,44 @@ impl TrackReceiptBook {
 }
 
 #[derive(Clone, Debug)]
+struct CachedSignedReceipt {
+    epoch: EpochNumber,
+    group: GroupIndex,
+    spool_index: u8,
+    track: Address,
+    value_hash: Hash,
+    signature: CachedReceiptSig,
+}
+
+impl CachedSignedReceipt {
+    fn to_signed_receipt(&self) -> SignedTrackReceipt {
+        SignedTrackReceipt {
+            epoch: self.epoch,
+            group: self.group,
+            spool_index: self.spool_index,
+            track: self.track,
+            value_hash: self.value_hash,
+            signature: self.signature.to_typed_signature(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct BlockReceiptBundle {
     epoch: EpochNumber,
-    receipts: Vec<SignedTrackReceipt>,
+    receipts: Vec<CachedSignedReceipt>,
     finalized: bool,
 }
+
+type GroupMlDsaPubkeys = [Option<Arc<[u8; ML_DSA_44_PUBKEY_LEN]>>; MAX_GROUP_SIZE];
 
 pub struct BlockCertCache {
     certify: u8,
     touch_seq: u64,
+
+    /// Interned ML-DSA-44 public keys per group and spool so each key is stored once
+    /// rather than duplicated across tracks and block bundles.
+    ml_dsa_pubkeys: HashMap<(EpochNumber, GroupIndex), GroupMlDsaPubkeys>,
 
     /// Verified receipts for known current-epoch `Registered` tracks,
     /// indexed by `(epoch, group) -> track -> TrackReceiptBook`.
@@ -133,6 +242,7 @@ impl BlockCertCache {
         Self {
             certify: certify.max(1),
             touch_seq: 0,
+            ml_dsa_pubkeys: HashMap::new(),
             receipts: HashMap::new(),
             unknown_receipts: HashMap::new(),
             equivocators: HashMap::new(),
@@ -149,6 +259,49 @@ impl BlockCertCache {
         self.touch_seq
     }
 
+    fn intern_sig(
+        &mut self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        spool_index: u8,
+        sig: TypedSignatureData,
+    ) -> CachedReceiptSig {
+        match sig {
+            TypedSignatureData::Ed25519(raw) => CachedReceiptSig::Ed25519(raw),
+            TypedSignatureData::MlDsa44 {
+                bump,
+                public_key,
+                signature,
+            } => {
+                let idx = usize::from(spool_index);
+                let shared_pk = if idx < MAX_GROUP_SIZE {
+                    let table = self
+                        .ml_dsa_pubkeys
+                        .entry((epoch, group))
+                        .or_insert_with(|| std::array::from_fn(|_| None));
+                    match &table[idx] {
+                        Some(existing) if existing.as_ref() == public_key.as_ref() => {
+                            Arc::clone(existing)
+                        }
+                        None => {
+                            let arc: Arc<[u8; ML_DSA_44_PUBKEY_LEN]> = Arc::from(public_key);
+                            table[idx] = Some(Arc::clone(&arc));
+                            arc
+                        }
+                        Some(_) => Arc::from(public_key),
+                    }
+                } else {
+                    Arc::from(public_key)
+                };
+                CachedReceiptSig::MlDsa44 {
+                    bump,
+                    public_key: shared_pk,
+                    signature,
+                }
+            }
+        }
+    }
+
     /// Insert a cryptographically verified receipt for a known current-epoch `Registered` track.
     ///
     /// When the per-group cache reaches [`MAX_TRACKS_PER_GROUP`], evicts the incomplete
@@ -158,10 +311,38 @@ impl BlockCertCache {
         if usize::from(receipt.spool_index) >= MAX_GROUP_SIZE {
             return false;
         }
+        let sig = self.intern_sig(
+            receipt.epoch,
+            receipt.group,
+            receipt.spool_index,
+            receipt.signature,
+        );
+        self.insert_cached_receipt(
+            receipt.epoch,
+            receipt.group,
+            receipt.spool_index,
+            receipt.track,
+            receipt.value_hash,
+            sig,
+        )
+    }
+
+    fn insert_cached_receipt(
+        &mut self,
+        epoch: EpochNumber,
+        group: GroupIndex,
+        spool_index: u8,
+        track: Address,
+        value_hash: Hash,
+        signature: CachedReceiptSig,
+    ) -> bool {
+        if usize::from(spool_index) >= MAX_GROUP_SIZE {
+            return false;
+        }
         let touch = self.next_touch();
         let certify = self.certify;
-        let group_map = self.receipts.entry((receipt.epoch, receipt.group)).or_default();
-        if !group_map.contains_key(&receipt.track) && group_map.len() >= MAX_TRACKS_PER_GROUP {
+        let group_map = self.receipts.entry((epoch, group)).or_default();
+        if !group_map.contains_key(&track) && group_map.len() >= MAX_TRACKS_PER_GROUP {
             let victim = group_map
                 .iter()
                 .filter(|(_, book)| book.signer_mask.count() < certify)
@@ -173,12 +354,12 @@ impl BlockCertCache {
             group_map.remove(&victim);
         }
         let book = group_map
-            .entry(receipt.track)
-            .or_insert_with(|| TrackReceiptBook::new(receipt.value_hash, touch));
-        if book.value_hash != receipt.value_hash {
+            .entry(track)
+            .or_insert_with(|| TrackReceiptBook::new(value_hash, touch));
+        if book.value_hash != value_hash {
             return false;
         }
-        book.insert(receipt.spool_index, receipt.signature, touch)
+        book.insert(spool_index, signature, touch)
     }
 
     /// Stage a verified receipt whose track is not yet visible in local `store`/`pending`.
@@ -187,6 +368,12 @@ impl BlockCertCache {
         if usize::from(receipt.spool_index) >= MAX_GROUP_SIZE {
             return false;
         }
+        let sig = self.intern_sig(
+            receipt.epoch,
+            receipt.group,
+            receipt.spool_index,
+            receipt.signature,
+        );
         let touch = self.next_touch();
         let group_map = self
             .unknown_receipts
@@ -209,7 +396,7 @@ impl BlockCertCache {
         if book.value_hash != receipt.value_hash {
             return false;
         }
-        book.insert(receipt.spool_index, receipt.signature, touch)
+        book.insert(receipt.spool_index, sig, touch)
     }
 
     /// List all staged unknown tracks in `(epoch, group)` so `BlockManager` can promote
@@ -228,7 +415,7 @@ impl BlockCertCache {
         group: GroupIndex,
         track: &Address,
     ) -> usize {
-        let Some(book) = self
+        let Some(mut book) = self
             .unknown_receipts
             .get_mut(&(epoch, group))
             .and_then(|m| m.remove(track))
@@ -237,16 +424,15 @@ impl BlockCertCache {
         };
         let mut promoted = 0usize;
         for spool in book.signer_mask.iter_spools() {
-            if let Some(signature) = book.sigs[usize::from(spool)] {
-                let receipt = SignedTrackReceipt {
+            if let Some(signature) = book.sigs[usize::from(spool)].take() {
+                if self.insert_cached_receipt(
                     epoch,
                     group,
-                    spool_index: spool,
-                    track: *track,
-                    value_hash: book.value_hash,
+                    spool,
+                    *track,
+                    book.value_hash,
                     signature,
-                };
-                if self.insert_receipt(receipt) {
+                ) {
                     promoted += 1;
                 }
             }
@@ -287,7 +473,7 @@ impl BlockCertCache {
         group: GroupIndex,
         track: &Address,
         spool_index: u8,
-    ) -> Option<&[u8]> {
+    ) -> Option<&CachedReceiptSig> {
         let idx = usize::from(spool_index);
         if idx >= MAX_GROUP_SIZE {
             return None;
@@ -297,7 +483,6 @@ impl BlockCertCache {
             .get(track)?
             .sigs[idx]
             .as_ref()
-            .map(|sig| sig.as_slice())
     }
 
     /// Return `(track, value_hash, signer_mask)` for all tracks in `(epoch, group)`
@@ -357,6 +542,7 @@ impl BlockCertCache {
     ) -> Option<Hash> {
         compute_receipts_root(entries, |track, spool| {
             self.get_sig(epoch, group, track, spool)
+                .map(CachedReceiptSig::to_bytes)
         })
     }
 
@@ -372,14 +558,14 @@ impl BlockCertCache {
         for entry in entries {
             let book = group_map.get(&entry.track)?;
             for spool in entry.signer_mask.iter_spools() {
-                let sig = book.sigs[usize::from(spool)]?;
+                let sig = book.sigs[usize::from(spool)].as_ref()?;
                 out.push(SignedTrackReceipt {
                     epoch,
                     group,
                     spool_index: spool,
                     track: entry.track,
                     value_hash: book.value_hash,
-                    signature: sig,
+                    signature: sig.to_typed_signature(),
                 });
             }
         }
@@ -399,12 +585,26 @@ impl BlockCertCache {
         if self.block_receipts.contains_key(&block_id) {
             return;
         }
+        let cached_receipts = receipts
+            .into_iter()
+            .map(|r| {
+                let sig = self.intern_sig(r.epoch, r.group, r.spool_index, r.signature);
+                CachedSignedReceipt {
+                    epoch: r.epoch,
+                    group: r.group,
+                    spool_index: r.spool_index,
+                    track: r.track,
+                    value_hash: r.value_hash,
+                    signature: sig,
+                }
+            })
+            .collect();
         self.block_receipt_order.push_back(block_id);
         self.block_receipts.insert(
             block_id,
             BlockReceiptBundle {
                 epoch,
-                receipts,
+                receipts: cached_receipts,
                 finalized: false,
             },
         );
@@ -454,9 +654,13 @@ impl BlockCertCache {
     }
 
     pub fn get_block_receipts(&self, block_id: &Hash) -> Option<Vec<SignedTrackReceipt>> {
-        self.block_receipts
-            .get(block_id)
-            .map(|bundle| bundle.receipts.clone())
+        self.block_receipts.get(block_id).map(|bundle| {
+            bundle
+                .receipts
+                .iter()
+                .map(CachedSignedReceipt::to_signed_receipt)
+                .collect()
+        })
     }
 
     pub fn set_block_verdict(
@@ -516,6 +720,8 @@ impl BlockCertCache {
     }
 
     pub fn prune_before_epoch(&mut self, min_epoch: EpochNumber) {
+        self.ml_dsa_pubkeys
+            .retain(|&(epoch, _), _| epoch >= min_epoch);
         self.receipts.retain(|&(epoch, _), _| epoch >= min_epoch);
         self.unknown_receipts
             .retain(|&(epoch, _), _| epoch >= min_epoch);
@@ -579,5 +785,77 @@ mod tests {
         let extra = Hash::from([0xBB; 32]);
         cache.store_block_receipts(epoch, extra, Vec::new());
         assert!(cache.get_block_receipts(&pinned_id).is_none());
+    }
+
+    #[test]
+    fn interns_ml_dsa_44_pubkeys_across_tracks_and_bundles() {
+        use tape_crypto::{SignatureScheme, SigningKey};
+
+        let mut cache = BlockCertCache::with_certify(1);
+        let epoch = EpochNumber(3);
+        let group = GroupIndex(1);
+        let key = SigningKey::from_seed(SignatureScheme::MlDsa44, [0x42; 32]).unwrap();
+
+        let t1 = Address::new([1u8; 32]);
+        let t2 = Address::new([2u8; 32]);
+        let vh1 = Hash::from([0x11; 32]);
+        let vh2 = Hash::from([0x22; 32]);
+
+        let sig1 = key.sign_typed_deterministic(b"msg-1");
+        let sig2 = key.sign_typed_deterministic(b"msg-2");
+
+        let r1 = SignedTrackReceipt {
+            epoch,
+            group,
+            spool_index: 5,
+            track: t1,
+            value_hash: vh1,
+            signature: sig1.clone(),
+        };
+        let r2 = SignedTrackReceipt {
+            epoch,
+            group,
+            spool_index: 5,
+            track: t2,
+            value_hash: vh2,
+            signature: sig2.clone(),
+        };
+
+        assert!(cache.insert_receipt(r1.clone()));
+        assert!(cache.insert_receipt(r2.clone()));
+
+        let c1 = cache.get_sig(epoch, group, &t1, 5).expect("sig 1");
+        let c2 = cache.get_sig(epoch, group, &t2, 5).expect("sig 2");
+        assert!(c1.matches_typed(&sig1));
+        assert!(!c1.matches_typed(&sig2));
+        assert_eq!(c1.to_bytes(), sig1.to_bytes());
+        assert_eq!(c2.to_bytes(), sig2.to_bytes());
+
+        // Both tracks share the same Arc allocation for spool 5's public key.
+        match (c1, c2) {
+            (
+                CachedReceiptSig::MlDsa44 {
+                    public_key: pk1, ..
+                },
+                CachedReceiptSig::MlDsa44 {
+                    public_key: pk2, ..
+                },
+            ) => {
+                assert!(
+                    Arc::ptr_eq(pk1, pk2),
+                    "ML-DSA-44 public key must be interned across tracks for the same spool"
+                );
+            }
+            other => panic!("expected MlDsa44 cached sigs, got {other:?}"),
+        }
+
+        // Stored block bundle round-trips identically and shares the same interned pubkey.
+        let block_id = Hash::from([0xCC; 32]);
+        cache.store_block_receipts(epoch, block_id, vec![r1.clone(), r2.clone()]);
+        assert_eq!(cache.get_block_receipts(&block_id), Some(vec![r1, r2]));
+
+        // Epoch pruning drops the interned pubkey table too.
+        cache.prune_before_epoch(epoch.next());
+        assert!(cache.ml_dsa_pubkeys.is_empty());
     }
 }

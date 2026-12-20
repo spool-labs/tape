@@ -19,7 +19,14 @@ pub fn process_register_reader(accounts: &[AccountInfo<'_>], data: &[u8]) -> Pro
     }
 
     let ek = &data[8..];
-    if ek.iter().all(|&b| b == 0) {
+    let is_invalid = match alg {
+        READER_ALG_MLKEM768_X25519 => {
+            let (mlkem, x25519) = ek.split_at(MLKEM768_EK_BYTES);
+            mlkem.iter().all(|&b| b == 0) || x25519.iter().all(|&b| b == 0)
+        }
+        _ => ek.iter().all(|&b| b == 0),
+    };
+    if is_invalid {
         return Err(TapeError::InvalidReader.into());
     }
 
@@ -193,8 +200,8 @@ mod tests {
         let (other_pda, _) = reader_pda(other.into(), READER_ALG_MLKEM768);
         let valid_ek = [0x33u8; MLKEM768_EK_BYTES];
 
-        // Unsupported alg (0 and 2)
-        for bad_alg in [0u64, 2u64] {
+        // Unsupported alg (0 and 3)
+        for bad_alg in [0u64, 3u64] {
             let (bad_pda, _) = reader_pda(reader.into(), bad_alg);
             let ix = build_register_reader_ix(fee_payer.into(), reader.into(), bad_alg, &valid_ek);
             let accounts = vec![
@@ -289,6 +296,150 @@ mod tests {
             &unsigned_ix,
             &accounts,
             &[Check::err(ProgramError::MissingRequiredSignature)],
+        );
+    }
+
+    #[test]
+    fn creates_and_updates_hybrid_reader() {
+        let env = test_env();
+        let now = env.now();
+
+        let fee_payer = Pubkey::new_unique();
+        let reader = Pubkey::new_unique();
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768_X25519);
+
+        let mut initial_ek = [0x42u8; MLKEM768_X25519_EK_BYTES];
+        initial_ek[MLKEM768_EK_BYTES..].fill(0x24);
+
+        let create_ix = build_register_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+            &initial_ek,
+        );
+        let create_accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(reader, 0),
+            empty(pda_addr),
+            system_program(),
+        ];
+
+        let expected_created = Reader {
+            reader: reader.into(),
+            alg: READER_ALG_MLKEM768_X25519,
+            updated_at: now,
+            key: Tail::new(initial_ek.len() as u64, initial_ek.len() as u64),
+        };
+        let created_bytes = expected_created.pack_with(&initial_ek);
+
+        env.process_instruction(
+            &create_ix,
+            &create_accounts,
+            &[
+                Check::success(),
+                Check::account(&Pubkey::from(pda_addr))
+                    .owner(&tapedrive::ID)
+                    .data(created_bytes.as_ref())
+                    .build(),
+            ],
+        );
+
+        let mut updated_ek = [0x55u8; MLKEM768_X25519_EK_BYTES];
+        updated_ek[MLKEM768_EK_BYTES..].fill(0x99);
+
+        let update_ix = build_register_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+            &updated_ek,
+        );
+        let existing = Reader {
+            reader: reader.into(),
+            alg: READER_ALG_MLKEM768_X25519,
+            updated_at: now - 50,
+            key: Tail::new(initial_ek.len() as u64, initial_ek.len() as u64),
+        };
+        let update_accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(reader, 0),
+            pda(pda_addr, existing.pack_with(&initial_ek), tapedrive::ID),
+            system_program(),
+        ];
+
+        let expected_updated = Reader {
+            reader: reader.into(),
+            alg: READER_ALG_MLKEM768_X25519,
+            updated_at: now,
+            key: Tail::new(updated_ek.len() as u64, updated_ek.len() as u64),
+        };
+
+        env.process_instruction(
+            &update_ix,
+            &update_accounts,
+            &[
+                Check::success(),
+                Check::account(&Pubkey::from(pda_addr))
+                    .owner(&tapedrive::ID)
+                    .data(expected_updated.pack_with(&updated_ek).as_ref())
+                    .build(),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_hybrid_reader_keys() {
+        let fee_payer = Pubkey::new_unique();
+        let reader = Pubkey::new_unique();
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768_X25519);
+        let accounts = vec![
+            sol(fee_payer, 1_000_000_000),
+            sol(reader, 0),
+            empty(pda_addr),
+            system_program(),
+        ];
+
+        // All-zero ML-KEM prefix with non-zero X25519 tail
+        let mut zero_mlkem = [0u8; MLKEM768_X25519_EK_BYTES];
+        zero_mlkem[MLKEM768_EK_BYTES..].fill(0xAA);
+        let ix = build_register_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+            &zero_mlkem,
+        );
+        test_env().process_instruction(
+            &ix,
+            &accounts,
+            &[Check::err(TapeError::InvalidReader.into())],
+        );
+
+        // Non-zero ML-KEM prefix with all-zero X25519 tail
+        let mut zero_x25519 = [0xBBu8; MLKEM768_X25519_EK_BYTES];
+        zero_x25519[MLKEM768_EK_BYTES..].fill(0);
+        let ix = build_register_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+            &zero_x25519,
+        );
+        test_env().process_instruction(
+            &ix,
+            &accounts,
+            &[Check::err(TapeError::InvalidReader.into())],
+        );
+
+        // ML-KEM-only payload length rejected for hybrid alg
+        let short_ek = [0xCCu8; MLKEM768_EK_BYTES];
+        let ix = build_register_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+            &short_ek,
+        );
+        test_env().process_instruction(
+            &ix,
+            &accounts,
+            &[Check::err(ProgramError::InvalidInstructionData)],
         );
     }
 }

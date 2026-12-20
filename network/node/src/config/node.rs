@@ -7,6 +7,7 @@ use tape_api::genesis::GenesisConfig;
 use tape_core::thresholds::{NetworkParams, ThresholdError};
 use tape_core::types::BasisPoints;
 use tape_crypto::ed25519::Keypair;
+use tape_crypto::SigningKey;
 use tape_protocol::api::SYNC_MAX_BYTES;
 
 use crate::core::error::NodeError;
@@ -364,9 +365,9 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Load the node authority keypair referenced by the config.
-    pub fn load_node_keypair(&self) -> Result<Keypair, NodeError> {
-        load_ed25519_keypair(&self.node.node_keypair).map_err(|error| {
+    /// Load the node authority signing key referenced by the config.
+    pub fn load_node_keypair(&self) -> Result<SigningKey, NodeError> {
+        load_signing_key(&self.node.node_keypair).map_err(|error| {
             NodeError::Keypair(format!(
                 "failed to load node keypair from {}: {error}",
                 self.node.node_keypair.display()
@@ -374,9 +375,9 @@ impl NodeConfig {
         })
     }
 
-    /// Load the vote authority keypair referenced by the config.
-    pub fn load_vote_keypair(&self) -> Result<Keypair, NodeError> {
-        load_ed25519_keypair(&self.node.vote_keypair).map_err(|error| {
+    /// Load the vote authority signing key referenced by the config.
+    pub fn load_vote_keypair(&self) -> Result<SigningKey, NodeError> {
+        load_signing_key(&self.node.vote_keypair).map_err(|error| {
             NodeError::Keypair(format!(
                 "failed to load vote keypair from {}: {error}",
                 self.node.vote_keypair.display()
@@ -394,6 +395,10 @@ impl NodeConfig {
             ))
         })
     }
+}
+
+fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
+    SigningKey::try_load_json_file(path).map_err(|e| e.to_string())
 }
 
 fn load_ed25519_keypair(path: &Path) -> Result<Keypair, String> {
@@ -918,5 +923,57 @@ node:
         );
         let config = NodeConfig::from_yaml_str(&yaml).unwrap();
         assert_eq!(config.node.name, name);
+    }
+
+    // Node and vote key loaders accept both Ed25519 and ML-DSA-44 files,
+    // while the TLS key loader stays Ed25519-only.
+    #[test]
+    fn loads_ed25519_and_ml_dsa_44_keys_and_keeps_tls_ed25519() {
+        use tape_crypto::{SignatureScheme, SigningKey};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let sub = dir.path().join(scheme.as_str());
+            std::fs::create_dir_all(&sub).expect("subdir");
+
+            let identity = SigningKey::generate(scheme).expect("generate identity");
+            let vote = SigningKey::generate(scheme).expect("generate vote");
+            let identity_path = sub.join("identity.json");
+            let vote_path = sub.join("vote.json");
+            let tls_path = sub.join("tls.json");
+
+            identity.write_keypair_file(&identity_path).expect("write identity");
+            vote.write_keypair_file(&vote_path).expect("write vote");
+
+            let mut config = NodeConfig::default();
+            config.node.node_keypair = identity_path;
+            config.node.vote_keypair = vote_path;
+            config.https.identity_keypair = tls_path.clone();
+
+            let loaded_identity = config.load_node_keypair().expect("load identity");
+            let loaded_vote = config.load_vote_keypair().expect("load vote");
+            assert_eq!(loaded_identity.scheme(), scheme);
+            assert_eq!(loaded_vote.scheme(), scheme);
+            assert_eq!(loaded_identity.address(), identity.address());
+            assert_eq!(loaded_vote.address(), vote.address());
+
+            // Missing TLS keypair is generated as Ed25519 and persists identically on reload.
+            let tls_first = config.load_or_generate_tls_keypair().expect("generate tls");
+            let tls_second = config.load_or_generate_tls_keypair().expect("reload tls");
+            assert_eq!(tls_first.pubkey(), tls_second.pubkey());
+            let tls_as_signing = SigningKey::try_load_json_file(&tls_path).expect("parse tls");
+            assert_eq!(tls_as_signing.scheme(), SignatureScheme::Ed25519);
+        }
+
+        // An ML-DSA-44 file is rejected as a TLS keypair.
+        let pq_tls_path = dir.path().join("pq-tls.json");
+        SigningKey::generate(SignatureScheme::MlDsa44)
+            .expect("generate pq")
+            .write_keypair_file(&pq_tls_path)
+            .expect("write pq");
+        let mut config = NodeConfig::default();
+        config.https.identity_keypair = pq_tls_path;
+        assert!(config.load_or_generate_tls_keypair().is_err());
     }
 }

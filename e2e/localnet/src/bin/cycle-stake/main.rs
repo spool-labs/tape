@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
     let (pool, _) = node_pda(authority.address());
 
     let stake_key = load_stake_key(&cli.stake_keypair)?;
-    let staker: Address = stake_key.pubkey().into();
+    let staker: Address = stake_key.authority();
     let amount = TAPE::from_f64(cli.amount);
     let timeout = Duration::from_secs(cli.wait_secs);
 
@@ -154,7 +154,7 @@ async fn open_stake<Blockchain: Rpc, Cluster: Api>(
 
     let stake = sdk
         .rpc()
-        .get_stake(&stake_key.pubkey().into())
+        .get_stake(&stake_key.authority())
         .await
         .context("stake account after stake")?;
     println!(
@@ -195,7 +195,7 @@ async fn unstake<Blockchain: Rpc, Cluster: Api>(
     pool: Address,
     timeout: Duration,
 ) -> Result<()> {
-    let staker: Address = stake_key.pubkey().into();
+    let staker: Address = stake_key.authority();
     let stake = sdk
         .rpc()
         .get_stake(&staker)
@@ -238,7 +238,7 @@ fn load_stake_key(path: &Path) -> Result<StakeKey> {
             .with_context(|| format!("load stake keypair: {}", path.display()));
     }
 
-    let stake_key = StakeKey::generate();
+    let stake_key = StakeKey::generate_ed25519().expect("stake key");
     stake_key
         .save(path)
         .with_context(|| format!("save stake keypair: {}", path.display()))?;

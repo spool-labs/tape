@@ -27,8 +27,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             .expiry_for(requested)
             .map_err(|error| TapedriveError::InvalidArgument(format!("archive schedule: {error:?}")))?;
         let ix = build_extend_tape_expiry_ix(
-            payer.pubkey().into(),
-            payer.pubkey().into(),
+            payer.address(),
+            payer.address(),
             *tape_address,
             new_expiry,
         );
@@ -47,8 +47,8 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         let payer = self.payer()?;
 
         let ix = build_extend_tape_capacity_ix(
-            payer.pubkey().into(),
-            payer.pubkey().into(),
+            payer.address(),
+            payer.address(),
             *tape_address,
             extra,
         );

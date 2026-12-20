@@ -492,7 +492,7 @@ async fn epoch_start(harness: &SimnetHarness) -> SlotNumber {
 /// Reserve a tape and write coded and inline tracks to it
 async fn reserve_and_write(harness: &SimnetHarness, epochs: u64, prefix: &str) -> TapeKey {
     let owner: Client = harness.scenario().sdk(harness.admin());
-    let tape = TapeKey::generate();
+    let tape = TapeKey::generate_ed25519().expect("tape key");
     owner
         .reserve(&tape, StorageUnits::mb(CAPACITY_MB), epochs)
         .await

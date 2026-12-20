@@ -3,6 +3,8 @@ use tape_rpc::{BlockWindow, EncodedConfirmedTransactionWithStatusMeta, Rpc, RpcE
 use tape_replay::wire::Block;
 use tape_crypto::tx::Txid;
 
+use crate::transactions::TxVersion;
+
 #[cfg(feature = "metrics")]
 use std::sync::Arc;
 
@@ -26,6 +28,8 @@ use std::sync::Arc;
 /// ```
 pub struct RpcClient<R: Rpc> {
     rpc: R,
+    tx_version: TxVersion,
+    priority_fee: Option<u64>,
     #[cfg(feature = "metrics")]
     pub metrics: Option<Arc<crate::metrics::ClientMetrics>>,
 }
@@ -38,9 +42,33 @@ impl<R: Rpc> RpcClient<R> {
     pub fn from_rpc(rpc: R) -> Self {
         Self {
             rpc,
+            tx_version: TxVersion::Auto,
+            priority_fee: None,
             #[cfg(feature = "metrics")]
             metrics: None,
         }
+    }
+
+    /// Configure whether transactions are encoded as V1 or V2.
+    pub fn with_tx_version(mut self, version: TxVersion) -> Self {
+        self.tx_version = version;
+        self
+    }
+
+    /// Return the configured transaction version selection.
+    pub fn tx_version(&self) -> TxVersion {
+        self.tx_version
+    }
+
+    /// Configure a priority fee applied to submitted transactions.
+    pub fn with_priority_fee(mut self, priority_fee: u64) -> Self {
+        self.priority_fee = Some(priority_fee);
+        self
+    }
+
+    /// Return the configured priority fee, if any.
+    pub fn priority_fee(&self) -> Option<u64> {
+        self.priority_fee
     }
 
     /// Set custom metrics for this client
@@ -143,6 +171,8 @@ impl RpcClient<SolanaRpc> {
     pub fn new(config: RpcConfig) -> Result<Self, RpcError> {
         Ok(Self {
             rpc: SolanaRpc::new(config)?,
+            tx_version: TxVersion::Auto,
+            priority_fee: None,
             #[cfg(feature = "metrics")]
             metrics: None,
         })
@@ -162,6 +192,8 @@ impl RpcClient<SolanaRpc> {
     pub fn new_with_metrics(config: RpcConfig) -> Result<Self, RpcError> {
         Ok(Self {
             rpc: SolanaRpc::new(config)?,
+            tx_version: TxVersion::Auto,
+            priority_fee: None,
             metrics: Some(crate::metrics::ClientMetrics::new_with_global_registry()),
         })
     }
@@ -183,6 +215,19 @@ mod tests {
         let config = RpcConfig::default();
         let client = RpcClient::new(config).unwrap();
         let _rpc = client.rpc();
+    }
+
+    #[test]
+    fn test_tx_version_and_priority_fee() {
+        let client = RpcClient::new(RpcConfig::default()).unwrap();
+        assert_eq!(client.tx_version(), TxVersion::Auto);
+        assert_eq!(client.priority_fee(), None);
+
+        let client = client
+            .with_tx_version(TxVersion::V2)
+            .with_priority_fee(5_000);
+        assert_eq!(client.tx_version(), TxVersion::V2);
+        assert_eq!(client.priority_fee(), Some(5_000));
     }
 
     #[cfg(feature = "metrics")]

@@ -139,7 +139,7 @@ async fn private_objects_inner() {
     assert_eq!(epoch, 2, "expected epoch 2");
 
     let owner = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let bucket_tape = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
         .await
@@ -448,7 +448,7 @@ async fn assert_deletes(
 ///
 /// The files are an inline one, a coded one of one segment and a coded one of two. A skipped pass sends no write.
 async fn assert_sync(scenario: &SimnetScenario<'_>, owner: &Client, writer: &Client) {
-    let site = TapeKey::generate();
+    let site = TapeKey::generate_ed25519().expect("tape key");
     let tape = site.address();
     let site_tape = owner
         .reserve(&site, StorageUnits::mb(2), 4)
@@ -553,7 +553,7 @@ async fn is_listed(
 /// found by name, and a token for its one `key_hash` opens it and leaves the
 /// file with no name closed.
 async fn assert_large_files(scenario: &SimnetScenario<'_>, owner: &Client, writer: &Client) {
-    let vault = TapeKey::generate();
+    let vault = TapeKey::generate_ed25519().expect("tape key");
     let tape = vault.address();
     let profile = owner.params().await.expect("network params").profile;
     let largest = max_track_size(profile);
@@ -714,7 +714,7 @@ async fn assert_named_file(
     assert_ne!(chunk.address(), track, "the lookup for a chunk track should give no file track");
 
     // an on-chain file share covers the file track and both chunk tracks
-    let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let file_identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("file identity"));
     owner
         .register_reader(&file_identity)
         .await
@@ -723,7 +723,7 @@ async fn assert_named_file(
         .share(
             vault,
             VAULT_FILM_NAME.as_bytes(),
-            file_identity.pubkey().address(),
+            file_identity.address(),
             SHARE_TTL,
         )
         .await
@@ -930,10 +930,7 @@ fn count_kind(tracks: &[CompressedTrack], key_kind: KeyKind) -> usize {
 
 /// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
 fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(
-        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
-            .expect("copy cassette keypair"),
-    );
-
-    scenario.reader_sdk(identity).expect("operator sdk")
+    scenario
+        .reader_sdk(Arc::new(cassette.signing_key().clone()))
+        .expect("operator sdk")
 }

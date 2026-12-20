@@ -220,7 +220,6 @@ mod tests {
     use tape_core::system::EpochPhase;
     use tape_core::types::coin::TAPE;
     use tape_core::types::EpochNumber;
-    use tape_crypto::address::Address;
     use tape_rpc::Rpc;
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
@@ -254,7 +253,7 @@ mod tests {
     }
 
     async fn fee_payer_balance(ctx: &TestContext) -> u64 {
-        let payer: Address = ctx.pubkey().into();
+        let payer = ctx.address();
         ctx.rpc
             .rpc()
             .get_account(&payer)
@@ -264,14 +263,14 @@ mod tests {
     }
 
     async fn has_seat(ctx: &TestContext) -> bool {
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
         node.get_seat(EPOCH.next()).is_some()
     }
 
     // take the node's seat off the chain, as a dropped block does
     async fn drop_join(harness: &NodeHarness, ctx: &TestContext) {
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let mut node = ctx.rpc.get_node(&authority).await.expect("fetch node");
         node.clear_seat(EPOCH.next()).expect("seat");
         harness

@@ -48,7 +48,6 @@ use tape_core::block::{
 use tape_core::snapshot::replay::ReplayableEvent;
 use tape_core::spooler::{GroupFold, GroupIndex};
 use tape_core::types::{EpochNumber, SlotNumber};
-use tape_crypto::ed25519::{Pubkey, Signature};
 use tape_crypto::{Address, Hash};
 use tape_protocol::api::{GetBlockReq, SignedTrackReceipt, SubmitBlockReceiptsReq};
 use tape_protocol::{Api, EpochBundle, ProtocolState};
@@ -74,6 +73,8 @@ use crate::features::ingest::ingestor::ParsedBlock;
 const BLOCK_MANAGER_TICK: Duration = Duration::from_millis(200);
 const OUTBOUND_FLUSH_TICK: Duration = Duration::from_millis(100);
 const PULL_PEER_COOLDOWN: Duration = Duration::from_secs(10);
+/// Maximum receipts per outbound batch push so ML-DSA-44 batches stay well under the HTTP body limit.
+const MAX_RECEIPTS_PER_PUSH: usize = 512;
 
 pub struct BlockManager<Db: Store, Cluster: Api, Blockchain: Rpc> {
     context: Arc<NodeContext<Db, Cluster, Blockchain>>,
@@ -211,15 +212,19 @@ where
             peers.sort();
             peers.dedup();
 
-            let req = Arc::new(SubmitBlockReceiptsReq { receipts });
-            for peer in peers {
-                let api = Arc::clone(&self.context.api);
-                let req = Arc::clone(&req);
-                futs.push(async move {
-                    if let Err(error) = api.submit_block_receipts(peer, &req).await {
-                        debug!(%peer, %error, "block receipt push failed");
-                    }
+            for chunk in receipts.chunks(MAX_RECEIPTS_PER_PUSH) {
+                let req = Arc::new(SubmitBlockReceiptsReq {
+                    receipts: chunk.to_vec(),
                 });
+                for &peer in &peers {
+                    let api = Arc::clone(&self.context.api);
+                    let req = Arc::clone(&req);
+                    futs.push(async move {
+                        if let Err(error) = api.submit_block_receipts(peer, &req).await {
+                            debug!(%peer, %error, "block receipt push failed");
+                        }
+                    });
+                }
             }
         }
 
@@ -267,14 +272,12 @@ where
                 continue;
             }
 
-            let Ok(pk) = Pubkey::try_from(spool.vote_authority) else {
-                continue;
-            };
-            let Ok(sig) = Signature::from_bytes(receipt.signature) else {
-                continue;
-            };
             let msg = receipt_message(receipt.epoch, receipt.group, &receipt.track);
-            if pk.verify(msg.as_ref(), &sig).is_err() {
+            if receipt
+                .signature
+                .verify(&spool.vote_authority, msg.as_ref())
+                .is_err()
+            {
                 continue;
             }
 
@@ -1205,21 +1208,21 @@ where
                     continue;
                 }
             }
-            let Ok(pk) = Pubkey::try_from(spool.vote_authority) else {
-                continue;
-            };
-            let Ok(sig) = Signature::from_bytes(receipt.signature) else {
-                continue;
-            };
             let msg = receipt_message(epoch, group, &receipt.track);
-            if pk.verify(msg.as_ref(), &sig).is_err() {
+            if receipt
+                .signature
+                .verify(&spool.vote_authority, msg.as_ref())
+                .is_err()
+            {
                 continue;
             }
             verified.insert(key, receipt);
         }
 
         let computed = compute_receipts_root(tracks, |track, spool| {
-            verified.get(&(*track, spool)).map(|r| r.signature.as_slice())
+            verified
+                .get(&(*track, spool))
+                .map(|r| r.signature.to_bytes())
         });
         if computed != Some(receipts_root) {
             return false;
@@ -1248,7 +1251,7 @@ where
                 if let Some(existing_sig) =
                     cache.get_sig(epoch, group, &receipt.track, receipt.spool_index)
                 {
-                    if existing_sig != receipt.signature.as_slice()
+                    if !existing_sig.matches_typed(&receipt.signature)
                         && cache.record_equivocator(epoch, group, receipt.spool_index)
                     {
                         newly_flagged.push((receipt.spool_index, receipt.track));
@@ -1725,7 +1728,8 @@ mod tests {
     use tape_core::system::{EpochPhase, Spool};
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
     use tape_core::types::{SpoolMask, StorageUnits, TapeNumber, TrackNumber};
-    use tape_crypto::ed25519::Keypair;
+    use tape_crypto::ed25519::{Keypair, Pubkey, Signature};
+    use tape_crypto::{SignatureScheme, SigningKey, TypedSignatureData};
     use tape_protocol::api::{ApiError, GetBlockRes, PeerReq, PeerRes};
     use tape_protocol::{EpochBundle, ProtocolState};
     use tape_store_memory::MemoryStore;
@@ -1804,7 +1808,7 @@ mod tests {
             let mut state = self.state.clone();
             let mut groups = state.current.groups().to_vec();
             groups[0].spools[idx].node = ctx.node_address();
-            groups[0].spools[idx].vote_authority = ctx.vote_keypair().pubkey().address();
+            groups[0].spools[idx].vote_authority = ctx.vote_authority();
             state.current = EpochBundle::new(state.current.epoch, groups);
             ctx.set_state(state).expect("set state");
             ctx.store
@@ -1828,7 +1832,7 @@ mod tests {
                 spool_index: spool_idx as u8,
                 track,
                 value_hash,
-                signature: sig.to_bytes(),
+                signature: TypedSignatureData::Ed25519(sig.to_bytes()),
             }
         }
 
@@ -1886,7 +1890,7 @@ mod tests {
                 spool_index: spool_idx as u8,
                 track,
                 value_hash,
-                signature: sig_bytes,
+                signature: TypedSignatureData::Ed25519(sig_bytes),
             }
         }
     }
@@ -2108,7 +2112,7 @@ mod tests {
             leader_receipts
                 .iter()
                 .find(|r| r.track == *t && r.spool_index == s)
-                .map(|r| r.signature.as_slice())
+                .map(|r| r.signature.to_bytes())
         })
         .expect("leader root");
 
@@ -2219,7 +2223,7 @@ mod tests {
             all_receipts
                 .iter()
                 .find(|r| r.track == *t && r.spool_index == s)
-                .map(|r| r.signature.as_slice())
+                .map(|r| r.signature.to_bytes())
         })
         .expect("root");
         let proposer = fixture.nodes[0];
@@ -2338,7 +2342,7 @@ mod tests {
             b1_bundle
                 .iter()
                 .find(|r| r.track == *t && r.spool_index == s)
-                .map(|r| r.signature.as_slice())
+                .map(|r| r.signature.to_bytes())
         })
         .expect("b1 root");
         let b1_id = compute_block_id(
@@ -2843,10 +2847,10 @@ mod tests {
         assert_eq!(receipt.value_hash, track.value_hash);
 
         // Verify the emitted signature cryptographically against this node's vote_authority.
-        let pk = Pubkey::try_from(ctx.vote_keypair().pubkey().address()).expect("pk");
-        let sig = Signature::from_bytes(receipt.signature).expect("sig");
         let msg = receipt_message(fixture.epoch, fixture.group, &track_addr);
-        pk.verify(msg.as_ref(), &sig)
+        receipt
+            .signature
+            .verify(&ctx.vote_authority(), msg.as_ref())
             .expect("re-seeded receipt signature must verify");
 
         // Subsequent ticks must not re-scan or re-emit.
@@ -3150,5 +3154,224 @@ mod tests {
 
         let outbound = ctx.blocks.cache().lock().unwrap().drain_outbound();
         assert_eq!(outbound.len(), MAX_OUTBOUND_QUEUE);
+    }
+
+    // Mixed Ed25519 + ML-DSA-44 group: receipts signed by off-curve ML-DSA-44 vote_authority PDAs
+    // are accepted alongside Ed25519 receipts, while Ed25519 signatures claiming an ML-DSA-44 PDA
+    // are rejected; 0-RPC fast-path block verification and ML-DSA-44 equivocation quarantine work.
+    #[tokio::test]
+    async fn ml_dsa_44_mixed_group_and_equivocation() {
+        let mut fixture = GroupFixture::new(EpochNumber(7), GroupIndex(0));
+
+        // Replace even spools 0, 2, 4, 6, 8, 10, 12 with ML-DSA-44 vote authorities (off-curve PDAs).
+        let mut pq_keys: HashMap<usize, SigningKey> = HashMap::new();
+        let mut groups = fixture.state.current.groups().to_vec();
+        for idx in (0..14).step_by(2) {
+            let sk = SigningKey::from_seed(SignatureScheme::MlDsa44, [0xA0 + idx as u8; 32])
+                .expect("ml-dsa-44 key");
+            assert!(
+                Pubkey::try_from(sk.address()).is_err(),
+                "ML-DSA-44 vote_authority must be an off-curve PDA"
+            );
+            groups[0].spools[idx].vote_authority = sk.address();
+            pq_keys.insert(idx, sk);
+        }
+        fixture.state.current = EpochBundle::new(fixture.state.current.epoch, groups);
+
+        let leader_idx = 1usize;
+        let verifier_idx = 18usize;
+        let leader_addr = fixture.nodes[leader_idx];
+
+        let bundles: Arc<Mutex<HashMap<Hash, Vec<SignedTrackReceipt>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let bundles_reader = Arc::clone(&bundles);
+        let api = MemoryApi::new(move |peer, req| match req {
+            PeerReq::GetBlock(req) => {
+                if peer == leader_addr {
+                    if let Some(receipts) = bundles_reader.lock().unwrap().get(&req.block_id) {
+                        return PeerRes::GetBlock(Ok(GetBlockRes {
+                            block_id: req.block_id,
+                            receipts: receipts.clone(),
+                        }));
+                    }
+                }
+                PeerRes::GetBlock(Err(ApiError::NotFound))
+            }
+            _ => PeerRes::GetBlock(Err(ApiError::Other("unexpected".into()))),
+        });
+
+        let verifier = fixture.build_node(verifier_idx, api).await;
+        let mut mgr = new_manager(&verifier);
+        let (track, vh) = seed_track(&verifier, fixture.group, fixture.epoch, None, 1);
+        let msg = receipt_message(fixture.epoch, fixture.group, &track);
+
+        // 1. An Ed25519 signature claiming spool 0's off-curve ML-DSA-44 PDA MUST be rejected.
+        let forged_ed = fixture.sign_receipt(0, track, vh);
+        assert_eq!(
+            mgr.ingest_peer_receipts(Some(fixture.nodes[0]), vec![forged_ed])
+                .await,
+            0,
+            "Ed25519 signature claiming an ML-DSA-44 vote_authority PDA must be rejected"
+        );
+
+        // 2. Honest mixed quorum (7 ML-DSA-44 deterministic + 7 Ed25519) verifies on the 0-RPC fast path.
+        let mut honest_receipts = Vec::with_capacity(14);
+        for spool in 0..14 {
+            let receipt = if let Some(pq) = pq_keys.get(&spool) {
+                SignedTrackReceipt {
+                    epoch: fixture.epoch,
+                    group: fixture.group,
+                    spool_index: spool as u8,
+                    track,
+                    value_hash: vh,
+                    signature: pq.sign_typed_deterministic(msg.as_ref()),
+                }
+            } else {
+                fixture.sign_receipt(spool, track, vh)
+            };
+            assert_eq!(
+                mgr.ingest_peer_receipts(Some(fixture.nodes[spool]), vec![receipt.clone()])
+                    .await,
+                1
+            );
+            honest_receipts.push(receipt);
+        }
+
+        let mask = SpoolMask::first_n(14);
+        let entries = vec![BlockTrackEntry::new(track, mask)];
+        let root = compute_receipts_root(&entries, |t, s| {
+            honest_receipts
+                .iter()
+                .find(|r| r.track == *t && r.spool_index == s)
+                .map(|r| r.signature.to_bytes())
+        })
+        .expect("mixed root");
+
+        let block_id = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            1,
+            leader_idx as u8,
+            &leader_addr,
+            &root,
+            &[],
+            &entries,
+        );
+        assert!(
+            mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                block_id,
+                1,
+                SlotNumber(50),
+                &[],
+                root,
+                &entries,
+                &[],
+                None,
+            )
+            .await,
+            "mixed Ed25519 + ML-DSA-44 block must verify via 0-RPC fast path"
+        );
+
+        // 3. ML-DSA-44 equivocation: Byzantine spool 0 sends a deterministic sig to the verifier
+        //    and a distinct randomized (hedged) sig to the leader for track2.
+        let (track2, vh2) = seed_track(&verifier, fixture.group, fixture.epoch, None, 2);
+        let msg2 = receipt_message(fixture.epoch, fixture.group, &track2);
+        let pq0 = &pq_keys[&0];
+        let det_sig = pq0.sign_typed_deterministic(msg2.as_ref());
+        let hedged_sig = pq0.sign_typed(msg2.as_ref()).expect("hedged ml-dsa-44 sign");
+        assert_ne!(det_sig, hedged_sig);
+
+        let r0_verifier = SignedTrackReceipt {
+            epoch: fixture.epoch,
+            group: fixture.group,
+            spool_index: 0,
+            track: track2,
+            value_hash: vh2,
+            signature: det_sig,
+        };
+        let r0_leader = SignedTrackReceipt {
+            epoch: fixture.epoch,
+            group: fixture.group,
+            spool_index: 0,
+            track: track2,
+            value_hash: vh2,
+            signature: hedged_sig,
+        };
+
+        let mut leader_bundle = vec![r0_leader];
+        assert_eq!(
+            mgr.ingest_peer_receipts(Some(fixture.nodes[0]), vec![r0_verifier])
+                .await,
+            1
+        );
+        for spool in 1..14 {
+            let receipt = if let Some(pq) = pq_keys.get(&spool) {
+                SignedTrackReceipt {
+                    epoch: fixture.epoch,
+                    group: fixture.group,
+                    spool_index: spool as u8,
+                    track: track2,
+                    value_hash: vh2,
+                    signature: pq.sign_typed_deterministic(msg2.as_ref()),
+                }
+            } else {
+                fixture.sign_receipt(spool, track2, vh2)
+            };
+            assert_eq!(
+                mgr.ingest_peer_receipts(Some(fixture.nodes[spool]), vec![receipt.clone()])
+                    .await,
+                1
+            );
+            leader_bundle.push(receipt);
+        }
+
+        let entries2 = vec![BlockTrackEntry::new(track2, mask)];
+        let leader_root2 = compute_receipts_root(&entries2, |t, s| {
+            leader_bundle
+                .iter()
+                .find(|r| r.track == *t && r.spool_index == s)
+                .map(|r| r.signature.to_bytes())
+        })
+        .expect("leader root 2");
+
+        let block_id2 = compute_block_id(
+            fixture.epoch,
+            fixture.group,
+            2,
+            leader_idx as u8,
+            &leader_addr,
+            &leader_root2,
+            &[],
+            &entries2,
+        );
+        bundles.lock().unwrap().insert(block_id2, leader_bundle);
+
+        assert!(
+            mgr.verify_block_receipts(
+                fixture.epoch,
+                fixture.group,
+                block_id2,
+                2,
+                SlotNumber(54),
+                &[],
+                leader_root2,
+                &entries2,
+                &[leader_addr],
+                None,
+            )
+            .await,
+            "ML-DSA-44 block must verify via fallback pull despite equivocating spool 0"
+        );
+        assert!(
+            verifier
+                .blocks
+                .cache()
+                .lock()
+                .unwrap()
+                .is_equivocator(fixture.epoch, fixture.group, 0),
+            "ML-DSA-44 equivocating spool 0 must be quarantined"
+        );
     }
 }

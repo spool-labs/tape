@@ -730,7 +730,7 @@ mod tests {
         with_request_id(
             "gw-req-456".to_string(),
             with_read_auth(
-                Some(auth),
+                Some(auth.clone()),
                 with_object_name(Some(object_name.clone()), async {
                     let slice = api
                         .get_slice(Address::default(), &GetSliceReq { track, spool: SpoolIndex(0) })
@@ -796,7 +796,7 @@ mod tests {
                 | "get_bucket_object" => {
                     let auth_hdr = auth_hdr.as_deref().expect("Authorization present");
                     let name_hdr = name_hdr.as_deref().expect("x-tape-object-name present");
-                    assert_eq!(parse_authorization_header(auth_hdr), Ok(Some(auth)));
+                    assert_eq!(parse_authorization_header(auth_hdr), Ok(Some(auth.clone())));
                     assert_eq!(decode_object_name(name_hdr), Ok(object_name.clone()));
                 }
                 "list_shares" | "get_health" => {

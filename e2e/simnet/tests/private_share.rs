@@ -13,14 +13,15 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use tape_api::instruction::{build_close_permission_ix, build_create_permission_ix};
 use tape_api::program::tapedrive::{permission_pda, reader_pda, TrackAddress};
-use tape_api::state::{Tape, READER_ALG_MLKEM768};
+use tape_api::state::{Tape, READER_ALG_MLKEM768_X25519};
 use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::share::keyring_key_hash;
 use tape_core::tape::TapeFlags;
 use tape_core::track::types::{KeyKind, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::{Keypair as CryptoKeypair, Pubkey};
+use tape_crypto::ed25519::Keypair as CryptoKeypair;
+use tape_crypto::SigningKey;
 use tape_crypto::hash::hash;
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetHarness, SimnetScenario, TAPENET_GROUP_SIZE,
@@ -32,7 +33,7 @@ use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::object::types::{EncryptedLength, PlainObjectMeta};
 use tape_privacy::share::keyring::decrypt_keyring_as_reader;
-use tape_privacy::share::reader_mlkem_encapsulation_key;
+use tape_privacy::share::reader_hybrid_public_key;
 use tape_protocol::api::{
     format_authorization_header, with_object_name, ApiError, FindTrackVersion, ReadAuth,
     AUTHORIZATION_HEADER,
@@ -80,18 +81,14 @@ struct Tracks {
 
 /// A reader that tries to write: signs with its reader key and encrypts with its decrypted `ReadKey`
 struct ShareHolder {
-    signer: CryptoKeypair,
+    signer: SigningKey,
     read_key: ReadKey,
     tape: Address,
 }
 
 impl TapeOperator for ShareHolder {
-    fn keypair(&self) -> &CryptoKeypair {
+    fn signing_key(&self) -> &SigningKey {
         &self.signer
-    }
-
-    fn pubkey(&self) -> Pubkey {
-        self.signer.pubkey()
     }
 
     fn address(&self) -> Address {
@@ -216,7 +213,7 @@ async fn scenario_file_folder_and_coded_keyring(
     writer: &Client,
     gateway: &TestGateway,
 ) {
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let tape = bucket.address();
     let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -238,9 +235,9 @@ async fn scenario_file_folder_and_coded_keyring(
         .await
         .expect("nodes ingested the writes");
 
-    let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let alice_addr = alice.pubkey().address();
-    let stranger = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let alice_addr = alice.address();
+    let stranger = Arc::new(SigningKey::generate_ed25519().expect("key"));
 
     // Share `photos/` with Alice (hybrid PQ coded keyring track)
     let bucket_op = paying_operator(scenario, &bucket);
@@ -330,13 +327,13 @@ async fn scenario_file_folder_and_coded_keyring(
     assert_outside_closed(&alice_client, folder_key, &owner_key, &tracks).await;
 
     // Single-file share with Carol
-    let carol = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let carol = Arc::new(SigningKey::generate_ed25519().expect("key"));
     bucket_op
         .register_reader(&carol)
         .await
         .expect("register Carol PQ key");
     let carol_share = bucket_op
-        .share(&bucket, FILM_NAME.as_bytes(), carol.pubkey().address(), SHARE_TTL)
+        .share(&bucket, FILM_NAME.as_bytes(), carol.address(), SHARE_TTL)
         .await
         .expect("share single file with Carol");
     scenario
@@ -356,7 +353,7 @@ async fn scenario_file_folder_and_coded_keyring(
     assert_gateway_read(gateway, folder_key, &alice, &alice_client, &owner_key, &tracks).await;
 
     // Coded keyring (10 readers > inline threshold -> coded erasure-coded track)
-    let many_tape_key = TapeKey::generate();
+    let many_tape_key = TapeKey::generate_ed25519().expect("tape key");
     let many_tape = many_tape_key.address();
     owner
         .reserve(&many_tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -377,13 +374,13 @@ async fn scenario_file_folder_and_coded_keyring(
     let mut team_readers = Vec::with_capacity(10);
     let mut last_share = None;
     for _ in 0..10 {
-        let member = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+        let member = Arc::new(SigningKey::generate_ed25519().expect("key"));
         many_op
             .register_reader(&member)
             .await
             .expect("register team member PQ key");
         let info = many_op
-            .share(&many_tape_key, b"team/", member.pubkey().address(), SHARE_TTL)
+            .share(&many_tape_key, b"team/", member.address(), SHARE_TTL)
             .await
             .expect("share team folder with member");
         scenario
@@ -437,7 +434,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
     owner: &Client,
     writer: &Client,
 ) {
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     let tape_v0 = owner
         .reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -463,9 +460,9 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("nodes ingested initial multi-scope files");
 
-    let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let dave = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let dave = Arc::new(SigningKey::generate_ed25519().expect("key"));
 
     let tape_op = paying_operator(scenario, &tape_key);
     tape_op
@@ -481,7 +478,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("register Dave PQ key");
     let alice_share = tape_op
-        .share(&tape_key, b"photos/", alice.pubkey().address(), SHARE_TTL)
+        .share(&tape_key, b"photos/", alice.address(), SHARE_TTL)
         .await
         .expect("share photos/ with Alice");
     scenario
@@ -490,11 +487,11 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("nodes ingested Alice's share");
     let bob_share = tape_op
-        .share(&tape_key, b"photos/", bob.pubkey().address(), SHARE_TTL)
+        .share(&tape_key, b"photos/", bob.address(), SHARE_TTL)
         .await
         .expect("share photos/ with Bob");
     let dave_share = tape_op
-        .share(&tape_key, b"taxes/", dave.pubkey().address(), SHARE_TTL)
+        .share(&tape_key, b"taxes/", dave.address(), SHARE_TTL)
         .await
         .expect("share taxes/ with Dave");
     scenario
@@ -537,7 +534,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
 
     // Revoke Alice from `photos/` (Prepare -> Commit -> Cleanup)
     tape_op
-        .unshare(&tape_key, b"photos/", alice.pubkey().address())
+        .unshare(&tape_key, b"photos/", alice.address())
         .await
         .expect("unshare Alice from photos/");
     scenario
@@ -664,7 +661,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
     assert_eq!(tape_v0.encryption_index, 0);
 
     // 5. Aborted `Prepare` (`NoSpace` on a tight-capacity tape) leaves Solana untouched & K0 intact
-    let tight_key = TapeKey::generate();
+    let tight_key = TapeKey::generate_ed25519().expect("tape key");
     let tight_tape = tight_key.address();
     owner
         .reserve(&tight_key, StorageUnits::mb(1), RESERVE_EPOCHS)
@@ -676,8 +673,8 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("write docs/a.txt");
     let tight_op = paying_operator(scenario, &tight_key);
-    let tight_alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let tight_bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let tight_alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let tight_bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
     tight_op
         .register_reader(&tight_alice)
         .await
@@ -687,7 +684,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("register tight Bob PQ key");
     let tight_alice_share = tight_op
-        .share(&tight_key, b"docs/", tight_alice.pubkey().address(), SHARE_TTL)
+        .share(&tight_key, b"docs/", tight_alice.address(), SHARE_TTL)
         .await
         .expect("share tight docs/ with Alice");
     scenario
@@ -696,7 +693,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .await
         .expect("nodes ingested tight Alice share");
     let tight_bob_share = tight_op
-        .share(&tight_key, b"docs/", tight_bob.pubkey().address(), SHARE_TTL)
+        .share(&tight_key, b"docs/", tight_bob.address(), SHARE_TTL)
         .await
         .expect("share tight docs/ with Bob");
     scenario
@@ -724,7 +721,7 @@ async fn scenario_selective_revoke_and_aborted_prepare(
         .expect("nodes ingested filler track");
 
     let aborted = tight_op
-        .unshare(&tight_key, b"docs/", tight_alice.pubkey().address())
+        .unshare(&tight_key, b"docs/", tight_alice.address())
         .await;
     assert!(
         aborted.is_err(),
@@ -764,7 +761,7 @@ async fn scenario_immutable_tape_share_unshare(
     owner: &Client,
     writer: &Client,
 ) {
-    let imm_key = TapeKey::generate();
+    let imm_key = TapeKey::generate_ed25519().expect("tape key");
     let imm_tape = imm_key.address();
     owner
         .reserve_with_flags(
@@ -784,8 +781,8 @@ async fn scenario_immutable_tape_share_unshare(
         .expect("write immutable v0.txt");
 
     let imm_op = paying_operator(scenario, &imm_key);
-    let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
     imm_op
         .register_reader(&alice)
         .await
@@ -795,7 +792,7 @@ async fn scenario_immutable_tape_share_unshare(
         .await
         .expect("register immutable Bob PQ key");
     let alice_share = imm_op
-        .share(&imm_key, b"vault/", alice.pubkey().address(), SHARE_TTL)
+        .share(&imm_key, b"vault/", alice.address(), SHARE_TTL)
         .await
         .expect("share immutable vault/ with Alice");
     scenario
@@ -804,7 +801,7 @@ async fn scenario_immutable_tape_share_unshare(
         .await
         .expect("nodes ingested immutable Alice share");
     let bob_share = imm_op
-        .share(&imm_key, b"vault/", bob.pubkey().address(), SHARE_TTL)
+        .share(&imm_key, b"vault/", bob.address(), SHARE_TTL)
         .await
         .expect("share immutable vault/ with Bob");
     scenario
@@ -822,7 +819,7 @@ async fn scenario_immutable_tape_share_unshare(
 
     // Unshare Alice on an immutable tape succeeds without attempting to delete immutable K0
     imm_op
-        .unshare(&imm_key, b"vault/", alice.pubkey().address())
+        .unshare(&imm_key, b"vault/", alice.address())
         .await
         .expect("unshare on immutable tape must succeed");
     writer
@@ -877,7 +874,7 @@ async fn scenario_delegate_rotation_and_revocation(
     owner: &Client,
     writer: &Client,
 ) {
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     let tape_account = owner
         .reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -898,15 +895,15 @@ async fn scenario_delegate_rotation_and_revocation(
         .await
         .expect("write docs/item.txt");
 
-    let del_a_kp = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let del_b_kp = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let mut del_a = TapeDelegate::new(copy_keypair(&del_a_kp), tape);
+    let del_a_kp = Arc::new(SigningKey::generate_ed25519().expect("del a"));
+    let del_b_kp = Arc::new(SigningKey::generate_ed25519().expect("del b"));
+    let mut del_a = TapeDelegate::new((*del_a_kp).clone(), tape);
     del_a.set_encryption_key(encryption_key.clone());
-    let mut del_b = TapeDelegate::new(copy_keypair(&del_b_kp), tape);
+    let mut del_b = TapeDelegate::new((*del_b_kp).clone(), tape);
     del_b.set_encryption_key(encryption_key);
 
     owner
-        .set_tape_delegate(&tape_key, del_a.pubkey().address())
+        .set_tape_delegate(&tape_key, del_a.authority())
         .await
         .expect("set delegate A");
     scenario
@@ -922,8 +919,8 @@ async fn scenario_delegate_rotation_and_revocation(
         item,
         "delegate A direct mTLS should read private object"
     );
-    let proxy_id = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let auth_a = ReadAuth::issue_default(&del_a_kp, tape);
+    let proxy_id = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let auth_a = ReadAuth::issue_default(del_a_kp.as_ref(), tape);
     let proxy_with_a = scenario
         .reader_sdk(proxy_id.clone())
         .expect("proxy sdk")
@@ -939,16 +936,16 @@ async fn scenario_delegate_rotation_and_revocation(
 
     // Delegate A shares `docs/` with Alice (Share.signer == delegate A; K0 signed by delegate A)
     let del_a_op = paying_operator(scenario, &del_a);
-    let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
     del_a_op
         .register_reader(&alice)
         .await
         .expect("register delegate-A Alice PQ key");
     let alice_share = del_a_op
-        .share(&del_a, b"docs/", alice.pubkey().address(), SHARE_TTL)
+        .share(&del_a, b"docs/", alice.address(), SHARE_TTL)
         .await
         .expect("delegate A shares docs/ with Alice");
-    assert_eq!(alice_share.signer, del_a.pubkey().address());
+    assert_eq!(alice_share.signer, del_a.authority());
     scenario
         .harness
         .wait_ingest_current(VISIBILITY_TIMEOUT)
@@ -969,7 +966,7 @@ async fn scenario_delegate_rotation_and_revocation(
 
     // Routine pure on-chain `set_tape_delegate` from A -> B (no auto-resign)
     owner
-        .set_tape_delegate(&tape_key, del_b.pubkey().address())
+        .set_tape_delegate(&tape_key, del_b.authority())
         .await
         .expect("rotate delegate A -> B");
     scenario
@@ -998,7 +995,7 @@ async fn scenario_delegate_rotation_and_revocation(
         read_private(&del_b_client, &owner_read_key, "docs/item.txt").await.unwrap().1,
         item
     );
-    let auth_b = ReadAuth::issue_default(&del_b_kp, tape);
+    let auth_b = ReadAuth::issue_default(del_b_kp.as_ref(), tape);
     let proxy_with_b = scenario
         .reader_sdk(proxy_id.clone())
         .expect("proxy sdk")
@@ -1014,13 +1011,13 @@ async fn scenario_delegate_rotation_and_revocation(
     // Delegate B grants Bob access to `docs/` and re-signs the keyring; Alice's old
     // Permission PDA (signed by replaced delegate A) stays inactive on storage nodes.
     let del_b_op = paying_operator(scenario, &del_b);
-    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
     del_b_op
         .register_reader(&bob)
         .await
         .expect("register delegate-B Bob PQ key");
     let bob_share = del_b_op
-        .share(&del_b, b"docs/", bob.pubkey().address(), SHARE_TTL)
+        .share(&del_b, b"docs/", bob.address(), SHARE_TTL)
         .await
         .expect("delegate B updates docs/ keyring");
     scenario
@@ -1094,7 +1091,7 @@ async fn scenario_pq_reader_lifecycle(
 ) {
     let rpc = scenario.harness.chain().rpc();
 
-    let pq_key = TapeKey::generate();
+    let pq_key = TapeKey::generate_ed25519().expect("tape key");
     let pq_tape = pq_key.address();
     let pq_tape_account = owner
         .reserve(&pq_key, StorageUnits::mb(4), RESERVE_EPOCHS)
@@ -1119,12 +1116,12 @@ async fn scenario_pq_reader_lifecycle(
         .expect("nodes ingested vault/secret.txt");
 
     let pq_op = paying_operator(scenario, &pq_key);
-    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let bob_addr = bob.pubkey().address();
-    let carol = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let carol_addr = carol.pubkey().address();
-    let dave = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let dave_addr = dave.pubkey().address();
+    let bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let bob_addr = bob.address();
+    let carol = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let carol_addr = carol.address();
+    let dave = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let dave_addr = dave.address();
 
     // 1. Calling share() for an unregistered reader fails closed with ReaderNotRegistered
     //    and creates NO on-chain Permission PDA.
@@ -1168,7 +1165,7 @@ async fn scenario_pq_reader_lifecycle(
 
     // 2. register_reader succeeds in 1 Solana v1 tx, is idempotent on re-register,
     //    and enables PQ share -> decrypt_shares -> read -> unshare.
-    let expected_bob_rk_pda = reader_pda(bob_addr, READER_ALG_MLKEM768).0;
+    let expected_bob_rk_pda = reader_pda(bob_addr, READER_ALG_MLKEM768_X25519).0;
     let registered_pda = owner
         .register_reader(&bob)
         .await
@@ -1181,8 +1178,8 @@ async fn scenario_pq_reader_lifecycle(
         .expect("fetch Bob's Reader")
         .expect("Bob's Reader must exist");
     assert_eq!(rk_first.reader, bob_addr);
-    assert_eq!(rk_first.alg, READER_ALG_MLKEM768);
-    assert_eq!(rk_first_key.as_slice(), &reader_mlkem_encapsulation_key(&bob)[..]);
+    assert_eq!(rk_first.alg, READER_ALG_MLKEM768_X25519);
+    assert_eq!(rk_first_key.as_slice(), &reader_hybrid_public_key(&bob)[..]);
 
     // Re-register with a distinct fee payer and verify idempotent in-place update.
     let other_payer_solana = Keypair::new();
@@ -1433,7 +1430,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
     let cleaner_addr = cleaner_kp.pubkey().address();
 
     // --- 4a. RewindTape ---
-    let rewind_key = TapeKey::generate();
+    let rewind_key = TapeKey::generate_ed25519().expect("tape key");
     owner
         .reserve(&rewind_key, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await
@@ -1442,13 +1439,13 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .put_object(&rewind_key, "docs/v1.txt", b"before rewind", Some("text/plain"))
         .await
         .expect("write docs/v1.txt");
-    let alice = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let alice = Arc::new(SigningKey::generate_ed25519().expect("key"));
     owner
         .register_reader(&alice)
         .await
         .expect("register lifecycle Alice PQ key");
     let rewind_share = owner
-        .share(&rewind_key, b"docs/", alice.pubkey().address(), SHARE_TTL)
+        .share(&rewind_key, b"docs/", alice.address(), SHARE_TTL)
         .await
         .expect("share rewind docs/ with Alice");
     scenario
@@ -1505,8 +1502,8 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
     // --- 4b. Expired Permission PDA closes permissionlessly without bumping encryption_index ---
     // LiteSVM's Clock sysvar ticks from 0 independently of wall-clock time, so stamp the
     // short-lived Permission PDA relative to `rpc.unix_timestamp()` to exercise Solana's expiry gate.
-    let expiring_reader = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let expiring_reader_addr = expiring_reader.pubkey().address();
+    let expiring_reader = Arc::new(SigningKey::generate_ed25519().expect("key"));
+    let expiring_reader_addr = expiring_reader.address();
     let expiring_expiry = rpc.unix_timestamp().expect("chain clock") + 2;
     let (expiring_share_addr, _) =
         permission_pda(rewind_key.address(), expiring_reader_addr, rewind_share.key_hash);
@@ -1514,7 +1511,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         CryptoKeypair::from_solana_keypair(scenario.harness.admin()).expect("admin payer");
     let create_expiring_ix = build_create_permission_ix(
         admin_payer.pubkey().address(),
-        rewind_key.pubkey().address(),
+        rewind_key.authority(),
         rewind_key.address(),
         expiring_reader_addr,
         rewind_share.key_hash,
@@ -1525,7 +1522,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .send_instructions_with_signers(
             &admin_payer,
             vec![create_expiring_ix],
-            &[rewind_key.keypair()],
+            &[rewind_key.signing_key()],
         )
         .await
         .expect("create short-lived Permission PDA");
@@ -1536,7 +1533,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         tape_rewind_count: rewound.rewind_count,
         reader: expiring_reader_addr,
         key_hash: rewind_share.key_hash,
-        signer: rewind_key.pubkey().address(),
+        signer: rewind_key.authority(),
         rent_payer: admin_payer.pubkey().address(),
         expiry: expiring_expiry,
     };
@@ -1559,7 +1556,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
     .await;
 
     // --- 4c. CloseTape + re-reserve ---
-    let close_key = TapeKey::generate();
+    let close_key = TapeKey::generate_ed25519().expect("tape key");
     let close_tape = close_key.address();
     let first_life = owner
         .reserve(&close_key, StorageUnits::mb(2), RESERVE_EPOCHS)
@@ -1570,16 +1567,16 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .await
         .expect("write life1.txt");
     let close_alice_share = owner
-        .share(&close_key, b"docs/", alice.pubkey().address(), SHARE_TTL)
+        .share(&close_key, b"docs/", alice.address(), SHARE_TTL)
         .await
         .expect("share docs/ with Alice on closeable tape");
-    let bob = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let bob = Arc::new(SigningKey::generate_ed25519().expect("key"));
     owner
         .register_reader(&bob)
         .await
         .expect("register closeable Bob PQ key");
     let close_bob_share = owner
-        .share(&close_key, b"other/", bob.pubkey().address(), SHARE_TTL)
+        .share(&close_key, b"other/", bob.address(), SHARE_TTL)
         .await
         .expect("share other/ with Bob on closeable tape");
     scenario
@@ -1649,7 +1646,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
     assert_eq!(owner.get_tape(&close_tape).await.unwrap().encryption_index, 0);
 
     // --- 4d. RenewTape (short-lived tape expires, then renews) ---
-    let renew_key = TapeKey::generate();
+    let renew_key = TapeKey::generate_ed25519().expect("tape key");
     let renew_tape_addr = renew_key.address();
     let renew_v0 = owner
         .reserve(&renew_key, StorageUnits::mb(2), 1)
@@ -1660,7 +1657,7 @@ async fn scenario_lifecycle_invalidation_and_permissionless_close(
         .await
         .expect("write docs/old.txt");
     let renew_share = owner
-        .share(&renew_key, b"docs/", alice.pubkey().address(), SHARE_TTL)
+        .share(&renew_key, b"docs/", alice.address(), SHARE_TTL)
         .await
         .expect("share renew tape docs/ with Alice");
     scenario
@@ -1927,12 +1924,12 @@ async fn assert_folder_reads(reader: &Client, key: &ReadKey, tracks: &Tracks) {
 async fn assert_writes_refused(
     scenario: &SimnetScenario<'_>,
     owner: &Client,
-    identity: &Arc<CryptoKeypair>,
+    identity: &Arc<SigningKey>,
     read_key: &ReadKey,
 ) {
     let tape = read_key.tape();
     let holder = ShareHolder {
-        signer: copy_keypair(identity),
+        signer: (**identity).clone(),
         read_key: read_key.clone(),
         tape,
     };
@@ -2002,7 +1999,7 @@ async fn assert_file_share(reader: &Client, key: &ReadKey, folder_key: &ReadKey,
 async fn assert_gateway_read(
     gateway: &TestGateway,
     folder_key: &ReadKey,
-    identity: &CryptoKeypair,
+    identity: &SigningKey,
     reader: &Client,
     owner_key: &ReadKey,
     tracks: &Tracks,
@@ -2057,7 +2054,7 @@ async fn wait_signed_get(
     gateway: &TestGateway,
     tape: Address,
     path: &str,
-    reader: &CryptoKeypair,
+    reader: &SigningKey,
 ) -> Response {
     let url = format!("{}{path}", gateway.base_url());
     let client = reqwest::Client::new();
@@ -2096,13 +2093,14 @@ fn plan() -> Vec<u8> {
 }
 
 fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(copy_keypair(cassette.keypair()));
-    scenario.reader_sdk(identity).expect("operator sdk")
+    scenario
+        .reader_sdk(Arc::new(cassette.signing_key().clone()))
+        .expect("operator sdk")
 }
 
-/// Build an SDK client presenting `operator`'s mTLS identity and paying tx fees with the simnet admin
+/// Build an SDK client presenting `operator`'s identity and paying tx fees with the simnet admin
 fn paying_operator(scenario: &SimnetScenario<'_>, operator: &impl TapeOperator) -> Client {
-    let identity = Arc::new(copy_keypair(operator.keypair()));
+    let identity = Arc::new(operator.signing_key().clone());
     let payer = CryptoKeypair::from_solana_keypair(scenario.harness.admin())
         .expect("convert admin payer");
 
@@ -2115,7 +2113,7 @@ fn paying_operator(scenario: &SimnetScenario<'_>, operator: &impl TapeOperator) 
 /// Build the reader's client with a funded wallet of its own, for writes that carry `flags`
 fn paying_reader(
     scenario: &SimnetScenario<'_>,
-    identity: &Arc<CryptoKeypair>,
+    identity: &Arc<SigningKey>,
     flags: u64,
 ) -> Client {
     let wallet = Keypair::new();
@@ -2134,10 +2132,6 @@ fn paying_reader(
             flags,
             ..WriteOptions::default()
         })
-}
-
-fn copy_keypair(keypair: &CryptoKeypair) -> CryptoKeypair {
-    CryptoKeypair::from_keypair_bytes(keypair.to_keypair_bytes()).expect("copy the keypair")
 }
 
 fn stored_name(key: &ReadKey, name: &str) -> String {

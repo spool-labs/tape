@@ -200,7 +200,7 @@ async fn start() -> SimnetHarness {
 /// Write the coded tracks and one inline track to one tape, each certified
 async fn write_tracks(harness: &SimnetHarness) -> (Vec<Written>, Written) {
     let sdk = harness.scenario().sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let total = CODED_SIZES.iter().sum::<usize>() + MAX_INLINE_WRITE;
     let capacity = StorageUnits::from_bytes(total as u64) + StorageUnits::mb(2);
     sdk.reserve(&tape_key, capacity, LEASE_EPOCHS)

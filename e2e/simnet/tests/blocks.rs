@@ -151,7 +151,7 @@ async fn quiet_idle_and_block_finality_inner() {
     }
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
@@ -311,7 +311,7 @@ async fn minority_withholding_and_repair_certifies_inner() {
         .expect("all nodes active in epoch 1");
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
@@ -418,7 +418,7 @@ async fn byzantine_optimistic_frontrun_ignored_inner() {
         .expect("all nodes active in epoch 1");
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
@@ -572,7 +572,7 @@ async fn byzantine_fork_merge_and_scoring_inner() {
         .expect("all nodes active in epoch 1");
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
@@ -779,7 +779,7 @@ async fn epoch_closeout_grace_and_group_resize_inner() {
 
     let scenario = harness.scenario();
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
@@ -1110,7 +1110,7 @@ async fn cross_epoch_lineage_inner() {
         .expect("all nodes active in epoch 1");
 
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(4), RESERVE_EPOCHS)
         .await
         .expect("reserve tape");

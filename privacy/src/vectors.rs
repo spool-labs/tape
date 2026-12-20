@@ -10,8 +10,9 @@ mod tests {
     use zeroize::Zeroizing;
 
     use tape_crypto::address::Address;
-    use tape_crypto::ed25519::{Keypair, SecretKey};
+    use tape_crypto::ed25519::SecretKey;
     use tape_crypto::hash::Hash;
+    use tape_crypto::{SignatureScheme, SigningKey};
     use tape_digest::content_digest::hash_content;
     use tape_digest::types::{BlockSize, PayloadLength};
 
@@ -34,7 +35,7 @@ mod tests {
         build_keyring_with_randomness, decrypt_keyring_as_owner,
         decrypt_keyring_as_reader, KeyringHeader, ReaderEncryptionKey,
     };
-    use crate::share::lock::reader_mlkem_encapsulation_key;
+    use crate::share::lock::{reader_mlkem_encapsulation_key, reader_x25519_public_key};
     use crate::share::lock_secret::LockSecret;
 
     const VECTORS: &str = include_str!("../tests/vectors.json");
@@ -330,10 +331,16 @@ mod tests {
         let tape_number = u64_field(vector, "tape_number");
         let tape_rewind_count = u64_field(vector, "tape_generation");
         let encryption_index = u16_field(vector, "key_version");
-        let signer =
-            Keypair::from_secret(SecretKey::from_bytes(array(vector, "signer_seed")));
-        let reader =
-            Keypair::from_secret(SecretKey::from_bytes(array(vector, "reader_seed")));
+        let signer = SigningKey::from_seed(
+            SignatureScheme::Ed25519,
+            array(vector, "signer_seed"),
+        )
+        .expect("signer");
+        let reader = SigningKey::from_seed(
+            SignatureScheme::Ed25519,
+            array(vector, "reader_seed"),
+        )
+        .expect("reader");
         let plain_path = text(vector, "plain_path");
         let is_folder = vector["is_folder"].as_bool().expect("is_folder");
         let lock_secret = LockSecret::from_fixed(
@@ -341,10 +348,14 @@ mod tests {
             array(vector, "mlkem_seed"),
             array(vector, "reader_nonce"),
         );
-        let reader_key = ReaderEncryptionKey::from_keypair(&reader);
+        let reader_key = ReaderEncryptionKey::from_signing_key(&reader);
         assert_eq!(
             reader_key.ml_kem_ek[..],
             bytes(vector, "reader_mlkem_ek")
+        );
+        assert_eq!(
+            reader_key.x25519_pk[..],
+            bytes(vector, "reader_x25519_pk")
         );
 
         let built = build_keyring_with_randomness(
@@ -365,8 +376,8 @@ mod tests {
         .expect("build keyring");
 
         let expected = bytes(vector, "keyring_bytes");
-        assert_eq!(signer.pubkey().to_bytes()[..], bytes(vector, "signer_public"));
-        assert_eq!(reader.pubkey().to_bytes()[..], bytes(vector, "reader_public"));
+        assert_eq!(signer.address().to_bytes()[..], bytes(vector, "signer_public"));
+        assert_eq!(reader.address().to_bytes()[..], bytes(vector, "reader_public"));
         assert_eq!(built, expected);
 
         let header = KeyringHeader::unpack(&built).expect("header");
@@ -381,7 +392,7 @@ mod tests {
             tape_rewind_count,
             encryption_index,
             expected_scope_hash,
-            signer.pubkey().address(),
+            signer.address(),
             Address::default(),
         )
         .expect("decrypt reader");
@@ -402,7 +413,7 @@ mod tests {
         assert_eq!(owner_info.encrypted_scope, text(vector, "encrypted_scope"));
         assert_eq!(owner_info.is_folder, is_folder);
         assert_eq!(owner_info.encryption_index, encryption_index);
-        assert_eq!(owner_info.readers, vec![reader.pubkey().address()]);
+        assert_eq!(owner_info.readers, vec![reader.address()]);
     }
 
     // Helper to regenerate `tests/vectors.json` when intentionally updating
@@ -547,9 +558,11 @@ mod tests {
         };
 
         let signer_seed: [u8; 32] = core::array::from_fn(|i| 0x20 + i as u8);
-        let signer = Keypair::from_secret(SecretKey::from_bytes(signer_seed));
+        let signer =
+            SigningKey::from_seed(SignatureScheme::Ed25519, signer_seed).expect("signer");
         let reader_seed: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
-        let reader = Keypair::from_secret(SecretKey::from_bytes(reader_seed));
+        let reader =
+            SigningKey::from_seed(SignatureScheme::Ed25519, reader_seed).expect("reader");
         let keyring_key: [u8; 32] = core::array::from_fn(|i| 0x90 + i as u8);
         let owner_nonce: [u8; 12] = core::array::from_fn(|i| 0xb0 + i as u8);
         let scope_nonce: [u8; 12] = core::array::from_fn(|i| 0xd0 + i as u8);
@@ -557,7 +570,8 @@ mod tests {
         let mlkem_seed: [u8; 32] = core::array::from_fn(|i| 0x70 + i as u8);
         let reader_nonce: [u8; 12] = core::array::from_fn(|i| 0xe0 + i as u8);
         let reader_mlkem_ek = reader_mlkem_encapsulation_key(&reader);
-        let reader_key = ReaderEncryptionKey::from_keypair(&reader);
+        let reader_x25519_pk = reader_x25519_public_key(&reader);
+        let reader_key = ReaderEncryptionKey::from_signing_key(&reader);
 
         let kr_bytes = build_keyring_with_randomness(
             &signer,
@@ -633,10 +647,11 @@ mod tests {
                 "tape_generation": tape_rewind_count,
                 "key_version": 1,
                 "signer_seed": hex::encode(signer_seed),
-                "signer_public": hex::encode(signer.pubkey().to_bytes()),
+                "signer_public": hex::encode(signer.address().to_bytes()),
                 "reader_seed": hex::encode(reader_seed),
-                "reader_public": hex::encode(reader.pubkey().to_bytes()),
+                "reader_public": hex::encode(reader.address().to_bytes()),
                 "reader_mlkem_ek": hex::encode(reader_mlkem_ek),
+                "reader_x25519_pk": hex::encode(reader_x25519_pk),
                 "keyring_key": hex::encode(keyring_key),
                 "owner_nonce": hex::encode(owner_nonce),
                 "scope_nonce": hex::encode(scope_nonce),

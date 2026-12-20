@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
         .context("convert admin keypair")?;
     let sdk = Tapedrive::new(rpc, admin);
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let size = StorageUnits::from_bytes(cli.size_bytes as u64);
     let chunk_count = size.to_bytes().div_ceil(MAX_TRACK_SIZE as u64);
     let reserve_capacity = size + StorageUnits::from_bytes(RESERVE_HEADROOM_BYTES);

@@ -12,7 +12,7 @@ use crate::context::NodeContext;
 pub async fn submit_advance_pool<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let ix = build_advance_pool_ix(fee_payer, ctx.node_address(), ctx.state().epoch());
 
     ctx.rpc
@@ -45,7 +45,7 @@ mod tests {
 
         submit_advance_pool(&ctx).await.expect("submit advance pool");
 
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
         let history_tape = ctx
             .rpc
@@ -71,7 +71,7 @@ mod tests {
 
         submit_advance_pool(&ctx).await.expect("submit advance pool");
 
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
 
         assert_eq!(node.latest_advance_epoch, EPOCH.prev());

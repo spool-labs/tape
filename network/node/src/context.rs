@@ -19,8 +19,7 @@ use tape_api::program::tapedrive::node_pda;
 use tape_core::prelude::{EpochPhase, NetworkParams, NodeId, NodeStatus, SpoolIndex};
 use tape_core::types::coin::SOL;
 use tape_core::types::tls::NetworkTlsPubkey;
-use tape_crypto::prelude::{Address, Keypair, Signature};
-use tape_crypto::ed25519::Pubkey;
+use tape_crypto::prelude::{Address, Keypair, SigningKey};
 use tape_observe_api::SpoolProgress;
 use tape_protocol::{Api, ProtocolState};
 use tape_store::{TapeStore, ops::MetaOps};
@@ -67,8 +66,8 @@ pub struct NodeContext<Db: Store, Cluster: Api, Blockchain: Rpc> {
     node_id: NodeId,
     node_address: Address,
     params: NetworkParams,
-    keypair: Arc<Keypair>,
-    vote_keypair: Arc<Keypair>,
+    keypair: Arc<SigningKey>,
+    vote_keypair: Arc<SigningKey>,
     tls_keypair: Arc<Keypair>,
     reclaim_pending: AtomicBool,
     fee_payer_balance: AtomicU64,
@@ -93,19 +92,15 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContext<Db, Cluster, Blockcha
         &self.params
     }
 
-    pub fn pubkey(&self) -> Pubkey {
-        self.keypair.pubkey()
+    pub fn address(&self) -> Address {
+        self.keypair.address()
     }
 
-    pub fn signer(&self) -> &Keypair {
+    pub fn signer(&self) -> &SigningKey {
         self.keypair.as_ref()
     }
 
-    pub fn sign(&self, message: &[u8]) -> Signature {
-        self.keypair.sign(message)
-    }
-
-    pub fn vote_keypair(&self) -> &Keypair {
+    pub fn vote_keypair(&self) -> &SigningKey {
         self.vote_keypair.as_ref()
     }
 
@@ -307,8 +302,8 @@ pub async fn fetch_network_params<Blockchain: Rpc>(
 
 pub struct NodeContextBuilder<Db: Store, Cluster: Api, Blockchain: Rpc> {
     config: NodeConfig,
-    keypair: Keypair,
-    vote_keypair: Keypair,
+    keypair: SigningKey,
+    vote_keypair: SigningKey,
     tls_keypair: Arc<Keypair>,
     store: TapeStore<Db>,
     rpc: RpcClient<Blockchain>,
@@ -320,8 +315,8 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: NodeConfig,
-        keypair: Keypair,
-        vote_keypair: Keypair,
+        keypair: SigningKey,
+        vote_keypair: SigningKey,
         tls_keypair: Arc<Keypair>,
         store: TapeStore<Db>,
         rpc: RpcClient<Blockchain>,
@@ -342,7 +337,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> NodeContextBuilder<Db, Cluster, B
 
     async fn resolve_node_id(
         rpc: &RpcClient<Blockchain>,
-        keypair: &Keypair,
+        keypair: &SigningKey,
     ) -> Result<NodeId, NodeError> {
         let authority = keypair.address();
         let node = rpc.get_node(&authority).await?;
@@ -428,6 +423,7 @@ mod tests {
     use tape_core::types::{EpochNumber, SlotNumber};
     use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::SigningKey;
     use tape_store::ops::MetaOps;
     use tape_store::TapeStore;
 
@@ -583,8 +579,8 @@ mod tests {
         assert_eq!(peer.stake, account.pool.stake);
     }
 
-    fn clone_keypair(keypair: &solana_keypair::Keypair) -> Keypair {
-        Keypair::from_solana_keypair(keypair).expect("clone keypair")
+    fn clone_keypair(keypair: &solana_keypair::Keypair) -> SigningKey {
+        SigningKey::Ed25519(Keypair::from_solana_keypair(keypair).expect("clone keypair"))
     }
 
     fn test_config() -> NodeConfig {

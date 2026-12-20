@@ -30,7 +30,7 @@ impl StakeFuzzer {
     pub fn new() -> Self {
         let delegations = (0..20)
             .map(|_| DelegatedStake {
-                key: StakeKey::generate(),
+                key: StakeKey::generate_ed25519().expect("stake key"),
                 phase: DelegationPhase::Idle,
             })
             .collect();
@@ -109,7 +109,7 @@ impl StakeFuzzer {
                         Ok(()) => {
                             tracing::info!("unstaked from pool");
                             d.phase = DelegationPhase::Idle;
-                            d.key = StakeKey::generate();
+                            d.key = StakeKey::generate_ed25519().expect("stake key");
                             self.tx_succeeded += 1;
                         }
                         Err(e) => {

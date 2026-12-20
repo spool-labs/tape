@@ -147,7 +147,7 @@ async fn async_run(
                         }
                     }
                     Some(Command::UploadBlob) => {
-                        let tape_key = TapeKey::generate();
+                        let tape_key = TapeKey::generate_ed25519().expect("tape key");
                         let upload_id = tape_key.address();
                         state.upload_pending += 1;
                         state.upload_running.insert(upload_id, Instant::now());
@@ -710,14 +710,14 @@ mod tests {
                     let payer = CryptoKeypair::from_solana_keypair(harness.admin())
                         .expect("convert admin keypair");
                     let sdk = Tapedrive::new(harness.chain().rpc().clone(), payer);
-                    let tape_key = TapeKey::generate();
+                    let tape_key = TapeKey::generate_ed25519().expect("tape key");
 
                     let tape = sdk
                         .reserve(&tape_key, StorageUnits::mb(2), UPLOAD_EPOCHS)
                         .await
                         .expect("reserve tape");
 
-                    assert_eq!(tape.authority, tape_key.pubkey().into());
+                    assert_eq!(tape.authority, tape_key.authority());
                     assert_eq!(tape.capacity, StorageUnits::mb(2));
                     assert_eq!(tape.expiry_epoch.as_u64(), tape.active_epoch.as_u64() + UPLOAD_EPOCHS);
                     harness.stop_all().await.expect("stop harness");

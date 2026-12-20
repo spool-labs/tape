@@ -305,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn read_decrypts() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         hold_named(&cluster, &cassette, NAME);
         let mut plain = Vec::new();
 
@@ -324,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn named_track() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let address = hold_named(&cluster, &cassette, NAME);
         let mut plain = Vec::new();
 
@@ -345,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn path_keys() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let address = hold_named(&cluster, &cassette, NAME);
         let folder = share_folder(&cassette, &Tape::zeroed(), FOLDER);
         let file = share_file(&cassette, &Tape::zeroed(), NAME);
@@ -373,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn unnamed_track() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let address = hold_unnamed(&cluster, &cassette);
         let mut plain = Vec::new();
 
@@ -392,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn unnamed_file() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let tape = cassette.address();
         let flags = TrackFlags::PRIVATE;
         let object = encrypt(&cassette, UNNAMED_TRACK);
@@ -428,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn name_not_listed() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let address = cluster.hold(named_leaf(&cassette, &object), &object.data);
         let mut plain = Vec::new();
@@ -449,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn swapped_name() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let other = encrypt(&cassette, b"notes/other.txt");
         let address = cluster.hold(named_leaf(&cassette, &object), &object.data);
@@ -470,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn lying_node() {
         let cluster = Cluster::with_liar();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let other = encrypt(&cassette, b"notes/other.txt");
         let track = named_leaf(&cassette, &object);
@@ -494,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn shared_folder() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let address = hold_named(&cluster, &cassette, NAME);
         let unnamed_address = hold_unnamed(&cluster, &cassette);
         let key = share_folder(&cassette, &Tape::zeroed(), FOLDER);
@@ -523,7 +523,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_track() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let mut chunk = named_leaf(&cassette, &object);
         chunk.key_kind = KeyKind::Chunk as u8;
@@ -549,7 +549,7 @@ mod tests {
     #[tokio::test]
     async fn named_chunk() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let mut chunk = named_leaf(&cassette, &object);
         chunk.key_kind = KeyKind::Chunk as u8;
@@ -580,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn other_key_kinds() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let object = encrypt(&cassette, NAME);
         let mut system = named_leaf(&cassette, &object);
         system.key_kind = KeyKind::System as u8;
@@ -609,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn decrypts_across_key_rotations() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let tape_v0 = Tape {
             id: tape_core::types::TapeNumber(11),
             rewind_count: 0,
@@ -714,12 +714,12 @@ mod tests {
     async fn private_read_headers() {
         use std::sync::Arc;
         use tape_core::types::unix_now;
-        use tape_crypto::ed25519::Keypair;
+        use tape_crypto::SigningKey;
         use tape_protocol::api::ReadAuth;
 
         let mut cluster = Cluster::new();
-        let cassette = TapeKey::generate();
-        let identity = Arc::new(Keypair::new(&mut rand::thread_rng()));
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
+        let identity = Arc::new(SigningKey::generate_ml_dsa_44().expect("pq identity"));
         cluster.client.identity = Some(identity.clone());
         let owner_key = read_key(&cassette);
         let folder_key = share_folder(&cassette, &Tape::zeroed(), FOLDER);
@@ -741,9 +741,9 @@ mod tests {
                 .seen_read_auths
                 .iter()
                 .find(|(k, _)| *k == GET_TRACK_DATA)
-                .and_then(|(_, a)| *a)
+                .and_then(|(_, a)| a.clone())
                 .expect("ReadAuth stamped on get_track_data");
-            assert_eq!(data_auth.signer, identity.pubkey().address());
+            assert_eq!(data_auth.signer, identity.address());
             assert!(data_auth.verify(cassette.address(), unix_now()).is_ok());
             assert!(
                 shelf.seen_object_names.iter().all(|(_, n)| n.is_none()),
@@ -771,9 +771,9 @@ mod tests {
         }
 
         // 3. Explicit ReadOptions::read_auth overrides client.identity on read_private_track_into
-        let explicit_signer = Keypair::new(&mut rand::thread_rng());
+        let explicit_signer = SigningKey::generate_ed25519().expect("explicit");
         let explicit_auth = ReadAuth::issue_default(&explicit_signer, cassette.address());
-        cluster.client.read_options.read_auth = Some(explicit_auth);
+        cluster.client.read_options.read_auth = Some(explicit_auth.clone());
         cluster.shelf.lock().unwrap().seen_read_auths.clear();
         cluster.shelf.lock().unwrap().seen_object_names.clear();
 
@@ -790,7 +790,7 @@ mod tests {
                 .seen_read_auths
                 .iter()
                 .find(|(k, _)| *k == GET_TRACK_DATA)
-                .and_then(|(_, a)| *a)
+                .and_then(|(_, a)| a.clone())
                 .expect("explicit ReadAuth stamped");
             assert_eq!(data_auth, explicit_auth);
             assert!(shelf.seen_object_names.iter().all(|(_, n)| n.is_none()));

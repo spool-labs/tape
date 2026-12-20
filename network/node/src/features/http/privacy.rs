@@ -297,7 +297,7 @@ mod tests {
     };
     use tape_crypto::Hash;
     use tape_crypto::address::Address;
-    use tape_crypto::ed25519::{Keypair, SecretKey, Signature};
+    use tape_crypto::ed25519::{Keypair, SecretKey};
     use tape_protocol::api::{
         READ_AUTH_MAX_TTL_SECS, ReadAuth, encode_object_name, format_authorization_header,
     };
@@ -666,9 +666,9 @@ mod tests {
         ));
 
         let mut tampered = auth_by_authority;
-        let mut sig_bytes = tampered.signature.to_bytes();
-        sig_bytes[0] ^= 0xff;
-        tampered.signature = Signature::from_bytes(sig_bytes).expect("sig");
+        if let tape_crypto::TypedSignatureData::Ed25519(ref mut sig_bytes) = tampered.signature {
+            sig_bytes[0] ^= 0xff;
+        }
         let bad_sig = auth_headers(&tampered);
         assert!(matches!(
             check_private_access_at(

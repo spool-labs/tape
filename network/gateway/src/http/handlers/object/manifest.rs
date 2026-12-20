@@ -338,7 +338,7 @@ mod tests {
 
         let response = build_response(
             UpstreamAuth {
-                read_auth: Some(bob_auth),
+                read_auth: Some(bob_auth.clone()),
                 object_name: Some(stored_name.clone()),
             },
             observed.clone(),
@@ -361,7 +361,7 @@ mod tests {
         let seen = observed.lock().expect("lock");
         assert_eq!(seen.len(), 4);
         for (idx, seen_auth, seen_name, seen_req_id) in seen.iter() {
-            assert_eq!(*seen_auth, Some(bob_auth), "chunk {idx} missing ReadAuth");
+            assert_eq!(seen_auth.as_ref(), Some(&bob_auth), "chunk {idx} missing ReadAuth");
             assert_eq!(
                 seen_name.as_deref(),
                 Some(stored_name.as_slice()),

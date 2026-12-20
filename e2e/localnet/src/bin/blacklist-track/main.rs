@@ -93,7 +93,7 @@ async fn main() -> Result<()> {
 
     let payer = sdk.payer().context("payer")?;
     let add_ix = build_add_to_blacklist_ix(
-        payer.pubkey().into(),
+        payer.address(),
         authority.address(),
         node,
         entry,
@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
 
     let proof = wait_track_proof(&sdk, &leaf.address()).await?;
     let remove_ix = build_remove_from_blacklist_ix(
-        payer.pubkey().into(),
+        payer.address(),
         authority.address(),
         node,
         proof,

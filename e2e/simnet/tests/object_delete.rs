@@ -173,12 +173,12 @@ async fn object_delete_inner() {
     start_network(&mut harness).await;
 
     let owner = harness.scenario().sdk(harness.admin());
-    let delete_key = TapeKey::generate();
-    let shrink_key = TapeKey::generate();
-    let replace_key = TapeKey::generate();
-    let sdk_key = TapeKey::generate();
-    let unnamed_key = TapeKey::generate();
-    let copy_key = TapeKey::generate();
+    let delete_key = TapeKey::generate_ed25519().expect("tape key");
+    let shrink_key = TapeKey::generate_ed25519().expect("tape key");
+    let replace_key = TapeKey::generate_ed25519().expect("tape key");
+    let sdk_key = TapeKey::generate_ed25519().expect("tape key");
+    let unnamed_key = TapeKey::generate_ed25519().expect("tape key");
+    let copy_key = TapeKey::generate_ed25519().expect("tape key");
     let one_object = StorageUnits::from_bytes(LARGE_BYTES as u64) + StorageUnits::mb(2);
     let two_objects = StorageUnits::from_bytes(2 * LARGE_BYTES as u64) + StorageUnits::mb(2);
     let delegate = Address::from(gateway.authority());

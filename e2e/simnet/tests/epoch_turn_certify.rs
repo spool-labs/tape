@@ -70,7 +70,7 @@ async fn epoch_turn_certify_inner() {
         .expect("advance to epoch 2");
 
     let sdk = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
 
     sdk.reserve(&bucket, StorageUnits::mb(1), 4)
         .await

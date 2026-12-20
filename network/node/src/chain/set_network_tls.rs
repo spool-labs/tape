@@ -3,14 +3,14 @@ use tape_rpc_client::RpcClient;
 use tape_api::instruction::build_set_network_tls_ix;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::Keypair;
+use tape_crypto::SigningKey;
 use tape_crypto::tx::Txid;
 
 /// Submit `SetNetworkTls` to overwrite the on-chain `network_tls` field for
 /// the authority's Node account.
 pub async fn submit_set_network_tls<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
-    authority: &Keypair,
+    authority: &SigningKey,
     node_address: Address,
     network_tls: NetworkTlsPubkey,
 ) -> Result<Txid, RpcError> {
@@ -44,7 +44,7 @@ mod tests {
 
         let node = ctx
             .rpc
-            .get_node(&ctx.pubkey().address())
+            .get_node(&ctx.address())
             .await
             .expect("fetch node");
         assert_eq!(node.metadata.network_tls, network_tls);

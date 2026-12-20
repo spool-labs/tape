@@ -5,11 +5,20 @@ use tape_solana::*;
 use super::AccountType;
 use crate::dynamic::DynamicState;
 
-/// Encoded byte length of an ML-KEM-768 encapsulation key (FIPS 203).
+/// Encoded length of an ML-KEM-768 encapsulation key.
 pub const MLKEM768_EK_BYTES: usize = 1184;
+
+/// Encoded length of an X25519 public key.
+pub const X25519_PK_BYTES: usize = 32;
+
+/// Encoded length of a hybrid ML-KEM-768 and X25519 reader key.
+pub const MLKEM768_X25519_EK_BYTES: usize = MLKEM768_EK_BYTES + X25519_PK_BYTES;
 
 /// Algorithm identifier for ML-KEM-768 reader encapsulation keys.
 pub const READER_ALG_MLKEM768: u64 = 1;
+
+/// Algorithm identifier for hybrid ML-KEM-768 and X25519 reader keys.
+pub const READER_ALG_MLKEM768_X25519: u64 = 2;
 
 /// On-chain post-quantum encapsulation key registered by a reader.
 ///
@@ -27,7 +36,7 @@ pub struct Reader {
     /// Unix timestamp of the last registration or update.
     pub updated_at: i64,
 
-    /// Key bytes (e.g. 1,184 B for ML-KEM-768).
+    /// Trailing reader public key bytes.
     pub key: Tail<u8>,
 }
 
@@ -45,11 +54,12 @@ impl DynamicState for Reader {
     }
 }
 
-/// Return the exact expected encapsulation key byte length for a supported algorithm.
+/// Return the exact expected key byte length for a supported algorithm.
 #[inline(always)]
 pub const fn reader_key_len_for_alg(alg: u64) -> Option<usize> {
     match alg {
         READER_ALG_MLKEM768 => Some(MLKEM768_EK_BYTES),
+        READER_ALG_MLKEM768_X25519 => Some(MLKEM768_X25519_EK_BYTES),
         _ => None,
     }
 }
@@ -67,6 +77,21 @@ mod tests {
         assert_eq!(size_of::<Reader>() % 8, 0);
         assert_eq!(Reader::size_for_capacity(0), 72);
         assert_eq!(Reader::size_for_capacity(MLKEM768_EK_BYTES as u64), 1256);
+        assert_eq!(
+            Reader::size_for_capacity(MLKEM768_X25519_EK_BYTES as u64),
+            72 + 1216
+        );
+
+        assert_eq!(reader_key_len_for_alg(0), None);
+        assert_eq!(
+            reader_key_len_for_alg(READER_ALG_MLKEM768),
+            Some(MLKEM768_EK_BYTES)
+        );
+        assert_eq!(
+            reader_key_len_for_alg(READER_ALG_MLKEM768_X25519),
+            Some(MLKEM768_X25519_EK_BYTES)
+        );
+        assert_eq!(reader_key_len_for_alg(3), None);
 
         let ek = vec![0xAB; MLKEM768_EK_BYTES];
         let reader = Reader {
@@ -84,11 +109,26 @@ mod tests {
         assert_eq!(*unpacked, reader);
         assert_eq!(key_bytes, ek.as_slice());
 
-        // Larger future keys (e.g. ML-KEM-1024 at 1,568 B) also pack/unpack cleanly.
+        // Hybrid ML-KEM-768 and X25519 keys pack and unpack cleanly.
+        let hybrid_ek = vec![0xBC; MLKEM768_X25519_EK_BYTES];
+        let hybrid = Reader {
+            reader: Address::new([3u8; 32]),
+            alg: READER_ALG_MLKEM768_X25519,
+            updated_at: 1_900_000_002,
+            key: Tail::new(hybrid_ek.len() as u64, hybrid_ek.len() as u64),
+        };
+        let packed_hybrid = hybrid.pack_with(&hybrid_ek);
+        assert_eq!(packed_hybrid.len(), 72 + MLKEM768_X25519_EK_BYTES);
+        let (unpacked_hybrid, hybrid_bytes) =
+            Reader::read_bytes(&packed_hybrid).expect("read_bytes hybrid");
+        assert_eq!(*unpacked_hybrid, hybrid);
+        assert_eq!(hybrid_bytes, hybrid_ek.as_slice());
+
+        // Larger future keys also pack and unpack cleanly.
         let future_ek = vec![0xCD; 1568];
         let future = Reader {
             reader: Address::new([2u8; 32]),
-            alg: 2,
+            alg: 3,
             updated_at: 1_900_000_001,
             key: Tail::new(future_ek.len() as u64, future_ek.len() as u64),
         };

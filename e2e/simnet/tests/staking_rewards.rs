@@ -59,7 +59,7 @@ async fn run() {
         .expect("build harness");
 
     let all: Vec<usize> = (0..NODE_COUNT).collect();
-    let stake_key = StakeKey::generate();
+    let stake_key = StakeKey::generate_ed25519().expect("stake key");
     let node_stake = tape("1000");
     let user_stake = tape("500");
     let health_timeout = Duration::from_secs(30);
@@ -193,7 +193,7 @@ async fn run() {
 
     let stake = sdk
         .rpc()
-        .get_stake(&stake_key.pubkey().into())
+        .get_stake(&stake_key.authority())
         .await
         .expect("stake account after unlock");
     assert!(
@@ -269,7 +269,7 @@ async fn run() {
         "commission should be cleared after claim"
     );
 
-    let user = Address::from(stake_key.pubkey());
+    let user = stake_key.authority();
     let user_before = token_balance(&harness, user).await;
     sdk.unstake_from_pool(&stake_key)
         .await
@@ -283,7 +283,7 @@ async fn run() {
     );
     assert!(
         matches!(
-            sdk.rpc().get_stake(&stake_key.pubkey().into()).await,
+            sdk.rpc().get_stake(&stake_key.authority()).await,
             Err(tape_rpc::RpcError::AccountNotFound(_))
         ),
         "stake account should be closed"
@@ -309,7 +309,7 @@ async fn run() {
 async fn write_data(harness: &SimnetHarness) -> Address {
     let scenario = harness.scenario();
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let data = vec![0x42; 512];
 
     sdk.reserve(&tape_key, StorageUnits::mb(1), 8)

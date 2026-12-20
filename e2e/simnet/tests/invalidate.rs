@@ -91,7 +91,7 @@ async fn invalidate_track_inner() {
     let reserve_capacity = StorageUnits::from_bytes(4 * blob_data.len() as u64)
         + StorageUnits::mb(2);
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape_address = tape_key.address();
     sdk.reserve(&tape_key, reserve_capacity, 8)
         .await

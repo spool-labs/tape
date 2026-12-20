@@ -11,9 +11,13 @@
 #![allow(unexpected_cfgs)]
 
 #[cfg(not(target_os = "solana"))]
+use core::fmt;
+#[cfg(not(target_os = "solana"))]
 use crate::address::Address;
 #[cfg(not(target_os = "solana"))]
 use std::path::Path;
+#[cfg(not(target_os = "solana"))]
+use zeroize::Zeroizing;
 
 // ed25519-consensus is only available off-chain (it brings in curve25519-dalek-ng
 // which has stack size issues on SBF)
@@ -42,7 +46,15 @@ pub const SIGNATURE_LEN: usize = ED25519_SIG_LEN;
 ///
 /// Used for signing messages off-chain. Not available on Solana.
 #[cfg(not(target_os = "solana"))]
+#[derive(Clone)]
 pub struct SecretKey(SigningKey);
+
+#[cfg(not(target_os = "solana"))]
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SecretKey").field(&"[REDACTED]").finish()
+    }
+}
 
 #[cfg(not(target_os = "solana"))]
 impl SecretKey {
@@ -193,9 +205,7 @@ impl Signature {
 
     /// Create a signature from raw bytes.
     pub fn from_bytes(bytes: [u8; 64]) -> Result<Self, SignatureError> {
-        ed25519_consensus::Signature::try_from(bytes)
-            .map(Self)
-            .map_err(|_| SignatureError::InvalidSignature)
+        Ok(Self(ed25519_consensus::Signature::from(bytes)))
     }
 
     /// Convert this signature to raw bytes.
@@ -213,9 +223,19 @@ impl Signature {
 ///
 /// Not available on Solana (signing is off-chain only).
 #[cfg(not(target_os = "solana"))]
+#[derive(Clone)]
 pub struct Keypair {
     secret: SecretKey,
     public: Pubkey,
+}
+
+#[cfg(not(target_os = "solana"))]
+impl fmt::Debug for Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keypair")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(not(target_os = "solana"))]
@@ -289,9 +309,9 @@ impl Keypair {
     }
 
     pub fn from_keypair_bytes(bytes: [u8; 64]) -> Result<Self, SignatureError> {
-        let mut secret_bytes = [0u8; 32];
+        let mut secret_bytes = Zeroizing::new([0u8; 32]);
         secret_bytes.copy_from_slice(&bytes[..32]);
-        let secret = SecretKey::from_bytes(secret_bytes);
+        let secret = SecretKey::from_bytes(*secret_bytes);
         let keypair = Self::from_secret(secret);
         let mut public_bytes = [0u8; 32];
         public_bytes.copy_from_slice(&bytes[32..]);

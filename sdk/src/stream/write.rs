@@ -493,7 +493,7 @@ mod tests {
     // a stream with no name from a reader that is read once is refused before any request, public or private
     #[tokio::test]
     async fn unnamed_reader() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let payload = vec![0x5Au8; 1024];
         let size = StorageUnits::from_bytes(payload.len() as u64);
 
@@ -515,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn long_name() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let long = vec![b'a'; MAX_NAME_LEN + 1];
         let reason = format!("name takes {} bytes, and the limit is {MAX_NAME_LEN}", long.len());
         let payload = vec![0x5Au8; 1024];

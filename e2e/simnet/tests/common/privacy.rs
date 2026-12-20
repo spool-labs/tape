@@ -18,7 +18,7 @@ use tape_sdk::keys::tape_key::TapeKey;
 /// The content key a cassette gives the object with this plain name at the tape's current key version
 pub fn content_key(cassette: &TapeKey, tape: &Tape, name: &[u8]) -> ContentKey {
     let encryption_key =
-        EncryptionKey::from_cassette(cassette.keypair().secret_key()).expect("encryption key");
+        EncryptionKey::from_signing_key(cassette.signing_key()).expect("encryption key");
     let encryption_index =
         u16::try_from(tape.encryption_index).expect("encryption index fits u16");
     let top = encryption_key

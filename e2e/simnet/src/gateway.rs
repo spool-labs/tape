@@ -17,6 +17,7 @@ use tape_gateway::admission::{AdmitAll, Admission};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
+use tape_crypto::SigningKey;
 use tape_node::config::gateway::{GatewaySiteConfig, MeteringGrade, S3Config, WriteDefault};
 use tape_node::config::node::NodeConfig;
 use tape_node::context::{NodeContext, NodeContextBuilder};
@@ -439,8 +440,8 @@ const UNMETERED: MeteringGrade = MeteringGrade {
     read_byte_burst: u64::MAX,
 };
 
-fn clone_keypair(keypair: &Keypair) -> CryptoKeypair {
-    CryptoKeypair::from_solana_keypair(keypair).expect("clone keypair")
+fn clone_keypair(keypair: &Keypair) -> SigningKey {
+    SigningKey::Ed25519(CryptoKeypair::from_solana_keypair(keypair).expect("clone keypair"))
 }
 
 fn clone_ed25519_keypair(keypair: &CryptoKeypair) -> CryptoKeypair {

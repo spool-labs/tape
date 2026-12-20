@@ -1,7 +1,7 @@
 //! S3 write context: delegate-signed writes through the SDK write engine.
 //!
 //! S3 writes (PutObject/DeleteObject/multipart) are authorized by a configured
-//! Ed25519 *delegate* keypair (`gateway.s3.delegate_key`) rather than by each
+//! delegate signing key (`gateway.s3.delegate_key`) rather than by each
 //! tape's own authority key, which the gateway never holds.
 
 use std::path::Path;
@@ -12,8 +12,7 @@ use tape_rpc::Rpc;
 use tape_store_api::Store;
 use tape_core::types::{ContentType, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::{Keypair, Pubkey};
-use tape_crypto::Hash;
+use tape_crypto::{Hash, SigningKey};
 use tape_digest::content_digest::ContentDigest;
 use tape_node::context::NodeContext;
 use tape_node::core::error::NodeError;
@@ -21,7 +20,7 @@ use tape_privacy::keys::encryption_key::EncryptionKey;
 use tape_protocol::Api;
 use tape_protocol::api::ReadAuth;
 use tape_sdk::error::TapedriveError;
-use tape_sdk::keys::helpers::load_ed25519_keypair;
+use tape_sdk::keys::helpers::load_signing_key;
 use tape_sdk::keys::operator::TapeDelegate;
 use tape_sdk::bootstrap::Reputation;
 use tape_sdk::object::{ObjectBatchItem, ObjectReceipt};
@@ -30,16 +29,13 @@ use tape_sdk::config::WriteOptions;
 use tape_sdk::{ReadOptions, Tapedrive};
 use tape_store::ops::TapeOps;
 use tokio::io::AsyncRead;
-use zeroize::Zeroizing;
 
 use crate::http::handlers::auth::with_tape_privacy;
 
 /// Delegate signing context for the S3 write path.
 pub struct S3WriteContext {
-    /// Solana-compatible 64-byte encoding of the delegate keypair, wiped on drop.
-    delegate_bytes: Zeroizing<[u8; 64]>,
-    /// Public key of the delegate.
-    delegate_pubkey: Pubkey,
+    /// Delegate signing key (Ed25519 or ML-DSA-44).
+    delegate: SigningKey,
     /// Peer reputation shared across requests.
     ///
     /// A client is rebuilt per S3 write, so without a shared table here every
@@ -48,30 +44,19 @@ pub struct S3WriteContext {
 }
 
 impl S3WriteContext {
-    /// Load the delegate keypair from a Solana-compatible JSON keypair file.
+    /// Load the delegate signing key (Ed25519 or ML-DSA-44) from a JSON keypair file.
     pub fn load(path: &Path) -> Result<Self, NodeError> {
-        let keypair = load_ed25519_keypair(path)
+        let delegate = load_signing_key(path)
             .map_err(|error| NodeError::Keypair(format!("s3 delegate key {path:?}: {error}")))?;
         Ok(Self {
-            delegate_bytes: Zeroizing::new(keypair.to_keypair_bytes()),
-            delegate_pubkey: keypair.pubkey(),
+            delegate,
             reputation: Arc::new(Reputation::detached()),
         })
     }
 
     /// The delegate identity as an Address.
     pub fn delegate_address(&self) -> Address {
-        Address::from(self.delegate_pubkey)
-    }
-
-    /// Reconstruct an owned delegate Keypair to sign one set of transactions.
-    /// Short-lived (per write); callers should let it drop promptly.
-    fn delegate_keypair(&self) -> Result<Keypair, TapedriveError> {
-        Keypair::from_keypair_bytes(*self.delegate_bytes).map_err(|error| {
-            TapedriveError::InvalidArgument(format!(
-                "delegate keypair reconstruction failed: {error}"
-            ))
-        })
+        self.delegate.address()
     }
 
     /// Sign a short-lived `ReadAuth` as the configured delegate for `tape`.
@@ -82,15 +67,19 @@ impl S3WriteContext {
         tape: Address,
         expiry: i64,
     ) -> Result<ReadAuth, TapedriveError> {
-        Ok(ReadAuth::issue(&self.delegate_keypair()?, tape, expiry))
+        ReadAuth::try_issue(&self.delegate, tape, expiry).map_err(|error| {
+            TapedriveError::InvalidArgument(format!("delegate read auth signing failed: {error}"))
+        })
     }
 
     /// Sign a default-TTL `ReadAuth` as the configured delegate for `tape`.
     pub fn issue_default_read_auth(&self, tape: Address) -> Result<ReadAuth, TapedriveError> {
-        Ok(ReadAuth::issue_default(&self.delegate_keypair()?, tape))
+        ReadAuth::try_issue_default(&self.delegate, tape).map_err(|error| {
+            TapedriveError::InvalidArgument(format!("delegate read auth signing failed: {error}"))
+        })
     }
 
-    /// Build an SDK `Tapedrive`` write client over the gateway's shared node
+    /// Build an SDK `Tapedrive` write client over the gateway's shared node
     /// resources, with the delegate as fee payer.
     fn client<Db, Cluster, Blockchain>(
         &self,
@@ -106,14 +95,14 @@ impl S3WriteContext {
             context.peer_manager.clone(),
             context.api.clone(),
             context.rpc.clone(),
-            Some(self.delegate_keypair()?),
+            Some(self.delegate.clone()),
         )
         .with_reputation(self.reputation.clone()))
     }
 
     /// Build the delegate operator bound to a specific target `tape`.
     fn operator(&self, tape: Address) -> Result<TapeDelegate, TapedriveError> {
-        Ok(TapeDelegate::new(self.delegate_keypair()?, tape))
+        Ok(TapeDelegate::new(self.delegate.clone(), tape))
     }
 
     /// Build the delegate operator of `tape` that holds the tape's encryption key, so the SDK encrypts what it writes
@@ -339,5 +328,41 @@ impl S3WriteContext {
         let operator = self.operator(tape)?;
 
         client.delete_object_as(&operator, track).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tape_core::types::unix_now;
+    use tape_crypto::{SignatureScheme, SigningKey};
+    use tape_sdk::keys::operator::TapeOperator;
+
+    use super::*;
+
+    #[test]
+    fn loads_ml_dsa_44_and_ed25519_delegate_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tape = Address::new_unique();
+
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let key = SigningKey::generate(scheme).expect("generate delegate");
+            let path = dir.path().join(format!("delegate-{}.json", scheme.as_str()));
+            key.write_keypair_file(&path).expect("write delegate");
+
+            let ctx = S3WriteContext::load(&path).expect("load s3 write context");
+            assert_eq!(ctx.delegate_address(), key.address());
+
+            let auth = ctx
+                .issue_default_read_auth(tape)
+                .expect("issue default read auth");
+            assert_eq!(auth.signer, key.address());
+            assert_eq!(auth.signature.scheme(), scheme);
+            assert!(auth.verify(tape, unix_now()).is_ok());
+
+            let operator = ctx.operator(tape).expect("build operator");
+            assert_eq!(operator.authority(), key.address());
+            assert_eq!(operator.address(), tape);
+            assert_eq!(operator.signing_key().scheme(), scheme);
+        }
     }
 }

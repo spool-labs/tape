@@ -12,7 +12,7 @@ use crate::context::NodeContext;
 pub async fn submit_advance_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let current_epoch = ctx.state().epoch();
 
     let ix = build_advance_epoch_ix(fee_payer, current_epoch);
@@ -39,7 +39,7 @@ mod tests {
     const RIVAL: usize = 11;
 
     async fn fee_payer_balance(ctx: &TestContext) -> u64 {
-        let payer: Address = ctx.pubkey().into();
+        let payer: Address = ctx.address();
         ctx.rpc
             .rpc()
             .get_account(&payer)

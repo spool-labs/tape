@@ -379,7 +379,7 @@ async fn start_multi_group(node_count: usize, standby_stake: u64) -> SimnetHarne
 /// Upload certified public coded tracks until every live group holds at least one
 async fn upload_public_per_group(harness: &SimnetHarness) -> Vec<WrittenTrack> {
     let sdk = harness.scenario().sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&tape_key, StorageUnits::mb(4), LEASE_EPOCHS)
         .await
         .expect("reserve public tape");
@@ -424,7 +424,7 @@ async fn upload_public_per_group(harness: &SimnetHarness) -> Vec<WrittenTrack> {
 async fn upload_private_per_group(harness: &SimnetHarness) -> Vec<CompressedTrack> {
     let scenario = harness.scenario();
     let owner = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     owner
         .reserve(&tape_key, StorageUnits::mb(4), LEASE_EPOCHS)
         .await

@@ -9,7 +9,7 @@ use tape_core::spooler::GroupIndex;
 use tape_core::track::types::{KeyKind, PackedTrack, PackedTrackProof};
 use tape_core::types::{ContentType, RoundNumber, SlotNumber, StorageUnits};
 use bytes::Bytes;
-use tape_crypto::prelude::{Address, Hash};
+use tape_crypto::prelude::{Address, Hash, TypedSignatureData};
 use wincode::containers::{Pod, Vec as WincodeVec};
 use wincode::len::BincodeLen;
 use wincode_derive::{SchemaRead, SchemaWrite};
@@ -494,8 +494,8 @@ pub enum ChallengeOutcome {
     WrongTrack,
 }
 
-/// One deterministic receipt signed by a spool holder's `vote_authority`
-/// proving it persisted its assigned slice for `(epoch, group, spool_index, track)`.
+/// One deterministic receipt signed by a spool holder's vote authority
+/// proving it persisted its assigned slice.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct SignedTrackReceipt {
     pub epoch: EpochNumber,
@@ -503,7 +503,7 @@ pub struct SignedTrackReceipt {
     pub spool_index: u8,
     pub track: Address,
     pub value_hash: Hash,
-    pub signature: [u8; 64],
+    pub signature: TypedSignatureData,
 }
 
 /// Batched track receipts pushed over mTLS to group peers.
@@ -512,7 +512,7 @@ pub struct SubmitReceiptsRequest {
     pub receipts: Vec<SignedTrackReceipt>,
 }
 
-/// Response from `GET /v1/blocks/{block_id}` carrying the signed receipts backing a proposed block.
+/// Response carrying the signed receipts backing a proposed block.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct BlockResponse {
     pub block_id: Hash,
@@ -874,6 +874,65 @@ mod tests {
         let decoded: TrackNameResponse = wincode::deserialize(&bytes).expect("decode");
 
         assert_eq!(resp, decoded);
+    }
+
+    // SignedTrackReceipt and BlockResponse round-trip for both Ed25519 and ML-DSA-44
+    #[test]
+    fn signed_track_receipt_wire_roundtrip() {
+        use tape_crypto::{SignatureScheme, SigningKey};
+
+        let ed = SigningKey::from_seed(SignatureScheme::Ed25519, [0x11; 32]).unwrap();
+        let pq = SigningKey::from_seed(SignatureScheme::MlDsa44, [0x22; 32]).unwrap();
+        let msg = b"receipt-msg";
+
+        let ed_receipt = SignedTrackReceipt {
+            epoch: EpochNumber(7),
+            group: GroupIndex(2),
+            spool_index: 0,
+            track: Address::new([0x33; 32]),
+            value_hash: Hash::from([0x44; 32]),
+            signature: ed.sign_typed_deterministic(msg),
+        };
+        let pq_receipt = SignedTrackReceipt {
+            epoch: EpochNumber(7),
+            group: GroupIndex(2),
+            spool_index: 1,
+            track: Address::new([0x33; 32]),
+            value_hash: Hash::from([0x44; 32]),
+            signature: pq.sign_typed_deterministic(msg),
+        };
+
+        let submit = SubmitReceiptsRequest {
+            receipts: vec![ed_receipt.clone(), pq_receipt.clone()],
+        };
+        let submit_bytes = wincode::serialize(&submit).expect("encode submit");
+        let submit_decoded: SubmitReceiptsRequest =
+            wincode::deserialize(&submit_bytes).expect("decode submit");
+        assert_eq!(submit_decoded, submit);
+
+        let block_resp = BlockResponse {
+            block_id: Hash::from([0x55; 32]),
+            receipts: vec![ed_receipt, pq_receipt.clone()],
+        };
+        let resp_bytes = wincode::serialize(&block_resp).expect("encode block response");
+        let resp_decoded: BlockResponse =
+            wincode::deserialize(&resp_bytes).expect("decode block response");
+        assert_eq!(resp_decoded, block_resp);
+
+        // A full block of ML-DSA-44 receipts stays under the block answer size limit.
+        let full_block = BlockResponse {
+            block_id: Hash::from([0x66; 32]),
+            receipts: vec![pq_receipt; 36 * 20],
+        };
+        let full_bytes = wincode::serialize(&full_block).expect("encode full pq block");
+        assert!(
+            full_bytes.len() < 4 * 1024 * 1024,
+            "full 36×20 ML-DSA-44 block size {} exceeds 4 MiB",
+            full_bytes.len()
+        );
+        let full_decoded: BlockResponse =
+            wincode::deserialize(&full_bytes).expect("decode full pq block");
+        assert_eq!(full_decoded.receipts.len(), 720);
     }
 
 }

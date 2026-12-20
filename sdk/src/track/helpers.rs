@@ -459,7 +459,7 @@ mod tests {
     use tape_core::encoding::TAPENET_PROFILE;
     use tape_core::types::TapeNumber;
     use tape_crypto::address::Address;
-    use tape_crypto::ed25519::{Keypair, Pubkey};
+    use tape_crypto::ed25519::Keypair;
     use tape_digest::content_digest::hash_content;
     use tape_digest::types::{PayloadLength, DEFAULT_BLOCK_BYTES};
     use tape_privacy::decrypt::payload::decrypt_payload;
@@ -485,12 +485,8 @@ mod tests {
     struct FolderOperator(TapeKey);
 
     impl TapeOperator for FolderOperator {
-        fn keypair(&self) -> &Keypair {
-            self.0.keypair()
-        }
-
-        fn pubkey(&self) -> Pubkey {
-            self.0.pubkey()
+        fn signing_key(&self) -> &tape_crypto::SigningKey {
+            self.0.signing_key()
         }
 
         fn address(&self) -> Address {
@@ -639,7 +635,7 @@ mod tests {
     // an owner's private write is encrypted under its encrypted name, at its encrypted size and with no content type
     #[tokio::test]
     async fn owner_encrypts() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let stored_name = read_key(&owner).encrypt_name(NAME).expect("encrypt the name");
         let encrypted_size = get_encrypted_size(to_size(PLAIN)).expect("encrypted size");
 
@@ -662,7 +658,7 @@ mod tests {
     // an object encrypts to the stored name and stored bytes a one-track private write of it stores
     #[tokio::test]
     async fn matches_write() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let key = read_key(&cassette);
         let flags = TrackFlags::PRIVATE;
         let written =
@@ -761,7 +757,7 @@ mod tests {
     // a public reader shorter or longer than the fixed header reads back unchanged, under its plain name and type
     #[tokio::test]
     async fn public_reader() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let long = payload();
         assert!(PLAIN.len() < FIXED_HEADER_BYTES && long.len() > FIXED_HEADER_BYTES);
 
@@ -807,7 +803,7 @@ mod tests {
     // a reader with no digest is encrypted under a random salt: the object decrypts to the payload, and two passes differ
     #[tokio::test]
     async fn reader_encrypts() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let key = read_key(&owner);
         let stored_name = key.encrypt_name(NAME).expect("encrypt the name");
         let content_key = key.content_key(NAME).expect("content key");
@@ -841,7 +837,7 @@ mod tests {
     // a reader with a digest encrypts to the object a one-track write of the same name, type and payload stores
     #[tokio::test]
     async fn digest_reader() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let payload = payload();
         let digest = Some(hash_payload(&payload));
         let whole = encrypt_bytes(&owner, TrackFlags::PRIVATE, NAME, &payload)
@@ -862,7 +858,7 @@ mod tests {
     // a digest taken over a payload of another size is refused
     #[tokio::test]
     async fn wrong_digest() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let payload = payload();
         let digest = Some(hash_payload(&payload));
         let short = &payload[1..];
@@ -875,7 +871,7 @@ mod tests {
     // an object the SDK encrypts with no name takes its `file_key_hash` from its fixed header, never from its plain payload
     #[tokio::test]
     async fn encrypted_key_hash() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let flags = TrackFlags::PRIVATE;
         let payload = payload();
         let digest = hash_payload(&payload);
@@ -902,7 +898,7 @@ mod tests {
     // bytes with no name that are stored as given take the hash of the payload from a digest, and none without one
     #[tokio::test]
     async fn given_key_hash() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let keyless = delegate();
         let public = TrackFlags::NONE;
         let payload = payload();
@@ -936,7 +932,7 @@ mod tests {
     // a write with a name takes the hash of its name on chain as its `file_key_hash`, plaintext or ciphertext
     #[tokio::test]
     async fn named_key_hash() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let payload = payload();
 
         let public = encrypt_bytes(&owner, TrackFlags::NONE, NAME, PLAIN)
@@ -963,7 +959,7 @@ mod tests {
     // a write is placed by the size it stores, so a payload that fits a track only while plain is too big once encrypted
     #[test]
     fn write_size() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let keyless = delegate();
         let private = TrackFlags::PRIVATE;
         let public = TrackFlags::NONE;
@@ -991,8 +987,8 @@ mod tests {
     // each of the four refuses a private name the key can't store, and a reader is left unread
     #[tokio::test]
     async fn refused_names() {
-        let owner = TapeKey::generate();
-        let folder = FolderOperator(TapeKey::generate());
+        let owner = TapeKey::generate_ed25519().expect("tape key");
+        let folder = FolderOperator(TapeKey::generate_ed25519().expect("tape key"));
         let private = TrackFlags::PRIVATE;
         let content_type = ContentType::TextPlain;
         let long = vec![b'a'; MAX_NAME_LEN];
@@ -1048,7 +1044,7 @@ mod tests {
     // a name stored as given passes at the limit and is refused one byte over it, and a reader is left unread
     #[tokio::test]
     async fn name_length() {
-        let owner = TapeKey::generate();
+        let owner = TapeKey::generate_ed25519().expect("tape key");
         let keyless = delegate();
         let public = TrackFlags::NONE;
         let content_type = ContentType::TextPlain;

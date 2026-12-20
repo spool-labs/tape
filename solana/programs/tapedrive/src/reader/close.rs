@@ -188,4 +188,47 @@ mod tests {
             &[Check::err(ProgramError::InvalidInstructionData)],
         );
     }
+
+    // Closing a hybrid reader account refunds rent to the fee payer.
+    #[test]
+    fn closes_hybrid_reader_and_refunds_payer() {
+        let env = test_env();
+        let fee_payer = Pubkey::new_unique();
+        let reader = Pubkey::new_unique();
+        let (pda_addr, _) = reader_pda(reader.into(), READER_ALG_MLKEM768_X25519);
+
+        let ek = [0x88u8; MLKEM768_X25519_EK_BYTES];
+        let r_data = Reader {
+            reader: reader.into(),
+            alg: READER_ALG_MLKEM768_X25519,
+            updated_at: env.now(),
+            key: Tail::new(ek.len() as u64, ek.len() as u64),
+        }
+        .pack_with(&ek);
+        let pda_account = pda(pda_addr, r_data, tapedrive::ID);
+        let rent = pda_account.1.lamports;
+        let initial = 1_000_000;
+
+        let ix = build_close_reader_ix(
+            fee_payer.into(),
+            reader.into(),
+            READER_ALG_MLKEM768_X25519,
+        );
+        let accounts = vec![
+            sol(fee_payer, initial),
+            sol(reader, 0),
+            pda_account,
+        ];
+
+        env.process_instruction(
+            &ix,
+            &accounts,
+            &[
+                Check::success(),
+                Check::account(&Pubkey::from(pda_addr)).closed().build(),
+                Check::account(&fee_payer).lamports(initial + rent).build(),
+                Check::account(&reader).lamports(0).build(),
+            ],
+        );
+    }
 }

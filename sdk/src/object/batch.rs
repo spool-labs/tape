@@ -24,8 +24,9 @@ use crate::track::helpers::{
 };
 use crate::track::plan::{UploadPlan, check_plan_matches, encode_blob};
 use crate::track::register::{
-    PreparedRegister, ResolvedRegister, SentRegister, inline_write_fits, pack_registers,
-    prepare_coded_register, prepare_inline_register, resolve_registers, send_registers,
+    PreparedRegister, ResolvedRegister, SentRegister, TrackWriteSigner, inline_write_fits,
+    pack_registers, prepare_coded_register_for_signer, prepare_inline_register_for_signer,
+    resolve_registers, send_registers_for_signer,
     to_key_input,
 };
 use crate::track::upload::upload_with_retry;
@@ -288,15 +289,17 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     fn prepare_register(
         &self,
         bucket: &impl TapeOperator,
+        signer: &TrackWriteSigner<'_>,
         item: PreparedItem,
     ) -> Result<PreparedRegister, TapedriveError> {
         let register = match item {
             PreparedItem::Inline { index, name, content_type, data } => {
                 let size = StorageUnits::from_bytes(data.len() as u64);
                 let key_input = to_key_input(name.as_bytes(), content_type, size);
-                prepare_inline_register(
+                prepare_inline_register_for_signer(
                     self,
                     bucket,
+                    signer,
                     key_input,
                     &data,
                     self.write_options.flags,
@@ -306,9 +309,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             PreparedItem::Coded { index, name, content_type, bytes_written, plan } => {
                 let size = StorageUnits::from_bytes(bytes_written);
                 let key_input = to_key_input(name.as_bytes(), content_type, size);
-                prepare_coded_register(
+                prepare_coded_register_for_signer(
                     self,
                     bucket,
+                    signer,
                     key_input,
                     *plan,
                     self.write_options.flags,
@@ -326,19 +330,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         mut prepared: mpsc::Receiver<PreparedItem>,
         sent: mpsc::Sender<Vec<(usize, SentRegister)>>,
     ) -> Result<(), TapedriveError> {
+        let signer = TrackWriteSigner::resolve(self, bucket).await?;
         let mut waiting: Vec<PreparedRegister> = Vec::new();
         loop {
             if waiting.is_empty() {
                 match prepared.recv().await {
-                    Some(item) => waiting.push(self.prepare_register(bucket, item)?),
+                    Some(item) => waiting.push(self.prepare_register(bucket, &signer, item)?),
                     None => return Ok(()),
                 }
             }
             while let Ok(item) = prepared.try_recv() {
-                waiting.push(self.prepare_register(bucket, item)?);
+                waiting.push(self.prepare_register(bucket, &signer, item)?);
             }
 
-            let mut packed = pack_registers(self, bucket, std::mem::take(&mut waiting))?.into_iter();
+            let mut packed =
+                pack_registers(self, &signer, std::mem::take(&mut waiting))?.into_iter();
             let Some(transaction) = packed.next() else {
                 continue;
             };
@@ -350,7 +356,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     TapedriveError::InvalidArgument("batch register has no unit".into())
                 })?);
             }
-            let registered = send_registers(self, bucket, transaction, Operation::WriteBatch).await?;
+            let registered =
+                send_registers_for_signer(self, &signer, transaction, Operation::WriteBatch)
+                    .await?;
             if sent.send(units.into_iter().zip(registered).collect()).await.is_err() {
                 return Ok(());
             }

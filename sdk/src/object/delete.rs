@@ -93,7 +93,7 @@ pub(crate) async fn delete_file<Blockchain: Rpc, Cluster: Api>(
 
     let auth = file
         .is_private()
-        .then(|| ReadAuth::issue_default(operator.keypair(), operator.address()));
+        .then(|| ReadAuth::issue_default(operator.signing_key(), operator.address()));
     let chunks = with_read_auth(auth, list_file_chunks(client, &file)).await?;
     let mutable = chunks.iter().filter(|chunk| !chunk.is_immutable());
     for track in mutable.chain([&file]) {
@@ -154,7 +154,7 @@ mod tests {
     #[tokio::test]
     async fn not_found() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let tape = cassette.address();
         let public = inline_track(tape, KeyKind::Name, hash(NAME), 0, TrackFlags::NONE, BYTES);
         let address = cluster.hold(public, BYTES);
@@ -169,7 +169,7 @@ mod tests {
     #[tokio::test]
     async fn immutable() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let flags = TrackFlags::PRIVATE | TrackFlags::IMMUTABLE;
         let stored = stored_name(&cassette);
         let object =
@@ -188,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_track() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let tape = cassette.address();
         let chunk = inline_track(tape, KeyKind::Chunk, hash(NAME), 0, TrackFlags::NONE, BYTES);
         let address = cluster.hold(chunk, BYTES);
@@ -206,7 +206,7 @@ mod tests {
     // an immutable object's delete is refused before any of its tracks is asked for
     #[tokio::test]
     async fn immutable_object_delete() {
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let track = CompressedTrack {
             tape: tape_key.address(),
             state: TrackState::Certified as u8,
@@ -230,7 +230,7 @@ mod tests {
 
         let cluster = Cluster::new();
         assert!(cluster.client.identity.is_none());
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let stored = stored_name(&cassette);
         let key_hash = hash(&stored);
         let full = max_track_size(TAPENET_PROFILE) as u64;
@@ -266,9 +266,9 @@ mod tests {
             .seen_read_auths
             .iter()
             .find(|(k, _)| *k == GET_TRACK_DATA)
-            .and_then(|(_, a)| *a)
+            .and_then(|(_, a)| a.clone())
             .expect("operator ReadAuth stamped on private manifest read");
-        assert_eq!(auth.signer, cassette.pubkey().address());
+        assert_eq!(auth.signer, cassette.authority());
         assert!(auth.verify(cassette.address(), unix_now()).is_ok());
     }
 }

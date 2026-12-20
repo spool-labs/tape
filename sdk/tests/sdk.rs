@@ -110,7 +110,7 @@ impl Fixture {
 
     /// Put a tape holding `tracks` on chain and serve each track's proof
     fn insert_tape(&self, tape_key: &TapeKey, tracks: &[CompressedTrack]) {
-        let mut tape = make_tape(tape_key.pubkey().into());
+        let mut tape = make_tape(tape_key.authority());
         let leaves: Vec<Hash> = tracks.iter().map(|track| track.get_hash()).collect();
         for (index, track) in tracks.iter().enumerate() {
             tape.tracks.append(track).expect("append track");
@@ -355,7 +355,7 @@ fn setup() -> Fixture {
         peer_manager,
         api,
         rpc_client,
-        Some(payer),
+        Some(payer.into()),
     );
 
     Fixture {
@@ -735,8 +735,8 @@ async fn verify_raw_track() {
 async fn delete_stays_on_tape() {
     let fixture = setup();
     let mut rng = rand::thread_rng();
-    let bucket = TapeKey::generate();
-    let other_bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
+    let other_bucket = TapeKey::generate_ed25519().expect("tape key");
     let (track, _) = make_raw_track(other_bucket.address(), hash::hash(b"theirs"), 0, b"kept");
     fixture.insert_tape(&other_bucket, &[track]);
     let delegate = TapeDelegate::new(Keypair::new(&mut rng), bucket.address());
@@ -750,7 +750,7 @@ async fn delete_stays_on_tape() {
 #[tokio::test]
 async fn proof_for_another_track() {
     let fixture = setup();
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let (asked, _) = make_raw_track(tape_key.address(), hash::hash(b"asked"), 0, b"asked");
     let (other, _) = make_raw_track(tape_key.address(), hash::hash(b"other"), 1, b"other");
     fixture.insert_tape(&tape_key, &[asked, other]);
@@ -775,7 +775,7 @@ const PLAIN_PAGE: [u8; 200] = [0x41; 200];
 /// The encrypted metadata holds the content type as a little-endian u16, then zeros.
 fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: ContentType) -> Vec<u8> {
     let encryption_key =
-        EncryptionKey::from_cassette(cassette.keypair().secret_key()).expect("encryption key");
+        EncryptionKey::from_signing_key(cassette.signing_key()).expect("encryption key");
     let top = encryption_key
         .content_top_key(&cassette.address(), 0, 0, 0)
         .expect("top key");
@@ -793,7 +793,7 @@ fn encrypt_private(cassette: &TapeKey, name: &[u8], plain: &[u8], content_type: 
 #[tokio::test]
 async fn private_round_trips() {
     let fixture = setup();
-    let cassette = TapeKey::generate();
+    let cassette = TapeKey::generate_ed25519().expect("tape key");
     let read_key = cassette
         .derive_read_key(&Tape::zeroed())
         .expect("derive")
@@ -831,7 +831,7 @@ async fn private_round_trips() {
 #[tokio::test]
 async fn private_read_refused() {
     let fixture = setup();
-    let cassette = TapeKey::generate();
+    let cassette = TapeKey::generate_ed25519().expect("tape key");
     let read_key = cassette
         .derive_read_key(&Tape::zeroed())
         .expect("derive")

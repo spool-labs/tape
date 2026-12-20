@@ -16,6 +16,7 @@ use tape_core::system::{NodeKind, NodePreferences};
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::ed25519::Keypair;
+use tape_crypto::SigningKey;
 use tape_store::error::TapeStoreError;
 use tape_store::ops::MetaOps;
 use tape_store::{TapeStore, SCHEMA_VERSION};
@@ -366,7 +367,7 @@ pub fn resolve_network_address(config: &NodeConfig) -> Result<NetworkAddress, No
 async fn reconcile_network_tls<Blockchain: Rpc>(
     config: &NodeConfig,
     rpc: &RpcClient<Blockchain>,
-    authority: &Keypair,
+    authority: &SigningKey,
     local_tls_pubkey: NetworkTlsPubkey,
     on_chain: NetworkTlsPubkey,
 ) -> Result<(), NodeError> {
@@ -400,7 +401,7 @@ async fn reconcile_network_tls<Blockchain: Rpc>(
 fn validate_node_metadata(
     node: &Node,
     config: &NodeConfig,
-    vote_keypair: &Keypair,
+    vote_keypair: &SigningKey,
 ) -> Result<(), NodeError> {
     let local_vote_authority = vote_keypair.address();
 
@@ -426,8 +427,8 @@ pub async fn ensure_registered<Blockchain: Rpc>(
     config: &NodeConfig,
     kind: NodeKind,
     rpc: &RpcClient<Blockchain>,
-    keypair: &Keypair,
-    vote_keypair: &Keypair,
+    keypair: &SigningKey,
+    vote_keypair: &SigningKey,
     tls_keypair: &Keypair,
 ) -> Result<(), NodeError> {
     let authority = keypair.address();
@@ -532,6 +533,7 @@ mod tests {
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_core::types::{BasisPoints, EpochNumber, SlotNumber};
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::{SignatureScheme, SigningKey};
     use tape_store::ops::MetaOps;
     use tape_store::{TapeStore, SCHEMA_VERSION};
     use tape_store_memory::MemoryStore;
@@ -742,12 +744,12 @@ mod tests {
 
     async fn register_fresh_node(
         harness: &NodeHarness,
-        keypair: &Keypair,
-        vote_keypair: &Keypair,
+        keypair: &SigningKey,
+        vote_keypair: &SigningKey,
         address: NetworkAddress,
         tls_pubkey: NetworkTlsPubkey,
     ) {
-        let authority = keypair.pubkey().into();
+        let authority = keypair.address().into();
         harness
             .rpc()
             .airdrop(&authority, 10_000_000_000)
@@ -779,14 +781,14 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let authority = keypair.pubkey().into();
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let authority = keypair.address().into();
         harness
             .rpc()
             .airdrop(&authority, 10_000_000_000)
             .expect("airdrop");
 
-        let vote = Keypair::new(&mut rng);
+        let vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let tls = Keypair::new(&mut rng);
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
@@ -811,8 +813,8 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let vote = Keypair::new(&mut rng);
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
@@ -845,8 +847,8 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let vote = Keypair::new(&mut rng);
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let old_tls = Keypair::new(&mut rng);
         let new_tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
@@ -884,8 +886,8 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let vote = Keypair::new(&mut rng);
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let old_tls = Keypair::new(&mut rng);
         let new_tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
@@ -924,8 +926,8 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let vote_original = Keypair::new(&mut rng);
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let vote_original = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
@@ -940,7 +942,7 @@ mod tests {
         )
         .await;
 
-        let vote_different = Keypair::new(&mut rng);
+        let vote_different = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let config = test_config_with_address([10, 0, 0, 1], 443);
         let rpc = RpcClient::from_rpc(harness.rpc().clone());
         let err = ensure_registered(
@@ -970,8 +972,8 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let vote = Keypair::new(&mut rng);
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let vote = SigningKey::generate(SignatureScheme::Ed25519).expect("vote");
         let tls = Keypair::new(&mut rng);
         let address = NetworkAddress::from_socket_addr(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),

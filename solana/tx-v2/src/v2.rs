@@ -8,8 +8,9 @@ use wincode_tx::config::Configuration;
 use wincode_tx::io::Reader;
 
 use tape_crypto::address::Address;
-use tape_crypto::pq::{verify_ml_dsa_44, TypedSignatureData, TypedSigner};
+use tape_crypto::ml_dsa;
 use tape_crypto::tx::Txid;
+use tape_crypto::{TypedSignatureData, Signer};
 
 use crate::error::TxV2Error;
 use crate::signature::{SignatureScheme, TypedSignature, TypedSignatures};
@@ -58,7 +59,7 @@ impl V2Transaction {
     /// `MAX_V2_TRANSACTION_SIZE` (8,192 B) SIMD-0742 wire limit.
     pub fn try_new(
         message: Message,
-        signers: &[&dyn TypedSigner],
+        signers: &[&dyn Signer],
     ) -> Result<Self, TxV2Error> {
         let num_required = usize::from(message.header.num_required_signatures);
         if message.account_keys.len() < num_required {
@@ -76,7 +77,7 @@ impl V2Transaction {
             }
         }
 
-        let mut ordered_signers: Vec<(&dyn TypedSigner, SignatureScheme)> =
+        let mut ordered_signers: Vec<(&dyn Signer, SignatureScheme)> =
             Vec::with_capacity(num_required);
         for &required_key in required_keys {
             let signer = signers
@@ -209,7 +210,7 @@ impl V2Transaction {
                             }
                         })?;
                     let address = Address::from(*account_key);
-                    if !verify_ml_dsa_44(&address, *bump, pk_bytes, &message_bytes, sig_bytes) {
+                    if !ml_dsa::verify(&address, *bump, pk_bytes, &message_bytes, sig_bytes) {
                         return Err(TxV2Error::SignatureVerificationFailed {
                             index,
                             address: *account_key,
@@ -690,7 +691,7 @@ mod tests {
     // Single ML-DSA-44 payer signs, encodes, decodes, and verifies cleanly
     #[test]
     fn try_new_and_verify_single_ml_dsa_44() {
-        let payer = tape_crypto::pq::MlDsa44Keypair::new().expect("ml-dsa-44 keypair");
+        let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 keypair");
         let payer_pubkey = Pubkey::from(payer.address());
         let program = Pubkey::new_unique();
         let target = Pubkey::new_unique();
@@ -716,7 +717,7 @@ mod tests {
     // Mixed ML-DSA-44 payer + Ed25519 cosigner works regardless of signer slice order
     #[test]
     fn try_new_and_verify_mixed_ml_dsa_44_and_ed25519() {
-        let payer = tape_crypto::pq::MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 payer");
         let cosigner = ed25519_keypair();
         let payer_pubkey = Pubkey::from(payer.address());
         let cosigner_pubkey = Pubkey::from(cosigner.address());
@@ -766,8 +767,8 @@ mod tests {
     // Tampered message, tampered signature, wrong bump, and substituted pk fail verify
     #[test]
     fn verify_rejects_tampering() {
-        let payer = tape_crypto::pq::MlDsa44Keypair::new().expect("ml-dsa-44 payer");
-        let other = tape_crypto::pq::MlDsa44Keypair::new().expect("other ml-dsa-44");
+        let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 payer");
+        let other = tape_crypto::ml_dsa::Keypair::new().expect("other ml-dsa-44");
         let payer_pubkey = Pubkey::from(payer.address());
         let program = Pubkey::new_unique();
 
@@ -839,7 +840,7 @@ mod tests {
     // Missing required signer or extra unknown signer fails try_new cleanly
     #[test]
     fn try_new_rejects_missing_or_unknown_signer() {
-        let payer = tape_crypto::pq::MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 payer");
         let cosigner = ed25519_keypair();
         let stranger = ed25519_keypair();
         let payer_pubkey = Pubkey::from(payer.address());
@@ -870,7 +871,7 @@ mod tests {
     // try_new rejects V2 transactions exceeding MAX_V2_TRANSACTION_SIZE (8,192 B)
     #[test]
     fn try_new_rejects_oversized_transaction() {
-        let payer = tape_crypto::pq::MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let payer = tape_crypto::ml_dsa::Keypair::new().expect("ml-dsa-44 payer");
         let payer_pubkey = Pubkey::from(payer.address());
         let program = Pubkey::new_unique();
 

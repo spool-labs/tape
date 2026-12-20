@@ -110,7 +110,7 @@ async fn site_serving_inner() {
 
     // The site: an index page, a typed 404 page, and a stylesheet stored with
     // no content type so serving must infer text/css from the extension.
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     {
         let scenario = harness.scenario();
@@ -139,7 +139,7 @@ async fn site_serving_inner() {
     }
 
     // A second site with no policy object of its own shows the gateway defaults.
-    let plain_key = TapeKey::generate();
+    let plain_key = TapeKey::generate_ed25519().expect("tape key");
     let plain_tape = plain_key.address();
     {
         let scenario = harness.scenario();

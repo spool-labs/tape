@@ -758,7 +758,7 @@ mod tests {
     /// Resume a manifest the tape holds with `tape_flags` on its leaf, written by a client that set none
     async fn resumed_etag(chunk_count: u64, tape_flags: u64) {
         let name = b"backup.tar";
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let bytes = sample_manifest_bytes(chunk_count);
         let computed = content_etag_named(TAPENET_PROFILE, name, bytes.clone())
             .await

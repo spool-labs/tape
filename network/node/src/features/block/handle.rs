@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 use tape_core::block::receipt_message;
 use tape_core::spooler::{GroupFold, VirtualGroup};
 use tape_core::types::EpochNumber;
-use tape_crypto::ed25519::Keypair;
-use tape_crypto::{Address, Hash};
+use tape_crypto::{Address, Hash, SigningKey};
 use tape_protocol::api::SignedTrackReceipt;
 use tape_protocol::{EpochBundle, ProtocolState};
 use tokio::sync::{mpsc, Notify};
@@ -25,7 +24,7 @@ pub struct IncomingReceipts {
 
 pub struct BlockHandle {
     node_address: Address,
-    vote_keypair: Arc<Keypair>,
+    vote_key: Arc<SigningKey>,
     cache: Arc<Mutex<BlockCertCache>>,
     outbound_notify: Arc<Notify>,
     incoming_tx: mpsc::Sender<IncomingReceipts>,
@@ -33,13 +32,13 @@ pub struct BlockHandle {
 }
 
 impl BlockHandle {
-    pub fn new(node_address: Address, vote_keypair: Arc<Keypair>, certify: u8) -> Self {
+    pub fn new(node_address: Address, vote_key: Arc<SigningKey>, certify: u8) -> Self {
         let cache = BlockCertCache::with_certify(certify);
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_RECEIPT_CHANNEL_CAPACITY);
 
         Self {
             node_address,
-            vote_keypair,
+            vote_key,
             cache: Arc::new(Mutex::new(cache)),
             outbound_notify: Arc::new(Notify::new()),
             incoming_tx,
@@ -107,7 +106,7 @@ impl BlockHandle {
 
         let spool_index = leaf_pos as u8;
         let msg = receipt_message(epoch, live_group, &track);
-        let sig = self.vote_keypair.sign(msg.as_ref());
+        let signature = self.vote_key.sign_typed_deterministic(msg.as_ref());
 
         let receipt = SignedTrackReceipt {
             epoch,
@@ -115,7 +114,7 @@ impl BlockHandle {
             spool_index,
             track,
             value_hash,
-            signature: sig.to_bytes(),
+            signature,
         };
 
         let queued = {
@@ -169,5 +168,74 @@ impl BlockHandle {
 
     pub fn outbound_notify(&self) -> &Arc<Notify> {
         &self.outbound_notify
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use bytemuck::Zeroable;
+    use tape_api::state::{Epoch, Group};
+    use tape_core::erasure::MAX_GROUP_SIZE;
+    use tape_core::spooler::GroupIndex;
+    use tape_core::system::Spool;
+    use tape_crypto::SignatureScheme;
+
+    #[test]
+    fn local_receipt_signing_is_deterministic_across_restarts_for_both_schemes() {
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let vote_key = Arc::new(SigningKey::from_seed(scheme, [0x7c; 32]).unwrap());
+            let node_addr = Address::new_unique();
+            let track = Address::new_unique();
+            let value_hash = Hash::from([0x99; 32]);
+            let epoch = EpochNumber(4);
+            let group_id = GroupIndex(0);
+
+            let mut ep = Epoch::zeroed();
+            ep.id = epoch;
+            ep.total_groups = 1;
+            let mut grp = Group::zeroed();
+            grp.id = group_id;
+            grp.epoch = epoch;
+            grp.spools = [Spool::zeroed(); MAX_GROUP_SIZE];
+            grp.spools[3].node = node_addr;
+            grp.spools[3].vote_authority = vote_key.address();
+            let bundle = EpochBundle::new(ep, vec![grp]);
+
+            // Simulate two independent node restarts with fresh caches.
+            let handle_a = BlockHandle::new(node_addr, Arc::clone(&vote_key), 14);
+            let handle_b = BlockHandle::new(node_addr, Arc::clone(&vote_key), 14);
+
+            assert!(handle_a.record_local_slice_for_bundle(
+                &bundle,
+                track,
+                VirtualGroup(0),
+                3,
+                value_hash
+            ));
+            assert!(handle_b.record_local_slice_for_bundle(
+                &bundle,
+                track,
+                VirtualGroup(0),
+                3,
+                value_hash
+            ));
+
+            let out_a = handle_a.cache().lock().unwrap().drain_outbound();
+            let out_b = handle_b.cache().lock().unwrap().drain_outbound();
+            assert_eq!(out_a.len(), 1);
+            assert_eq!(out_b.len(), 1);
+            assert_eq!(
+                out_a[0], out_b[0],
+                "{scheme} receipt must be bit-for-bit deterministic across restarts"
+            );
+
+            let msg = receipt_message(epoch, group_id, &track);
+            out_a[0]
+                .signature
+                .verify(&vote_key.address(), msg.as_ref())
+                .expect("deterministic local receipt must verify against vote_authority");
+        }
     }
 }

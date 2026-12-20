@@ -1,5 +1,4 @@
 use crate::client::RpcClient;
-use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction, SimulationResult};
 use solana_hash::Hash;
 use solana_instruction::Instruction;
 use solana_message::v1::{Message, TransactionConfig, MAX_TRANSACTION_SIZE};
@@ -13,20 +12,38 @@ use tape_api::compute::{
     MAX_LOADED_ACCOUNTS_DATA_SIZE, MEASURED_CU_HEADROOM_PERCENT,
 };
 use tape_core::types::BlockHeight;
-use tape_crypto::pq::TypedSigner;
-use tape_crypto::signer::Signer as TapeSigner;
+use tape_crypto::{SignatureScheme, TypedSignatureData, Signer};
 use tape_crypto::tx::Txid;
-use tape_tx_v2::{V2Transaction, WireTransaction};
+use tape_rpc::{CommitmentLevel, Rpc, RpcError, SentTransaction, SimulationResult};
+use tape_tx_v2::{V2Transaction, WireTransaction, MAX_V2_TRANSACTION_SIZE};
 
-struct SolanaSignerAdapter<'a>(&'a dyn TapeSigner);
+/// Controls whether transactions are encoded as V1 or V2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TxVersion {
+    /// Emit V1 when all signers are Ed25519; emit V2 when any signer uses another scheme.
+    #[default]
+    Auto,
+    /// Always emit V2, even when all signers are Ed25519.
+    V2,
+}
 
-impl SolanaSigner for SolanaSignerAdapter<'_> {
+/// Adapts an Ed25519 `&dyn Signer` to `solana_signer::Signer` for V1 signing.
+struct TypedEd25519SolanaSigner<'a>(&'a dyn Signer);
+
+impl SolanaSigner for TypedEd25519SolanaSigner<'_> {
     fn try_pubkey(&self) -> Result<SolanaPubkey, SolanaSignerError> {
-        Ok(self.0.pubkey().into())
+        Ok(self.0.address().into())
     }
 
     fn try_sign_message(&self, message: &[u8]) -> Result<SolanaSignature, SolanaSignerError> {
-        Ok(self.0.sign(message).to_bytes().into())
+        match self.0.sign_typed(message) {
+            Ok(TypedSignatureData::Ed25519(bytes)) => Ok(SolanaSignature::from(bytes)),
+            Ok(other) => Err(SolanaSignerError::Custom(format!(
+                "expected Ed25519 signature for V1 transaction, got {}",
+                other.scheme()
+            ))),
+            Err(err) => Err(SolanaSignerError::Custom(err.to_string())),
+        }
     }
 
     fn is_interactive(&self) -> bool {
@@ -64,30 +81,10 @@ impl SubmitOptions {
 }
 
 impl<R: Rpc> RpcClient<R> {
-    /// Build and send a transaction from instructions
-    ///
-    /// This is the primary method for submitting transactions to the Tape program.
-    /// It handles:
-    /// - Fetching the latest blockhash
-    /// - Building and signing the transaction
-    /// - Sending and confirming the transaction
-    ///
-    /// # Arguments
-    /// * `payer` - The keypair that will pay for and sign the transaction
-    /// * `instructions` - The instructions to include in the transaction
-    ///
-    /// # Returns
-    /// The confirmed transaction signature
-    ///
-    /// # Errors
-    /// Returns an error if:
-    /// - The blockhash cannot be fetched
-    /// - The transaction fails to send
-    /// - The transaction fails to confirm
-    /// - The transaction simulation fails
+    /// Build, sign, and confirm a transaction from instructions.
     pub async fn send_instructions(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
         self.submit(
@@ -104,14 +101,9 @@ impl<R: Rpc> RpcClient<R> {
     /// Send instructions under a fixed compute unit limit, and if the program
     /// exceeds it, measure the real cost by simulation and resend once with
     /// the measured limit plus margin.
-    ///
-    /// Static limits can fall short at runtime: on-chain address derivation
-    /// costs vary with the bump each account happens to need, so an epoch can
-    /// draw an address that makes an instruction deterministically exceed a
-    /// budget that held for every prior epoch.
     pub async fn send_instructions_with_compute_unit_limit(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
@@ -126,30 +118,12 @@ impl<R: Rpc> RpcClient<R> {
         .map(|sent| sent.txid)
     }
 
-    /// Send a transaction with custom signers
-    ///
-    /// Use this when you need additional signers beyond the payer.
-    /// The payer is automatically included as the first signer.
-    ///
-    /// # Arguments
-    /// * `payer` - The keypair that will pay for the transaction
-    /// * `instructions` - The instructions to include in the transaction
-    /// * `signers` - Additional signers required by the instructions
-    ///
-    /// # Returns
-    /// The confirmed transaction signature
-    ///
-    /// # Errors
-    /// Returns an error if:
-    /// - The blockhash cannot be fetched
-    /// - The transaction fails to send
-    /// - The transaction fails to confirm
-    /// - The transaction simulation fails
+    /// Build, sign, and confirm a transaction with additional signers.
     pub async fn send_instructions_with_signers(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         instructions: Vec<Instruction>,
-        signers: &[&dyn TapeSigner],
+        signers: &[&dyn Signer],
     ) -> Result<Txid, RpcError> {
         self.submit(
             payer,
@@ -162,16 +136,15 @@ impl<R: Rpc> RpcClient<R> {
         .map(|sent| sent.txid)
     }
 
-    /// Compute-unit-limited send. `commitment` and `skip_preflight` are
-    /// per-call: hot write paths pass a fast commitment and skip preflight,
-    /// other paths keep preflight. Routes through `send_capped`, which on
-    /// budget exhaustion measures the real cost by simulation and resends once.
+    /// Compute-unit-limited send with per-call `commitment` and `skip_preflight`.
+    /// On compute budget exhaustion, measures the real cost by simulation and
+    /// resends once.
     pub async fn send_instructions_with_signers_and_compute_unit_limit(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
-        signers: &[&dyn TapeSigner],
+        signers: &[&dyn Signer],
         commitment: CommitmentLevel,
         skip_preflight: bool,
     ) -> Result<SentTransaction, RpcError> {
@@ -188,17 +161,10 @@ impl<R: Rpc> RpcClient<R> {
         .await
     }
 
-    /// Simulate the instructions first and only send when the simulation
-    /// succeeds.
-    ///
-    /// Contended protocol transactions are submitted by several committee
-    /// members at once. Whoever loses the race would otherwise land a failing
-    /// transaction and pay its fee for nothing. A failed simulation is
-    /// returned in the same shape a landed failure produces, so callers
-    /// classify it and pace their retries the same way.
+    /// Simulate the instructions first and only send when simulation succeeds.
     pub async fn simulate_then_send(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
         self.submit(
@@ -215,12 +181,11 @@ impl<R: Rpc> RpcClient<R> {
         .map(|sent| sent.txid)
     }
 
-    /// `simulate_then_send` under a fixed compute unit limit. Budget
-    /// exhaustion is caught by the simulation, so the measured-limit resend in
-    /// `send_capped` now costs nothing to trigger.
+    /// Simulate first and only send when simulation succeeds, under a fixed
+    /// compute unit limit.
     pub async fn simulate_then_send_with_compute_unit_limit(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
@@ -233,12 +198,12 @@ impl<R: Rpc> RpcClient<R> {
         .await
     }
 
-    /// `simulate_then_send_with_compute_unit_limit` with additional signers
-    /// (such as a node's hot `vote_authority` alongside its fee payer).
+    /// Simulate first and only send when simulation succeeds, with additional
+    /// signers and a fixed compute unit limit.
     pub async fn simulate_then_send_with_signers_and_compute_unit_limit(
         &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
@@ -256,26 +221,25 @@ impl<R: Rpc> RpcClient<R> {
         .map(|sent| sent.txid)
     }
 
-    /// Send a transaction without waiting for confirmation
-    ///
-    /// Use this when you want to send the transaction and continue immediately
-    /// without waiting for confirmation. You can check the status later using
-    /// `get_signature_status` on the RPC client.
-    ///
-    /// # Arguments
-    /// * `payer` - The keypair that will pay for and sign the transaction
-    /// * `instructions` - The instructions to include in the transaction
-    ///
-    /// # Returns
-    /// The transaction signature (not yet confirmed)
-    ///
-    /// # Errors
-    /// Returns an error if:
-    /// - The blockhash cannot be fetched
-    /// - The transaction fails to send
+    /// Build, sign, and simulate a transaction with additional signers and an
+    /// explicit compute unit limit.
+    pub async fn simulate_instructions_with_signers_and_compute_unit_limit(
+        &self,
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
+        compute_unit_limit: u32,
+        instructions: Vec<Instruction>,
+    ) -> Result<SimulationResult, RpcError> {
+        let (transaction, _last_valid) = self
+            .build_signed_transaction(payer, signers, compute_unit_limit, &instructions)
+            .await?;
+        self.simulate_wire(&transaction).await
+    }
+
+    /// Send a transaction without waiting for confirmation.
     pub async fn send_instructions_async(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         instructions: Vec<Instruction>,
     ) -> Result<Txid, RpcError> {
         self.submit(
@@ -292,25 +256,12 @@ impl<R: Rpc> RpcClient<R> {
         .map(|sent| sent.txid)
     }
 
-    /// Send a transaction with custom signers without waiting for confirmation
-    ///
-    /// # Arguments
-    /// * `payer` - The keypair that will pay for the transaction
-    /// * `instructions` - The instructions to include in the transaction
-    /// * `signers` - Additional signers required by the instructions
-    ///
-    /// # Returns
-    /// The transaction signature (not yet confirmed)
-    ///
-    /// # Errors
-    /// Returns an error if:
-    /// - The blockhash cannot be fetched
-    /// - The transaction fails to send
+    /// Send a transaction with additional signers without waiting for confirmation.
     pub async fn send_instructions_with_signers_async(
         &self,
-        payer: &dyn TapeSigner,
+        payer: &dyn Signer,
         instructions: Vec<Instruction>,
-        signers: &[&dyn TapeSigner],
+        signers: &[&dyn Signer],
     ) -> Result<Txid, RpcError> {
         self.submit(
             payer,
@@ -333,8 +284,8 @@ impl<R: Rpc> RpcClient<R> {
     /// measure the real cost by simulation and resend once.
     async fn send_capped(
         &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         compute_unit_limit: u32,
         instructions: Vec<Instruction>,
         options: SubmitOptions,
@@ -361,11 +312,6 @@ impl<R: Rpc> RpcClient<R> {
         // The resend signs a second, independently valid transaction: a
         // different compute unit limit and a fresh blockhash, so both can land.
         // Ask what became of the first signature before signing another.
-        //
-        // `Ok(None)` still resends: it means the RPC has not seen the
-        // signature, which leaves a transaction in flight but not yet visible
-        // as the remaining exposure. Refusing there would delete the
-        // measured-limit path entirely.
         if let Some(attempted) = attempted {
             match self.rpc().get_signature_status(&attempted).await {
                 // Unseen, or landed as a failure, which moved nothing.
@@ -405,21 +351,11 @@ impl<R: Rpc> RpcClient<R> {
             .await
     }
 
-    /// Simulate a signed transaction and report an execution failure as the
-    /// rejection the caller would have got by sending it.
-    ///
-    /// None when the simulation passed, and also when the simulation itself
-    /// could not be run: an unreachable simulate endpoint must not stop the
-    /// node from submitting, and a real send reports the truth either way.
-    ///
-    /// The simulation runs at the client's commitment rather than through the
-    /// RPC node's preflight, which defaults to the finalized bank and would
-    /// reject transactions whose precondition landed seconds ago.
-    async fn simulation_rejection(
-        &self,
-        transaction: &VersionedTransaction,
-    ) -> Option<RpcError> {
-        let simulation = match self.rpc().simulate_transaction(transaction).await {
+    /// Simulate a signed wire transaction and return an execution failure as a
+    /// simulated transaction error. Returns `None` if simulation passed or was
+    /// unavailable.
+    async fn simulation_rejection(&self, transaction: &WireTransaction) -> Option<RpcError> {
+        let simulation = match self.simulate_wire(transaction).await {
             Ok(simulation) => simulation,
             Err(err) => {
                 tracing::debug!(%err, "simulation unavailable, sending anyway");
@@ -437,27 +373,24 @@ impl<R: Rpc> RpcClient<R> {
         })
     }
 
-    /// Simulate the batch at the runtime ceiling and return the consumed units
-    /// plus headroom, or None if simulation cannot produce a usable
-    /// measurement.
+    /// Simulate at the compute ceiling and return consumed units plus headroom.
     async fn measured_compute_unit_limit(
         &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         instructions: &[Instruction],
     ) -> Option<u32> {
-        // Simulation replaces or ignores the blockhash, so the probe signs
-        // against the default one instead of fetching a fresh one.
-        let transaction = sign_transaction(
+        let transaction = sign_transaction_with_config(
             payer,
             signers,
-            MAX_COMPUTE_UNIT_LIMIT,
+            transaction_config(MAX_COMPUTE_UNIT_LIMIT, self.priority_fee()),
             instructions,
             Hash::default(),
+            self.tx_version(),
         )
         .ok()?;
 
-        let simulation = self.rpc().simulate_transaction(&transaction).await.ok()?;
+        let simulation = self.simulate_wire(&transaction).await.ok()?;
         if simulation.err.is_some() {
             return None;
         }
@@ -469,13 +402,11 @@ impl<R: Rpc> RpcClient<R> {
         Some(limit as u32)
     }
 
-    /// Build, sign, and send one transaction, recording metrics under the
-    /// given operation label. Confirmed sends wait for the signature status;
-    /// async sends return as soon as the transaction is accepted.
+    /// Build, sign, and send one transaction, recording metrics under `options.operation`.
     async fn submit(
         &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         compute_unit_limit: u32,
         instructions: &[Instruction],
         options: SubmitOptions,
@@ -491,15 +422,11 @@ impl<R: Rpc> RpcClient<R> {
         .await
     }
 
-    /// `submit`, additionally reporting the signature it put on the wire.
-    ///
-    /// `attempted` is set as soon as the transaction is signed, so a caller
-    /// that wants to retry has a signature to ask about even when the send
-    /// itself reports a failure.
+    /// Build, sign, and send one transaction, recording its wire txid in `attempted`.
     async fn submit_reporting(
         &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         compute_unit_limit: u32,
         instructions: &[Instruction],
         options: SubmitOptions,
@@ -514,10 +441,7 @@ impl<R: Rpc> RpcClient<R> {
             let (transaction, last_valid) = self
                 .build_signed_transaction(payer, signers, compute_unit_limit, instructions)
                 .await?;
-            *attempted = transaction
-                .signatures
-                .first()
-                .map(|signature| Txid::new((*signature).into()));
+            *attempted = transaction.txid().ok();
 
             if options.simulate_first {
                 if let Some(rejection) = self.simulation_rejection(&transaction).await {
@@ -525,298 +449,7 @@ impl<R: Rpc> RpcClient<R> {
                 }
             }
 
-            let txid = if options.confirm {
-                self.rpc()
-                    .send_and_confirm_transaction(
-                        &transaction,
-                        last_valid,
-                        options.commitment,
-                        options.skip_preflight,
-                    )
-                    .await?
-            } else {
-                self.rpc().send_transaction(&transaction).await?
-            };
-
-            Ok(SentTransaction {
-                txid,
-                last_valid,
-            })
-        }
-        .await;
-
-        #[cfg(feature = "metrics")]
-        if let Some(metrics) = &self.metrics {
-            match &result {
-                Ok(_) => {
-                    metrics.record_transaction_success();
-                    if let Some(timer) = &timer {
-                        if options.confirm {
-                            metrics.record_transaction_confirmation("confirmed", timer);
-                        }
-                        metrics.record_operation(options.operation, "success", timer);
-                    }
-                }
-                Err(_) => {
-                    metrics.record_transaction_error();
-                    if let Some(timer) = &timer {
-                        if options.confirm {
-                            metrics.record_transaction_confirmation("error", timer);
-                        }
-                        metrics.record_operation(options.operation, "error", timer);
-                    }
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Sign instructions into a transaction against the latest blockhash,
-    /// with the payer as the first signer.
-    async fn build_signed_transaction(
-        &self,
-        payer: &dyn TapeSigner,
-        signers: &[&dyn TapeSigner],
-        compute_unit_limit: u32,
-        instructions: &[Instruction],
-    ) -> Result<(VersionedTransaction, BlockHeight), RpcError> {
-        let blockhash = self.rpc().get_latest_blockhash().await?;
-        let transaction =
-            sign_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
-        Ok((transaction, blockhash.last_valid))
-    }
-
-    // ========================================================================
-    // SIMD-0759 V2 Transaction Helpers (ML-DSA-44 / Typed Signers)
-    // ========================================================================
-
-    /// Build, sign, and confirm a SIMD-0759 V2 transaction from instructions
-    pub async fn send_v2_instructions(
-        &self,
-        payer: &dyn TypedSigner,
-        instructions: Vec<Instruction>,
-    ) -> Result<Txid, RpcError> {
-        self.submit_v2(
-            payer,
-            &[],
-            default_compute_unit_limit(&instructions),
-            &instructions,
-            SubmitOptions::new(self.rpc().commitment(), "send_v2_instructions"),
-        )
-        .await
-        .map(|sent| sent.txid)
-    }
-
-    /// Build, sign, and confirm a SIMD-0759 V2 transaction with additional signers
-    /// and a fixed compute unit limit. On compute budget exhaustion, measures the
-    /// real cost via simulation and resends once.
-    pub async fn send_v2_instructions_with_signers_and_compute_unit_limit(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        compute_unit_limit: u32,
-        instructions: Vec<Instruction>,
-    ) -> Result<Txid, RpcError> {
-        self.send_capped_v2(
-            payer,
-            signers,
-            compute_unit_limit,
-            instructions,
-            SubmitOptions::new(
-                self.rpc().commitment(),
-                "send_v2_instructions_with_signers",
-            ),
-        )
-        .await
-        .map(|sent| sent.txid)
-    }
-
-    /// Build, sign, and simulate a SIMD-0759 V2 transaction with additional signers
-    /// and an explicit compute unit limit
-    pub async fn simulate_v2_instructions_with_signers_and_compute_unit_limit(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        compute_unit_limit: u32,
-        instructions: Vec<Instruction>,
-    ) -> Result<SimulationResult, RpcError> {
-        let (transaction, _last_valid) = self
-            .build_signed_v2_transaction(payer, signers, compute_unit_limit, &instructions)
-            .await?;
-        self.rpc().simulate_wire_transaction(&transaction).await
-    }
-
-    /// Send a V2 transaction under a compute unit limit, and on budget exhaustion
-    /// measure the real cost by simulation and resend once.
-    async fn send_capped_v2(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        compute_unit_limit: u32,
-        instructions: Vec<Instruction>,
-        options: SubmitOptions,
-    ) -> Result<SentTransaction, RpcError> {
-        let mut attempted = None;
-        let result = self
-            .submit_v2_reporting(
-                payer,
-                signers,
-                compute_unit_limit,
-                &instructions,
-                options,
-                &mut attempted,
-            )
-            .await;
-
-        let Err(err) = &result else {
-            return result;
-        };
-        if !err.is_compute_budget_exceeded() {
-            return result;
-        }
-
-        if let Some(attempted) = attempted {
-            match self.rpc().get_signature_status(&attempted).await {
-                Ok(None) | Ok(Some(Err(_))) => {}
-                Ok(Some(Ok(()))) => {
-                    tracing::warn!(
-                        %attempted,
-                        "compute budget exceeded was reported for a v2 transaction that landed; \
-                         not resending"
-                    );
-                    return result;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %attempted, %error,
-                        "cannot confirm the failed v2 transaction did not land; not resending"
-                    );
-                    return result;
-                }
-            }
-        }
-
-        let Some(measured) = self
-            .measured_compute_unit_limit_v2(payer, signers, &instructions)
-            .await
-        else {
-            return result;
-        };
-
-        tracing::warn!(
-            requested = compute_unit_limit,
-            measured,
-            "compute budget exceeded on v2 transaction, resending with measured limit"
-        );
-
-        self.submit_v2(payer, signers, measured, &instructions, options)
-            .await
-    }
-
-    async fn simulation_rejection_v2(&self, transaction: &WireTransaction) -> Option<RpcError> {
-        let simulation = match self.rpc().simulate_wire_transaction(transaction).await {
-            Ok(simulation) => simulation,
-            Err(err) => {
-                tracing::debug!(%err, "v2 simulation unavailable, sending anyway");
-                return None;
-            }
-        };
-
-        let err = simulation.err?;
-        let message = err.to_string();
-        tracing::debug!(%message, "v2 simulation failed, transaction not sent");
-        Some(RpcError::Transaction {
-            err: Some(err),
-            message,
-            simulated: true,
-        })
-    }
-
-    async fn measured_compute_unit_limit_v2(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        instructions: &[Instruction],
-    ) -> Option<u32> {
-        let transaction = sign_v2_transaction(
-            payer,
-            signers,
-            MAX_COMPUTE_UNIT_LIMIT,
-            instructions,
-            Hash::default(),
-        )
-        .ok()?;
-
-        let simulation = self.rpc().simulate_wire_transaction(&transaction).await.ok()?;
-        if simulation.err.is_some() {
-            return None;
-        }
-
-        let consumed = simulation.units_consumed?;
-        let limit = consumed
-            .saturating_add(consumed * MEASURED_CU_HEADROOM_PERCENT / 100)
-            .min(MAX_COMPUTE_UNIT_LIMIT as u64);
-        Some(limit as u32)
-    }
-
-    async fn submit_v2(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        compute_unit_limit: u32,
-        instructions: &[Instruction],
-        options: SubmitOptions,
-    ) -> Result<SentTransaction, RpcError> {
-        self.submit_v2_reporting(
-            payer,
-            signers,
-            compute_unit_limit,
-            instructions,
-            options,
-            &mut None,
-        )
-        .await
-    }
-
-    async fn submit_v2_reporting(
-        &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
-        compute_unit_limit: u32,
-        instructions: &[Instruction],
-        options: SubmitOptions,
-        attempted: &mut Option<Txid>,
-    ) -> Result<SentTransaction, RpcError> {
-        #[cfg(not(feature = "metrics"))]
-        let _ = options.operation;
-        #[cfg(feature = "metrics")]
-        let timer = self.metrics.as_ref().map(|m| m.start_operation());
-
-        let result = async {
-            let (transaction, last_valid) = self
-                .build_signed_v2_transaction(payer, signers, compute_unit_limit, instructions)
-                .await?;
-            *attempted = transaction.txid().ok();
-
-            if options.simulate_first {
-                if let Some(rejection) = self.simulation_rejection_v2(&transaction).await {
-                    return Err(rejection);
-                }
-            }
-
-            let txid = if options.confirm {
-                self.rpc()
-                    .send_and_confirm_wire_transaction(
-                        &transaction,
-                        last_valid,
-                        options.commitment,
-                        options.skip_preflight,
-                    )
-                    .await?
-            } else {
-                self.rpc().send_wire_transaction(&transaction).await?
-            };
+            let txid = self.send_wire(&transaction, last_valid, options).await?;
 
             Ok(SentTransaction { txid, last_valid })
         }
@@ -849,33 +482,141 @@ impl<R: Rpc> RpcClient<R> {
         result
     }
 
-    async fn build_signed_v2_transaction(
+    /// Sign instructions against the latest blockhash using this client's `tx_version` and `priority_fee`.
+    async fn build_signed_transaction(
         &self,
-        payer: &dyn TypedSigner,
-        signers: &[&dyn TypedSigner],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
         compute_unit_limit: u32,
         instructions: &[Instruction],
     ) -> Result<(WireTransaction, BlockHeight), RpcError> {
         let blockhash = self.rpc().get_latest_blockhash().await?;
-        let transaction =
-            sign_v2_transaction(payer, signers, compute_unit_limit, instructions, blockhash.hash)?;
+        let config = transaction_config(compute_unit_limit, self.priority_fee());
+        let transaction = sign_transaction_with_config(
+            payer,
+            signers,
+            config,
+            instructions,
+            blockhash.hash,
+            self.tx_version(),
+        )?;
         Ok((transaction, blockhash.last_valid))
+    }
+
+    /// Dispatch simulation onto the V1 or V2 RPC method.
+    async fn simulate_wire(
+        &self,
+        transaction: &WireTransaction,
+    ) -> Result<SimulationResult, RpcError> {
+        match transaction {
+            WireTransaction::LegacyOrV1(tx) => self.rpc().simulate_transaction(tx).await,
+            WireTransaction::V2(_) => self.rpc().simulate_wire_transaction(transaction).await,
+        }
+    }
+
+    /// Dispatch submission onto the V1 or V2 RPC method.
+    async fn send_wire(
+        &self,
+        transaction: &WireTransaction,
+        last_valid: BlockHeight,
+        options: SubmitOptions,
+    ) -> Result<Txid, RpcError> {
+        match (transaction, options.confirm) {
+            (WireTransaction::LegacyOrV1(tx), true) => {
+                self.rpc()
+                    .send_and_confirm_transaction(
+                        tx,
+                        last_valid,
+                        options.commitment,
+                        options.skip_preflight,
+                    )
+                    .await
+            }
+            (WireTransaction::LegacyOrV1(tx), false) => self.rpc().send_transaction(tx).await,
+            (WireTransaction::V2(_), true) => {
+                self.rpc()
+                    .send_and_confirm_wire_transaction(
+                        transaction,
+                        last_valid,
+                        options.commitment,
+                        options.skip_preflight,
+                    )
+                    .await
+            }
+            (WireTransaction::V2(_), false) => self.rpc().send_wire_transaction(transaction).await,
+        }
     }
 }
 
-/// Sign instructions into a SIMD-0759 V2 transaction with typed signers
-///
-/// Deduplicates repeated signers and enforces the 8,192-byte SIMD-0742 wire cap.
-pub fn sign_v2_transaction(
-    payer: &dyn TypedSigner,
-    signers: &[&dyn TypedSigner],
+/// Return whether this signer set and version mode emit a V2 transaction.
+fn should_use_v2(
+    payer: &dyn Signer,
+    extra_signers: &[&dyn Signer],
+    version: TxVersion,
+) -> bool {
+    match version {
+        TxVersion::V2 => true,
+        TxVersion::Auto => {
+            payer.scheme() != SignatureScheme::Ed25519.as_u8()
+                || extra_signers
+                    .iter()
+                    .any(|signer| signer.scheme() != SignatureScheme::Ed25519.as_u8())
+        }
+    }
+}
+
+/// Maximum serialized wire size for a transaction signed by `payer` and `extra_signers`.
+pub fn max_wire_size_for_signers(
+    payer: &dyn Signer,
+    extra_signers: &[&dyn Signer],
+    version: TxVersion,
+) -> usize {
+    if should_use_v2(payer, extra_signers, version) {
+        MAX_V2_TRANSACTION_SIZE
+    } else {
+        MAX_TRANSACTION_SIZE
+    }
+}
+
+/// Wire size of a signed [`WireTransaction`].
+pub fn tx_wire_size(transaction: &WireTransaction) -> Result<usize, RpcError> {
+    transaction
+        .len()
+        .map_err(|err| RpcError::Internal(format!("measure transaction: {err}")))
+}
+
+/// Sign instructions into a V1 or V2 [`WireTransaction`], deduplicating repeated signers.
+pub fn sign_transaction(
+    payer: &dyn Signer,
+    signers: &[&dyn Signer],
     compute_unit_limit: u32,
     instructions: &[Instruction],
     blockhash: Hash,
+    version: TxVersion,
+) -> Result<WireTransaction, RpcError> {
+    sign_transaction_with_config(
+        payer,
+        signers,
+        transaction_config(compute_unit_limit, None),
+        instructions,
+        blockhash,
+        version,
+    )
+}
+
+/// Sign instructions into a V1 or V2 [`WireTransaction`] with an explicit native
+/// `v1::Message` [`TransactionConfig`].
+pub fn sign_transaction_with_config(
+    payer: &dyn Signer,
+    signers: &[&dyn Signer],
+    config: TransactionConfig,
+    instructions: &[Instruction],
+    blockhash: Hash,
+    version: TxVersion,
 ) -> Result<WireTransaction, RpcError> {
     let payer_pubkey: SolanaPubkey = payer.address().into();
 
-    let mut all_signers: Vec<&dyn TypedSigner> = Vec::with_capacity(signers.len() + 1);
+    let mut all_signers: Vec<&dyn Signer> = Vec::with_capacity(signers.len() + 1);
     all_signers.push(payer);
     for signer in signers {
         if all_signers
@@ -887,77 +628,48 @@ pub fn sign_v2_transaction(
         all_signers.push(*signer);
     }
 
-    let message = Message::try_compile_with_config(
-        &payer_pubkey,
-        instructions,
-        blockhash,
-        transaction_config(compute_unit_limit),
-    )
-    .map_err(|err| RpcError::Internal(format!("compile v2 transaction: {err}")))?;
+    let message = Message::try_compile_with_config(&payer_pubkey, instructions, blockhash, config)
+        .map_err(|err| RpcError::Internal(format!("compile transaction: {err}")))?;
 
-    let transaction = V2Transaction::try_new(message, &all_signers)
-        .map_err(|err| RpcError::Internal(format!("sign v2 transaction: {err}")))?;
-
-    Ok(WireTransaction::V2(transaction))
-}
-
-/// Sign instructions into a v1 transaction with the payer as the first signer.
-pub fn sign_transaction(
-    payer: &dyn TapeSigner,
-    signers: &[&dyn TapeSigner],
-    compute_unit_limit: u32,
-    instructions: &[Instruction],
-    blockhash: Hash,
-) -> Result<VersionedTransaction, RpcError> {
-    let payer_pubkey: SolanaPubkey = payer.pubkey().into();
-
-    let mut all_signers: Vec<SolanaSignerAdapter<'_>> = Vec::with_capacity(signers.len() + 1);
-    all_signers.push(SolanaSignerAdapter(payer));
-    for signer in signers {
-        if all_signers.iter().any(|existing| existing.0.pubkey() == signer.pubkey()) {
-            continue;
-        }
-        all_signers.push(SolanaSignerAdapter(*signer));
+    if should_use_v2(payer, signers, version) {
+        let transaction = V2Transaction::try_new(message, &all_signers)
+            .map_err(|err| RpcError::Internal(format!("sign v2 transaction: {err}")))?;
+        return Ok(WireTransaction::V2(transaction));
     }
 
-    let message = Message::try_compile_with_config(
-        &payer_pubkey,
-        instructions,
-        blockhash,
-        transaction_config(compute_unit_limit),
-    )
-    .map_err(|err| RpcError::Internal(format!("compile transaction: {err}")))?;
+    let solana_signers: Vec<TypedEd25519SolanaSigner<'_>> = all_signers
+        .into_iter()
+        .map(TypedEd25519SolanaSigner)
+        .collect();
+    let transaction =
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &solana_signers)
+            .map_err(|err| RpcError::Internal(format!("sign transaction: {err}")))?;
+    let wire = WireTransaction::LegacyOrV1(transaction);
 
-    let transaction = VersionedTransaction::try_new(VersionedMessage::V1(message), &all_signers)
-        .map_err(|err| RpcError::Internal(format!("sign transaction: {err}")))?;
-
-    // The in-memory test chain accepts any size, so the cap is enforced here.
-    let len = transaction_len(&transaction)?;
+    // The in-memory test chain accepts any size, so the V1 cap is enforced here.
+    let len = tx_wire_size(&wire)?;
     if len > MAX_TRANSACTION_SIZE {
         return Err(RpcError::Internal(format!(
             "transaction is {len} bytes, over the {MAX_TRANSACTION_SIZE} byte limit"
         )));
     }
 
-    Ok(transaction)
+    Ok(wire)
 }
 
-/// Wire size of a signed transaction.
-pub fn transaction_len(transaction: &VersionedTransaction) -> Result<usize, RpcError> {
-    let len = wincode::serialized_size(transaction)
-        .map_err(|err| RpcError::Internal(format!("measure transaction: {err}")))?;
-    usize::try_from(len).map_err(|err| RpcError::Internal(format!("measure transaction: {err}")))
-}
-
-/// A v1 message carries its budget in the config, and a limit left out of the
-/// config is zero, so every transaction sets both.
-fn transaction_config(compute_unit_limit: u32) -> TransactionConfig {
-    TransactionConfig::empty()
+/// Build the native `v1::Message` config with compute budget, loaded account cap,
+/// and optional priority fee.
+fn transaction_config(compute_unit_limit: u32, priority_fee: Option<u64>) -> TransactionConfig {
+    let config = TransactionConfig::empty()
         .with_compute_unit_limit(compute_unit_limit)
-        .with_loaded_accounts_data_size_limit(MAX_LOADED_ACCOUNTS_DATA_SIZE)
+        .with_loaded_accounts_data_size_limit(MAX_LOADED_ACCOUNTS_DATA_SIZE);
+    match priority_fee {
+        Some(fee) => config.with_priority_fee(fee),
+        None => config,
+    }
 }
 
-/// Budget for a send that sets no limit of its own.
+/// Default compute unit budget for sends that do not specify one.
 fn default_compute_unit_limit(instructions: &[Instruction]) -> u32 {
     let count = u32::try_from(instructions.len()).unwrap_or(u32::MAX);
     DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT
@@ -967,23 +679,31 @@ fn default_compute_unit_limit(instructions: &[Instruction]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::str::FromStr;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use super::*;
+    use async_trait::async_trait;
     use rpc_litesvm::LiteSvmRpc;
-    use tape_rpc_solana::RpcConfig;
+    use solana_account::Account;
     use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
     use solana_keypair::Keypair as SolanaKeypair;
     use solana_pubkey::Pubkey;
     use solana_system_interface::instruction as system_instruction;
+    use solana_transaction_status::EncodedConfirmedTransactionWithStatusMeta;
+    use tape_crypto::address::Address;
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::ml_dsa::Keypair as MlDsa44Keypair;
+    use tape_replay::wire::Block;
+    use tape_rpc::{InstructionError, LatestBlockhash, TransactionError};
+    use tape_rpc_solana::RpcConfig;
+    use tape_tx_v2::SignatureScheme as WireSignatureScheme;
 
     const LOCAL_VALIDATOR: &str = "http://127.0.0.1:8899";
     const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
-    // The memo program spends nearly the whole compute ceiling on a payload
-    // this size, so these sends run at MAX_COMPUTE_UNIT_LIMIT.
     fn memo(len: usize) -> Instruction {
         Instruction {
             program_id: Pubkey::from_str(MEMO_PROGRAM).expect("memo program id"),
@@ -992,12 +712,275 @@ mod tests {
         }
     }
 
-    // a processed send hands back the last valid height of the blockhash it signed with
+    fn new_ed25519_keypair() -> Keypair {
+        Keypair::from_keypair_bytes(SolanaKeypair::new().to_bytes()).expect("ed25519 keypair")
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedSend {
+        commitment: CommitmentLevel,
+        skip_preflight: bool,
+        last_valid: BlockHeight,
+        is_v2: bool,
+        wire: WireTransaction,
+    }
+
+    #[derive(Default)]
+    struct MockRpcState {
+        last_valid: BlockHeight,
+        v1_simulate_calls: usize,
+        v2_simulate_calls: usize,
+        v1_send_calls: usize,
+        v2_send_calls: usize,
+        simulate_results: VecDeque<Result<SimulationResult, RpcError>>,
+        send_results: VecDeque<Result<(), RpcError>>,
+        recorded_sends: Vec<RecordedSend>,
+    }
+
+    #[derive(Clone)]
+    struct MockWireRpc {
+        state: Arc<Mutex<MockRpcState>>,
+    }
+
+    impl MockWireRpc {
+        fn new(last_valid: u64) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockRpcState {
+                    last_valid: BlockHeight(last_valid),
+                    ..MockRpcState::default()
+                })),
+            }
+        }
+
+        fn push_simulate(&self, result: Result<SimulationResult, RpcError>) {
+            self.state
+                .lock()
+                .expect("lock")
+                .simulate_results
+                .push_back(result);
+        }
+
+        fn push_send_result(&self, result: Result<(), RpcError>) {
+            self.state
+                .lock()
+                .expect("lock")
+                .send_results
+                .push_back(result);
+        }
+
+        fn v1_simulate_calls(&self) -> usize {
+            self.state.lock().expect("lock").v1_simulate_calls
+        }
+
+        fn v2_simulate_calls(&self) -> usize {
+            self.state.lock().expect("lock").v2_simulate_calls
+        }
+
+        fn v1_send_calls(&self) -> usize {
+            self.state.lock().expect("lock").v1_send_calls
+        }
+
+        fn v2_send_calls(&self) -> usize {
+            self.state.lock().expect("lock").v2_send_calls
+        }
+
+        fn recorded_sends(&self) -> Vec<RecordedSend> {
+            self.state.lock().expect("lock").recorded_sends.clone()
+        }
+    }
+
+    #[async_trait]
+    impl Rpc for MockWireRpc {
+        fn commitment(&self) -> CommitmentLevel {
+            CommitmentLevel::Confirmed
+        }
+
+        async fn get_slot(&self) -> Result<u64, RpcError> {
+            Ok(1)
+        }
+
+        async fn get_finalized_slot(&self) -> Result<u64, RpcError> {
+            Ok(1)
+        }
+
+        async fn get_confirmed_slot(&self) -> Result<u64, RpcError> {
+            Ok(1)
+        }
+
+        async fn get_latest_blockhash(&self) -> Result<LatestBlockhash, RpcError> {
+            let last_valid = self.state.lock().expect("lock").last_valid;
+            Ok(LatestBlockhash {
+                hash: Hash::new_unique(),
+                last_valid,
+            })
+        }
+
+        async fn get_genesis_hash(&self) -> Result<Hash, RpcError> {
+            Ok(Hash::default())
+        }
+
+        async fn get_block(&self, _slot: u64) -> Result<Block, RpcError> {
+            Err(RpcError::BlockNotAvailable)
+        }
+
+        async fn get_blocks(&self, _start: u64, _end: u64) -> Result<Vec<u64>, RpcError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_first_available_block(&self) -> Result<u64, RpcError> {
+            Ok(0)
+        }
+
+        async fn get_transaction(
+            &self,
+            txid: &Txid,
+        ) -> Result<EncodedConfirmedTransactionWithStatusMeta, RpcError> {
+            Err(RpcError::TransactionNotFound(*txid))
+        }
+
+        async fn get_block_height(&self) -> Result<u64, RpcError> {
+            Ok(1)
+        }
+
+        async fn get_account(&self, pubkey: &Address) -> Result<Account, RpcError> {
+            Err(RpcError::AccountNotFound(*pubkey))
+        }
+
+        async fn get_account_with_commitment(
+            &self,
+            pubkey: &Address,
+            _commitment: CommitmentLevel,
+            _min_slot: Option<u64>,
+        ) -> Result<Account, RpcError> {
+            Err(RpcError::AccountNotFound(*pubkey))
+        }
+
+        async fn get_multiple_accounts(
+            &self,
+            pubkeys: &[Address],
+        ) -> Result<Vec<Option<Account>>, RpcError> {
+            Ok(vec![None; pubkeys.len()])
+        }
+
+        async fn send_transaction(
+            &self,
+            transaction: &VersionedTransaction,
+        ) -> Result<Txid, RpcError> {
+            let last_valid = self.state.lock().expect("lock").last_valid;
+            self.send_and_confirm_transaction(transaction, last_valid, self.commitment(), true)
+                .await
+        }
+
+        async fn simulate_transaction(
+            &self,
+            _transaction: &VersionedTransaction,
+        ) -> Result<SimulationResult, RpcError> {
+            let mut state = self.state.lock().expect("lock");
+            state.v1_simulate_calls += 1;
+            state
+                .simulate_results
+                .pop_front()
+                .unwrap_or(Ok(SimulationResult {
+                    err: None,
+                    units_consumed: Some(10_000),
+                }))
+        }
+
+        async fn send_and_confirm_transaction(
+            &self,
+            transaction: &VersionedTransaction,
+            last_valid: BlockHeight,
+            commitment: CommitmentLevel,
+            skip_preflight: bool,
+        ) -> Result<Txid, RpcError> {
+            let mut state = self.state.lock().expect("lock");
+            state.v1_send_calls += 1;
+            let wire = WireTransaction::LegacyOrV1(transaction.clone());
+            let txid = wire.txid().expect("v1 txid");
+            state.recorded_sends.push(RecordedSend {
+                commitment,
+                skip_preflight,
+                last_valid,
+                is_v2: false,
+                wire,
+            });
+            if let Some(res) = state.send_results.pop_front() {
+                res?;
+            }
+            Ok(txid)
+        }
+
+        async fn send_wire_transaction(
+            &self,
+            transaction: &WireTransaction,
+        ) -> Result<Txid, RpcError> {
+            let last_valid = self.state.lock().expect("lock").last_valid;
+            self.send_and_confirm_wire_transaction(transaction, last_valid, self.commitment(), true)
+                .await
+        }
+
+        async fn simulate_wire_transaction(
+            &self,
+            transaction: &WireTransaction,
+        ) -> Result<SimulationResult, RpcError> {
+            assert!(transaction.is_v2(), "expected V2 wire transaction");
+            let mut state = self.state.lock().expect("lock");
+            state.v2_simulate_calls += 1;
+            state
+                .simulate_results
+                .pop_front()
+                .unwrap_or(Ok(SimulationResult {
+                    err: None,
+                    units_consumed: Some(25_000),
+                }))
+        }
+
+        async fn send_and_confirm_wire_transaction(
+            &self,
+            transaction: &WireTransaction,
+            last_valid: BlockHeight,
+            commitment: CommitmentLevel,
+            skip_preflight: bool,
+        ) -> Result<Txid, RpcError> {
+            assert!(transaction.is_v2(), "expected V2 wire transaction");
+            let mut state = self.state.lock().expect("lock");
+            state.v2_send_calls += 1;
+            let txid = transaction.txid().expect("v2 txid");
+            state.recorded_sends.push(RecordedSend {
+                commitment,
+                skip_preflight,
+                last_valid,
+                is_v2: true,
+                wire: transaction.clone(),
+            });
+            if let Some(res) = state.send_results.pop_front() {
+                res?;
+            }
+            Ok(txid)
+        }
+
+        async fn get_signature_status(
+            &self,
+            _txid: &Txid,
+        ) -> Result<Option<Result<(), TransactionError>>, RpcError> {
+            Ok(None)
+        }
+
+        async fn wait_for_signature(
+            &self,
+            _sent: &SentTransaction,
+        ) -> Result<Result<(), TransactionError>, RpcError> {
+            Ok(Ok(()))
+        }
+    }
+
+    // A processed send returns the last valid block height it signed with.
     #[tokio::test]
     async fn sent_height() {
         let solana_payer = SolanaKeypair::new();
         let rpc = LiteSvmRpc::new();
-        rpc.airdrop(&solana_payer.pubkey(), 1_000_000_000).expect("airdrop");
+        rpc.airdrop(&solana_payer.pubkey(), 1_000_000_000)
+            .expect("airdrop");
         let client = RpcClient::from_rpc(rpc);
         let payer = Keypair::from_keypair_bytes(solana_payer.to_bytes()).expect("convert payer");
         let recipient = Pubkey::new_unique();
@@ -1019,42 +1002,58 @@ mod tests {
         assert_eq!(sent.last_valid, blockhash.last_valid);
     }
 
-    // A delegate can also pay the fee, and repeated keys must produce only one signature each.
+    // Repeated signers are deduplicated and produce one signature per unique key.
     #[test]
     fn repeated_signers() {
-        let payer = Keypair::from_keypair_bytes(SolanaKeypair::new().to_bytes()).expect("payer");
-        let other = Keypair::from_keypair_bytes(SolanaKeypair::new().to_bytes()).expect("other signer");
+        let payer = new_ed25519_keypair();
+        let other = new_ed25519_keypair();
         for source in [&payer, &other] {
-            let instruction = system_instruction::transfer(&source.pubkey().into(), &Pubkey::new_unique(), 1);
-            let transaction = sign_transaction(
+            let instruction =
+                system_instruction::transfer(&source.pubkey().into(), &Pubkey::new_unique(), 1);
+            let wire = sign_transaction(
                 &payer,
                 &[&payer, source, source],
                 MAX_COMPUTE_UNIT_LIMIT,
                 &[instruction],
                 Hash::default(),
-            ).expect("sign with repeated keys");
+                TxVersion::Auto,
+            )
+            .expect("sign with repeated keys");
 
-            let expected = if source.pubkey() == payer.pubkey() { 1 } else { 2 };
+            let transaction = wire.as_versioned().expect("v1 transaction");
+            let expected = if source.pubkey() == payer.pubkey() {
+                1
+            } else {
+                2
+            };
             assert_eq!(transaction.signatures.len(), expected);
-            transaction.verify_and_hash_message().expect("valid signatures");
+            transaction
+                .verify_and_hash_message()
+                .expect("valid signatures");
         }
     }
 
-    // Sign with no size check, so the validator is the one to refuse.
-    fn sign_unchecked(payer: &Keypair, instruction: Instruction, blockhash: Hash) -> VersionedTransaction {
+    // Sign with no size check so a real validator can reject an oversized payload.
+    fn sign_unchecked(
+        payer: &Keypair,
+        instruction: Instruction,
+        blockhash: Hash,
+    ) -> VersionedTransaction {
         let message = Message::try_compile_with_config(
             &payer.pubkey().into(),
             &[instruction],
             blockhash,
-            transaction_config(MAX_COMPUTE_UNIT_LIMIT),
+            transaction_config(MAX_COMPUTE_UNIT_LIMIT, None),
         )
         .expect("compile");
-        VersionedTransaction::try_new(VersionedMessage::V1(message), &[SolanaSignerAdapter(payer)])
-            .expect("sign")
+        VersionedTransaction::try_new(
+            VersionedMessage::V1(message),
+            &[TypedEd25519SolanaSigner(payer)],
+        )
+        .expect("sign")
     }
 
-    // A v1 transaction of exactly MAX_TRANSACTION_SIZE lands on a real
-    // validator and one byte more is refused. Needs Agave 4.2.2 or later.
+    // A V1 transaction at the size ceiling lands on a local validator and one byte over is refused.
     #[tokio::test]
     #[ignore] // Requires solana-test-validator on 127.0.0.1:8899
     async fn v1_size_boundary() {
@@ -1077,13 +1076,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        let empty = transaction_len(&sign_unchecked(&payer, memo(0), Hash::default()))
-            .expect("measure");
+        let empty = tx_wire_size(&WireTransaction::from(sign_unchecked(
+            &payer,
+            memo(0),
+            Hash::default(),
+        )))
+        .expect("measure");
         let largest = MAX_TRANSACTION_SIZE - empty;
 
-        let fits = sign_transaction(&payer, &[], MAX_COMPUTE_UNIT_LIMIT, &[memo(largest)], Hash::default())
-            .expect("sign largest");
-        assert_eq!(transaction_len(&fits).expect("measure"), MAX_TRANSACTION_SIZE);
+        let fits = sign_transaction(
+            &payer,
+            &[],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[memo(largest)],
+            Hash::default(),
+            TxVersion::Auto,
+        )
+        .expect("sign largest");
+        assert_eq!(tx_wire_size(&fits).expect("measure"), MAX_TRANSACTION_SIZE);
 
         client
             .send_instructions_with_compute_unit_limit(
@@ -1096,13 +1106,19 @@ mod tests {
 
         let blockhash = client.rpc().get_latest_blockhash().await.expect("blockhash");
         let oversized = sign_unchecked(&payer, memo(largest + 1), blockhash.hash);
-        assert_eq!(transaction_len(&oversized).expect("measure"), MAX_TRANSACTION_SIZE + 1);
+        assert_eq!(
+            tx_wire_size(&WireTransaction::from(oversized.clone())).expect("measure"),
+            MAX_TRANSACTION_SIZE + 1
+        );
         let refused = client
             .rpc()
             .send_transaction(&oversized)
             .await
             .expect_err("validator accepted an oversized transaction");
-        assert!(refused.to_string().contains("too large"), "refused for another reason: {refused}");
+        assert!(
+            refused.to_string().contains("too large"),
+            "refused for another reason: {refused}"
+        );
     }
 
     #[tokio::test]
@@ -1118,101 +1134,561 @@ mod tests {
 
         let instruction = system_instruction::transfer(&payer_pubkey, &to, 1000);
 
-        // This would fail without funds, but tests the API
         let result = client.send_instructions(&payer, vec![instruction]).await;
-        // Expected to fail due to insufficient funds
         assert!(result.is_err());
     }
 
-    // sign_v2_transaction with a single ML-DSA-44 payer builds a self-verifying V2 wire tx under 8,192 B
+    // All Ed25519 signers under Auto emit a V1 transaction capped at MAX_TRANSACTION_SIZE.
     #[test]
-    fn sign_v2_single_ml_dsa_44() {
-        use tape_crypto::pq::MlDsa44Keypair;
-        use tape_tx_v2::{SignatureScheme, MAX_V2_TRANSACTION_SIZE};
-
-        let payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
-        let payer_pubkey: Pubkey = payer.address().into();
+    fn dispatch_all_ed25519_auto_emits_v1() {
+        let payer = new_ed25519_keypair();
+        let cosigner = new_ed25519_keypair();
         let recipient = Pubkey::new_unique();
-        let ix = system_instruction::transfer(&payer_pubkey, &recipient, 1_000);
 
-        let wire = sign_v2_transaction(
+        assert_eq!(
+            max_wire_size_for_signers(&payer, &[], TxVersion::Auto),
+            MAX_TRANSACTION_SIZE
+        );
+        assert_eq!(
+            max_wire_size_for_signers(&payer, &[&cosigner], TxVersion::Auto),
+            MAX_TRANSACTION_SIZE
+        );
+
+        let ix = system_instruction::transfer(&cosigner.address().into(), &recipient, 1_000);
+        let wire = sign_transaction(
             &payer,
-            &[&payer],
+            &[&cosigner, &cosigner],
             MAX_COMPUTE_UNIT_LIMIT,
             &[ix],
             Hash::new_unique(),
+            TxVersion::Auto,
         )
-        .expect("sign v2 transaction");
+        .expect("sign ed25519 auto tx");
 
-        assert!(wire.is_v2());
-        let len = wire.len().expect("measure v2 tx");
-        assert!(len <= MAX_V2_TRANSACTION_SIZE);
+        assert!(matches!(wire, WireTransaction::LegacyOrV1(_)));
+        assert!(!wire.is_v2());
+        let v1 = wire.as_versioned().expect("v1 transaction");
+        assert_eq!(v1.signatures.len(), 2);
+        v1.verify_and_hash_message().expect("valid v1 signatures");
+        assert_eq!(
+            tx_wire_size(&wire).expect("tx_wire_size"),
+            wire.to_bytes().expect("wire bytes").len()
+        );
 
-        let v2 = wire.as_v2().expect("v2 transaction");
+        let err = sign_transaction(
+            &payer,
+            &[],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[memo(MAX_TRANSACTION_SIZE)],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect_err("v1 must reject oversized payload");
+        assert!(err.to_string().contains("byte limit"));
+    }
+
+    // Any ML-DSA-44 signer (payer or extra signer) under Auto emits a V2 transaction.
+    #[test]
+    fn dispatch_any_ml_dsa_44_auto_emits_v2() {
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let ed_payer = new_ed25519_keypair();
+        let pq_extra = MlDsa44Keypair::new().expect("ml-dsa-44 extra signer");
+        let recipient = Pubkey::new_unique();
+
+        assert_eq!(
+            max_wire_size_for_signers(&pq_payer, &[], TxVersion::Auto),
+            MAX_V2_TRANSACTION_SIZE
+        );
+        let ix1 = system_instruction::transfer(&pq_payer.address().into(), &recipient, 1_000);
+        let wire1 = sign_transaction(
+            &pq_payer,
+            &[&pq_payer],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix1],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("sign ml-dsa-44 payer auto");
+        assert!(matches!(wire1, WireTransaction::V2(_)));
+        let v2_single = wire1.as_v2().expect("v2");
+        assert_eq!(v2_single.signatures.len(), 1);
+        assert_eq!(
+            v2_single.signatures[0].scheme(),
+            WireSignatureScheme::MlDsa44
+        );
+        v2_single.verify().expect("verify v2");
+        assert!(wire1.txid().expect("txid").v2_hash().is_some());
+        assert_eq!(
+            tx_wire_size(&wire1).expect("wire size"),
+            wire1.to_bytes().expect("wire bytes").len()
+        );
+
+        assert_eq!(
+            max_wire_size_for_signers(&ed_payer, &[&pq_extra], TxVersion::Auto),
+            MAX_V2_TRANSACTION_SIZE
+        );
+        let ix2 = system_instruction::transfer(&pq_extra.address().into(), &recipient, 1_000);
+        let wire2 = sign_transaction(
+            &ed_payer,
+            &[&pq_extra],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix2],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("sign ed payer + ml-dsa-44 extra auto");
+        assert!(matches!(wire2, WireTransaction::V2(_)));
+        let v2 = wire2.as_v2().expect("v2");
+        assert_eq!(v2.signatures.len(), 2);
+        assert_eq!(v2.signatures[0].scheme(), WireSignatureScheme::Ed25519);
+        assert_eq!(v2.signatures[1].scheme(), WireSignatureScheme::MlDsa44);
+        v2.verify().expect("verify ed payer + pq extra v2");
+
+        let large_wire = sign_transaction(
+            &pq_payer,
+            &[],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[memo(2_000)],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("v2 accepts transaction larger than v1 cap");
+        let large_len = tx_wire_size(&large_wire).expect("measure large v2");
+        assert!(large_len > MAX_TRANSACTION_SIZE);
+        assert!(large_len <= MAX_V2_TRANSACTION_SIZE);
+    }
+
+    // Ed25519 signers under TxVersion::V2 emit a verifiable V2 transaction.
+    #[test]
+    fn dispatch_ed25519_v2_emits_v2() {
+        let payer = new_ed25519_keypair();
+        let recipient = Pubkey::new_unique();
+
+        assert_eq!(
+            max_wire_size_for_signers(&payer, &[], TxVersion::V2),
+            MAX_V2_TRANSACTION_SIZE
+        );
+
+        let ix = system_instruction::transfer(&payer.address().into(), &recipient, 1_000);
+        let wire = sign_transaction(
+            &payer,
+            &[],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix],
+            Hash::new_unique(),
+            TxVersion::V2,
+        )
+        .expect("sign ed25519 v2");
+
+        assert!(matches!(wire, WireTransaction::V2(_)));
+        let v2 = wire.as_v2().expect("v2");
         assert_eq!(v2.signatures.len(), 1);
-        assert_eq!(v2.signatures[0].scheme(), SignatureScheme::MlDsa44);
-        v2.verify().expect("self-verify single ml-dsa-44 v2 tx");
+        assert_eq!(v2.signatures[0].scheme(), WireSignatureScheme::Ed25519);
+        v2.verify().expect("verify ed25519-in-v2");
 
-        let encoded = wire.to_base64().expect("encode base64");
-        let decoded = WireTransaction::decode_base64(&encoded, MAX_V2_TRANSACTION_SIZE)
-            .expect("decode base64");
+        let large = sign_transaction(
+            &payer,
+            &[],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[memo(5_000)],
+            Hash::new_unique(),
+            TxVersion::V2,
+        )
+        .expect("v2 accepts payload larger than v1 cap");
+        let large_len = tx_wire_size(&large).expect("measure");
+        assert!(large_len > MAX_TRANSACTION_SIZE);
+        assert!(large_len <= MAX_V2_TRANSACTION_SIZE);
+        large.as_v2().expect("v2").verify().expect("verify large");
+    }
+
+    // Mixed ML-DSA-44 payer + Ed25519 signer under Auto deduplicates and self-verifies.
+    #[test]
+    fn dispatch_mixed_ml_dsa_44_payer_ed25519_signer_auto() {
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let ed_signer = new_ed25519_keypair();
+        let recipient = Pubkey::new_unique();
+
+        let ix = system_instruction::transfer(&ed_signer.address().into(), &recipient, 42);
+        let wire = sign_transaction(
+            &pq_payer,
+            &[&pq_payer, &ed_signer, &ed_signer],
+            MAX_COMPUTE_UNIT_LIMIT,
+            &[ix],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("sign mixed auto");
+
+        assert!(matches!(wire, WireTransaction::V2(_)));
+        let v2 = wire.as_v2().expect("v2");
+        assert_eq!(v2.signatures.len(), 2);
+        assert_eq!(v2.signatures[0].scheme(), WireSignatureScheme::MlDsa44);
+        assert_eq!(v2.signatures[1].scheme(), WireSignatureScheme::Ed25519);
+        v2.verify().expect("verify mixed v2");
+
+        let encoded = wire.to_base64().expect("base64");
+        let decoded =
+            WireTransaction::decode_base64(&encoded, MAX_V2_TRANSACTION_SIZE).expect("decode");
         decoded
             .as_v2()
             .expect("decoded v2")
             .verify()
-            .expect("verify decoded v2 tx");
-        assert!(decoded.txid().expect("txid").v2_hash().is_some());
+            .expect("verify decoded");
     }
 
-    // sign_v2_transaction with mixed ML-DSA-44 + Ed25519 signers deduplicates and self-verifies
+    // Priority fees are encoded in the native v1::Message TransactionConfig without extra instructions.
     #[test]
-    fn sign_v2_mixed_ml_dsa_44_and_ed25519() {
-        use tape_crypto::pq::MlDsa44Keypair;
-        use tape_tx_v2::{SignatureScheme, MAX_V2_TRANSACTION_SIZE};
-
+    fn priority_fee_uses_native_v1_transaction_config() {
+        let ed_payer = new_ed25519_keypair();
         let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
-        let ed_cosigner =
-            Keypair::from_keypair_bytes(SolanaKeypair::new().to_bytes()).expect("ed25519 cosigner");
-        let ed_pubkey: Pubkey = ed_cosigner.address().into();
+        let config = transaction_config(200_000, Some(7_500));
+
+        let v1_wire = sign_transaction_with_config(
+            &ed_payer,
+            &[],
+            config,
+            &[memo(4)],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("sign v1 with priority fee");
+        let v1_tx = v1_wire.as_versioned().expect("v1 tx");
+        assert_eq!(v1_tx.message.instructions().len(), 1);
+        match &v1_tx.message {
+            VersionedMessage::V1(msg) => {
+                assert_eq!(msg.config.priority_fee, Some(7_500));
+                assert_eq!(msg.config.compute_unit_limit, Some(200_000));
+            }
+            other => panic!("expected V1 message, got {other:?}"),
+        }
+
+        let v2_wire = sign_transaction_with_config(
+            &pq_payer,
+            &[],
+            config,
+            &[memo(4)],
+            Hash::new_unique(),
+            TxVersion::Auto,
+        )
+        .expect("sign v2 with priority fee");
+        let v2_tx = v2_wire.as_v2().expect("v2 tx");
+        assert_eq!(v2_tx.message.instructions.len(), 1);
+        assert_eq!(v2_tx.message.config.priority_fee, Some(7_500));
+        assert_eq!(v2_tx.message.config.compute_unit_limit, Some(200_000));
+        v2_tx.verify().expect("verify v2 with priority fee");
+    }
+
+    // Failed pre-send simulation rejects without sending for both V1 and V2.
+    #[tokio::test]
+    async fn simulate_then_send_rejects_failed_simulation_v1_and_v2() {
+        let ed_payer = new_ed25519_keypair();
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let sim_err = TransactionError::InstructionError(0, InstructionError::Custom(0x52));
+
+        // V1 path (Ed25519 + Auto)
+        let rpc_v1 = MockWireRpc::new(500);
+        rpc_v1.push_simulate(Ok(SimulationResult {
+            err: Some(sim_err.clone()),
+            units_consumed: Some(12_345),
+        }));
+        let client_v1 = RpcClient::from_rpc(rpc_v1.clone());
+
+        let err = client_v1
+            .simulate_then_send_with_signers_and_compute_unit_limit(
+                &ed_payer,
+                &[],
+                200_000,
+                vec![memo(8)],
+            )
+            .await
+            .expect_err("failed v1 simulation must reject");
+        assert!(matches!(
+            err,
+            RpcError::Transaction {
+                simulated: true,
+                err: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(rpc_v1.v1_simulate_calls(), 1);
+        assert_eq!(rpc_v1.v2_simulate_calls(), 0);
+        assert_eq!(rpc_v1.v1_send_calls(), 0);
+        assert_eq!(rpc_v1.v2_send_calls(), 0);
+
+        rpc_v1.push_simulate(Ok(SimulationResult {
+            err: None,
+            units_consumed: Some(5_000),
+        }));
+        let txid = client_v1
+            .simulate_then_send_with_compute_unit_limit(&ed_payer, 200_000, vec![memo(8)])
+            .await
+            .expect("passing v1 simulation sends");
+        assert!(txid.v2_hash().is_none());
+        assert_eq!(rpc_v1.v1_simulate_calls(), 2);
+        assert_eq!(rpc_v1.v1_send_calls(), 1);
+        assert_eq!(rpc_v1.v2_send_calls(), 0);
+
+        // V2 path (ML-DSA-44 + Auto)
+        let rpc_v2 = MockWireRpc::new(600);
+        rpc_v2.push_simulate(Ok(SimulationResult {
+            err: Some(sim_err.clone()),
+            units_consumed: Some(20_000),
+        }));
+        let client_v2 = RpcClient::from_rpc(rpc_v2.clone());
+
+        let err = client_v2
+            .simulate_then_send_with_signers_and_compute_unit_limit(
+                &pq_payer,
+                &[],
+                200_000,
+                vec![memo(8)],
+            )
+            .await
+            .expect_err("failed v2 simulation must reject");
+        assert!(matches!(
+            err,
+            RpcError::Transaction {
+                simulated: true,
+                err: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(rpc_v2.v1_simulate_calls(), 0);
+        assert_eq!(rpc_v2.v2_simulate_calls(), 1);
+        assert_eq!(rpc_v2.v1_send_calls(), 0);
+        assert_eq!(rpc_v2.v2_send_calls(), 0);
+
+        rpc_v2.push_simulate(Ok(SimulationResult {
+            err: None,
+            units_consumed: Some(15_000),
+        }));
+        let v2_txid = client_v2
+            .simulate_then_send_with_compute_unit_limit(&pq_payer, 200_000, vec![memo(8)])
+            .await
+            .expect("passing v2 simulation sends");
+        assert!(v2_txid.v2_hash().is_some());
+        assert_eq!(rpc_v2.v2_simulate_calls(), 2);
+        assert_eq!(rpc_v2.v2_send_calls(), 1);
+        assert_eq!(rpc_v2.v1_send_calls(), 0);
+
+        // V2 path via Ed25519 + TxVersion::V2
+        let rpc_force_v2 = MockWireRpc::new(700);
+        rpc_force_v2.push_simulate(Ok(SimulationResult {
+            err: Some(sim_err),
+            units_consumed: Some(9_000),
+        }));
+        let client_force_v2 =
+            RpcClient::from_rpc(rpc_force_v2.clone()).with_tx_version(TxVersion::V2);
+        let err = client_force_v2
+            .simulate_then_send_with_compute_unit_limit(&ed_payer, 200_000, vec![memo(8)])
+            .await
+            .expect_err("failed forced-v2 simulation must reject");
+        assert!(matches!(
+            err,
+            RpcError::Transaction {
+                simulated: true,
+                err: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(rpc_force_v2.v2_simulate_calls(), 1);
+        assert_eq!(rpc_force_v2.v2_send_calls(), 0);
+        assert_eq!(rpc_force_v2.v1_send_calls(), 0);
+    }
+
+    // send_instructions_with_signers_and_compute_unit_limit returns SentTransaction for V1 and V2.
+    #[tokio::test]
+    async fn send_returns_sent_transaction_v1_and_v2() {
+        let ed_payer = new_ed25519_keypair();
+        let ed_extra = new_ed25519_keypair();
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
         let recipient = Pubkey::new_unique();
 
-        let ix = system_instruction::transfer(&ed_pubkey, &recipient, 500);
-        let wire = sign_v2_transaction(
-            &pq_payer,
-            &[&pq_payer, &ed_cosigner, &ed_cosigner],
-            MAX_COMPUTE_UNIT_LIMIT,
-            &[ix],
-            Hash::new_unique(),
-        )
-        .expect("sign mixed v2 transaction");
+        // V1 on LiteSvmRpc
+        let solana_payer = SolanaKeypair::new();
+        let litesvm = LiteSvmRpc::new();
+        litesvm
+            .airdrop(&solana_payer.pubkey(), 1_000_000_000)
+            .expect("airdrop");
+        let litesvm_client = RpcClient::from_rpc(litesvm);
+        let funded_payer =
+            Keypair::from_keypair_bytes(solana_payer.to_bytes()).expect("convert payer");
+        let expected_bh = litesvm_client
+            .rpc()
+            .get_latest_blockhash()
+            .await
+            .expect("blockhash");
+        let transfer =
+            system_instruction::transfer(&funded_payer.address().into(), &recipient, 1_000_000);
+        let sent_litesvm = litesvm_client
+            .send_instructions_with_signers_and_compute_unit_limit(
+                &funded_payer,
+                MAX_COMPUTE_UNIT_LIMIT,
+                vec![transfer],
+                &[],
+                CommitmentLevel::Processed,
+                true,
+            )
+            .await
+            .expect("v1 send lands on litesvm");
+        assert_eq!(sent_litesvm.last_valid, expected_bh.last_valid);
+        assert!(sent_litesvm.txid.v2_hash().is_none());
 
-        assert!(wire.is_v2());
-        let len = wire.len().expect("measure mixed v2 tx");
-        assert!(len <= MAX_V2_TRANSACTION_SIZE);
+        // V1 on MockWireRpc
+        let rpc_v1 = MockWireRpc::new(1234);
+        let client_v1 = RpcClient::from_rpc(rpc_v1.clone()).with_priority_fee(3_000);
+        let ix_v1 = system_instruction::transfer(&ed_extra.address().into(), &recipient, 500);
+        let sent_v1 = client_v1
+            .send_instructions_with_signers_and_compute_unit_limit(
+                &ed_payer,
+                250_000,
+                vec![ix_v1],
+                &[&ed_extra],
+                CommitmentLevel::Processed,
+                false,
+            )
+            .await
+            .expect("v1 send succeeds");
+        assert_eq!(sent_v1.last_valid, BlockHeight(1234));
+        assert!(sent_v1.txid.v2_hash().is_none());
+        let v1_sends = rpc_v1.recorded_sends();
+        assert_eq!(v1_sends.len(), 1);
+        assert!(!v1_sends[0].is_v2);
+        assert_eq!(v1_sends[0].commitment, CommitmentLevel::Processed);
+        assert!(!v1_sends[0].skip_preflight);
+        assert_eq!(v1_sends[0].last_valid, BlockHeight(1234));
+        assert_eq!(v1_sends[0].wire.txid().expect("txid"), sent_v1.txid);
 
-        let v2 = wire.as_v2().expect("v2 transaction");
-        assert_eq!(v2.signatures.len(), 2);
-        assert_eq!(v2.signatures[0].scheme(), SignatureScheme::MlDsa44);
-        assert_eq!(v2.signatures[1].scheme(), SignatureScheme::Ed25519);
-        v2.verify().expect("self-verify mixed v2 tx");
+        // V2 (ML-DSA-44 payer + Ed25519 extra signer + Auto) on MockWireRpc
+        let rpc_v2 = MockWireRpc::new(5678);
+        let client_v2 = RpcClient::from_rpc(rpc_v2.clone()).with_priority_fee(9_000);
+        let ix_v2 = system_instruction::transfer(&ed_extra.address().into(), &recipient, 500);
+        let sent_v2 = client_v2
+            .send_instructions_with_signers_and_compute_unit_limit(
+                &pq_payer,
+                300_000,
+                vec![ix_v2],
+                &[&ed_extra],
+                CommitmentLevel::Processed,
+                true,
+            )
+            .await
+            .expect("v2 send succeeds");
+        assert_eq!(sent_v2.last_valid, BlockHeight(5678));
+        assert!(sent_v2.txid.v2_hash().is_some());
+        let v2_sends = rpc_v2.recorded_sends();
+        assert_eq!(v2_sends.len(), 1);
+        assert!(v2_sends[0].is_v2);
+        assert_eq!(v2_sends[0].commitment, CommitmentLevel::Processed);
+        assert!(v2_sends[0].skip_preflight);
+        assert_eq!(v2_sends[0].last_valid, BlockHeight(5678));
+        assert_eq!(v2_sends[0].wire.txid().expect("txid"), sent_v2.txid);
+        let v2_tx = v2_sends[0].wire.as_v2().expect("v2 tx");
+        assert_eq!(v2_tx.message.config.priority_fee, Some(9_000));
+        assert_eq!(v2_tx.message.config.compute_unit_limit, Some(300_000));
+        v2_tx.verify().expect("recorded v2 tx self-verifies");
+    }
 
-        // Also check Ed25519 payer + ML-DSA-44 cosigner
-        let pq_pubkey: Pubkey = pq_payer.address().into();
-        let ix2 = system_instruction::transfer(&pq_pubkey, &recipient, 500);
-        let wire2 = sign_v2_transaction(
-            &ed_cosigner,
-            &[&pq_payer],
-            MAX_COMPUTE_UNIT_LIMIT,
-            &[ix2],
-            Hash::new_unique(),
-        )
-        .expect("sign ed payer + pq cosigner v2 tx");
+    // simulate_instructions_with_signers_and_compute_unit_limit routes V1 and V2 properly.
+    #[tokio::test]
+    async fn simulate_instructions_dispatches_v1_and_v2() {
+        let ed_payer = new_ed25519_keypair();
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
 
-        let v2_rev = wire2.as_v2().expect("v2 transaction");
-        assert_eq!(v2_rev.signatures.len(), 2);
-        assert_eq!(v2_rev.signatures[0].scheme(), SignatureScheme::Ed25519);
-        assert_eq!(v2_rev.signatures[1].scheme(), SignatureScheme::MlDsa44);
-        assert!(wire2.len().expect("len") <= MAX_V2_TRANSACTION_SIZE);
-        v2_rev.verify().expect("self-verify ed payer + pq cosigner");
+        let rpc = MockWireRpc::new(900);
+        rpc.push_simulate(Ok(SimulationResult {
+            err: None,
+            units_consumed: Some(11_111),
+        }));
+        rpc.push_simulate(Ok(SimulationResult {
+            err: None,
+            units_consumed: Some(22_222),
+        }));
+        let client = RpcClient::from_rpc(rpc.clone());
+
+        let sim_v1 = client
+            .simulate_instructions_with_signers_and_compute_unit_limit(
+                &ed_payer,
+                &[],
+                100_000,
+                vec![memo(4)],
+            )
+            .await
+            .expect("v1 simulate");
+        assert_eq!(sim_v1.units_consumed, Some(11_111));
+        assert_eq!(rpc.v1_simulate_calls(), 1);
+        assert_eq!(rpc.v2_simulate_calls(), 0);
+
+        let sim_v2 = client
+            .simulate_instructions_with_signers_and_compute_unit_limit(
+                &pq_payer,
+                &[],
+                100_000,
+                vec![memo(4)],
+            )
+            .await
+            .expect("v2 simulate");
+        assert_eq!(sim_v2.units_consumed, Some(22_222));
+        assert_eq!(rpc.v1_simulate_calls(), 1);
+        assert_eq!(rpc.v2_simulate_calls(), 1);
+    }
+
+    // Compute budget exhaustion on V2 measures via simulation and resends once.
+    #[tokio::test]
+    async fn send_capped_resends_v2_on_compute_budget_exceeded() {
+        let pq_payer = MlDsa44Keypair::new().expect("ml-dsa-44 payer");
+        let rpc = MockWireRpc::new(999);
+        rpc.push_send_result(Err(RpcError::Transaction {
+            err: Some(TransactionError::InstructionError(
+                0,
+                InstructionError::ComputationalBudgetExceeded,
+            )),
+            message: "Program failed to complete: exceeded CU meter".into(),
+            simulated: false,
+        }));
+        rpc.push_simulate(Ok(SimulationResult {
+            err: None,
+            units_consumed: Some(100_000),
+        }));
+        rpc.push_send_result(Ok(()));
+
+        let client = RpcClient::from_rpc(rpc.clone());
+        let sent = client
+            .send_instructions_with_signers_and_compute_unit_limit(
+                &pq_payer,
+                50_000,
+                vec![memo(8)],
+                &[],
+                CommitmentLevel::Confirmed,
+                true,
+            )
+            .await
+            .expect("v2 resend succeeds");
+
+        assert!(sent.txid.v2_hash().is_some());
+        assert_eq!(rpc.v2_send_calls(), 2);
+        assert_eq!(rpc.v2_simulate_calls(), 1);
+        let sends = rpc.recorded_sends();
+        assert_eq!(
+            sends[0]
+                .wire
+                .as_v2()
+                .expect("v2")
+                .message
+                .config
+                .compute_unit_limit,
+            Some(50_000)
+        );
+        let expected_measured = 100_000 + (100_000 * MEASURED_CU_HEADROOM_PERCENT as u32 / 100);
+        assert_eq!(
+            sends[1]
+                .wire
+                .as_v2()
+                .expect("v2")
+                .message
+                .config
+                .compute_unit_limit,
+            Some(expected_measured)
+        );
     }
 }

@@ -343,7 +343,7 @@ async fn run_async(config: &NodeConfig, args: VoteArgs) -> Result<(), VoteError>
 
 async fn run_propose(config: &NodeConfig, target: VoteTarget) -> Result<(), VoteError> {
     let keypair = config.load_node_keypair()?;
-    let fee_payer: Address = keypair.pubkey().into();
+    let fee_payer = keypair.address();
     let rpc = build_rpc_client(config)?;
     let system = rpc.get_system().await?;
     let current_epoch = system.current_epoch;
@@ -382,8 +382,8 @@ async fn run_propose(config: &NodeConfig, target: VoteTarget) -> Result<(), Vote
 async fn run_vote(config: &NodeConfig, request: VoteRequest) -> Result<(), VoteError> {
     let keypair = config.load_node_keypair()?;
     let vote_keypair = config.load_vote_keypair()?;
-    let node_authority: Address = keypair.pubkey().into();
-    let vote_authority: Address = vote_keypair.pubkey().into();
+    let node_authority = keypair.address();
+    let vote_authority = vote_keypair.address();
     let (signer, _) = node_pda(node_authority);
 
     let rpc = build_rpc_client(config)?;

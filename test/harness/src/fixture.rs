@@ -12,7 +12,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tape_api::program::{exchange, staking, tapedrive, token};
 use tape_crypto::ed25519::Keypair;
-use tape_crypto::signer::Signer as TapeSigner;
+use tape_crypto::Signer;
 use tracing::trace;
 
 #[derive(Clone)]
@@ -169,7 +169,7 @@ impl ChainFixture {
             .collect::<Result<Vec<_>>>()?;
         let signer_refs = signers
             .iter()
-            .map(|signer| signer as &dyn TapeSigner)
+            .map(|signer| signer as &dyn Signer)
             .collect::<Vec<_>>();
         let sig = client
             .send_instructions_with_signers(&payer, instructions, &signer_refs)
@@ -216,7 +216,7 @@ impl ChainFixture {
             .collect::<Result<Vec<_>>>()?;
         let signer_refs = signers
             .iter()
-            .map(|signer| signer as &dyn TapeSigner)
+            .map(|signer| signer as &dyn Signer)
             .collect::<Vec<_>>();
         let sig = client
             .send_instructions_with_signers_and_compute_unit_limit(

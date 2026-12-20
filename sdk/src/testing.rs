@@ -20,8 +20,8 @@ use tape_core::types::{
     ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
 };
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::Keypair;
 use tape_crypto::hash::{hash, Hash};
+use tape_crypto::SigningKey;
 use tape_peer_manager::PeerManager;
 use tape_privacy::keys::read_key::ReadKey;
 use tape_privacy::share::keyring::{
@@ -192,14 +192,14 @@ pub fn share_file(cassette: &TapeKey, tape: &Tape, file: &[u8]) -> ReadKey {
 }
 
 fn share_scope(cassette: &TapeKey, tape: &Tape, path: &[u8], is_folder: bool) -> ReadKey {
-    let reader = Keypair::new(&mut rand::thread_rng());
+    let reader = SigningKey::generate_ed25519().expect("reader");
     let enc = cassette
         .encryption_key()
         .expect("enc")
         .expect("cassette has encryption key");
     let encryption_index = u16::try_from(tape.encryption_index).expect("encryption_index fits u16");
     let keyring = build_keyring(
-        cassette.keypair(),
+        cassette.signing_key(),
         &enc,
         cassette.address(),
         tape.id.as_u64(),
@@ -207,7 +207,7 @@ fn share_scope(cassette: &TapeKey, tape: &Tape, path: &[u8], is_folder: bool) ->
         encryption_index,
         path,
         is_folder,
-        &[ReaderEncryptionKey::from_keypair(&reader)],
+        &[ReaderEncryptionKey::from_signing_key(&reader)],
     )
     .expect("build keyring");
     let header = KeyringHeader::unpack(&keyring).expect("header");
@@ -220,7 +220,7 @@ fn share_scope(cassette: &TapeKey, tape: &Tape, path: &[u8], is_folder: bool) ->
         tape.rewind_count,
         encryption_index,
         header.scope_hash,
-        cassette.pubkey().address(),
+        cassette.authority(),
         Address::default(),
     )
     .expect("decrypt keyring")

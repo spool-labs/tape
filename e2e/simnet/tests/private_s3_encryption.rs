@@ -16,7 +16,6 @@ use tape_core::tape::TapeFlags;
 use tape_core::track::types::{KeyKind, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::hash;
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, SimnetScenario, TAPENET_GROUP_SIZE, TestGateway,
@@ -412,14 +411,14 @@ async fn private_s3_encryption_inner() {
     gateway.s3_config_mut().max_buffered_bytes = BUFFER_LIMIT_BYTES;
 
     // The vault is reserved private, so every write to it lands private. The shelf is an ordinary tape, where an upload marks its own object.
-    let vault_key = TapeKey::generate();
-    let shelf_key = TapeKey::generate();
+    let vault_key = TapeKey::generate_ed25519().expect("tape key");
+    let shelf_key = TapeKey::generate_ed25519().expect("tape key");
     let vault = vault_key.address();
     let shelf = shelf_key.address();
     let key_folder = tempdir().expect("key folder");
     for (file, cassette) in [("vault.key", &vault_key), ("shelf.key", &shelf_key)] {
         let path = key_folder.path().join(file);
-        let encryption_key = EncryptionKey::from_cassette(cassette.keypair().secret_key())
+        let encryption_key = EncryptionKey::from_signing_key(cassette.signing_key())
             .expect("the cassette's encryption key");
         save_encryption_key(&encryption_key, &path).expect("save the key file");
         gateway
@@ -734,7 +733,7 @@ async fn assert_shared_folder(
     cassette: &TapeKey,
     tape: &Tape,
 ) {
-    let identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("reader"));
     owner
         .register_reader(&identity)
         .await
@@ -743,7 +742,7 @@ async fn assert_shared_folder(
         .share(
             cassette,
             SHARED_FOLDER.as_bytes(),
-            identity.pubkey().address(),
+            identity.address(),
             SHARE_TTL,
         )
         .await
@@ -1052,12 +1051,9 @@ fn common_prefixes(xml: &str) -> Vec<String> {
 
 /// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
 fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(
-        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
-            .expect("copy cassette keypair"),
-    );
-
-    scenario.reader_sdk(identity).expect("operator sdk")
+    scenario
+        .reader_sdk(Arc::new(cassette.signing_key().clone()))
+        .expect("operator sdk")
 }
 
 /// Wait until the gateway's store holds the tape, so its writes know whether the tape is private

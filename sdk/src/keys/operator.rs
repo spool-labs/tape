@@ -2,7 +2,7 @@
 
 use tape_api::state::Tape;
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::{Keypair, Pubkey};
+use tape_crypto::SigningKey;
 use tape_privacy::errors::PrivacyError;
 use tape_privacy::keys::encryption_key::EncryptionKey;
 use tape_privacy::keys::read_key::ReadKey;
@@ -11,11 +11,13 @@ use crate::keys::tape_key::TapeKey;
 
 /// An identity authorized to operate (write and delete tracks) on a tape.
 pub trait TapeOperator: Send + Sync {
-    /// Keypair that signs track instructions for this tape.
-    fn keypair(&self) -> &Keypair;
+    /// Signing key for track instructions on this tape.
+    fn signing_key(&self) -> &SigningKey;
 
-    /// Operator pubkey placed in the instruction's signer slot.
-    fn pubkey(&self) -> Pubkey;
+    /// Operator authority address placed in the instruction's signer slot.
+    fn authority(&self) -> Address {
+        self.signing_key().address()
+    }
 
     /// On-chain address of the tape being operated on.
     fn address(&self) -> Address;
@@ -44,19 +46,14 @@ pub trait TapeOperator: Send + Sync {
 }
 
 impl TapeOperator for TapeKey {
-    fn keypair(&self) -> &Keypair {
-        TapeKey::keypair(self)
-    }
-
-    fn pubkey(&self) -> Pubkey {
-        TapeKey::pubkey(self)
+    fn signing_key(&self) -> &SigningKey {
+        TapeKey::signing_key(self)
     }
 
     fn address(&self) -> Address {
         TapeKey::address(self)
     }
 
-    /// The cassette derives or holds the tape's encryption key
     fn encryption_key(&self) -> Result<Option<EncryptionKey>, PrivacyError> {
         Ok(Some(self.get_encryption_key()?))
     }
@@ -64,16 +61,16 @@ impl TapeOperator for TapeKey {
 
 /// A delegate authorized to write to a tape it does not own.
 pub struct TapeDelegate {
-    signing_key: Keypair,
+    signing_key: SigningKey,
     tape: Address,
     encryption_key: Option<EncryptionKey>,
 }
 
 impl TapeDelegate {
-    /// Bind a delegate keypair to the tape it may operate on.
-    pub fn new(keypair: Keypair, tape: Address) -> Self {
+    /// Bind a delegate signing key to the tape it may operate on.
+    pub fn new(signing_key: impl Into<SigningKey>, tape: Address) -> Self {
         Self {
-            signing_key: keypair,
+            signing_key: signing_key.into(),
             tape,
             encryption_key: None,
         }
@@ -84,26 +81,21 @@ impl TapeDelegate {
         self.tape
     }
 
-    /// Hold the tape's encryption key, so this delegate's private writes are encrypted
+    /// Hold the tape's encryption key so this delegate's private writes are encrypted.
     pub fn set_encryption_key(&mut self, key: EncryptionKey) {
         self.encryption_key = Some(key);
     }
 }
 
 impl TapeOperator for TapeDelegate {
-    fn keypair(&self) -> &Keypair {
+    fn signing_key(&self) -> &SigningKey {
         &self.signing_key
-    }
-
-    fn pubkey(&self) -> Pubkey {
-        self.signing_key.pubkey()
     }
 
     fn address(&self) -> Address {
         self.tape
     }
 
-    /// A delegate holds no cassette, so it has an encryption key only once one was supplied
     fn encryption_key(&self) -> Result<Option<EncryptionKey>, PrivacyError> {
         Ok(self.encryption_key.clone())
     }
@@ -115,6 +107,7 @@ mod tests {
 
     use bytemuck::Zeroable;
     use tape_core::types::TapeNumber;
+    use tape_crypto::SignatureScheme;
     use tape_privacy::keys::encryption_key::ENCRYPTION_KEY_BYTES;
 
     const NAME: &[u8] = b"notes/a.txt";
@@ -141,32 +134,33 @@ mod tests {
             .expect("encrypt")
     }
 
-    // operator trait matches TapeKey's inherent accessors
     #[test]
     fn operator_accessors() {
-        let key = TapeKey::generate();
-        let operator: &dyn TapeOperator = &key;
-        assert_eq!(operator.pubkey(), key.pubkey());
-        assert_eq!(operator.address(), key.address());
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let key = TapeKey::generate(scheme).expect("generate");
+            let operator: &dyn TapeOperator = &key;
+            assert_eq!(operator.authority(), key.authority());
+            assert_eq!(operator.address(), key.address());
+        }
     }
 
-    // delegate signs with its own pubkey but targets the owner's tape
     #[test]
     fn delegate_identity() {
-        let owner = TapeKey::generate();
-        let delegate_keypair = Keypair::new(&mut rand::thread_rng());
-        let delegate_pubkey = delegate_keypair.pubkey();
-        let delegate = TapeDelegate::new(delegate_keypair, owner.address());
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let owner = TapeKey::generate(scheme).expect("owner");
+            let delegate_key = SigningKey::generate(scheme).expect("delegate");
+            let delegate_addr = delegate_key.address();
+            let delegate = TapeDelegate::new(delegate_key, owner.address());
 
-        assert_eq!(delegate.pubkey(), delegate_pubkey);
-        assert_eq!(delegate.address(), owner.address());
-        assert_ne!(delegate.pubkey(), owner.pubkey());
+            assert_eq!(delegate.authority(), delegate_addr);
+            assert_eq!(delegate.address(), owner.address());
+            assert_ne!(delegate.authority(), owner.authority());
+        }
     }
 
-    // one cassette gives the same read key every time, and a supplied encryption key replaces it
     #[test]
     fn cassette_read_key() {
-        let mut owner = TapeKey::generate();
+        let mut owner = TapeKey::generate_ed25519().expect("owner");
         let from_cassette = stored_name(&owner);
 
         assert_eq!(stored_name(&owner), from_cassette);
@@ -176,13 +170,12 @@ mod tests {
         assert_ne!(stored_name(&owner), from_cassette);
     }
 
-    // a delegate has a read key only once it holds the encryption key, and it then matches the owner's
     #[test]
     fn delegate_read_key() {
-        let mut owner = TapeKey::generate();
+        let mut owner = TapeKey::generate_ml_dsa_44().expect("owner");
         owner.set_encryption_key(supplied_key());
-        let delegate_keypair = Keypair::new(&mut rand::thread_rng());
-        let mut delegate = TapeDelegate::new(delegate_keypair, owner.address());
+        let delegate_key = SigningKey::generate_ml_dsa_44().expect("delegate");
+        let mut delegate = TapeDelegate::new(delegate_key, owner.address());
         let tape = sample_tape();
 
         assert!(delegate.encryption_key().expect("enc").is_none());

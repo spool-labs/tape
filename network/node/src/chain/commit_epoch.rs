@@ -12,7 +12,7 @@ use crate::context::NodeContext;
 pub async fn submit_commit_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let current_epoch = ctx.state().epoch();
     let ix = build_commit_epoch_ix(fee_payer, current_epoch);
 

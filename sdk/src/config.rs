@@ -8,7 +8,7 @@ use tape_protocol::api::ReadAuth;
 pub const DEFAULT_QUERY_FAN_OUT: usize = 3;
 
 /// Read pacing knobs and optional signed read authorization; defaults are the tuned fast path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
     /// In-flight slice downloads per track read. Anything above `k` is a hedge
     /// against a slow node; below `k` splits one wave into several. Unset

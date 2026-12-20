@@ -413,7 +413,7 @@ mod tests {
     }
 
     fn tape_keys() -> TapeKeys {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let enc_key = cassette
             .encryption_key()
             .expect("derive encryption key")

@@ -106,7 +106,8 @@ pub fn hash_level_into(nodes: &[Hash], out: &mut [Hash]) {
         let mut staged = [[0u8; RIGHT_SEGMENT_LEN]; RUN];
 
         for (pairs, digests) in nodes.chunks(RUN * 2).zip(out.chunks_mut(RUN)) {
-            for (segment, pair) in staged.iter_mut().zip(pairs.chunks_exact(2)) {
+            let (pair_chunks, _) = pairs.as_chunks::<2>();
+            for (segment, pair) in staged.iter_mut().zip(pair_chunks.iter()) {
                 segment[..RIGHT_LABEL.len()].copy_from_slice(RIGHT_LABEL);
                 segment[RIGHT_LABEL.len()..].copy_from_slice(pair[1].as_ref());
             }
@@ -114,7 +115,7 @@ pub fn hash_level_into(nodes: &[Hash], out: &mut [Hash]) {
             let mut messages = [tape_sha256::Message::new(&[]); RUN];
             for ((message, pair), right) in messages
                 .iter_mut()
-                .zip(pairs.chunks_exact(2))
+                .zip(pair_chunks.iter())
                 .zip(staged.iter())
             {
                 *message = tape_sha256::Message::pair(LEFT_LABEL, pair[0].as_ref(), right);
@@ -604,14 +605,10 @@ pub fn compute_path(proof: &[Hash], leaf: Hash, index: u64, height: usize) -> Ve
     let mut computed_path = Vec::with_capacity(height + 1);
     let mut computed_hash = leaf;
     let mut idx = index;
-    let mut proof_idx = 0;
 
     computed_path.push(computed_hash);
 
-    for _ in 0..height {
-        let sibling = proof[proof_idx];
-        proof_idx += 1;
-
+    for &sibling in &proof[..height] {
         if (idx & 1) == 0 {
             computed_hash = hash_pair(computed_hash, sibling);
         } else {
@@ -743,7 +740,9 @@ mod tests {
                 .collect();
 
             let serial: Vec<Hash> = nodes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| hash_pair(pair[0], pair[1]))
                 .collect();
             assert_eq!(hash_level(&nodes), serial, "pairs {pairs}");
@@ -1223,7 +1222,7 @@ mod tests {
     #[test]
     fn empty_roots() {
         for height in 0..MAX_MERKLE_TREE_HEIGHT {
-            let mut node = hash_leaf(&vec![]);
+            let mut node = hash_leaf(&[]);
             for _ in 0..height {
                 node = hash_pair(node, node);
             }

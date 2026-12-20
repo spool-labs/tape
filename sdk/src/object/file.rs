@@ -199,7 +199,7 @@ mod tests {
     async fn missing_file() {
         let cluster = Cluster::new();
         let private = private_client();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let missing = Path::new("no-such-file");
 
         let given = cluster
@@ -219,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn long_name() {
         let private = private_client();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let long = vec![b'a'; MAX_NAME_LEN];
         let missing = Path::new("no-such-file");
 
@@ -237,7 +237,7 @@ mod tests {
     #[tokio::test]
     async fn long_plain_name() {
         let cluster = Cluster::new();
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let fitting = vec![b'a'; MAX_NAME_LEN];
         let long = vec![b'a'; MAX_NAME_LEN + 1];
         let missing = Path::new("no-such-file");

@@ -9,7 +9,6 @@ use tape_chain_harness::TEST_MAX_EPOCH_DURATION;
 use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags};
 use tape_core::types::{BasisPoints, ContentType, StorageUnits};
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::Keypair as CryptoKeypair;
 use tape_crypto::hash::{hash, Hash};
 use tape_e2e_simnet::{
     NodeRuntimeMode, SimnetBuilder, TAPENET_GROUP_SIZE, run_simnet_test,
@@ -93,7 +92,7 @@ async fn private_path_token_inner() {
     assert_eq!(epoch, 2, "expected epoch 2");
 
     let owner = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let tape = bucket.address();
     let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
@@ -161,13 +160,13 @@ async fn private_path_token_inner() {
     assert_eq!(by_name.address(), receipt.manifest, "the lookup by name should give the file track");
     assert_eq!(by_name.key_kind_enum(), Some(KeyKind::Name));
 
-    let folder_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let folder_identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("folder identity"));
     owner
         .register_reader(&folder_identity)
         .await
         .expect("register folder reader PQ key");
     let folder_share = owner
-        .share(&bucket, FOLDER.as_bytes(), folder_identity.pubkey().address(), SHARE_TTL)
+        .share(&bucket, FOLDER.as_bytes(), folder_identity.address(), SHARE_TTL)
         .await
         .expect("share the folder");
     harness
@@ -214,13 +213,13 @@ async fn private_path_token_inner() {
     assert!(is_refused(&folder_reader.read(&loose_track).await));
     assert!(is_refused(&read_track(&folder_reader, &loose_track, &stored_file).await));
 
-    let file_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let file_identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("file identity"));
     owner
         .register_reader(&file_identity)
         .await
         .expect("register file reader PQ key");
     let file_share = owner
-        .share(&bucket, FILE.as_bytes(), file_identity.pubkey().address(), SHARE_TTL)
+        .share(&bucket, FILE.as_bytes(), file_identity.address(), SHARE_TTL)
         .await
         .expect("share the file");
     harness

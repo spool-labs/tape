@@ -16,7 +16,10 @@ pub mod utils;
 pub use crate::compute::{CLOSE_READER_CU, REGISTER_READER_CU};
 pub use crate::instruction::{build_close_reader_ix, build_register_reader_ix};
 pub use crate::program::tapedrive::reader_pda;
-pub use crate::state::{Reader, MLKEM768_EK_BYTES, READER_ALG_MLKEM768};
+pub use crate::state::{
+    Reader, MLKEM768_EK_BYTES, MLKEM768_X25519_EK_BYTES, READER_ALG_MLKEM768,
+    READER_ALG_MLKEM768_X25519, X25519_PK_BYTES,
+};
 
 pub mod prelude {
     pub use tape_core::prelude::*;
@@ -66,7 +69,10 @@ pub mod prelude {
         Treasury,
         Vote,
         MLKEM768_EK_BYTES,
+        MLKEM768_X25519_EK_BYTES,
         READER_ALG_MLKEM768,
+        READER_ALG_MLKEM768_X25519,
+        X25519_PK_BYTES,
     };
     pub use crate::compute::{CLOSE_READER_CU, REGISTER_READER_CU};
     pub use crate::instruction::{build_close_reader_ix, build_register_reader_ix};

@@ -26,8 +26,8 @@ use solana_hash::Hash as Blockhash;
 
 use tape_api::program::prelude::*;
 use tape_crypto::merkle::{create_proof_from_leaf_hashes, root_from_leaf_hashes};
-use tape_crypto::signer::Signer;
-use tape_rpc_client::{sign_transaction, transaction_len, MAX_TRANSACTION_SIZE};
+use tape_crypto::Signer;
+use tape_rpc_client::{sign_transaction, tx_wire_size, TxVersion, MAX_TRANSACTION_SIZE};
 use tape_test::*;
 
 /// The program asks for no larger heap, so every instruction gets this much.
@@ -203,10 +203,11 @@ fn get_transaction_len(case: &Case) -> usize {
         case.budget,
         slice::from_ref(&case.ix),
         Blockhash::default(),
+        TxVersion::Auto,
     )
     .expect("a transaction inside the size limit");
 
-    transaction_len(&transaction).expect("transaction size")
+    tx_wire_size(&transaction).expect("transaction size")
 }
 
 // cargo test-sbf drops the test's stdout, so the table goes to stderr

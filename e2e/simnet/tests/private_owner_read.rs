@@ -107,7 +107,7 @@ async fn private_owner_read_inner() {
     assert_eq!(epoch, 2, "expected epoch 2");
 
     let owner = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let tape = bucket.address();
     let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(96), RESERVE_EPOCHS)
@@ -195,7 +195,7 @@ async fn private_owner_read_inner() {
     assert!(read_private(&owner, &read_key, PAGE_NAME).await.is_err());
 
     // a stranger presenting another mTLS identity is refused even with the read key
-    let stranger = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let stranger = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("stranger"));
     let borrowed = scenario.reader_sdk(stranger).expect("stranger sdk");
     assert!(read_private(&borrowed, &read_key, PAGE_NAME).await.is_err());
 
@@ -580,10 +580,7 @@ async fn read_track(client: &Client, read_key: &ReadKey, track: &Address, name: 
 
 /// Build a read client presenting the tape authority's own key over mTLS (direct operator access)
 fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(
-        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
-            .expect("copy cassette keypair"),
-    );
-
-    scenario.reader_sdk(identity).expect("operator sdk")
+    scenario
+        .reader_sdk(Arc::new(cassette.signing_key().clone()))
+        .expect("operator sdk")
 }

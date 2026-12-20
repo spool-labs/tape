@@ -115,7 +115,7 @@ async fn staked_gateway_inner() {
     let reserve_capacity =
         StorageUnits::from_bytes((data.len() + stream_data.len()) as u64) + StorageUnits::mb(4);
     let writer = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     writer
         .reserve(&tape_key, reserve_capacity, 4)
         .await

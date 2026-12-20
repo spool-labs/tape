@@ -12,8 +12,10 @@ use rand::RngCore;
 use zeroize::Zeroizing;
 
 use tape_crypto::address::Address;
-use tape_crypto::ed25519::{Keypair, Pubkey, Signature};
+use tape_crypto::ed25519::consts::ED25519_SIG_LEN;
 use tape_crypto::hash::{hash, Hash, HASH_BYTES};
+use tape_crypto::ml_dsa::consts::{ML_DSA_44_BUMP_LEN, ML_DSA_44_PUBKEY_LEN, ML_DSA_44_SIG_LEN};
+use tape_crypto::{SignatureScheme, Signer, SigningKey, TypedSignatureData};
 
 use crate::keys::encryption_key::{EncryptionKey, KeyringOwnerKey};
 use crate::keys::path_key::{
@@ -24,12 +26,13 @@ use crate::names::name::encrypt_name;
 use crate::object::content_key::ContentKey;
 use crate::share::errors::ShareError;
 use crate::share::lock::{
-    decrypt_key, encrypt_key, reader_mlkem_encapsulation_key, LOCK_BYTES, LOCK_KEY_BYTES,
-    LOCK_NONCE_BYTES, LOCK_TAG_BYTES, MLKEM768_EK_BYTES,
+    decrypt_key, decrypt_key_legacy_ed25519, encrypt_key, reader_mlkem_encapsulation_key,
+    reader_x25519_public_key, validate_hybrid_public_key, LOCK_BYTES, LOCK_KEY_BYTES,
+    LOCK_NONCE_BYTES, LOCK_TAG_BYTES, MLKEM768_EK_BYTES, X25519_KEY_BYTES,
 };
 use crate::share::lock_secret::LockSecret;
 
-/// Every keyring starts with these 8 bytes
+/// Every keyring starts with these marker bytes
 pub const KEYRING_MARKER: &[u8; 8] = b"TDKEY1\0\0";
 
 /// Supported keyring binary format version
@@ -38,12 +41,21 @@ pub const KEYRING_VERSION: u8 = 1;
 /// Ed25519 signature algorithm tag
 pub const SIG_ALG_ED25519: u8 = 1;
 
-/// Hybrid ML-KEM-768 + X25519 + HKDF-SHA256 + AES-256-GCM key encryption algorithm tag.
+/// ML-DSA-44 signature algorithm tag
+pub const SIG_ALG_ML_DSA_44: u8 = 2;
+
+/// Legacy hybrid ML-KEM-768 and Ed25519-converted X25519 key encryption tag.
 ///
-/// Tag `1` (legacy classical X25519-only) is retired and never accepted.
+/// Accepted on decryption for Ed25519 readers; new keyrings write
+/// `KEY_ALG_MLKEM768_X25519_HYBRID`.
 pub const KEY_ALG_MLKEM768_X25519_AES256GCM: u8 = 2;
 
-/// Domain separation prefix covered by the keyring Ed25519 signature
+/// Unified hybrid ML-KEM-768 and seed-derived X25519 key encryption tag.
+///
+/// Works identically for Ed25519 and ML-DSA-44 readers.
+pub const KEY_ALG_MLKEM768_X25519_HYBRID: u8 = 3;
+
+/// Domain separation prefix covered by the keyring signature
 pub const KEYRING_SIG_DOMAIN: &[u8; 10] = b"KEYRING_V1";
 
 /// Size of a packed `KeyringHeader` in bytes
@@ -52,18 +64,21 @@ pub const KEYRING_HEADER_BYTES: usize = 124;
 /// Size of the random keyring key in bytes
 pub const KEYRING_KEY_BYTES: usize = LOCK_KEY_BYTES;
 
-/// Size of the owner-encrypted keyring key in bytes: 12B nonce + 32B ciphertext + 16B tag
+/// Size of the owner-encrypted keyring key (nonce, ciphertext, and tag)
 pub const OWNER_ENCRYPTED_KEYRING_KEY_BYTES: usize =
     LOCK_NONCE_BYTES + KEYRING_KEY_BYTES + LOCK_TAG_BYTES;
 
 /// Size of the trailing Ed25519 signature in bytes
-pub const KEYRING_SIGNATURE_BYTES: usize = Signature::LEN;
+pub const KEYRING_SIGNATURE_BYTES: usize = SignatureScheme::Ed25519.data_len();
+
+/// Size of the trailing ML-DSA-44 signature payload (`bump || public_key || signature`)
+pub const KEYRING_ML_DSA_44_SIGNATURE_BYTES: usize = SignatureScheme::MlDsa44.data_len();
 
 const ADDRESS_BYTES: usize = 32;
 const ENTRY_AAD_BYTES: usize = KEYRING_HEADER_BYTES + ADDRESS_BYTES + 1;
 const MIN_SCOPE_CT_BYTES: usize = LOCK_NONCE_BYTES + LOCK_TAG_BYTES;
 
-/// Fixed 124-byte authenticated header at the front of every keyring
+/// Fixed authenticated header at the front of every keyring
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyringHeader {
     pub keyring_version: u8,
@@ -77,7 +92,7 @@ pub struct KeyringHeader {
 }
 
 impl KeyringHeader {
-    /// Serialize the header into its canonical 124-byte wire representation
+    /// Serialize the header into its canonical wire representation
     pub fn pack(&self) -> [u8; KEYRING_HEADER_BYTES] {
         let mut out = [0u8; KEYRING_HEADER_BYTES];
         out[0..8].copy_from_slice(KEYRING_MARKER);
@@ -92,7 +107,7 @@ impl KeyringHeader {
         out
     }
 
-    /// Parse and validate a 124-byte keyring header
+    /// Parse and validate a packed keyring header
     pub fn unpack(bytes: &[u8]) -> Result<Self, ShareError> {
         let raw = bytes
             .first_chunk::<KEYRING_HEADER_BYTES>()
@@ -110,9 +125,7 @@ impl KeyringHeader {
         }
 
         let sig_alg = raw[9];
-        if sig_alg != SIG_ALG_ED25519 {
-            return Err(ShareError::BadSigAlg { alg: sig_alg });
-        }
+        scheme_for_sig_alg(sig_alg)?;
 
         let encryption_index = u16::from_le_bytes([raw[10], raw[11]]);
 
@@ -157,26 +170,38 @@ pub struct OwnerKeyringInfo {
     pub encryption_index: u16,
     /// `hash(encrypted_scope.as_bytes())`
     pub scope_hash: Hash,
-    /// Signer pubkey recorded in the keyring header
+    /// Signer address recorded in the keyring header
     pub signer: Address,
     /// Sorted reader addresses present in the keyring
     pub readers: Vec<Address>,
 }
 
-/// A reader's Ed25519 identity paired with their ML-KEM-768 encapsulation key.
+/// A reader's on-chain address paired with their hybrid ML-KEM-768 and X25519 public keys.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReaderEncryptionKey {
-    pub reader: Pubkey,
+    pub reader: Address,
     pub ml_kem_ek: [u8; MLKEM768_EK_BYTES],
+    pub x25519_pk: [u8; X25519_KEY_BYTES],
 }
 
 impl ReaderEncryptionKey {
-    /// Derive a reader's public encryption keys from their Ed25519 keypair.
-    pub fn from_keypair(keypair: &Keypair) -> Self {
+    /// Derive a reader's public encryption keys from their signing key.
+    pub fn from_signing_key(key: &SigningKey) -> Self {
         Self {
-            reader: keypair.pubkey(),
-            ml_kem_ek: reader_mlkem_encapsulation_key(keypair),
+            reader: key.address(),
+            ml_kem_ek: reader_mlkem_encapsulation_key(key),
+            x25519_pk: reader_x25519_public_key(key),
         }
+    }
+
+    /// Parse and validate a reader's packed hybrid public key bytes.
+    pub fn from_hybrid_bytes(reader: Address, bytes: &[u8]) -> Result<Self, ShareError> {
+        let (ml_kem_ek, x25519_pk) = validate_hybrid_public_key(bytes)?;
+        Ok(Self {
+            reader,
+            ml_kem_ek,
+            x25519_pk,
+        })
     }
 }
 
@@ -230,7 +255,7 @@ pub fn encrypt_scope(
 /// and signs the keyring with `signer`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_keyring(
-    signer: &Keypair,
+    signer: &dyn Signer,
     encryption_key: &EncryptionKey,
     tape: Address,
     tape_number: u64,
@@ -286,7 +311,7 @@ pub fn build_keyring(
 /// `reader_secrets.len() == sorted_readers.len()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_keyring_with_randomness(
-    signer: &Keypair,
+    signer: &dyn Signer,
     encryption_key: &EncryptionKey,
     tape: Address,
     tape_number: u64,
@@ -303,6 +328,10 @@ pub(crate) fn build_keyring_with_randomness(
     if sorted_readers.len() != reader_secrets.len() {
         return Err(ShareError::Malformed);
     }
+
+    let scheme = SignatureScheme::try_from(signer.scheme())
+        .map_err(|_| ShareError::BadSigAlg { alg: signer.scheme() })?;
+    let sig_alg = sig_alg_for_scheme(scheme);
 
     let names_top = encryption_key.names_top_key(&tape)?;
     let (normalized_path, encrypted_scope, scope_hash) =
@@ -338,13 +367,13 @@ pub(crate) fn build_keyring_with_randomness(
 
     let header = KeyringHeader {
         keyring_version: KEYRING_VERSION,
-        sig_alg: SIG_ALG_ED25519,
+        sig_alg,
         encryption_index,
         tape,
         tape_number,
         tape_rewind_count,
         scope_hash,
-        signer: signer.pubkey().address(),
+        signer: signer.address(),
     };
     let header_bytes = header.pack();
 
@@ -381,7 +410,7 @@ pub(crate) fn build_keyring_with_randomness(
         + sorted_readers.len() * entry_wire_size
         + 4
         + scope_ciphertext.len()
-        + KEYRING_SIGNATURE_BYTES;
+        + scheme.data_len();
     let mut out = Vec::with_capacity(total_capacity);
 
     out.extend_from_slice(&header_bytes);
@@ -389,15 +418,15 @@ pub(crate) fn build_keyring_with_randomness(
     out.extend_from_slice(&entries_count.to_le_bytes());
 
     for (reader_key, secret) in sorted_readers.iter().zip(reader_secrets) {
-        let reader_addr = reader_key.reader.address();
+        let reader_addr = reader_key.reader;
         let aad = entry_aad(
             &header_bytes,
             &reader_addr,
-            KEY_ALG_MLKEM768_X25519_AES256GCM,
+            KEY_ALG_MLKEM768_X25519_HYBRID,
         );
         let encrypted = encrypt_key(
             &keyring_key,
-            &reader_key.reader,
+            &reader_key.x25519_pk,
             &reader_key.ml_kem_ek,
             &aad,
             secret,
@@ -406,7 +435,7 @@ pub(crate) fn build_keyring_with_randomness(
             u16::try_from(encrypted.len()).or(Err(ShareError::Malformed))?;
 
         out.extend_from_slice(reader_addr.as_bytes());
-        out.push(KEY_ALG_MLKEM768_X25519_AES256GCM);
+        out.push(KEY_ALG_MLKEM768_X25519_HYBRID);
         out.extend_from_slice(&encrypted_len.to_le_bytes());
         out.extend_from_slice(&encrypted);
     }
@@ -414,8 +443,8 @@ pub(crate) fn build_keyring_with_randomness(
     out.extend_from_slice(&scope_ct_len.to_le_bytes());
     out.extend_from_slice(&scope_ciphertext);
 
-    let sig = sign_keyring_payload(signer, &out);
-    out.extend_from_slice(&sig.to_bytes());
+    let sig_body = sign_keyring_payload(signer, scheme, &out)?;
+    out.extend_from_slice(&sig_body);
 
     Ok(out)
 }
@@ -427,7 +456,7 @@ pub(crate) fn build_keyring_with_randomness(
 /// 2. Verifies header matches `(expected_tape, expected_tape_number,
 ///    expected_tape_rewind_count, expected_encryption_index, expected_scope_hash)`.
 /// 3. Verifies `header.signer` is `tape_authority` or non-default `tape_delegate`.
-/// 4. Verifies Ed25519 signature over `KEYRING_V1 || payload`.
+/// 4. Verifies Ed25519 or ML-DSA-44 signature over `KEYRING_V1 || payload`.
 /// 5. Decrypts `reader`'s entry, decrypts `ScopeInfo`, verifies
 ///    `hash(encrypted_scope) == expected_scope_hash` and
 ///    `content_keys.len() == encryption_index + 1`.
@@ -435,7 +464,7 @@ pub(crate) fn build_keyring_with_randomness(
 #[allow(clippy::too_many_arguments)]
 pub fn decrypt_keyring_as_reader(
     bytes: &[u8],
-    reader: &Keypair,
+    reader: &SigningKey,
     expected_tape: Address,
     expected_tape_number: u64,
     expected_tape_rewind_count: u64,
@@ -469,23 +498,32 @@ pub fn decrypt_keyring_as_reader(
         return Err(ShareError::SignerNotOperator);
     }
 
-    verify_keyring_signature(&header.signer, parsed.signature, parsed.payload)?;
+    verify_keyring_signature(&header.signer, &parsed.signature, parsed.payload)?;
 
-    let reader_addr = reader.pubkey().address();
+    let reader_addr = reader.address();
     let idx = parsed
         .entries
         .binary_search_by_key(&reader_addr.to_bytes(), |e| e.reader.to_bytes())
         .or(Err(ShareError::ReaderNotFound))?;
     let entry = &parsed.entries[idx];
 
-    if entry.key_alg != KEY_ALG_MLKEM768_X25519_AES256GCM {
-        return Err(ShareError::BadKeyAlg { alg: entry.key_alg });
-    }
-    let lock: &[u8; LOCK_BYTES] =
-        entry.encrypted_key.try_into().or(Err(ShareError::Malformed))?;
-
     let aad = entry_aad(parsed.header_bytes, &entry.reader, entry.key_alg);
-    let keyring_key = decrypt_key(lock, reader, &aad)?;
+    let keyring_key = match entry.key_alg {
+        KEY_ALG_MLKEM768_X25519_HYBRID => {
+            let lock: &[u8; LOCK_BYTES] =
+                entry.encrypted_key.try_into().or(Err(ShareError::Malformed))?;
+            decrypt_key(lock, reader, &aad)?
+        }
+        KEY_ALG_MLKEM768_X25519_AES256GCM => {
+            let ed25519 = reader
+                .as_ed25519()
+                .ok_or(ShareError::BadKeyAlg { alg: entry.key_alg })?;
+            let lock: &[u8; LOCK_BYTES] =
+                entry.encrypted_key.try_into().or(Err(ShareError::Malformed))?;
+            decrypt_key_legacy_ed25519(lock, ed25519, &aad)?
+        }
+        alg => return Err(ShareError::BadKeyAlg { alg }),
+    };
 
     let scope_plain = decrypt_scope_info(
         &keyring_key,
@@ -553,7 +591,7 @@ pub fn decrypt_keyring_as_owner(
         return Err(ShareError::WrongTapeRewindCount);
     }
 
-    verify_keyring_signature(&header.signer, parsed.signature, parsed.payload)?;
+    verify_keyring_signature(&header.signer, &parsed.signature, parsed.payload)?;
 
     let owner_key = encryption_key.keyring_owner_key(&header.tape)?;
     let keyring_key = decrypt_owner_keyring_key(
@@ -600,7 +638,7 @@ struct ParsedKeyring<'a> {
     entries: Vec<ParsedEntry<'a>>,
     scope_ciphertext: &'a [u8],
     payload: &'a [u8],
-    signature: Signature,
+    signature: TypedSignatureData,
 }
 
 struct DecodedScopeInfo {
@@ -676,14 +714,16 @@ fn parse_keyring(bytes: &[u8]) -> Result<ParsedKeyring<'_>, ShareError> {
         .split_at_checked(scope_ct_len)
         .ok_or(ShareError::Truncated)?;
 
+    let scheme = scheme_for_sig_alg(header.sig_alg)?;
+    let sig_len = scheme.data_len();
     let payload_len = bytes.len() - rest.len();
     let (signature_bytes, trailing) = rest
-        .split_first_chunk::<KEYRING_SIGNATURE_BYTES>()
+        .split_at_checked(sig_len)
         .ok_or(ShareError::Truncated)?;
     if !trailing.is_empty() {
         return Err(ShareError::TrailingBytes);
     }
-    let signature = Signature::from_bytes(*signature_bytes).map_err(|_| ShareError::BadSignature)?;
+    let signature = decode_signature_body(scheme, signature_bytes)?;
 
     Ok(ParsedKeyring {
         header,
@@ -935,6 +975,71 @@ fn decrypt_scope_info(
     Ok(plain)
 }
 
+fn sig_alg_for_scheme(scheme: SignatureScheme) -> u8 {
+    match scheme {
+        SignatureScheme::Ed25519 => SIG_ALG_ED25519,
+        SignatureScheme::MlDsa44 => SIG_ALG_ML_DSA_44,
+    }
+}
+
+fn scheme_for_sig_alg(sig_alg: u8) -> Result<SignatureScheme, ShareError> {
+    match sig_alg {
+        SIG_ALG_ED25519 => Ok(SignatureScheme::Ed25519),
+        SIG_ALG_ML_DSA_44 => Ok(SignatureScheme::MlDsa44),
+        alg => Err(ShareError::BadSigAlg { alg }),
+    }
+}
+
+fn encode_signature_body(signature: &TypedSignatureData) -> Vec<u8> {
+    let mut out = Vec::with_capacity(signature.scheme().data_len());
+    match signature {
+        TypedSignatureData::Ed25519(raw) => out.extend_from_slice(raw),
+        TypedSignatureData::MlDsa44 {
+            bump,
+            public_key,
+            signature,
+        } => {
+            out.push(*bump);
+            out.extend_from_slice(public_key.as_slice());
+            out.extend_from_slice(signature.as_slice());
+        }
+    }
+    out
+}
+
+fn decode_signature_body(
+    scheme: SignatureScheme,
+    bytes: &[u8],
+) -> Result<TypedSignatureData, ShareError> {
+    if bytes.len() != scheme.data_len() {
+        return Err(ShareError::BadSignature);
+    }
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let mut sig = [0u8; ED25519_SIG_LEN];
+            sig.copy_from_slice(bytes);
+            Ok(TypedSignatureData::Ed25519(sig))
+        }
+        SignatureScheme::MlDsa44 => {
+            let bump = bytes[0];
+            let pk_start = ML_DSA_44_BUMP_LEN;
+            let pk_end = pk_start + ML_DSA_44_PUBKEY_LEN;
+
+            let mut public_key = Box::new([0u8; ML_DSA_44_PUBKEY_LEN]);
+            public_key.copy_from_slice(&bytes[pk_start..pk_end]);
+
+            let mut signature = Box::new([0u8; ML_DSA_44_SIG_LEN]);
+            signature.copy_from_slice(&bytes[pk_end..]);
+
+            Ok(TypedSignatureData::MlDsa44 {
+                bump,
+                public_key,
+                signature,
+            })
+        }
+    }
+}
+
 fn signing_message(payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(KEYRING_SIG_DOMAIN.len() + payload.len());
     msg.extend_from_slice(KEYRING_SIG_DOMAIN);
@@ -942,20 +1047,31 @@ fn signing_message(payload: &[u8]) -> Vec<u8> {
     msg
 }
 
-fn sign_keyring_payload(signer: &Keypair, payload: &[u8]) -> Signature {
+fn sign_keyring_payload(
+    signer: &dyn Signer,
+    expected_scheme: SignatureScheme,
+    payload: &[u8],
+) -> Result<Vec<u8>, ShareError> {
     let msg = signing_message(payload);
-    signer.sign(&msg)
+    let typed_sig = signer
+        .sign_typed(&msg)
+        .map_err(|_| ShareError::BadSignature)?;
+    if typed_sig.scheme() != expected_scheme {
+        return Err(ShareError::BadSigAlg {
+            alg: sig_alg_for_scheme(typed_sig.scheme()),
+        });
+    }
+    Ok(encode_signature_body(&typed_sig))
 }
 
 fn verify_keyring_signature(
     signer: &Address,
-    signature: Signature,
+    signature: &TypedSignatureData,
     payload: &[u8],
 ) -> Result<(), ShareError> {
     let msg = signing_message(payload);
-    let pk = Pubkey::try_from(*signer).map_err(|_| ShareError::BadSignature)?;
     signature
-        .verify(&msg, &pk)
+        .verify(signer, &msg)
         .map_err(|_| ShareError::BadSignature)
 }
 
@@ -964,7 +1080,6 @@ mod tests {
     use super::*;
 
     use tape_core::types::{ContentType, StorageUnits};
-    use tape_crypto::ed25519::SecretKey;
 
     use crate::decrypt::header::EncryptedHeader;
     use crate::encrypt::object::encrypt_object;
@@ -972,23 +1087,32 @@ mod tests {
     use crate::keys::encryption_key::ENCRYPTION_KEY_BYTES;
     use crate::object::header::HEADER_BYTES;
     use crate::object::types::PlaintextOffset;
+    use crate::share::lock::{encrypt_key_legacy_ed25519, reader_hybrid_public_key};
 
     const TAPE_NUM: u64 = 42;
     const TAPE_REWIND: u64 = 0;
 
-    fn kp(seed_byte: u8) -> Keypair {
-        Keypair::from_secret(SecretKey::from_bytes([seed_byte; 32]))
+    fn kp(seed_byte: u8) -> SigningKey {
+        SigningKey::from_seed(SignatureScheme::Ed25519, [seed_byte; 32]).expect("ed25519 key")
     }
 
-    fn kp_u16(id: u16) -> Keypair {
+    fn pq_kp(seed_byte: u8) -> SigningKey {
+        SigningKey::from_seed(SignatureScheme::MlDsa44, [seed_byte; 32]).expect("ml-dsa-44 key")
+    }
+
+    fn key_for(scheme: SignatureScheme, seed_byte: u8) -> SigningKey {
+        SigningKey::from_seed(scheme, [seed_byte; 32]).expect("signing key")
+    }
+
+    fn kp_u16(id: u16) -> SigningKey {
         let mut seed = [0u8; 32];
         seed[..2].copy_from_slice(&id.to_le_bytes());
         seed[31] = 0x5A;
-        Keypair::from_secret(SecretKey::from_bytes(seed))
+        SigningKey::from_seed(SignatureScheme::Ed25519, seed).expect("ed25519 key")
     }
 
-    fn rk_of(keypair: &Keypair) -> ReaderEncryptionKey {
-        ReaderEncryptionKey::from_keypair(keypair)
+    fn rk_of(key: &SigningKey) -> ReaderEncryptionKey {
+        ReaderEncryptionKey::from_signing_key(key)
     }
 
     fn enc_key() -> EncryptionKey {
@@ -1042,7 +1166,7 @@ mod tests {
         assert_eq!(hdr.tape, tape);
         assert_eq!(hdr.tape_number, TAPE_NUM);
         assert_eq!(hdr.tape_rewind_count, TAPE_REWIND);
-        assert_eq!(hdr.signer, delegate.pubkey().address());
+        assert_eq!(hdr.signer, delegate.address());
 
         for reader in [&alice, &bob] {
             let rk = decrypt_keyring_as_reader(
@@ -1053,8 +1177,8 @@ mod tests {
                 TAPE_REWIND,
                 0,
                 hdr.scope_hash,
-                authority.pubkey().address(),
-                delegate.pubkey().address(),
+                authority.address(),
+                delegate.address(),
             )
             .expect("decrypt reader");
 
@@ -1112,7 +1236,7 @@ mod tests {
             TAPE_REWIND,
             0,
             hdr.scope_hash,
-            authority.pubkey().address(),
+            authority.address(),
             Address::default(),
         )
         .expect("decrypt");
@@ -1179,7 +1303,7 @@ mod tests {
             TAPE_REWIND,
             0,
             h0.scope_hash,
-            authority.pubkey().address(),
+            authority.address(),
             Address::default(),
         )
         .expect("alice k0");
@@ -1219,7 +1343,7 @@ mod tests {
             TAPE_REWIND,
             1,
             h1.scope_hash,
-            authority.pubkey().address(),
+            authority.address(),
             Address::default(),
         );
         assert_eq!(alice_k1.err(), Some(ShareError::ReaderNotFound));
@@ -1240,7 +1364,7 @@ mod tests {
             TAPE_REWIND,
             1,
             h1.scope_hash,
-            authority.pubkey().address(),
+            authority.address(),
             Address::default(),
         )
         .expect("bob k1");
@@ -1293,7 +1417,7 @@ mod tests {
             0,
             0,
             h0.scope_hash,
-            authority.pubkey().address(),
+            authority.address(),
             Address::default(),
         )
         .expect("alice old");
@@ -1338,7 +1462,7 @@ mod tests {
                 1,
                 0,
                 h0.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1353,7 +1477,7 @@ mod tests {
                 0,
                 0,
                 h0.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1389,10 +1513,10 @@ mod tests {
         assert!(info.is_folder);
         assert!(info.encrypted_scope.ends_with('/'));
         assert_eq!(info.encryption_index, 2);
-        assert_eq!(info.signer, delegate.pubkey().address());
+        assert_eq!(info.signer, delegate.address());
         assert_eq!(info.readers.len(), 2);
-        assert!(info.readers.contains(&alice.pubkey().address()));
-        assert!(info.readers.contains(&bob.pubkey().address()));
+        assert!(info.readers.contains(&alice.address()));
+        assert!(info.readers.contains(&bob.address()));
 
         // Wrong encryption key cannot decrypt owner-encrypted keyring key
         let wrong_ek = EncryptionKey::new([0x99; ENCRYPTION_KEY_BYTES]);
@@ -1437,7 +1561,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1454,7 +1578,7 @@ mod tests {
                 TAPE_REWIND,
                 2,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1471,7 +1595,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hash(b"wrong"),
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1500,7 +1624,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1519,7 +1643,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             );
             assert!(res.is_err(), "flipped byte {at} should fail");
@@ -1535,7 +1659,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             );
             assert_eq!(res.err(), Some(ShareError::Truncated), "cut {cut}");
@@ -1553,7 +1677,7 @@ mod tests {
                 TAPE_REWIND,
                 1,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1600,11 +1724,11 @@ mod tests {
         let authority = kp(1);
         let ek = enc_key();
 
-        let readers: Vec<Keypair> = (0u16..150).map(kp_u16).collect();
+        let readers: Vec<SigningKey> = (0u16..150).map(kp_u16).collect();
         let mut reader_keys: Vec<ReaderEncryptionKey> =
-            readers.iter().map(ReaderEncryptionKey::from_keypair).collect();
+            readers.iter().map(ReaderEncryptionKey::from_signing_key).collect();
         // include a duplicate to confirm deduplication
-        reader_keys.push(ReaderEncryptionKey::from_keypair(&readers[42]));
+        reader_keys.push(ReaderEncryptionKey::from_signing_key(&readers[42]));
 
         let keyring = build_keyring(
             &authority,
@@ -1633,7 +1757,7 @@ mod tests {
                 TAPE_REWIND,
                 3,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .expect("reader decrypt");
@@ -1652,7 +1776,7 @@ mod tests {
                 TAPE_REWIND,
                 3,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1684,18 +1808,18 @@ mod tests {
         .expect("build");
         let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
 
-        // Offset of first entry's key_alg byte:
-        // header (124) + owner_encrypted (60) + entries_count (4) + reader_addr (32)
+        // Offset of first entry's key_alg byte
         let entry_alg_at = KEYRING_HEADER_BYTES + OWNER_ENCRYPTED_KEYRING_KEY_BYTES + 4 + ADDRESS_BYTES;
         let entry_lock_at = entry_alg_at + 1 + 2;
         let sig_at = keyring.len() - KEYRING_SIGNATURE_BYTES;
 
-        assert_eq!(keyring[entry_alg_at], KEY_ALG_MLKEM768_X25519_AES256GCM);
+        assert_eq!(keyring[entry_alg_at], KEY_ALG_MLKEM768_X25519_HYBRID);
 
         // Helper to re-sign a mutated keyring with authority so we exercise lock/alg validation
         let resign = |mut buf: Vec<u8>| -> Vec<u8> {
-            let sig = sign_keyring_payload(&authority, &buf[..sig_at]);
-            buf[sig_at..].copy_from_slice(&sig.to_bytes());
+            let sig = sign_keyring_payload(&authority, SignatureScheme::Ed25519, &buf[..sig_at])
+                .expect("resign");
+            buf[sig_at..].copy_from_slice(&sig);
             buf
         };
 
@@ -1712,7 +1836,7 @@ mod tests {
                 TAPE_REWIND,
                 0,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1732,7 +1856,7 @@ mod tests {
                 TAPE_REWIND,
                 0,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
@@ -1752,17 +1876,18 @@ mod tests {
                 TAPE_REWIND,
                 0,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
             Some(ShareError::DecryptionFailed)
         );
 
-        // 4. Mismatched reader ML-KEM EK (Alice's Ed25519 + Bob's ML-KEM EK) fails decryption
+        // 4. Mismatched reader ML-KEM EK fails decryption
         let mismatched = ReaderEncryptionKey {
-            reader: alice.pubkey(),
+            reader: alice.address(),
             ml_kem_ek: reader_mlkem_encapsulation_key(&bob),
+            x25519_pk: reader_x25519_public_key(&alice),
         };
         let mismatched_kr = build_keyring(
             &authority,
@@ -1785,20 +1910,55 @@ mod tests {
                 TAPE_REWIND,
                 0,
                 hdr.scope_hash,
-                authority.pubkey().address(),
+                authority.address(),
                 Address::default(),
             )
             .err(),
             Some(ShareError::DecryptionFailed)
         );
 
-        // 5. Invalid ML-KEM EK (coefficient >= 3329) rejected at build_keyring
+        // 5. Mismatched reader X25519 pk fails decryption
+        let mismatched_x25519 = ReaderEncryptionKey {
+            reader: alice.address(),
+            ml_kem_ek: reader_mlkem_encapsulation_key(&alice),
+            x25519_pk: reader_x25519_public_key(&bob),
+        };
+        let mismatched_x25519_kr = build_keyring(
+            &authority,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"photos/",
+            true,
+            &[mismatched_x25519],
+        )
+        .expect("build mismatched x25519");
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &mismatched_x25519_kr,
+                &alice,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::DecryptionFailed)
+        );
+
+        // 6. Invalid ML-KEM EK rejected at build_keyring
         let mut bad_ek = reader_mlkem_encapsulation_key(&alice);
         bad_ek[0] = 0x01;
-        bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d; // 0x0d01 = 3329
+        bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d;
         let invalid_rk = ReaderEncryptionKey {
-            reader: alice.pubkey(),
+            reader: alice.address(),
             ml_kem_ek: bad_ek,
+            x25519_pk: reader_x25519_public_key(&alice),
         };
         assert_eq!(
             build_keyring(
@@ -1814,6 +1974,470 @@ mod tests {
             )
             .err(),
             Some(ShareError::InvalidReaderKey)
+        );
+    }
+
+    // all four operator/reader signature scheme combinations round-trip cleanly
+    #[test]
+    fn all_four_scheme_combinations() {
+        let schemes = [SignatureScheme::Ed25519, SignatureScheme::MlDsa44];
+        let tape = Address::new_unique();
+        let ek = enc_key();
+
+        let owner_v0 =
+            ReadKey::from_encryption_key(&ek, tape, TAPE_NUM, TAPE_REWIND, 0).expect("owner");
+        let obj = encrypt_object(&owner_v0, b"photos/a.jpg", ContentType::ImageJpeg, b"hello pq")
+            .expect("encrypt object");
+
+        for op_scheme in schemes {
+            for reader_scheme in schemes {
+                let operator = key_for(op_scheme, 1);
+                let reader = key_for(reader_scheme, 10);
+
+                // Parse reader key via packed hybrid bytes to exercise the PDA path too
+                let packed = reader_hybrid_public_key(&reader);
+                let reader_key =
+                    ReaderEncryptionKey::from_hybrid_bytes(reader.address(), &packed)
+                        .expect("from hybrid bytes");
+                assert_eq!(reader_key, rk_of(&reader));
+
+                let keyring = build_keyring(
+                    &operator,
+                    &ek,
+                    tape,
+                    TAPE_NUM,
+                    TAPE_REWIND,
+                    0,
+                    b"photos/",
+                    true,
+                    &[reader_key],
+                )
+                .expect("build keyring");
+
+                let hdr = KeyringHeader::unpack(&keyring).expect("unpack header");
+                assert_eq!(hdr.sig_alg, sig_alg_for_scheme(op_scheme));
+                assert_eq!(hdr.signer, operator.address());
+
+                let rk = decrypt_keyring_as_reader(
+                    &keyring,
+                    &reader,
+                    tape,
+                    TAPE_NUM,
+                    TAPE_REWIND,
+                    0,
+                    hdr.scope_hash,
+                    operator.address(),
+                    Address::default(),
+                )
+                .expect("decrypt as reader");
+
+                assert!(rk.is_folder());
+                assert_eq!(rk.plain_path(), b"photos");
+                assert_eq!(
+                    rk.decrypt_name(obj.name.as_bytes()).expect("decrypt name"),
+                    b"photos/a.jpg"
+                );
+                assert_eq!(
+                    decrypt_object(&rk, b"photos/a.jpg", &obj.data).expect("decrypt object"),
+                    b"hello pq"
+                );
+
+                let owner_info =
+                    decrypt_keyring_as_owner(&keyring, &ek, tape, TAPE_NUM, TAPE_REWIND)
+                        .expect("decrypt as owner");
+                assert_eq!(owner_info.signer, operator.address());
+                assert_eq!(owner_info.readers, vec![reader.address()]);
+                assert_eq!(owner_info.plain_path, b"photos");
+            }
+        }
+    }
+
+    // one ML-DSA-44 signed keyring serves both Ed25519 and ML-DSA-44 readers together
+    #[test]
+    fn mixed_readers_with_ml_dsa_operator() {
+        let tape = Address::new_unique();
+        let authority = kp(1);
+        let pq_delegate = pq_kp(2);
+        let ed_reader = kp(10);
+        let pq_reader = pq_kp(11);
+        let ek = enc_key();
+
+        let keyring = build_keyring(
+            &pq_delegate,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            1,
+            b"shared/report.txt",
+            false,
+            &[rk_of(&pq_reader), rk_of(&ed_reader)],
+        )
+        .expect("build mixed keyring");
+        let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
+        assert_eq!(hdr.sig_alg, SIG_ALG_ML_DSA_44);
+        assert_eq!(hdr.signer, pq_delegate.address());
+
+        for reader in [&ed_reader, &pq_reader] {
+            let rk = decrypt_keyring_as_reader(
+                &keyring,
+                reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                1,
+                hdr.scope_hash,
+                authority.address(),
+                pq_delegate.address(),
+            )
+            .expect("reader decrypt");
+            assert!(!rk.is_folder());
+            assert_eq!(rk.plain_path(), b"shared/report.txt");
+            assert_eq!(rk.encryption_index(), 1);
+        }
+    }
+
+    // tampering with ML-DSA-44 signed keyrings (signature, signer, lock, aad, framing) is rejected
+    #[test]
+    fn ml_dsa_44_tamper_and_validation_checks() {
+        let tape = Address::new_unique();
+        let authority = pq_kp(1);
+        let stranger = pq_kp(99);
+        let reader = pq_kp(10);
+        let ek = enc_key();
+
+        let keyring = build_keyring(
+            &authority,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"vault/doc.pdf",
+            false,
+            &[rk_of(&reader)],
+        )
+        .expect("build pq keyring");
+        let hdr = KeyringHeader::unpack(&keyring).expect("hdr");
+        assert_eq!(hdr.sig_alg, SIG_ALG_ML_DSA_44);
+
+        let sig_at = keyring.len() - KEYRING_ML_DSA_44_SIGNATURE_BYTES;
+        let entry_alg_at =
+            KEYRING_HEADER_BYTES + OWNER_ENCRYPTED_KEYRING_KEY_BYTES + 4 + ADDRESS_BYTES;
+        let entry_lock_at = entry_alg_at + 1 + 2;
+
+        // Tamper signature bump, inline pubkey, and raw signature bytes
+        for pos in [
+            sig_at,
+            sig_at + ML_DSA_44_BUMP_LEN,
+            sig_at + ML_DSA_44_BUMP_LEN + ML_DSA_44_PUBKEY_LEN - 1,
+            sig_at + ML_DSA_44_BUMP_LEN + ML_DSA_44_PUBKEY_LEN,
+            keyring.len() - 1,
+        ] {
+            let mut altered = keyring.clone();
+            altered[pos] ^= 0x01;
+            let err = decrypt_keyring_as_reader(
+                &altered,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err();
+            assert_eq!(err, Some(ShareError::BadSignature), "pos {pos}");
+
+            let owner_err =
+                decrypt_keyring_as_owner(&altered, &ek, tape, TAPE_NUM, TAPE_REWIND).err();
+            assert_eq!(owner_err, Some(ShareError::BadSignature), "owner pos {pos}");
+        }
+
+        // Tamper payload bytes (header signer, lock, scope) without re-signing
+        for pos in [12, 92, entry_alg_at, entry_lock_at, sig_at - 1] {
+            let mut altered = keyring.clone();
+            altered[pos] ^= 0x01;
+            let res = decrypt_keyring_as_reader(
+                &altered,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            );
+            assert!(res.is_err(), "payload pos {pos}");
+        }
+
+        // Unauthorized ML-DSA-44 signer is rejected as SignerNotOperator
+        let forged = build_keyring(
+            &stranger,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"vault/doc.pdf",
+            false,
+            &[rk_of(&reader)],
+        )
+        .expect("forged");
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &forged,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::SignerNotOperator)
+        );
+
+        // Truncated or padded ML-DSA-44 signature fails cleanly
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &keyring[..keyring.len() - 1],
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::Truncated)
+        );
+        let mut padded = keyring.clone();
+        padded.push(0);
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &padded,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::TrailingBytes)
+        );
+
+        // Re-signed tampering of lock fails decryption
+        let mut bad_lock = keyring.clone();
+        bad_lock[entry_lock_at] ^= 0x01;
+        let new_sig = sign_keyring_payload(&authority, SignatureScheme::MlDsa44, &bad_lock[..sig_at])
+            .expect("resign pq");
+        bad_lock[sig_at..].copy_from_slice(&new_sig);
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &bad_lock,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::DecryptionFailed)
+        );
+
+        // Unsupported sig_alg tags rejected by KeyringHeader::unpack
+        for bad_sig_alg in [0u8, 3u8, 255u8] {
+            let mut raw = hdr.pack();
+            raw[9] = bad_sig_alg;
+            assert_eq!(
+                KeyringHeader::unpack(&raw).err(),
+                Some(ShareError::BadSigAlg { alg: bad_sig_alg })
+            );
+        }
+
+        // Scheme confusion: ML-DSA-44 signer PDA paired with SIG_ALG_ED25519 is rejected
+        let ed_authority = kp(5);
+        let mut confused_ed = build_keyring(
+            &ed_authority,
+            &ek,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            b"vault/doc.pdf",
+            false,
+            &[rk_of(&reader)],
+        )
+        .expect("ed keyring");
+        // Overwrite signer with off-curve ML-DSA-44 address while keeping SIG_ALG_ED25519
+        confused_ed[92..124].copy_from_slice(authority.address().as_bytes());
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &confused_ed,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::BadSignature)
+        );
+
+        // Scheme confusion: Ed25519 address paired with SIG_ALG_ML_DSA_44 is rejected
+        let mut confused_pq = keyring.clone();
+        confused_pq[92..124].copy_from_slice(ed_authority.address().as_bytes());
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &confused_pq,
+                &reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                hdr.scope_hash,
+                ed_authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::BadSignature)
+        );
+    }
+
+    // legacy KEY_ALG = 2 entries remain decryptable by Ed25519 readers and rejected by ML-DSA-44 readers
+    #[test]
+    fn legacy_key_alg_2_backwards_compatibility() {
+        let tape = Address::new_unique();
+        let authority = kp(1);
+        let ed_reader = kp(10);
+        let pq_reader = pq_kp(11);
+        let ek = enc_key();
+
+        let keyring_key = Zeroizing::new([0x7Au8; KEYRING_KEY_BYTES]);
+        let owner_nonce = [0x11u8; LOCK_NONCE_BYTES];
+        let scope_nonce = [0x22u8; LOCK_NONCE_BYTES];
+
+        let names_top = ek.names_top_key(&tape).expect("names");
+        let (normalized_path, encrypted_scope, scope_hash) =
+            encrypt_scope(&names_top, b"legacy/file.txt", false).expect("scope");
+        let content_key = *ek
+            .content_top_key(&tape, TAPE_NUM, TAPE_REWIND, 0)
+            .expect("top")
+            .file_key(&normalized_path)
+            .expect("file key")
+            .as_bytes();
+
+        let header = KeyringHeader {
+            keyring_version: KEYRING_VERSION,
+            sig_alg: SIG_ALG_ED25519,
+            encryption_index: 0,
+            tape,
+            tape_number: TAPE_NUM,
+            tape_rewind_count: TAPE_REWIND,
+            scope_hash,
+            signer: authority.address(),
+        };
+        let header_bytes = header.pack();
+        let owner_key = ek.keyring_owner_key(&tape).expect("owner key");
+        let owner_encrypted =
+            encrypt_owner_keyring_key(&owner_key, &keyring_key, &owner_nonce, &header_bytes)
+                .expect("owner enc");
+        let scope_plain = encode_scope_info(
+            &normalized_path,
+            encrypted_scope.as_bytes(),
+            None,
+            &[content_key],
+        )
+        .expect("scope plain");
+        let scope_ct =
+            encrypt_scope_info(&keyring_key, &scope_nonce, &header_bytes, &scope_plain)
+                .expect("scope ct");
+
+        let ed_kp = ed_reader.as_ed25519().expect("ed25519");
+        let ed_aad = entry_aad(
+            &header_bytes,
+            &ed_reader.address(),
+            KEY_ALG_MLKEM768_X25519_AES256GCM,
+        );
+        let ed_lock = encrypt_key_legacy_ed25519(
+            &keyring_key,
+            &ed_kp.pubkey(),
+            &reader_mlkem_encapsulation_key(&ed_reader),
+            &ed_aad,
+            LockSecret::try_new().expect("secret"),
+        )
+        .expect("legacy lock");
+
+        // Build a sorted two-entry legacy keyring (Ed25519 + ML-DSA-44 with legacy alg 2)
+        let mut entries: Vec<(Address, [u8; LOCK_BYTES])> = vec![
+            (ed_reader.address(), ed_lock),
+            (pq_reader.address(), [0xCCu8; LOCK_BYTES]),
+        ];
+        entries.sort_unstable_by_key(|(addr, _)| addr.to_bytes());
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&header_bytes);
+        buf.extend_from_slice(&owner_encrypted);
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (addr, lock) in entries {
+            buf.extend_from_slice(addr.as_bytes());
+            buf.push(KEY_ALG_MLKEM768_X25519_AES256GCM);
+            buf.extend_from_slice(&(lock.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&lock);
+        }
+        buf.extend_from_slice(&(scope_ct.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&scope_ct);
+        let sig = sign_keyring_payload(&authority, SignatureScheme::Ed25519, &buf).expect("sign");
+        buf.extend_from_slice(&sig);
+
+        // Ed25519 reader decrypts the legacy KEY_ALG = 2 entry cleanly
+        let rk = decrypt_keyring_as_reader(
+            &buf,
+            &ed_reader,
+            tape,
+            TAPE_NUM,
+            TAPE_REWIND,
+            0,
+            scope_hash,
+            authority.address(),
+            Address::default(),
+        )
+        .expect("ed25519 decrypt legacy");
+        assert_eq!(rk.plain_path(), b"legacy/file.txt");
+
+        // ML-DSA-44 reader rejects KEY_ALG = 2 with BadKeyAlg
+        assert_eq!(
+            decrypt_keyring_as_reader(
+                &buf,
+                &pq_reader,
+                tape,
+                TAPE_NUM,
+                TAPE_REWIND,
+                0,
+                scope_hash,
+                authority.address(),
+                Address::default(),
+            )
+            .err(),
+            Some(ShareError::BadKeyAlg {
+                alg: KEY_ALG_MLKEM768_X25519_AES256GCM
+            })
         );
     }
 }

@@ -15,10 +15,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         delegate: Address,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = tape_key.keypair();
+        let tape_signer = tape_key.signing_key();
         let ix = build_set_tape_delegate_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             tape_key.address(),
             delegate,
         );
@@ -33,10 +33,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// Revoke the current delegate for a tape.
     pub async fn revoke_tape_delegate(&self, tape_key: &TapeKey) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = tape_key.keypair();
+        let tape_signer = tape_key.signing_key();
         let ix = build_revoke_tape_delegate_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             tape_key.address(),
         );
 

@@ -6,6 +6,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::SecretKey;
+use tape_crypto::SigningKey;
 
 use crate::keys::derive::derive_key;
 use crate::keys::errors::KeyError;
@@ -65,11 +66,21 @@ impl EncryptionKey {
         Self(bytes)
     }
 
-    /// Derive the encryption key of a cassette from its Ed25519 secret seed
-    pub fn from_cassette(seed: &SecretKey) -> Result<Self, KeyError> {
-        let derived = derive_key(seed.as_bytes(), ENCRYPTION_KEY_LABEL, &[])?;
+    /// Derive the encryption key from a raw seed
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, KeyError> {
+        let derived = derive_key(seed, ENCRYPTION_KEY_LABEL, &[])?;
 
         Ok(Self(*derived))
+    }
+
+    /// Derive the encryption key from a signing key
+    pub fn from_signing_key(key: &SigningKey) -> Result<Self, KeyError> {
+        Self::from_seed(key.seed_bytes())
+    }
+
+    /// Derive the encryption key of a cassette from its Ed25519 secret seed
+    pub fn from_cassette(seed: &SecretKey) -> Result<Self, KeyError> {
+        Self::from_seed(seed.as_bytes())
     }
 
     /// The raw key bytes, for a key file handed to a delegate or a gateway
@@ -199,6 +210,35 @@ mod tests {
         assert_ne!(base.as_bytes(), diff_index.as_bytes());
         assert_ne!(diff_num.as_bytes(), diff_rewind.as_bytes());
         assert_ne!(diff_rewind.as_bytes(), diff_index.as_bytes());
+    }
+
+    // from_seed, from_signing_key, and from_cassette agree for identical seeds
+    #[test]
+    fn from_seed_and_signing_key() {
+        use tape_crypto::SignatureScheme;
+
+        let seed = [0x33u8; 32];
+        let from_seed = EncryptionKey::from_seed(&seed).expect("seed");
+        let from_cassette =
+            EncryptionKey::from_cassette(&SecretKey::from_bytes(seed)).expect("cassette");
+        let ed = SigningKey::from_seed(SignatureScheme::Ed25519, seed).expect("ed");
+        let pq = SigningKey::from_seed(SignatureScheme::MlDsa44, seed).expect("pq");
+
+        let from_ed = EncryptionKey::from_signing_key(&ed).expect("ed key");
+        let from_pq = EncryptionKey::from_signing_key(&pq).expect("pq key");
+
+        assert_eq!(from_seed.as_bytes(), from_cassette.as_bytes());
+        assert_eq!(from_seed.as_bytes(), from_ed.as_bytes());
+        assert_eq!(from_seed.as_bytes(), from_pq.as_bytes());
+
+        let other_pq =
+            SigningKey::from_seed(SignatureScheme::MlDsa44, [0x44u8; 32]).expect("other pq");
+        assert_ne!(
+            from_pq.as_bytes(),
+            EncryptionKey::from_signing_key(&other_pq)
+                .expect("other pq key")
+                .as_bytes()
+        );
     }
 
     // the debug forms show no key byte

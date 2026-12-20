@@ -16,6 +16,7 @@ use tape_core::encoding::ErasureCode;
 use tape_core::prelude::{EpochNumber, EpochPhase, SlotNumber, SpoolIndex};
 use tape_core::thresholds::TrustModel;
 use tape_crypto::ed25519::Keypair;
+use tape_crypto::SigningKey;
 use tape_recover::state::SpoolState;
 use tape_store::TapeStore;
 use tape_store::ops::SpoolOps;
@@ -287,8 +288,8 @@ impl NodeHarnessBuilder {
 
 pub use tape_chain_harness::{ChainFixture, HarnessSpec};
 
-fn clone_keypair(keypair: &solana_keypair::Keypair) -> Keypair {
-    Keypair::from_solana_keypair(keypair).expect("clone keypair")
+fn clone_keypair(keypair: &solana_keypair::Keypair) -> SigningKey {
+    SigningKey::Ed25519(Keypair::from_solana_keypair(keypair).expect("clone keypair"))
 }
 
 fn test_config() -> NodeConfig {

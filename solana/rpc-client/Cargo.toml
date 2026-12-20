@@ -56,5 +56,7 @@ default = []
 metrics = ["tape-metrics/metrics", "tape-rpc-solana/metrics"]
 
 [dev-dependencies]
+async-trait.workspace = true
 bytemuck.workspace = true
 rpc-litesvm = { path = "../rpc-litesvm" }
+solana-account.workspace = true

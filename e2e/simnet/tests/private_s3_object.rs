@@ -293,7 +293,7 @@ async fn private_s3_object_inner() {
             .expect("advance to epoch 2");
     }
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape = tape_key.address();
     let owner = harness.scenario().sdk(harness.admin());
     let tape_account = owner

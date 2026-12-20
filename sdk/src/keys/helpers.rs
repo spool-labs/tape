@@ -23,7 +23,7 @@ use tape_core::types::SpoolIndex;
 use tape_crypto::Address;
 use tape_crypto::ed25519::errors::KeypairFileError;
 use tape_crypto::ed25519::Keypair;
-use tape_crypto::Hash;
+use tape_crypto::{Hash, SignatureScheme, SigningError, SigningKey};
 use tape_privacy::keys::encryption_key::{EncryptionKey, ENCRYPTION_KEY_BYTES};
 
 /// Only its owner reads or writes an encryption key file
@@ -35,6 +35,9 @@ const ENCRYPTION_KEY_FILE_MODE: u32 = 0o600;
 pub enum HelperError {
     #[error(transparent)]
     KeypairFile(#[from] KeypairFileError),
+
+    #[error(transparent)]
+    Signing(#[from] SigningError),
 
     #[error("Failed to read {path}: {message}")]
     FileRead { path: String, message: String },
@@ -59,9 +62,36 @@ pub enum HelperError {
     RpcClient(String),
 }
 
-// ============================================================================
-// Keypair Loading
-// ============================================================================
+/// Load a signing key (Ed25519 or ML-DSA-44) from a JSON keypair file.
+pub fn load_signing_key(path: &Path) -> Result<SigningKey, HelperError> {
+    SigningKey::try_load_json_file(path).map_err(Into::into)
+}
+
+/// Load a signing key (Ed25519 or ML-DSA-44) from JSON keypair bytes.
+pub fn load_signing_key_bytes(bytes: &[u8]) -> Result<SigningKey, HelperError> {
+    SigningKey::from_json_bytes(bytes).map_err(Into::into)
+}
+
+/// Load a signing key from `path`, or generate and persist a fresh one for `scheme`
+/// if the file does not exist.
+pub fn ensure_signing_key(path: &Path, scheme: SignatureScheme) -> Result<SigningKey, HelperError> {
+    if path.exists() {
+        return load_signing_key(path);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| HelperError::FileRead {
+                path: parent.display().to_string(),
+                message: e.to_string(),
+            })?;
+        }
+    }
+
+    let key = SigningKey::generate(scheme)?;
+    key.write_keypair_file(path)?;
+    Ok(key)
+}
 
 /// Load a Solana keypair from a JSON file.
 ///
@@ -184,9 +214,6 @@ pub fn save_encryption_key(key: &EncryptionKey, path: &Path) -> io::Result<()> {
     file.write_all(&json)
 }
 
-// ============================================================================
-// Hash Parsing
-// ============================================================================
 
 /// Parse a hex-encoded 32-byte hash.
 ///
@@ -236,9 +263,6 @@ pub fn parse_hex_bytes(hex_str: &str, name: &str, expected_len: usize) -> Result
     Ok(bytes)
 }
 
-// ============================================================================
-// Group Operations
-// ============================================================================
 
 /// Get the spool indices assigned to a node in the current epoch.
 ///
@@ -274,9 +298,6 @@ pub fn get_node_assigned_spools(
     Ok(spools)
 }
 
-// ============================================================================
-// RPC Client Creation
-// ============================================================================
 
 /// Create an RPC client from a single endpoint URL.
 ///
@@ -372,5 +393,33 @@ mod tests {
         let result = load_encryption_key(file.path());
 
         assert!(matches!(result, Err(HelperError::InvalidLength { .. })));
+    }
+
+    #[test]
+    fn signing_key_ensure_and_load_roundtrip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            let path = dir.path().join(scheme.as_str()).join("key.json");
+            let created = ensure_signing_key(&path, scheme).expect("ensure signing key");
+            assert_eq!(created.scheme(), scheme);
+
+            let loaded = load_signing_key(&path).expect("load signing key");
+            assert_eq!(loaded.scheme(), scheme);
+            assert_eq!(loaded.address(), created.address());
+
+            let bytes = std::fs::read(&path).expect("read key file");
+            let from_bytes = load_signing_key_bytes(&bytes).expect("load signing key bytes");
+            assert_eq!(from_bytes.scheme(), scheme);
+            assert_eq!(from_bytes.address(), created.address());
+
+            // Calling ensure on an existing file reloads it regardless of scheme argument.
+            let other = match scheme {
+                SignatureScheme::Ed25519 => SignatureScheme::MlDsa44,
+                SignatureScheme::MlDsa44 => SignatureScheme::Ed25519,
+            };
+            let existing = ensure_signing_key(&path, other).expect("reload existing");
+            assert_eq!(existing.scheme(), scheme);
+            assert_eq!(existing.address(), created.address());
+        }
     }
 }

@@ -13,10 +13,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// rewound, and an expired tape is renewed instead.
     pub async fn rewind_tape(&self, tape_key: &TapeKey) -> Result<Tape, TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = tape_key.keypair();
+        let tape_signer = tape_key.signing_key();
         let ix = build_rewind_tape_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             tape_key.address(),
         );
 

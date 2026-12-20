@@ -66,7 +66,7 @@ impl UpstreamAuth {
     /// `KeyKind::Share` tracks never need `x-tape-object-name` upstream.
     pub fn for_track(&self, track: &CompressedTrack) -> Self {
         Self {
-            read_auth: self.read_auth,
+            read_auth: self.read_auth.clone(),
             object_name: (track.key_kind_enum() == Some(KeyKind::Chunk))
                 .then(|| self.object_name.clone())
                 .flatten(),
@@ -349,7 +349,8 @@ mod tests {
         ContentType, EpochNumber, SlotNumber, StorageUnits, TapeNumber, TrackNumber,
     };
     use tape_crypto::Hash;
-    use tape_crypto::ed25519::{Keypair, SecretKey, Signature};
+    use tape_crypto::ed25519::{Keypair, SecretKey};
+    use tape_crypto::TypedSignatureData;
     use tape_crypto::hash::hash;
     use tape_protocol::api::{
         READ_AUTH_MAX_TTL_SECS, encode_object_name, format_authorization_header,
@@ -555,9 +556,9 @@ mod tests {
         ));
 
         let mut tampered = auth;
-        let mut sig = tampered.signature.to_bytes();
-        sig[0] ^= 0xff;
-        tampered.signature = Signature::from_bytes(sig).expect("sig");
+        if let TypedSignatureData::Ed25519(ref mut sig) = tampered.signature {
+            sig[0] ^= 0xff;
+        }
         let mut tampered_headers = HeaderMap::new();
         tampered_headers.insert(
             AUTHORIZATION_HEADER,
@@ -602,7 +603,7 @@ mod tests {
                         NOW,
                     )
                     .expect("operator admitted");
-                assert_eq!(forwarded.read_auth, Some(expected_auth));
+                assert_eq!(forwarded.read_auth.as_ref(), Some(&expected_auth));
                 assert_eq!(
                     forwarded.object_name, None,
                     "operators must never populate UpstreamAuth.object_name"
@@ -802,7 +803,7 @@ mod tests {
         let by_name = env
             .admit_track(&info, &headers, unindexed_photo_addr, &photo, Some(FOLDER_FILE), NOW)
             .expect("by-name allowed");
-        assert_eq!(by_name.read_auth, Some(bob_auth));
+        assert_eq!(by_name.read_auth.as_ref(), Some(&bob_auth));
         assert_eq!(by_name.object_name.as_deref(), Some(FOLDER_FILE));
         assert_eq!(by_name.for_track(&photo).object_name, None);
         assert_eq!(by_name.for_track(&chunk).object_name.as_deref(), Some(FOLDER_FILE));
@@ -823,13 +824,13 @@ mod tests {
         let from_meta = env
             .admit_track(&info, &headers, photo_addr, &photo, None, NOW)
             .expect("resolved from ObjectMetadataCol");
-        assert_eq!(from_meta.read_auth, Some(bob_auth));
+        assert_eq!(from_meta.read_auth.as_ref(), Some(&bob_auth));
         assert_eq!(from_meta.object_name.as_deref(), Some(FOLDER_FILE));
 
         let from_pending = env
             .admit_track(&info, &headers, pending_photo_addr, &pending_photo, None, NOW)
             .expect("resolved from PendingTracks");
-        assert_eq!(from_pending.read_auth, Some(bob_auth));
+        assert_eq!(from_pending.read_auth.as_ref(), Some(&bob_auth));
         assert_eq!(
             from_pending.object_name.as_deref(),
             Some(b"photos/pending.jpg".as_slice())
@@ -851,7 +852,7 @@ mod tests {
         let chunk_admitted = env
             .admit_track(&info, &with_header, chunk_addr, &chunk, None, NOW)
             .expect("chunk allowed with header");
-        assert_eq!(chunk_admitted.read_auth, Some(bob_auth));
+        assert_eq!(chunk_admitted.read_auth.as_ref(), Some(&bob_auth));
         assert_eq!(chunk_admitted.object_name.as_deref(), Some(FOLDER_FILE));
 
         // Spoofed header pointing at another track's key_hash is refused.
@@ -887,7 +888,7 @@ mod tests {
             let upstream = env
                 .admit_track(&info, &headers, Address::new_unique(), &track, Some(FOLDER_FILE), NOW)
                 .expect("exact file share allowed");
-            assert_eq!(upstream.read_auth, Some(bob_auth));
+            assert_eq!(upstream.read_auth.as_ref(), Some(&bob_auth));
             assert_eq!(upstream.object_name, None);
         }
         let other = private_track(env.tape, hash(b"photos/b.jpg"), KeyKind::Chunk);

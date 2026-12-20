@@ -447,7 +447,7 @@ mod tests {
         let auth = ReadAuth::issue(&signer, tape, 1_900_000_000);
         let object_name = b"photos/a.jpg".to_vec();
         let slice = with_read_auth(
-            Some(auth),
+            Some(auth.clone()),
             with_object_name(
                 Some(object_name.clone()),
                 hybrid.get_slice(node_addr, &GetSliceReq { track, spool: SpoolIndex(0) }),

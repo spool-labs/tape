@@ -115,7 +115,7 @@ async fn playground_inner() {
         eprintln!("playground: storage nodes active at epoch 3");
     }
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let bucket = tape_key.address();
     let gateway_delegate = Address::from(gateway.authority());
     let principal = Address::from(harness.admin().pubkey());

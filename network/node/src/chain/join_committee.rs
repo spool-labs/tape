@@ -12,8 +12,8 @@ use crate::context::NodeContext;
 pub async fn submit_join_committee<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
-    let authority = ctx.pubkey().into();
+    let fee_payer = ctx.address();
+    let authority = ctx.address();
     let node_address = ctx.node_address();
     let current_epoch = ctx.state().epoch();
     let ix = build_join_committee_ix(fee_payer, authority, node_address, current_epoch);
@@ -53,7 +53,7 @@ mod tests {
             .expect("submit join committee");
 
         let next_epoch = EPOCH.next();
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
         let next = ctx.rpc.get_epoch(next_epoch).await.expect("fetch next epoch");
 

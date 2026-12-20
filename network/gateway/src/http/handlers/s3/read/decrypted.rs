@@ -330,7 +330,7 @@ where
         StatusCode::OK,
         caller,
         Some(header),
-        UpstreamAuth::for_read_auth(stored.read_auth),
+        UpstreamAuth::for_read_auth(stored.read_auth.clone()),
         rate_limited,
     )
     .await
@@ -522,7 +522,7 @@ mod tests {
         }
 
         fn with_plain(plain: Vec<u8>) -> Self {
-            let cassette = TapeKey::generate();
+            let cassette = TapeKey::generate_ed25519().expect("tape key");
             let enc_key = cassette
                 .encryption_key()
                 .expect("derive encryption key")
@@ -850,7 +850,7 @@ mod tests {
     // a dynamic ReadKey built at a higher encryption_index decrypts objects written at older indices (0, 1, 2)
     #[tokio::test]
     async fn decrypts_historical_encryption_indices() {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let enc_key = cassette
             .encryption_key()
             .expect("enc key")

@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
     let vote_keys = load_vote_keys(&cli.data_dir)?;
     println!("loaded {} node vote keys", vote_keys.len());
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let tape_address = tape_key.address();
     let reserve_capacity =
         StorageUnits::from_bytes(4 * cli.size_bytes as u64) + StorageUnits::mb(2);
@@ -128,7 +128,7 @@ async fn main() -> Result<()> {
 
     let payer = sdk.payer().context("payer")?;
     let propose_ix = build_propose_invalidation_ix(
-        payer.pubkey().into(),
+        payer.address(),
         epoch,
         proof.state.get_hash(),
     );

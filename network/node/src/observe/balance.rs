@@ -51,7 +51,7 @@ impl<Db: Store, Cluster: Api, Blockchain: Rpc> BalanceMonitor<Db, Cluster, Block
 
     /// Sample until cancelled, keeping the last good reading when a sample fails
     pub async fn run(self) -> Result<(), NodeError> {
-        let fee_payer: Address = self.context.pubkey().into();
+        let fee_payer = self.context.address();
         let vote_payer: Address = self.context.vote_authority();
 
         // The first tick fires immediately: the gauge reads as unsampled until

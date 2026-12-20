@@ -98,7 +98,7 @@ async fn private_tracks_inner() {
     assert_eq!(epoch, 2, "expected epoch 2");
 
     let owner = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let tape = bucket.address();
     let tape_account = owner
         .reserve(&bucket, StorageUnits::mb(4), 4)
@@ -160,8 +160,8 @@ async fn private_tracks_inner() {
 
     let payer = CryptoKeypair::from_solana_keypair(harness.admin()).expect("convert admin payer");
     let bucket_op = operator_client(&scenario, &bucket).with_payer(payer);
-    let reader_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
-    let reader_addr = reader_identity.pubkey().address();
+    let reader_identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("reader"));
+    let reader_addr = reader_identity.address();
     bucket_op
         .register_reader(&reader_identity)
         .await
@@ -235,7 +235,7 @@ async fn private_tracks_inner() {
     assert_stores_encrypted(&harness, &plain_runs, &held);
 
     // an unshared identity is refused
-    let impostor = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let impostor = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("impostor"));
     let borrowed = scenario.reader_sdk(impostor).expect("impostor sdk");
     assert!(borrowed.get_object(&tape, &stored_name).await.is_err());
     assert!(read_private(&borrowed, &read_key, NAME).await.is_err());
@@ -245,7 +245,7 @@ async fn private_tracks_inner() {
         .share(&bucket, NAME.as_bytes(), reader_addr, Duration::from_secs(0))
         .await;
     assert!(matches!(zero_ttl, Err(TapedriveError::InvalidArgument(_))));
-    let expiring_identity = Arc::new(CryptoKeypair::new(&mut rand::thread_rng()));
+    let expiring_identity = Arc::new(tape_sdk::SigningKey::generate_ed25519().expect("expiring"));
     bucket_op
         .register_reader(&expiring_identity)
         .await
@@ -254,7 +254,7 @@ async fn private_tracks_inner() {
         .share(
             &bucket,
             NAME.as_bytes(),
-            expiring_identity.pubkey().address(),
+            expiring_identity.address(),
             Duration::from_secs(1),
         )
         .await
@@ -346,7 +346,7 @@ async fn assert_refused_plain(owner: &Client, writer: &Client, bucket: &TapeKey,
         "a private write with no encryption key should be refused plain bytes"
     );
 
-    let private_bucket = TapeKey::generate();
+    let private_bucket = TapeKey::generate_ed25519().expect("tape key");
     owner
         .reserve_with_flags(&private_bucket, StorageUnits::mb(1), 4, TapeFlags::PRIVATE)
         .await
@@ -406,7 +406,7 @@ fn encrypted_write_name(instruction: RawInstruction, cassette: &TapeKey) -> Opti
     let RawInstruction::TrackWrite { authority, object, value, .. } = instruction else {
         return None;
     };
-    if authority != cassette.keypair().address() {
+    if authority != cassette.authority() {
         return None;
     }
 
@@ -505,12 +505,9 @@ async fn read_private(
 }
 
 fn operator_client(scenario: &SimnetScenario<'_>, cassette: &TapeKey) -> Client {
-    let identity = Arc::new(
-        CryptoKeypair::from_keypair_bytes(cassette.keypair().to_keypair_bytes())
-            .expect("copy cassette keypair"),
-    );
-
-    scenario.reader_sdk(identity).expect("operator sdk")
+    scenario
+        .reader_sdk(Arc::new(cassette.signing_key().clone()))
+        .expect("operator sdk")
 }
 
 /// A write can confirm before every node replays its block, so reads by name wait for the track

@@ -321,14 +321,14 @@ async fn run_extend_third_party() {
     }
 
     let scenario = harness.scenario();
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let reserved = scenario
         .sdk(harness.admin())
         .reserve(&tape_key, RESERVE_CAPACITY, RESERVE_EPOCHS)
         .await
         .expect("reserve tape");
 
-    let owner = Address::from(tape_key.pubkey());
+    let owner = tape_key.authority();
     let owner_before = owner_token_balance(&harness, owner).await;
 
     let archive = scenario.read_archive().await.expect("read archive");
@@ -460,14 +460,14 @@ async fn run_long_reservation() {
         "the estimate should cover the rounded reservation"
     );
 
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let reserved = sdk
         .reserve(&tape_key, RESERVE_CAPACITY, LONG_EPOCHS)
         .await
         .expect("reserve tape");
     assert_eq!(reserved.expiry_epoch, expiry, "expiry should round up to the row");
     assert_eq!(
-        owner_token_balance(&harness, Address::from(tape_key.pubkey())).await,
+        owner_token_balance(&harness, tape_key.authority()).await,
         TAPE::zero(),
         "the tape key should be funded with what the reservation cost"
     );
@@ -513,7 +513,7 @@ async fn run_long_reservation() {
         "the extension should cost what the estimate said"
     );
 
-    let far_key = TapeKey::generate();
+    let far_key = TapeKey::generate_ed25519().expect("tape key");
     let far = sdk
         .reserve(&far_key, RESERVE_CAPACITY, FAR_EPOCHS)
         .await
@@ -524,7 +524,7 @@ async fn run_long_reservation() {
         "a request past the schedule should get its last row"
     );
     assert_eq!(
-        owner_token_balance(&harness, Address::from(far_key.pubkey())).await,
+        owner_token_balance(&harness, far_key.authority()).await,
         TAPE::zero(),
         "the far tape key should be funded with what its reservation cost"
     );
@@ -587,7 +587,7 @@ async fn assert_start_policy(harness: &SimnetHarness, expected_epoch: EpochNumbe
 async fn reserve_and_write(harness: &SimnetHarness) -> WrittenTrack {
     let scenario = harness.scenario();
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let data = vec![0x42; 512];
 
     sdk.reserve(&tape_key, RESERVE_CAPACITY, RESERVE_EPOCHS)
@@ -600,7 +600,7 @@ async fn reserve_and_write(harness: &SimnetHarness) -> WrittenTrack {
         .expect("write tokenomics track");
 
     WrittenTrack {
-        authority: Address::from(tape_key.pubkey()),
+        authority: tape_key.authority(),
         track: track.address(),
         size: track.size,
     }

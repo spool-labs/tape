@@ -17,7 +17,7 @@ pub async fn submit_finalize_group<Db: Store, Cluster: Api, Blockchain: Rpc>(
     payload: AssignmentGroupPayload,
     proof: [Hash; ASSIGNMENT_TREE_HEIGHT],
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let profile = ctx.params().profile;
     let ix = build_finalize_group_ix(fee_payer, epoch, payload, proof, profile);
 

@@ -18,12 +18,14 @@ pub mod tapedrive;
 pub(crate) mod testing;
 pub mod track;
 pub mod transfer;
+pub(crate) mod utils;
 
+pub use config::ReadOptions;
+pub use config::WriteOptions;
 pub use gateway::Gateway;
 pub use tape::ShareInfo;
 pub use tape_api::state::Reader;
-pub use tape_protocol::api::ReadAuth;
+pub use tape_crypto::{SignatureScheme, Signer, SigningKey};
 pub use tape_peer_http::HybridApi;
+pub use tape_protocol::api::ReadAuth;
 pub use tapedrive::Tapedrive;
-pub use config::ReadOptions;
-pub use config::WriteOptions;

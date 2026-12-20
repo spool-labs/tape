@@ -22,6 +22,7 @@ use tape_protocol::Api;
 
 use crate::error::TapedriveError;
 use crate::keys::stake_key::StakeKey;
+use crate::utils::send_or_fund_authority;
 use crate::tapedrive::Tapedrive;
 use crate::track::query_track_proof;
 
@@ -37,21 +38,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         amount: Coin<TAPE>,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let stake_signer = stake_key.keypair();
+        let stake_signer = stake_key.signing_key();
 
         let mut ixs = Vec::new();
 
         ixs.extend(build_authority_with_tokens_ix(
-            payer.pubkey().into(),
-            stake_key.pubkey().into(),
+            payer.address(),
+            stake_key.authority(),
             amount,
         )
         .map_err(|error| TapedriveError::InvalidArgument(error.to_string()))?);
 
         ixs.push(
             build_stake_with_pool_ix(
-                payer.pubkey().into(),
-                stake_key.pubkey().into(),
+                payer.address(),
+                stake_key.authority(),
                 pool,
                 amount,
             ),
@@ -75,7 +76,7 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     pub async fn advance_pool(&self, pool: Address) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
         let current_epoch = self.rpc().get_system().await?.current_epoch;
-        let ix = build_advance_pool_ix(payer.pubkey().into(), pool, current_epoch);
+        let ix = build_advance_pool_ix(payer.address(), pool, current_epoch);
 
         self.rpc()
             .send_instructions_with_compute_unit_limit(payer, ADVANCE_POOL_CU, vec![ix])
@@ -90,8 +91,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         stake_key: &StakeKey,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let stake_signer = stake_key.keypair();
-        let stake = self.rpc().get_stake(&stake_key.pubkey().into()).await?;
+        let stake_signer = stake_key.signing_key();
+        let authority = stake_key.authority();
+        let stake = self.rpc().get_stake(&authority).await?;
         let pool = stake.pool;
 
         retry_if(
@@ -102,24 +104,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
                     .resolve_pool_rate(pool, stake.inner.activation_epoch.prev())
                     .await?;
 
-                let ix = build_request_stake_unlock_ix(
-                    payer.pubkey().into(),
-                    stake_key.pubkey().into(),
-                    pool,
-                    pool_rate,
-                );
-
-                self.rpc()
-                    .send_instructions_with_signers_and_compute_unit_limit(
-                        payer,
-                        REQUEST_STAKE_UNLOCK_CU,
-                        vec![ix],
-                        &[stake_signer],
-                        self.rpc().rpc().commitment(),
-                        false,
-                    )
-                    .await
-                    .map_err(TapedriveError::Rpc)?;
+                send_or_fund_authority(
+                    self.rpc(),
+                    payer,
+                    stake_signer,
+                    REQUEST_STAKE_UNLOCK_CU,
+                    None,
+                    self.rpc().rpc().commitment(),
+                    false,
+                    |fee_payer| {
+                        Ok(vec![build_request_stake_unlock_ix(
+                            fee_payer, authority, pool, pool_rate,
+                        )])
+                    },
+                )
+                .await?;
                 Ok(())
             },
             should_retry_pool_rate,
@@ -133,8 +132,9 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
         stake_key: &StakeKey,
     ) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let stake_signer = stake_key.keypair();
-        let stake = self.rpc().get_stake(&stake_key.pubkey().into()).await?;
+        let stake_signer = stake_key.signing_key();
+        let authority = stake_key.authority();
+        let stake = self.rpc().get_stake(&authority).await?;
         let pool = stake.pool;
         let withdraw_epoch = stake
             .inner
@@ -147,24 +147,21 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
             || async {
                 let pool_rate = self.resolve_pool_rate(pool, withdraw_epoch.prev()).await?;
 
-                let ix = build_unstake_from_pool_ix(
-                    payer.pubkey().into(),
-                    stake_key.pubkey().into(),
-                    pool,
-                    pool_rate,
-                );
-
-                self.rpc()
-                    .send_instructions_with_signers_and_compute_unit_limit(
-                        payer,
-                        UNSTAKE_FROM_POOL_CU,
-                        vec![ix],
-                        &[stake_signer],
-                        self.rpc().rpc().commitment(),
-                        false,
-                    )
-                    .await
-                    .map_err(TapedriveError::Rpc)?;
+                send_or_fund_authority(
+                    self.rpc(),
+                    payer,
+                    stake_signer,
+                    UNSTAKE_FROM_POOL_CU,
+                    None,
+                    self.rpc().rpc().commitment(),
+                    false,
+                    |fee_payer| {
+                        Ok(vec![build_unstake_from_pool_ix(
+                            fee_payer, authority, pool, pool_rate,
+                        )])
+                    },
+                )
+                .await?;
                 Ok(())
             },
             should_retry_pool_rate,

@@ -370,7 +370,10 @@ mod tests {
         let r2 = compute_receipts_root(&[t], |_, s| Some(if s == 0 { b"sig-X" } else { b"sig-b" }));
         assert!(r1.is_some());
         assert_ne!(r1, r2);
-        assert_eq!(compute_receipts_root(&[], |_, _| None), Some(Hash::default()));
-        assert_eq!(compute_receipts_root(&[t], |_, _| None), None);
+        assert_eq!(
+            compute_receipts_root(&[], |_, _| None::<&[u8]>),
+            Some(Hash::default())
+        );
+        assert_eq!(compute_receipts_root(&[t], |_, _| None::<&[u8]>), None);
     }
 }

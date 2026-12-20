@@ -94,9 +94,9 @@ async fn tape_lifecycle_inner() {
 
     // Three tapes: one to rewind, one that expires and is renewed, one to
     // close and reserve again.
-    let rewound = TapeKey::generate();
-    let short = TapeKey::generate();
-    let closed = TapeKey::generate();
+    let rewound = TapeKey::generate_ed25519().expect("tape key");
+    let short = TapeKey::generate_ed25519().expect("tape key");
+    let closed = TapeKey::generate_ed25519().expect("tape key");
     let rewound_tape = rewound.address();
     let short_tape = short.address();
     let closed_tape = closed.address();
@@ -232,7 +232,7 @@ async fn tape_lifecycle_inner() {
     // Close a tape and reserve its address again in the same epoch. The new
     // tape has a new number and starts at track 0, under the name the old
     // tape's track 0 had.
-    let closed_key: Address = closed.pubkey().into();
+    let closed_key: Address = closed.authority();
     let key_before = sol_balance_of(owner.rpc(), &closed_key).await.expect("tape key balance");
     let wallet_before = owner.sol_balance().await.expect("wallet balance");
 

@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     let mut refused_rounds = 0usize;
 
     for round in 1..=cli.rounds {
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(
             &tape_key,
             size + StorageUnits::from_bytes(RESERVE_HEADROOM_BYTES),

@@ -14,7 +14,7 @@ pub async fn submit_create_epoch<Db: Store, Cluster: Api, Blockchain: Rpc>(
     ctx: &Arc<NodeContext<Db, Cluster, Blockchain>>,
     epoch: EpochNumber,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
+    let fee_payer = ctx.address();
     let ix = build_create_epoch_ix(fee_payer, epoch);
 
     ctx.rpc

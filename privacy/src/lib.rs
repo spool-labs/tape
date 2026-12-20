@@ -20,6 +20,9 @@ pub mod share;
 pub mod vectors;
 
 pub use crate::share::{
-    reader_mlkem_encapsulation_key, validate_mlkem_encapsulation_key, ReaderEncryptionKey,
-    KEY_ALG_MLKEM768_X25519_AES256GCM, LOCK_BYTES, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES,
+    reader_hybrid_public_key, reader_mlkem_encapsulation_key, reader_x25519_public_key,
+    validate_hybrid_public_key, validate_mlkem_encapsulation_key, validate_x25519_public_key,
+    ReaderEncryptionKey, KEY_ALG_MLKEM768_X25519_AES256GCM, KEY_ALG_MLKEM768_X25519_HYBRID,
+    LOCK_BYTES, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES, MLKEM768_X25519_EK_BYTES, SIG_ALG_ED25519,
+    SIG_ALG_ML_DSA_44, X25519_KEY_BYTES,
 };

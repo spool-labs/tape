@@ -191,6 +191,7 @@ fn describe(error: &HelperError) -> String {
         } => format!("the file holds {actual} bytes, and an encryption key is {expected}"),
         HelperError::JsonParse { .. }
         | HelperError::KeypairFile(_)
+        | HelperError::Signing(_)
         | HelperError::InvalidHex { .. }
         | HelperError::NodeHoldsNoSpool(_)
         | HelperError::RpcClient(_) => "the file holds no JSON array of bytes".to_string(),
@@ -228,10 +229,10 @@ mod tests {
 
     fn fixture() -> Fixture {
         let folder = tempdir().expect("scratch folder");
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let key_file = folder.path().join("tape.key");
         let delegate_file = folder.path().join("delegate.json");
-        let encryption_key = EncryptionKey::from_cassette(cassette.keypair().secret_key())
+        let encryption_key = EncryptionKey::from_signing_key(cassette.signing_key())
             .expect("the cassette's encryption key");
         save_encryption_key(&encryption_key, &key_file).expect("save the key file");
         ensure_ed25519_keypair(&delegate_file).expect("write the delegate key file");

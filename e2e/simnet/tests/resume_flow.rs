@@ -128,7 +128,7 @@ async fn resume_flow_inner() {
     // Case A: interrupted after reserve, before any register. Resume finds no
     // track and writes the blob fresh.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(&key, capacity, EPOCHS).await.expect("A reserve");
         let track = resuming
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
@@ -146,7 +146,7 @@ async fn resume_flow_inner() {
     // Case B: interrupted after register, before any slice upload. Resume adopts
     // the registered track, uploads its slices, and certifies it.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(&key, capacity, EPOCHS).await.expect("B reserve");
         sdk.write_named_coded(&key, OBJECT_NAME, ContentType::Unknown, &data)
             .await
@@ -168,7 +168,7 @@ async fn resume_flow_inner() {
     // Case C: interrupted after register and slice upload while still Registered.
     // Resume re-uploads (idempotent) and block certification completes asynchronously.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(&key, capacity, EPOCHS).await.expect("C reserve");
         let (written, plan) = sdk
             .write_named_coded(&key, OBJECT_NAME, ContentType::Unknown, &data)
@@ -192,7 +192,7 @@ async fn resume_flow_inner() {
     // The object store boundary returns after coded data lands but before the
     // track is certified. The returned receipts complete that same track.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(&key, capacity, EPOCHS)
             .await
             .expect("store reserve");
@@ -226,7 +226,7 @@ async fn resume_flow_inner() {
     // Case D: nothing was interrupted. A repeat of a completed write is a no-op
     // skip that spends no new capacity and adds no track.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let first = sdk
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
@@ -248,7 +248,7 @@ async fn resume_flow_inner() {
     // Case D2: the same repeat without resume appends. The tape then holds the
     // content twice, as two tracks with their own addresses, and each one reads.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let first = sdk
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
@@ -274,7 +274,7 @@ async fn resume_flow_inner() {
     // Case E: a tape key reused for different content gets a second track,
     // resuming or otherwise, and the original stays as it was.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let first = sdk
             .write_named(&key, OBJECT_NAME, ContentType::Unknown, &data, EPOCHS)
             .await
@@ -293,7 +293,7 @@ async fn resume_flow_inner() {
     // Case F: an inline write certifies at register, so a repeat is an
     // idempotent skip with nothing to finish.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let small_capacity = StorageUnits::from_bytes(small.len() as u64) + StorageUnits::mb(1);
         sdk.reserve(&key, small_capacity, EPOCHS).await.expect("F reserve");
         let inline = sdk
@@ -315,7 +315,7 @@ async fn resume_flow_inner() {
     // by its content address and finishes it, writes the remaining chunk, and
     // writes the manifest. A 3-track tape (two chunks + manifest) reads back.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 1024);
         let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);
         sdk.reserve(&key, capacity, EPOCHS).await.expect("G reserve");
@@ -337,7 +337,7 @@ async fn resume_flow_inner() {
     // track, finishes it, and reads the remaining chunk from the reader before
     // writing the manifest.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 2048);
         let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);
         sdk.reserve(&key, capacity, EPOCHS).await.expect("H reserve");
@@ -359,7 +359,7 @@ async fn resume_flow_inner() {
     // same name with different content overwrites: a new track is written and the
     // old one deleted, so the tape ends with exactly one live track.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         sdk.reserve(&key, capacity, EPOCHS).await.expect("I reserve");
         let first = sdk
             .write_or_resume_track_as(&key, OBJECT_NAME, ContentType::Unknown, &data, None, None)
@@ -387,7 +387,7 @@ async fn resume_flow_inner() {
     // old chunk and its manifest are deleted, returning the live count to the new
     // stream's three tracks with the new stream still readable.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let stream_v1 = random_bytes(&mut rng, MAX_TRACK_SIZE + 4096);
         let stream_v2 = random_bytes(&mut rng, MAX_TRACK_SIZE + 8192);
         let stream_capacity = StorageUnits::from_bytes((stream_v1.len() + stream_v2.len()) as u64)
@@ -419,8 +419,8 @@ async fn resume_flow_inner() {
     // as the first tape's delegate deletes that one track and leaves the
     // second tape as it was.
     {
-        let key = TapeKey::generate();
-        let other_key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
+        let other_key = TapeKey::generate_ed25519().expect("tape key");
         let gateway = Keypair::new(&mut rand::thread_rng());
         let delegate = Address::from(gateway.pubkey());
         for tape_key in [&key, &other_key] {
@@ -467,7 +467,7 @@ async fn resume_flow_inner() {
     // never certify. The write ends with an error that says so, and the tape
     // then takes the whole stream and reads it back.
     {
-        let key = TapeKey::generate();
+        let key = TapeKey::generate_ed25519().expect("tape key");
         let tape = key.address();
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 4096);
         let stream_size = StorageUnits::from_bytes(stream_data.len() as u64);
@@ -516,7 +516,7 @@ async fn resume_flow_inner() {
     // chunk tracks and the file track, and the file reads back by its address.
     // A repeat of the finished write gives the same file track and no new track.
     {
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().expect("tape key");
         let tape = tape_key.address();
         let stream_data = random_bytes(&mut rng, MAX_TRACK_SIZE + 3072);
         let capacity = StorageUnits::from_bytes(stream_data.len() as u64) + StorageUnits::mb(2);

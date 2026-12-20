@@ -75,7 +75,7 @@ impl UploadManager {
         let upload_number = self.upload_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let force_raw = upload_number.is_multiple_of(5);
         let data = random_blob(force_raw);
-        let tape_key = Arc::new(TapeKey::generate());
+        let tape_key = Arc::new(TapeKey::generate_ed25519().expect("tape key"));
         let tape_address = tape_key.address().to_string();
 
         let upload = UploadView {

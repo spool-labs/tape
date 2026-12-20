@@ -10,7 +10,7 @@ use solana_signature::Signature as SolanaRuntimeSignature;
 #[cfg(feature = "wincode")]
 use wincode_derive::{SchemaRead, SchemaWrite};
 
-pub use crate::pq::INDEX_KEY_PADDING;
+pub use crate::v2::INDEX_KEY_PADDING;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

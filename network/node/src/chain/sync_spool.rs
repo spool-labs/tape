@@ -16,8 +16,8 @@ pub async fn submit_sync_spool<Db: Store, Cluster: Api, Blockchain: Rpc>(
     epoch: EpochNumber,
     spool: SpoolIndex,
 ) -> Result<Txid, RpcError> {
-    let fee_payer = ctx.pubkey().into();
-    let authority = ctx.pubkey().into();
+    let fee_payer = ctx.address();
+    let authority = ctx.address();
     let node_address = ctx.node_address();
     let ix = build_sync_spool_ix(
         fee_payer,
@@ -60,7 +60,7 @@ mod tests {
             .await
             .expect("submit sync spool");
 
-        let authority = ctx.pubkey().address();
+        let authority = ctx.address();
         let node = ctx.rpc.get_node(&authority).await.expect("fetch node");
         assert_eq!(node.latest_sync_epoch, EPOCH);
     }

@@ -8,7 +8,8 @@ use tracing::{debug, info, warn};
 
 use tape_api::program::tapedrive::TrackAddress;
 use tape_core::prelude::CompressedTrack;
-use tape_crypto::prelude::{Address, Keypair};
+use tape_crypto::address::Address;
+use tape_crypto::SigningKey;
 use tape_protocol::api::{with_read_auth, GetTrackDataReq, ReadAuth};
 use tape_protocol::Api;
 use tape_retry::{Backoff, RetryConfig, Retryable};
@@ -41,7 +42,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
     loop {
         match upload(
             client,
-            Some(operator.keypair()),
+            Some(operator.signing_key()),
             written,
             plan,
             operation,
@@ -70,7 +71,7 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
 /// failure falls back to waiting for quorum before trying again.
 pub(crate) async fn upload<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    signer: Option<&Keypair>,
+    signer: Option<&SigningKey>,
     written: &CompressedTrack,
     plan: &UploadPlan,
     operation: Operation,
@@ -171,7 +172,7 @@ async fn upload_once<Blockchain: Rpc, Cluster: Api>(
 
 async fn wait_for_visibility<Blockchain: Rpc, Cluster: Api>(
     client: &Tapedrive<Blockchain, Cluster>,
-    signer: Option<&Keypair>,
+    signer: Option<&SigningKey>,
     written: &CompressedTrack,
     operation: Operation,
 ) -> Result<(), TapedriveError> {
@@ -356,7 +357,7 @@ mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, router).await });
 
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let written = inline_track(
             cassette.address(),
             KeyKind::Name,
@@ -369,13 +370,18 @@ mod tests {
             .with_gateway(base)
             .expect("hybrid");
 
-        wait_for_visibility(&client, Some(cassette.keypair()), &written, Operation::Upload)
-            .await
-            .expect("visible via single gateway probe");
+        wait_for_visibility(
+            &client,
+            Some(cassette.signing_key()),
+            &written,
+            Operation::Upload,
+        )
+        .await
+        .expect("visible via single gateway probe");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let auth = seen_auth.lock().unwrap().expect("ReadAuth stamped");
-        assert_eq!(auth.signer, cassette.pubkey().address());
+        let auth = seen_auth.lock().unwrap().clone().expect("ReadAuth stamped");
+        assert_eq!(auth.signer, cassette.authority());
         assert!(auth.verify(cassette.address(), unix_now()).is_ok());
     }
 

@@ -379,7 +379,7 @@ mod tests {
     const PUBLIC_BYTES: u64 = 77;
 
     fn cassette_and_key() -> (TapeKey, ReadKey) {
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let key = cassette
             .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")

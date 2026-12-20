@@ -102,7 +102,7 @@ async fn object_layer_round_trip_inner() {
     let sdk = scenario
         .sdk(harness.admin())
         .with_progress(progress.clone());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let name = "photos/cat.jpg";
     let data = b"named object bytes";
 

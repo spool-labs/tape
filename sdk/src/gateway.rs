@@ -9,7 +9,8 @@ use tape_peer_http::GatewayApi;
 use tape_peer_manager::PeerManager;
 use tape_rpc::Rpc;
 use tape_rpc_client::RpcClient;
-use tape_crypto::prelude::{Address, Keypair};
+use tape_crypto::address::Address;
+use tape_crypto::SigningKey;
 use tape_protocol::api::{current_read_auth, with_read_auth, ApiError, ReadAuth};
 use tape_protocol::ProtocolState;
 use tokio::io::AsyncWrite;
@@ -48,7 +49,7 @@ impl<Blockchain: Rpc> Gateway<Blockchain> {
     }
 
     /// Set the default signing identity used to auto-sign `ReadAuth` on private reads.
-    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Self {
+    pub fn with_identity(mut self, identity: Arc<SigningKey>) -> Self {
         self.inner = self.inner.with_identity(identity);
         self
     }
@@ -70,7 +71,7 @@ impl<Blockchain: Rpc> Gateway<Blockchain> {
         if current_read_auth().is_some() {
             return Ok(None);
         }
-        if let Some(auth) = self.inner.read_options.read_auth {
+        if let Some(auth) = self.inner.read_options.read_auth.clone() {
             return Ok(Some(auth));
         }
         let Some(identity) = self.inner.identity.as_deref() else {
@@ -259,12 +260,6 @@ impl<Blockchain: Rpc> Tapedrive<Blockchain, GatewayApi> {
             ),
         })
     }
-
-    /// Set the default signing identity used to auto-sign `ReadAuth` on private reads.
-    pub fn with_identity(mut self, identity: Arc<Keypair>) -> Self {
-        self.identity = Some(identity);
-        self
-    }
 }
 
 #[cfg(test)]
@@ -365,7 +360,7 @@ mod tests {
         use tape_core::track::data::BlobData;
         use tape_core::track::types::{TrackFlags, TrackState, ValueKind};
         use tape_core::types::{ContentType, StorageUnits, TapeNumber, TrackNumber};
-        use tape_crypto::ed25519::Keypair;
+        use tape_crypto::SigningKey;
         use tape_privacy::encrypt::object::encrypt_object;
         use tape_protocol::api::{
             decode_object_name, parse_authorization_header, ReadAuth, TrackDataResponse,
@@ -376,7 +371,7 @@ mod tests {
         use crate::keys::operator::TapeOperator;
         use crate::keys::tape_key::TapeKey;
 
-        let cassette = TapeKey::generate();
+        let cassette = TapeKey::generate_ed25519().expect("tape key");
         let tape_addr = cassette.address();
         let read_key = cassette
             .derive_read_key(&Tape::zeroed())
@@ -482,7 +477,7 @@ mod tests {
             );
         tokio::spawn(async move { axum::serve(listener, router).await });
 
-        let reader = Arc::new(Keypair::new(&mut rand::thread_rng()));
+        let reader = Arc::new(SigningKey::generate_ml_dsa_44().expect("pq reader"));
         let state = {
             use tape_api::state::{Epoch, Group, System};
             use tape_core::encoding::TAPENET_PROFILE;
@@ -532,8 +527,8 @@ mod tests {
             let auths = captured_auth.lock().unwrap();
             assert_eq!(auths.len(), 3);
             for auth in auths.iter() {
-                let auth = auth.expect("ReadAuth stamped");
-                assert_eq!(auth.signer, reader.pubkey().address());
+                let auth = auth.as_ref().expect("ReadAuth stamped");
+                assert_eq!(auth.signer, reader.address());
                 assert!(auth.verify(tape_addr, unix_now()).is_ok());
             }
             let names = captured_names.lock().unwrap();
@@ -542,12 +537,12 @@ mod tests {
 
         // 4. Explicit ReadOptions::read_auth works without identity
         captured_auth.lock().unwrap().clear();
-        let explicit_kp = Keypair::new(&mut rand::thread_rng());
+        let explicit_kp = SigningKey::generate_ed25519().expect("explicit");
         let explicit_auth = ReadAuth::issue_default(&explicit_kp, tape_addr);
         let explicit_gw = Tapedrive::new_gateway_read_only(LiteSvmRpc::new(), base)
             .expect("gateway")
             .with_read_options(ReadOptions {
-                read_auth: Some(explicit_auth),
+                read_auth: Some(explicit_auth.clone()),
                 ..Default::default()
             });
         explicit_gw.read_track(&track_addr).await.expect("explicit read_track");

@@ -34,7 +34,7 @@ async fn run() {
         .expect("build harness");
 
     let all: Vec<usize> = (0..NODE_COUNT).collect();
-    let stake_key = StakeKey::generate();
+    let stake_key = StakeKey::generate_ed25519().expect("stake key");
     let health_timeout = Duration::from_secs(30);
     let active_timeout = Duration::from_secs(60);
     let epoch_timeout = Duration::from_secs(TEST_MAX_EPOCH_DURATION.0 * 5);
@@ -56,7 +56,7 @@ async fn run() {
 
         let stake = sdk
             .rpc()
-            .get_stake(&stake_key.pubkey().into())
+            .get_stake(&stake_key.authority())
             .await
             .expect("stake account");
         assert_eq!(
@@ -106,7 +106,7 @@ async fn run() {
 
     let stake = sdk
         .rpc()
-        .get_stake(&stake_key.pubkey().into())
+        .get_stake(&stake_key.authority())
         .await
         .expect("stake account after unlock");
     assert!(
@@ -147,7 +147,7 @@ async fn run() {
 
     assert!(
         matches!(
-            sdk.rpc().get_stake(&stake_key.pubkey().into()).await,
+            sdk.rpc().get_stake(&stake_key.authority()).await,
             Err(tape_rpc::RpcError::AccountNotFound(_))
         ),
         "stake account should be closed"

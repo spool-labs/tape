@@ -12,8 +12,9 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_message::v1::{Message as V1Message, TransactionConfig};
 use solana_pubkey::Pubkey;
 use tape_crypto::address::Address;
-use tape_crypto::pq::{MlDsa44Keypair, TypedSigner};
+use tape_crypto::ml_dsa::Keypair as MlDsaKeypair;
 use tape_crypto::tx::Txid;
+use tape_crypto::Signer;
 use tape_rpc::{CommitmentLevel, Rpc};
 use tape_rpc_solana::{RpcConfig, SolanaRpc};
 use tape_tx_v2::{V2Transaction, WireTransaction};
@@ -97,7 +98,7 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
     let http = reqwest::Client::new();
 
     // 1. Fresh ML-DSA-44 typed signer (zero Ed25519 keys involved)
-    let payer = MlDsa44Keypair::new().expect("MlDsa44Keypair::new");
+    let payer = MlDsaKeypair::new().expect("ml_dsa::Keypair::new");
     let payer_addr = payer.address();
     let payer_pubkey = Pubkey::new_from_array(payer_addr.to_bytes());
     let recipient_addr = Address::from(Pubkey::new_unique().to_bytes());
@@ -127,7 +128,7 @@ async fn edgenet_ml_dsa_44_v2_roundtrip() {
             .with_loaded_accounts_data_size_limit(64 * 1024),
     )
     .expect("compile v1 message");
-    let signers: [&dyn TypedSigner; 1] = [&payer];
+    let signers: [&dyn Signer; 1] = [&payer];
     let v2_tx = V2Transaction::try_new(msg, &signers).expect("sign V2 tx");
     v2_tx.verify().expect("local ML-DSA-44 verify");
     let wire_tx = WireTransaction::V2(v2_tx);

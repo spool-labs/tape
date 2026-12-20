@@ -11,6 +11,7 @@ use tape_core::track::types::CompressedTrack;
 use tape_core::types::EpochNumber;
 use tape_crypto::address::Address;
 use tape_crypto::ed25519::Keypair as CryptoKeypair;
+use tape_crypto::SigningKey;
 use tape_sdk::keys::tape_key::TapeKey;
 use tape_sdk::tapedrive::Tapedrive;
 use tape_store::ops::{BlockOps, ObjectInfoOps, SliceOps, SpoolOps, TrackOps};
@@ -27,14 +28,19 @@ impl SimnetScenario<'_> {
         Tapedrive::new(rpc, payer)
     }
 
-    /// Create an SDK client that presents a reader identity over mTLS
+    /// Create an SDK client that auto-signs ReadAuth (and presents mTLS when Ed25519).
     pub fn reader_sdk(
         &self,
-        identity: Arc<CryptoKeypair>,
+        identity: Arc<SigningKey>,
     ) -> Result<Tapedrive<LiteSvmRpc, HybridApi>> {
         let rpc = self.harness.chain().rpc().clone();
-
-        Tapedrive::new_with_identity(rpc, identity).context("build reader sdk")
+        let mut client = Tapedrive::new_with_identity(rpc, identity.clone());
+        if let Some(ed) = identity.as_ed25519() {
+            let tls_kp = CryptoKeypair::from_keypair_bytes(ed.to_keypair_bytes())
+                .context("clone reader ed25519 keypair for mTLS")?;
+            client = client.with_tls_identity(Arc::new(tls_kp));
+        }
+        Ok(client)
     }
 
     /// Upload a content-addressed blob: reserve tape, register track, upload slices.
@@ -49,7 +55,7 @@ impl SimnetScenario<'_> {
         epochs: u64,
     ) -> Result<(TapeKey, Address, CompressedTrack)> {
         let sdk = self.sdk(keypair);
-        let tape_key = TapeKey::generate();
+        let tape_key = TapeKey::generate_ed25519().context("generate tape key")?;
         let track = sdk
             .write(&tape_key, data, epochs)
             .await

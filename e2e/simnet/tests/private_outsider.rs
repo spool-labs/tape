@@ -43,7 +43,7 @@ async fn private_outsider_inner() {
 
     let scenario = harness.scenario();
     let owner = scenario.sdk(harness.admin());
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     owner
         .reserve(&bucket, StorageUnits::mb(2), RESERVE_EPOCHS)
         .await

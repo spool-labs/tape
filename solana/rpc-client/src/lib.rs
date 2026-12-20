@@ -122,7 +122,11 @@ pub mod metrics;
 pub use accounts::EpochBatch;
 pub use client::RpcClient;
 pub use solana_message::v1::MAX_TRANSACTION_SIZE;
-pub use transactions::{sign_transaction, sign_v2_transaction, transaction_len};
+pub use tape_tx_v2::MAX_V2_TRANSACTION_SIZE;
+pub use transactions::{
+    max_wire_size_for_signers, sign_transaction, sign_transaction_with_config, tx_wire_size,
+    TxVersion,
+};
 
 #[cfg(test)]
 mod tests {

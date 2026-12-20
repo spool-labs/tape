@@ -105,15 +105,15 @@ async fn private_gateway_inner() {
             .expect("advance to epoch 2");
     }
 
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     let name = "private/gated.txt";
     let payload = vec![0x77u8; 32 * 1024];
     let track_address;
     let bucket_tape;
     let stored_name;
-    let reader = CryptoKeypair::new(&mut rand::thread_rng());
-    let reader_addr = reader.pubkey().address();
-    let private_bucket = TapeKey::generate();
+    let reader = tape_sdk::SigningKey::generate_ed25519().expect("reader");
+    let reader_addr = reader.address();
+    let private_bucket = TapeKey::generate_ed25519().expect("tape key");
     let private_bucket_tape;
     let queued_name;
     {
@@ -334,7 +334,7 @@ async fn assert_queued_private(
     cassette: &TapeKey,
     tape_account: &Tape,
     stored_name: &str,
-    reader: &CryptoKeypair,
+    reader: &tape_sdk::SigningKey,
 ) {
     let client = reqwest::Client::new();
     let s3_base = gateway.s3_base_url();
@@ -565,7 +565,7 @@ fn auth_headers(auth: &ReadAuth) -> HeaderMap {
 }
 
 /// Sign a `ReadAuth` with the given key and expiry for `tape`
-fn signed_headers(tape: Address, signer: &CryptoKeypair, expiry: i64) -> HeaderMap {
+fn signed_headers(tape: Address, signer: &dyn tape_sdk::Signer, expiry: i64) -> HeaderMap {
     let auth = ReadAuth::issue(signer, tape, expiry);
     auth_headers(&auth)
 }

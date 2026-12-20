@@ -228,9 +228,9 @@ async fn read_write_inner() {
     // read back through the gateway's S3 GET (the read path requires the track to
     // be certified).
     let put_body = deterministic_bytes(OBJECT_SIZE_BYTES);
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let bucket = tape_key.address();
-    let immutable_key = TapeKey::generate();
+    let immutable_key = TapeKey::generate_ed25519().expect("tape key");
     let immutable_bucket = immutable_key.address();
     let gateway_delegate = Address::from(gateway.authority());
     // The owner authority the issued credential acts on behalf of: the tape's
@@ -1845,7 +1845,7 @@ async fn wait_sdk_object_listed(
 async fn assert_resumed_manifest(harness: &SimnetHarness, name: &str, is_coded: bool) {
     let scenario = harness.scenario();
     let sdk = scenario.sdk(harness.admin());
-    let tape_key = TapeKey::generate();
+    let tape_key = TapeKey::generate_ed25519().expect("tape key");
     let data = b"resumable stream payload";
     let size = StorageUnits::from_bytes(data.len() as u64);
     sdk.reserve(&tape_key, StorageUnits::mb(1), RESERVE_EPOCHS)

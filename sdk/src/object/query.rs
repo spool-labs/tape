@@ -166,7 +166,7 @@ mod tests {
     const PLAIN_BYTES: u64 = 10_240;
 
     fn read_key() -> ReadKey {
-        TapeKey::generate()
+        TapeKey::generate_ed25519().expect("tape key")
             .derive_read_key(&Tape::zeroed())
             .expect("derive the read key")
             .expect("a cassette gives a read key")

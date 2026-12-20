@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     use tape_crypto::address::Address;
-    use tape_crypto::ed25519::{Keypair, SecretKey};
+    use tape_crypto::{SignatureScheme, SigningKey};
 
     use crate::decrypt::payload::decrypt_payload;
     use crate::keys::encryption_key::{EncryptionKey, ENCRYPTION_KEY_BYTES};
@@ -126,8 +126,8 @@ mod tests {
 
     // the read key a share of a folder gives its reader
     fn share_folder(owner: &ReadKey, folder: &[u8]) -> ReadKey {
-        let operator = Keypair::from_secret(SecretKey::from_bytes([9; 32]));
-        let reader = Keypair::from_secret(SecretKey::from_bytes([7; 32]));
+        let operator = SigningKey::from_seed(SignatureScheme::Ed25519, [9; 32]).expect("operator");
+        let reader = SigningKey::from_seed(SignatureScheme::Ed25519, [7; 32]).expect("reader");
         let keyring = build_keyring(
             &operator,
             &encryption_key(),
@@ -137,7 +137,7 @@ mod tests {
             owner.encryption_index(),
             folder,
             true,
-            &[crate::share::keyring::ReaderEncryptionKey::from_keypair(&reader)],
+            &[crate::share::keyring::ReaderEncryptionKey::from_signing_key(&reader)],
         )
         .expect("build keyring");
         let header =
@@ -151,7 +151,7 @@ mod tests {
             owner.tape_rewind_count(),
             owner.encryption_index(),
             header.scope_hash,
-            operator.pubkey().address(),
+            operator.address(),
             Address::default(),
         )
         .expect("decrypt keyring")

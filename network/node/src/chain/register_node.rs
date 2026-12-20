@@ -7,13 +7,13 @@ use tape_core::types::BasisPoints;
 use tape_core::types::network::NetworkAddress;
 use tape_core::types::tls::NetworkTlsPubkey;
 use tape_crypto::Address;
-use tape_crypto::ed25519::Keypair;
+use tape_crypto::SigningKey;
 use tape_crypto::tx::Txid;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_register_node<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
-    keypair: &Keypair,
+    keypair: &SigningKey,
     kind: NodeKind,
     name: [u8; NAME_LENGTH],
     commission: BasisPoints,
@@ -50,6 +50,7 @@ mod tests {
     use tape_core::types::tls::NetworkTlsPubkey;
     use tape_core::types::EpochNumber;
     use tape_crypto::ed25519::Keypair;
+    use tape_crypto::{SignatureScheme, SigningKey};
 
     use super::submit_register_node;
     use crate::harness::NodeHarness;
@@ -64,14 +65,14 @@ mod tests {
             .expect("build harness");
 
         let mut rng = rand::thread_rng();
-        let keypair = Keypair::new(&mut rng);
-        let authority = keypair.pubkey().into();
+        let keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("keypair");
+        let authority = keypair.address().into();
         harness
             .rpc()
             .airdrop(&authority, 10_000_000_000)
             .expect("airdrop");
 
-        let vote_keypair = Keypair::new(&mut rng);
+        let vote_keypair = SigningKey::generate(SignatureScheme::Ed25519).expect("vote keypair");
         let vote_authority = vote_keypair.address();
         let name = to_name("test-register");
         let commission = BasisPoints(500);

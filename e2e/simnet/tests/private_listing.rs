@@ -90,8 +90,8 @@ async fn private_listing_inner() {
             .expect("advance to epoch 2");
     }
 
-    let private = TapeKey::generate();
-    let public = TapeKey::generate();
+    let private = TapeKey::generate_ed25519().expect("tape key");
+    let public = TapeKey::generate_ed25519().expect("tape key");
     // A write to a private tape carries the private flag, so the owner's client encrypts it under an encrypted name.
     let stored_key;
     {

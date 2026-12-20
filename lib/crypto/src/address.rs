@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn address_to_pubkey_invalid() {
         let program_id = Address::from([9u8; Address::LEN]);
-        let (address, _) = Address::find_program_address(&[b"invalid-ed25519"], &program_id);
+        let (address, _) = Address::find_program_address(&[b"invalid-ed25519"], program_id);
 
         assert!(Pubkey::try_from(address).is_err());
     }

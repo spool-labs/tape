@@ -13,10 +13,10 @@ impl<Blockchain: Rpc, Cluster: Api> Tapedrive<Blockchain, Cluster> {
     /// The tape account's rent comes back to the payer.
     pub async fn close_tape(&self, tape_key: &TapeKey) -> Result<(), TapedriveError> {
         let payer = self.payer()?;
-        let tape_signer = tape_key.keypair();
+        let tape_signer = tape_key.signing_key();
         let ix = build_close_tape_ix(
-            payer.pubkey().into(),
-            tape_key.pubkey().into(),
+            payer.address(),
+            tape_key.authority(),
             tape_key.address(),
         );
 

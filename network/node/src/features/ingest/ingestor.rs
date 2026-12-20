@@ -513,7 +513,7 @@ mod tests {
         let first = join_block(&harness, &ctx).await;
 
         // sent with no simulation ahead of it, so the refusal lands in a block
-        let payer = ctx.pubkey().into();
+        let payer = ctx.address();
         let join = build_join_committee_ix(payer, payer, ctx.node_address(), EPOCH);
         let refused = ctx
             .rpc

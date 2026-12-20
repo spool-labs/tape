@@ -288,7 +288,7 @@ async fn run_batch<Blockchain: Rpc>(
     metrics: &InMemory,
 ) {
     let prefix = label;
-    let bucket = TapeKey::generate();
+    let bucket = TapeKey::generate_ed25519().expect("tape key");
     sdk.reserve(&bucket, StorageUnits::mb(8), 4)
         .await
         .expect("reserve bucket tape");

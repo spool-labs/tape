@@ -7,9 +7,10 @@ use tape_crypto::{Address, Hash};
 ///
 /// Returns `Some(Hash::default())` when `tracks` is empty.
 /// Returns `None` if `sig_lookup` is missing any required `(track, spool_index)` signature.
-pub fn compute_receipts_root<'a, F>(tracks: &[BlockTrackEntry], sig_lookup: F) -> Option<Hash>
+pub fn compute_receipts_root<B, F>(tracks: &[BlockTrackEntry], sig_lookup: F) -> Option<Hash>
 where
-    F: Fn(&Address, u8) -> Option<&'a [u8]>,
+    B: AsRef<[u8]>,
+    F: Fn(&Address, u8) -> Option<B>,
 {
     if tracks.is_empty() {
         return Some(Hash::default());
@@ -24,7 +25,7 @@ where
 
         for spool in entry.signer_mask.iter_spools() {
             let sig = sig_lookup(&entry.track, spool)?;
-            hasher.update(sig);
+            hasher.update(sig.as_ref());
         }
     }
 
