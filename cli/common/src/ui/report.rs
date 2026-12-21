@@ -8,8 +8,9 @@
 use std::error::Error as StdError;
 use std::time::Duration;
 
-use tape_rpc::RpcError;
+use tape_rpc::{InstructionError, RpcError, TransactionError};
 
+use crate::cluster;
 use crate::style;
 use crate::tape_error::as_tape_error;
 use crate::ui::console::Console;
@@ -211,12 +212,51 @@ fn translate_rpc(rpc: &RpcError, ctx: &ErrorReportContext<'_>) -> (Option<String
             });
             (None, hint)
         }
+        RpcError::Transaction {
+            err,
+            message,
+            simulated,
+            ..
+        } if is_insufficient_funds_tx_error(err.as_ref(), message) => {
+            let hint = match cluster::faucet_url_for_endpoints(ctx.rpc_endpoints) {
+                Some(url) if *simulated => Some(format!(
+                    "fund the wallet at {url} and run again (simulation rejected before sending; no fee spent)"
+                )),
+                Some(url) => Some(format!("fund the wallet at {url} and run again")),
+                None if *simulated => {
+                    Some("simulation rejected before sending; no fee spent".to_string())
+                }
+                None => None,
+            };
+            (None, hint)
+        }
         RpcError::Transaction { simulated: true, .. } => (
             None,
             Some("simulation rejected before sending; no fee spent".to_string()),
         ),
         _ => (None, None),
     }
+}
+
+/// True when a transaction failure indicates an unfunded fee payer or
+/// insufficient SOL/token balance.
+fn is_insufficient_funds_tx_error(err: Option<&TransactionError>, message: &str) -> bool {
+    if matches!(
+        err,
+        Some(
+            TransactionError::AccountNotFound
+                | TransactionError::InsufficientFundsForFee
+                | TransactionError::InsufficientFundsForRent { .. }
+                | TransactionError::InstructionError(_, InstructionError::InsufficientFunds)
+        )
+    ) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("attempt to debit an account but found no record of a prior credit")
+        || lower.contains("insufficient lamports")
+        || lower.contains("insufficient funds")
+        || lower.contains("not enough sol to pay for fee")
 }
 
 fn format_endpoints(endpoints: &[String]) -> Option<String> {
@@ -489,5 +529,72 @@ mod tests {
         let presented = present_error_with_advice(&err, &ErrorReportContext::default(), Some(advice));
         assert_eq!(presented.cause, "gateway rate-limited the request");
         assert_eq!(presented.hint.as_deref(), Some("wait briefly and retry"));
+    }
+
+    #[test]
+    fn insufficient_funds_tx_error_attaches_cluster_faucet_hint() {
+        let edgenet_endpoints = vec![cluster::TAPEDRIVE_EDGENET.to_string()];
+        let edgenet_ctx = ErrorReportContext {
+            rpc_endpoints: &edgenet_endpoints,
+            gateway_url: None,
+            verbose: false,
+        };
+        let devnet_endpoints = vec![cluster::DEVNET.to_string()];
+        let devnet_ctx = ErrorReportContext {
+            rpc_endpoints: &devnet_endpoints,
+            gateway_url: None,
+            verbose: false,
+        };
+        let local_endpoints = vec![cluster::LOCALHOST.to_string()];
+        let local_ctx = ErrorReportContext {
+            rpc_endpoints: &local_endpoints,
+            gateway_url: None,
+            verbose: false,
+        };
+
+        // Unfunded fee payer reported as structured TransactionError::AccountNotFound.
+        let unfunded_fee_payer = WrapperError::Rpc(RpcError::Transaction {
+            err: Some(TransactionError::AccountNotFound),
+            program: None,
+            message: "Transaction simulation failed: Attempt to debit an account but found no record of a prior credit.".to_string(),
+            simulated: true,
+        });
+
+        let edge_hint = present_error(&unfunded_fee_payer, &edgenet_ctx)
+            .hint
+            .expect("edgenet faucet hint");
+        assert!(edge_hint.contains(cluster::EDGENET_FAUCET_URL), "{edge_hint}");
+        assert!(edge_hint.contains("no fee spent"), "{edge_hint}");
+
+        let dev_hint = present_error(&unfunded_fee_payer, &devnet_ctx)
+            .hint
+            .expect("devnet faucet hint");
+        assert!(dev_hint.contains(cluster::DEVNET_FAUCET_URL), "{dev_hint}");
+
+        let local_hint = present_error(&unfunded_fee_payer, &local_ctx)
+            .hint
+            .expect("local simulation hint");
+        assert!(!local_hint.contains("http"), "{local_hint}");
+        assert!(local_hint.contains("no fee spent"), "{local_hint}");
+
+        // Non-simulated System program insufficient lamports log.
+        let insufficient_lamports = WrapperError::Rpc(RpcError::Transaction {
+            err: Some(TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(1),
+            )),
+            program: None,
+            message: "Transfer: insufficient lamports 0, need 890880".to_string(),
+            simulated: false,
+        });
+        assert_eq!(
+            present_error(&insufficient_lamports, &edgenet_ctx).hint.as_deref(),
+            Some("fund the wallet at https://tape.network/edgenet and run again")
+        );
+        assert_eq!(
+            present_error(&insufficient_lamports, &devnet_ctx).hint.as_deref(),
+            Some("fund the wallet at https://docs.tape.network/tapenet/access#get-tape and run again")
+        );
+        assert_eq!(present_error(&insufficient_lamports, &local_ctx).hint, None);
     }
 }

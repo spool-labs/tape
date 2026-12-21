@@ -121,7 +121,7 @@ pub async fn run(ctx: &Context, args: ResizeArgs) -> Result<ResizeOutput> {
     if args.dry_run {
         return Ok(output);
     }
-    output.charge.ensure_covered()?;
+    output.charge.ensure_covered(ctx.faucet_url())?;
 
     let tape = sdk.extend_capacity(&tape_key.address(), extra).await?;
 

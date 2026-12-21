@@ -180,7 +180,7 @@ pub async fn run_delegate(ctx: &Context, args: DelegateArgs) -> Result<DelegateO
         .saturating_add(tx_fee));
 
     let charge = Charge::quote(rpc, wallet, amount, estimated_lamports).await?;
-    charge.ensure_covered()?;
+    charge.ensure_covered(ctx.faucet_url())?;
 
     // Persist new stake key before submitting so control of staked TAPE is never lost.
     if is_new_key {

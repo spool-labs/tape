@@ -283,6 +283,7 @@ pub async fn ensure_payer_sol<Blockchain: Rpc>(
     payer: &SigningKey,
     needed: u64,
     reason: &str,
+    faucet: Option<&'static str>,
 ) -> Result<()> {
     let wallet = payer.address();
     let balance = sol_balance_of(rpc, &wallet).await?;
@@ -293,12 +294,14 @@ pub async fn ensure_payer_sol<Blockchain: Rpc>(
         wallet: wallet.to_string(),
         needed: format!("~{} SOL {reason}", SOL(needed).as_string()),
         balance: format!("{} SOL", balance.as_string()),
+        faucet,
     })
 }
 
 /// Check payer SOL balance for an SDK call that uses `send_or_fund_authority`
 /// (e.g. `request_stake_unlock` or `unstake_from_pool`), plus optional extra
 /// lamports (such as post-unstake cleanup fees/ATA rent).
+#[allow(clippy::too_many_arguments)]
 pub async fn ensure_stake_authority_tx_sol<Blockchain: Rpc>(
     rpc: &RpcClient<Blockchain>,
     payer: &SigningKey,
@@ -306,6 +309,7 @@ pub async fn ensure_stake_authority_tx_sol<Blockchain: Rpc>(
     compute_unit_limit: u32,
     sample_ix: Instruction,
     additional_lamports: u64,
+    faucet: Option<&'static str>,
 ) -> Result<()> {
     let stake_signer = stake_key.signing_key();
     let extra_signers = dedup_extra_signers(payer, &[stake_signer]);
@@ -344,7 +348,7 @@ pub async fn ensure_stake_authority_tx_sol<Blockchain: Rpc>(
     } else {
         "in rent floor and fees"
     };
-    ensure_payer_sol(rpc, payer, needed, reason).await
+    ensure_payer_sol(rpc, payer, needed, reason, faucet).await
 }
 
 /// Return a unique compute unit limit for a funding or sweep transfer so

@@ -48,6 +48,8 @@ pub struct KeygenOutput {
     pub address: String,
     pub key_scheme: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faucet: Option<String>,
 }
 
 impl CliOutput for KeygenOutput {
@@ -55,24 +57,31 @@ impl CliOutput for KeygenOutput {
         println!("address:          {}", style::id(&self.address));
         println!("key scheme:       {}", self.key_scheme);
         println!("path:             {}", self.path);
+        if let Some(faucet) = &self.faucet {
+            println!("faucet:           {faucet}");
+        }
     }
 }
 
 impl Styled for KeygenOutput {
     fn styled(&self, theme: &Theme) -> Text<'static> {
+        let mut rows = vec![
+            Row::text("address", &self.address),
+            Row::text("path", &self.path),
+        ];
+        if let Some(faucet) = &self.faucet {
+            rows.push(Row::text("faucet", faucet));
+        }
         let receipt = Receipt {
             headline: "wallet created".to_string(),
             facts: vec![self.key_scheme.clone()],
-            rows: vec![
-                Row::text("address", &self.address),
-                Row::text("path", &self.path),
-            ],
+            rows,
         };
         receipt.to_text(theme)
     }
 }
 
-pub fn run(args: KeygenArgs) -> Result<KeygenOutput> {
+pub fn run(args: KeygenArgs, faucet: Option<&str>) -> Result<KeygenOutput> {
     let path = args
         .out
         .map(|p| config::expand(&p))
@@ -103,6 +112,7 @@ pub fn run(args: KeygenArgs) -> Result<KeygenOutput> {
         address: key.address().to_string(),
         key_scheme: key.scheme().as_str().to_string(),
         path: path.display().to_string(),
+        faucet: faucet.map(str::to_string),
     })
 }
 
@@ -133,15 +143,22 @@ mod tests {
         let dir = temp_dir("schemes");
         for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
             let path = dir.join("nested").join(format!("{scheme}.json"));
-            let out = run(KeygenArgs {
-                out: Some(path.clone()),
-                key_scheme: scheme,
-                overwrite: false,
-            })
+            let out = run(
+                KeygenArgs {
+                    out: Some(path.clone()),
+                    key_scheme: scheme,
+                    overwrite: false,
+                },
+                Some(tape_cli_common::cluster::EDGENET_FAUCET_URL),
+            )
             .expect("generate wallet");
 
             assert_eq!(out.key_scheme, scheme.as_str());
             assert_eq!(out.path, path.display().to_string());
+            assert_eq!(
+                out.faucet.as_deref(),
+                Some(tape_cli_common::cluster::EDGENET_FAUCET_URL)
+            );
 
             let loaded = load_signing_key(&path).expect("reload wallet");
             assert_eq!(loaded.scheme(), scheme);
@@ -160,6 +177,7 @@ mod tests {
             assert_eq!(json["address"], out.address);
             assert_eq!(json["key_scheme"], scheme.as_str());
             assert_eq!(json["path"], path.display().to_string());
+            assert_eq!(json["faucet"], tape_cli_common::cluster::EDGENET_FAUCET_URL);
         }
         std::fs::remove_dir_all(&dir).expect("clean temp dir");
     }
@@ -169,18 +187,24 @@ mod tests {
         let dir = temp_dir("overwrite");
         let path = dir.join("wallet.json");
 
-        let first = run(KeygenArgs {
-            out: Some(path.clone()),
-            key_scheme: SignatureScheme::Ed25519,
-            overwrite: false,
-        })
+        let first = run(
+            KeygenArgs {
+                out: Some(path.clone()),
+                key_scheme: SignatureScheme::Ed25519,
+                overwrite: false,
+            },
+            None,
+        )
         .expect("initial keygen");
 
-        let err = match run(KeygenArgs {
-            out: Some(path.clone()),
-            key_scheme: SignatureScheme::MlDsa44,
-            overwrite: false,
-        }) {
+        let err = match run(
+            KeygenArgs {
+                out: Some(path.clone()),
+                key_scheme: SignatureScheme::MlDsa44,
+                overwrite: false,
+            },
+            None,
+        ) {
             Ok(_) => panic!("expected overwrite guard to reject"),
             Err(err) => err,
         };
@@ -190,11 +214,14 @@ mod tests {
         let still_first = load_signing_key(&path).expect("reload original");
         assert_eq!(still_first.address().to_string(), first.address);
 
-        let second = run(KeygenArgs {
-            out: Some(path.clone()),
-            key_scheme: SignatureScheme::MlDsa44,
-            overwrite: true,
-        })
+        let second = run(
+            KeygenArgs {
+                out: Some(path.clone()),
+                key_scheme: SignatureScheme::MlDsa44,
+                overwrite: true,
+            },
+            None,
+        )
         .expect("overwrite keygen");
         assert_eq!(second.key_scheme, "ml-dsa-44");
         assert_ne!(second.address, first.address);
@@ -207,13 +234,14 @@ mod tests {
     }
 
     #[test]
-    fn styled_receipt_includes_address_scheme_and_path() {
-        let out = KeygenOutput {
+    fn styled_receipt_includes_address_scheme_path_and_optional_faucet() {
+        let with_faucet = KeygenOutput {
             address: "Wallet111".to_string(),
             key_scheme: "ml-dsa-44".to_string(),
             path: "/tmp/wallet.json".to_string(),
+            faucet: Some(tape_cli_common::cluster::EDGENET_FAUCET_URL.to_string()),
         };
-        let lines: Vec<String> = out
+        let lines: Vec<String> = with_faucet
             .styled(&Theme::bare())
             .lines
             .into_iter()
@@ -223,6 +251,30 @@ mod tests {
             lines,
             [
                 "  ✓ wallet created   ml-dsa-44",
+                "    address  Wallet111",
+                "    path     /tmp/wallet.json",
+                "    faucet   https://tape.network/edgenet",
+            ]
+        );
+
+        let without_faucet = KeygenOutput {
+            address: "Wallet111".to_string(),
+            key_scheme: "ed25519".to_string(),
+            path: "/tmp/wallet.json".to_string(),
+            faucet: None,
+        };
+        let json = serde_json::to_value(&without_faucet).expect("serialize json");
+        assert!(json.get("faucet").is_none());
+        let plain_lines: Vec<String> = without_faucet
+            .styled(&Theme::bare())
+            .lines
+            .into_iter()
+            .map(|line| line.to_string().trim_end().to_string())
+            .collect();
+        assert_eq!(
+            plain_lines,
+            [
+                "  ✓ wallet created   ed25519",
                 "    address  Wallet111",
                 "    path     /tmp/wallet.json",
             ]

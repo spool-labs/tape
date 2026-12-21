@@ -171,7 +171,7 @@ pub async fn run(ctx: &Context, args: RenewArgs) -> Result<RenewOutput> {
     if args.dry_run {
         return Ok(output);
     }
-    output.charge.ensure_covered()?;
+    output.charge.ensure_covered(ctx.faucet_url())?;
 
     let tape = sdk.renew_tape(&tape_key, capacity, epochs).await?;
 

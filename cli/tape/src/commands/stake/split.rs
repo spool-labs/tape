@@ -215,7 +215,7 @@ pub async fn run_split(ctx: &Context, args: SplitArgs) -> Result<SplitOutput> {
         extra_rent,
         rpc.priority_fee(),
     );
-    ensure_payer_sol(rpc, payer, needed, "in rent and fees").await?;
+    ensure_payer_sol(rpc, payer, needed, "in rent and fees", ctx.faucet_url()).await?;
 
     // Save destination keypair before submitting so split funds can never be stranded.
     save_stake_key(&dest_key, &dest_path)?;

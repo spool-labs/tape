@@ -158,7 +158,7 @@ pub async fn run(ctx: &Context, args: ExtendArgs) -> Result<ExtendOutput> {
     if args.dry_run {
         return Ok(output);
     }
-    output.charge.ensure_covered()?;
+    output.charge.ensure_covered(ctx.faucet_url())?;
 
     let tape = sdk.extend_expiry(&tape_key.address(), epochs).await?;
 

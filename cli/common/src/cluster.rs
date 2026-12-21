@@ -24,6 +24,9 @@ pub const EDGENET_SITE_DOMAIN: &str = "edgenet.tape.site";
 pub const EXPLORER_URL: &str = "https://explorer.tape.network";
 pub const EDGENET_EXPLORER_URL: &str = "https://explorer.edgenet.tape.network";
 
+pub const DEVNET_FAUCET_URL: &str = "https://docs.tape.network/tapenet/access#get-tape";
+pub const EDGENET_FAUCET_URL: &str = "https://tape.network/edgenet";
+
 /// Resolve `-u <value>` into a concrete URL. Accepts single-letter shortcuts
 /// `l` (`localhost`), `d` (`devnet`), `e` (`edgenet`), `t` (`testnet`), and
 /// `m` (`mainnet` / `mainnet-beta`). Anything else passes through unchanged.
@@ -65,6 +68,20 @@ pub fn explorer_url(raw: &str) -> Option<&'static str> {
         "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => Some(EDGENET_EXPLORER_URL),
         _ => None,
     }
+}
+
+/// Faucet URL for the selected cluster, or None for localhost and custom RPCs.
+pub fn faucet_url(raw: &str) -> Option<&'static str> {
+    match raw.trim().trim_end_matches('/') {
+        "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => Some(EDGENET_FAUCET_URL),
+        "d" | "devnet" | DEVNET | TAPEDRIVE_DEVNET => Some(DEVNET_FAUCET_URL),
+        _ => None,
+    }
+}
+
+/// First known faucet URL matching any configured RPC endpoint.
+pub fn faucet_url_for_endpoints(endpoints: &[String]) -> Option<&'static str> {
+    endpoints.iter().find_map(|ep| faucet_url(ep))
 }
 
 /// Resolve the Explorer base URL using precedence:
@@ -218,5 +235,55 @@ mod tests {
             explorer_epoch_url("https://explorer.tape.network/", 42),
             "https://explorer.tape.network/account/epoch/42"
         );
+    }
+
+    #[test]
+    fn faucet_url_matches_known_clusters_only() {
+        assert_eq!(faucet_url("e"), Some(EDGENET_FAUCET_URL));
+        assert_eq!(faucet_url("edgenet"), Some(EDGENET_FAUCET_URL));
+        assert_eq!(faucet_url(EDGENET), Some(EDGENET_FAUCET_URL));
+        assert_eq!(faucet_url(TAPEDRIVE_EDGENET), Some(EDGENET_FAUCET_URL));
+        assert_eq!(
+            faucet_url("https://edgenet.tape.network/"),
+            Some(EDGENET_FAUCET_URL)
+        );
+
+        assert_eq!(faucet_url("d"), Some(DEVNET_FAUCET_URL));
+        assert_eq!(faucet_url("devnet"), Some(DEVNET_FAUCET_URL));
+        assert_eq!(faucet_url(DEVNET), Some(DEVNET_FAUCET_URL));
+        assert_eq!(faucet_url(TAPEDRIVE_DEVNET), Some(DEVNET_FAUCET_URL));
+        assert_eq!(
+            faucet_url("https://devnet.tape.network///"),
+            Some(DEVNET_FAUCET_URL)
+        );
+
+        assert_eq!(faucet_url("l"), None);
+        assert_eq!(faucet_url("localhost"), None);
+        assert_eq!(faucet_url(LOCALHOST), None);
+        assert_eq!(faucet_url("https://custom.rpc"), None);
+        assert_eq!(faucet_url("t"), None);
+        assert_eq!(faucet_url("m"), None);
+    }
+
+    #[test]
+    fn faucet_url_for_endpoints_picks_first_match() {
+        let edgenet = vec![
+            "https://edgenet.tape.network/".to_string(),
+            EDGENET.to_string(),
+        ];
+        assert_eq!(faucet_url_for_endpoints(&edgenet), Some(EDGENET_FAUCET_URL));
+
+        let custom_then_devnet = vec![
+            "https://custom.rpc/".to_string(),
+            "https://api.devnet.solana.com/".to_string(),
+        ];
+        assert_eq!(
+            faucet_url_for_endpoints(&custom_then_devnet),
+            Some(DEVNET_FAUCET_URL)
+        );
+
+        let local = vec![LOCALHOST.to_string()];
+        assert_eq!(faucet_url_for_endpoints(&local), None);
+        assert_eq!(faucet_url_for_endpoints(&[]), None);
     }
 }

@@ -59,7 +59,7 @@ impl Charge {
     }
 
     /// Fail before anything is signed when the wallet cannot pay.
-    pub fn ensure_covered(&self) -> Result<()> {
+    pub fn ensure_covered(&self, faucet: Option<&'static str>) -> Result<()> {
         if self.is_covered() {
             return Ok(());
         }
@@ -67,6 +67,7 @@ impl Charge {
             wallet: self.wallet.to_string(),
             needed: self.cost_text(),
             balance: self.balance_text(),
+            faucet,
         })
     }
 
@@ -112,6 +113,7 @@ pub async fn ensure_fee_balance(ctx: &Context) -> Result<()> {
         wallet: wallet.to_string(),
         needed: format!("~{} SOL in fees", SOL(MIN_FEE_LAMPORTS).as_string()),
         balance: format!("{} SOL", balance.as_string()),
+        faucet: ctx.faucet_url(),
     })
 }
 
@@ -174,6 +176,7 @@ pub async fn ensure_reader_register_balance(
         wallet: payer_addr.to_string(),
         needed: format!("~{} SOL {reason}", SOL(needed).as_string()),
         balance: format!("{} SOL", balance.as_string()),
+        faucet: ctx.faucet_url(),
     })
 }
 

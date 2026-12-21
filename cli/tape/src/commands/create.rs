@@ -241,7 +241,7 @@ pub async fn run(ctx: &mut Context, args: CreateArgs) -> Result<CreateOutput> {
     }
     // Checked before the keypair is written, so an unfunded wallet leaves no
     // orphaned key file behind.
-    output.charge.ensure_covered()?;
+    output.charge.ensure_covered(ctx.faucet_url())?;
 
     let key = cassette::generate(key_scheme)?;
     let path = key_path(&key, args.out, args.overwrite_key)?;

@@ -224,6 +224,7 @@ pub async fn run_unstake(ctx: &Context, stake_path: &Path) -> Result<UnstakeOutp
         UNSTAKE_FROM_POOL_CU,
         sample_ix,
         cleanup_lamports,
+        ctx.faucet_url(),
     )
     .await?;
 

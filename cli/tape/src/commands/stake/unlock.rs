@@ -96,6 +96,7 @@ pub async fn run_unlock(ctx: &Context, stake_path: &Path) -> Result<UnlockOutput
         REQUEST_STAKE_UNLOCK_CU,
         sample_ix,
         0,
+        ctx.faucet_url(),
     )
     .await?;
 

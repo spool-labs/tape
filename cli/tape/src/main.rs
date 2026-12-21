@@ -473,7 +473,7 @@ async fn dispatch(ctx: &mut Context, command: Command) -> anyhow::Result<()> {
             console.show(&out, format)?;
         }
         Keygen(args) => {
-            let result = keygen_run(args)?;
+            let result = keygen_run(args, ctx.faucet_url())?;
             console.show(&result, format)?;
         }
         Stake { action } => {

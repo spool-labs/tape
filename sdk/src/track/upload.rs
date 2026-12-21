@@ -60,6 +60,10 @@ pub(crate) async fn upload_with_retry<Blockchain: Rpc, Cluster: Api>(
                     None => return Err(err),
                 }
             }
+            Err(err) if is_upload_window_expired(&err) => {
+                ensure_on_tape(client, written).await?;
+                return Err(err);
+            }
             Err(err) => return Err(err),
         }
     }
@@ -292,6 +296,16 @@ async fn wait_for_visibility<Blockchain: Rpc, Cluster: Api>(
     .await
 }
 
+fn is_upload_window_expired(err: &TapedriveError) -> bool {
+    matches!(
+        err,
+        TapedriveError::Upload(UploadError::UploadWindowExpired)
+            | TapedriveError::Upload(UploadError::Peer(
+                tape_protocol::ApiError::UploadWindowExpired
+            ))
+    )
+}
+
 fn should_retry_upload(err: &TapedriveError) -> bool {
     match err {
         TapedriveError::Upload(UploadError::EpochChanged { .. })
@@ -385,14 +399,19 @@ mod tests {
         assert!(auth.verify(cassette.address(), unix_now()).is_ok());
     }
 
-    // an expired upload window is never retried
+    // an expired upload window is never retried, and triggers the on-tape check
     #[test]
     fn expired_window_no_retry() {
-        assert!(!should_retry_upload(&TapedriveError::Upload(
-            UploadError::UploadWindowExpired,
-        )));
-        assert!(!should_retry_upload(&TapedriveError::Upload(
-            UploadError::Peer(tape_protocol::ApiError::UploadWindowExpired),
+        let direct = TapedriveError::Upload(UploadError::UploadWindowExpired);
+        let peer = TapedriveError::Upload(UploadError::Peer(
+            tape_protocol::ApiError::UploadWindowExpired,
+        ));
+        assert!(!should_retry_upload(&direct));
+        assert!(!should_retry_upload(&peer));
+        assert!(is_upload_window_expired(&direct));
+        assert!(is_upload_window_expired(&peer));
+        assert!(!is_upload_window_expired(&TapedriveError::Upload(
+            UploadError::Semaphore,
         )));
     }
 

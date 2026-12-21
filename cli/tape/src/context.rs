@@ -278,6 +278,11 @@ impl Context {
             .map(|base| cluster::explorer_account_url(base, address))
     }
 
+    /// Faucet URL for the active cluster, when one is known.
+    pub fn faucet_url(&self) -> Option<&'static str> {
+        cluster::faucet_url_for_endpoints(&self.rpc_endpoints)
+    }
+
     /// Persist the current in-memory config back to disk.
     pub fn save_config(&self) -> Result<()> {
         self.config.save(&self.config_path)?;

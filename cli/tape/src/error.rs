@@ -51,15 +51,32 @@ pub enum Error {
     #[error("invalid input: {0}")]
     Invalid(String),
 
-    #[error("wallet {wallet} holds {balance}, but this needs {needed}; fund the wallet (see https://docs.tape.network/tapenet/access#get-tape) and run again")]
+    #[error("{}", format_insufficient_funds(wallet, balance, needed, *faucet))]
     InsufficientFunds {
         wallet: String,
         needed: String,
         balance: String,
+        faucet: Option<&'static str>,
     },
 
     #[error("{0}")]
     Other(String),
+}
+
+fn format_insufficient_funds(
+    wallet: &str,
+    balance: &str,
+    needed: &str,
+    faucet: Option<&str>,
+) -> String {
+    match faucet {
+        Some(url) => format!(
+            "wallet {wallet} holds {balance}, but this needs {needed}; fund the wallet at {url} and run again"
+        ),
+        None => format!(
+            "wallet {wallet} holds {balance}, but this needs {needed}; fund the wallet and run again"
+        ),
+    }
 }
 
 impl Error {
@@ -434,5 +451,42 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("maximum reservation length"), "{text}");
         assert!(!text.contains("EpochTooFar"), "{text}");
+    }
+
+    // insufficient funds messages include the active cluster faucet or omit any URL on localhost
+    #[test]
+    fn insufficient_funds_formats_cluster_faucet() {
+        let edgenet = Error::InsufficientFunds {
+            wallet: "Wallet111".into(),
+            balance: "0 SOL".into(),
+            needed: "~0.00001 SOL in fees".into(),
+            faucet: tape_cli_common::cluster::faucet_url("e"),
+        };
+        assert_eq!(
+            edgenet.to_string(),
+            "wallet Wallet111 holds 0 SOL, but this needs ~0.00001 SOL in fees; fund the wallet at https://tape.network/edgenet and run again"
+        );
+
+        let devnet = Error::InsufficientFunds {
+            wallet: "Wallet111".into(),
+            balance: "0 SOL".into(),
+            needed: "~0.00001 SOL in fees".into(),
+            faucet: tape_cli_common::cluster::faucet_url("d"),
+        };
+        assert_eq!(
+            devnet.to_string(),
+            "wallet Wallet111 holds 0 SOL, but this needs ~0.00001 SOL in fees; fund the wallet at https://docs.tape.network/tapenet/access#get-tape and run again"
+        );
+
+        let local = Error::InsufficientFunds {
+            wallet: "Wallet111".into(),
+            balance: "0 SOL".into(),
+            needed: "~0.00001 SOL in fees".into(),
+            faucet: tape_cli_common::cluster::faucet_url("l"),
+        };
+        assert_eq!(
+            local.to_string(),
+            "wallet Wallet111 holds 0 SOL, but this needs ~0.00001 SOL in fees; fund the wallet and run again"
+        );
     }
 }

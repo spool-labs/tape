@@ -182,7 +182,7 @@ pub async fn run_merge(ctx: &Context, args: MergeArgs) -> Result<MergeOutput> {
     } else {
         "in rent floor and fees"
     };
-    ensure_payer_sol(rpc, payer, needed, reason).await?;
+    ensure_payer_sol(rpc, payer, needed, reason, ctx.faucet_url()).await?;
 
     send_with_funded_authority_fallback(
         rpc,
