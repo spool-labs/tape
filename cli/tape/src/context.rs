@@ -31,7 +31,7 @@ use crate::ui::console::Console;
 pub const DEFAULT_SITE_DOMAIN: &str = cluster::SITE_DOMAIN;
 
 /// The CLI uses this cluster when no flag, env or config sets one.
-const DEFAULT_CLUSTER: &str = "devnet";
+const DEFAULT_CLUSTER: &str = "edgenet";
 
 /// A share lasts this long when `--ttl` is omitted.
 pub const DEFAULT_SHARE_TTL: Duration = Duration::from_secs(24 * 60 * 60);

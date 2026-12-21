@@ -34,7 +34,7 @@ use tracing_subscriber::EnvFilter;
 const INTERRUPTED: u8 = 130;
 
 #[derive(Debug, Parser)]
-#[command(name = "tape-ctl", about = "Tapedrive operator CLI", version)]
+#[command(name = "tape-ctl", about = "Tapedrive operator CLI", version = tape_ctl::VERSION)]
 struct Cli {
     #[command(flatten)]
     globals: GlobalArgs,

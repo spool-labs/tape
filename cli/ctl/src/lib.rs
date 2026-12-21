@@ -17,3 +17,11 @@ pub mod vote;
 pub use context::Context;
 pub use error::{Error, Result, as_tape_error, is_already_initialized_runtime};
 pub use node_config::NodeConfig;
+
+/// Package version paired with the build source revision.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("TAPE_BUILD_SHA"),
+    env!("TAPE_BUILD_SUFFIX"),
+);

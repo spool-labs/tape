@@ -62,7 +62,7 @@ const RESUME_HINT: &str = "run it again with --resume to carry on";
 struct Cli {
     /// Solana RPC endpoint. Accepts `l`/`d`/`e`/`t`/`m` shortcuts (`localhost`,
     /// `devnet`, `edgenet`, `testnet`, `mainnet-beta`) or a full URL. Defaults to
-    /// devnet, served by Tapedrive's RPC with Solana's public devnet as the fallback.
+    /// edgenet, served by Tapedrive's RPC with Solana's public edgenet as the fallback.
     #[arg(short = 'u', long = "url", global = true, env = "TAPE_RPC_URL", help_heading = "Global Options")]
     rpc_url: Option<String>,
 
