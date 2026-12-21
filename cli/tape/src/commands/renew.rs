@@ -40,7 +40,7 @@ pub struct RenewArgs {
 
     /// Reserve for at least this long from now instead of a number of
     /// epochs, e.g. 7d, 4w, 6m or 1y, where m is months. With neither flag
-    /// the tape is renewed for one year.
+    /// the tape is renewed for 30 days.
     #[arg(long)]
     pub duration: Option<String>,
 

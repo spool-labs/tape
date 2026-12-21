@@ -14,8 +14,11 @@ const SECONDS_PER_YEAR: u64 = 365 * SECONDS_PER_DAY;
 /// A month is a twelfth of a year, so `12m` and `1y` are the same span
 const SECONDS_PER_MONTH: u64 = SECONDS_PER_YEAR / 12;
 
-/// One year, the length a reservation gets when no flag sets one
-pub const YEAR: Duration = Duration::from_secs(SECONDS_PER_YEAR);
+/// Default reservation length when neither `--duration` nor `--epochs` is set.
+pub const DEFAULT_RESERVATION: Duration = Duration::from_secs(30 * SECONDS_PER_DAY);
+
+#[cfg(test)]
+const YEAR: Duration = Duration::from_secs(SECONDS_PER_YEAR);
 
 /// Parse a span such as `12h`, `7d`, `4w`, `6m` or `1y`, where `m` is
 /// months. A unit is required, so a bare number is never mistaken for a

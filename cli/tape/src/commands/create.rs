@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::funding::Charge;
 use crate::keys::key_scheme_value_parser;
 use crate::output::CliOutput;
-use crate::span::{parse_span, YEAR};
+use crate::span::{parse_span, DEFAULT_RESERVATION};
 use crate::style;
 use crate::ui::format::format_size;
 use crate::ui::receipt::{Receipt, Row};
@@ -42,7 +42,7 @@ pub struct CreateArgs {
 
     /// Reserve for at least this long from now instead of a number of
     /// epochs, e.g. 7d, 4w, 6m or 1y, where m is months. With neither flag
-    /// the tape is reserved for one year.
+    /// the tape is reserved for 30 days.
     #[arg(long)]
     pub duration: Option<String>,
 
@@ -324,7 +324,7 @@ pub fn resolve_epochs(clock: &EpochClock, epochs: Option<u64>, duration: Option<
         (Some(0), _) => Err(Error::Invalid("--epochs must be > 0".into())),
         (Some(epochs), _) => Ok(epochs),
         (None, Some(duration)) => Ok(clock.epochs_covering(parse_span(duration)?, Utc::now())),
-        (None, None) => Ok(clock.epochs_covering(YEAR, Utc::now())),
+        (None, None) => Ok(clock.epochs_covering(DEFAULT_RESERVATION, Utc::now())),
     }
 }
 
@@ -367,12 +367,12 @@ mod tests {
         }
     }
 
-    // with no length flag a tape is reserved for a year of epochs
+    // with no length flag a tape is reserved for 30 days of epochs
     #[test]
     fn default_length() {
         let epochs = resolve_epochs(&clock(), None, None).expect("epochs");
 
-        assert!((8_760..=8_761).contains(&epochs));
+        assert!((720..=721).contains(&epochs));
     }
 
     // a flag still decides the length
