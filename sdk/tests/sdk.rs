@@ -88,6 +88,8 @@ fn unexpected_peer_response(request: &PeerReq) -> PeerRes {
         PeerReq::GetHealth(_) => PeerRes::GetHealth(Err(unexpected_error())),
         PeerReq::PutSlice(_) => PeerRes::PutSlice(Err(unexpected_error())),
         PeerReq::GetSlice(_) => PeerRes::GetSlice(Err(unexpected_error())),
+        PeerReq::SubmitBlockReceipts(_) => PeerRes::SubmitBlockReceipts(Err(unexpected_error())),
+        PeerReq::GetBlock(_) => PeerRes::GetBlock(Err(unexpected_error())),
     }
 }
 
@@ -318,6 +320,8 @@ fn setup() -> Fixture {
             PeerReq::GetHealth(_) => unexpected_peer_response(&req),
             PeerReq::PutSlice(_) => unexpected_peer_response(&req),
             PeerReq::GetSlice(_) => unexpected_peer_response(&req),
+            PeerReq::SubmitBlockReceipts(_) => unexpected_peer_response(&req),
+            PeerReq::GetBlock(_) => unexpected_peer_response(&req),
         }
         }
     }));
@@ -390,6 +394,8 @@ fn request_kind(request: &PeerReq) -> &'static str {
         PeerReq::GetHealth(_) => "get_health",
         PeerReq::PutSlice(_) => "put_slice",
         PeerReq::GetSlice(_) => "get_slice",
+        PeerReq::SubmitBlockReceipts(_) => "submit_block_receipts",
+        PeerReq::GetBlock(_) => "get_block",
     }
 }
 

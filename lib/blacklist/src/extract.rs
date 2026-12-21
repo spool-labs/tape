@@ -51,7 +51,7 @@ mod tests {
     use tape_core::snapshot::replay::ReplayTrack;
     use tape_core::spooler::VirtualGroup;
     use tape_core::track::types::{CompressedTrack, KeyKind, TrackFlags, TrackState, ValueKind};
-    use tape_core::types::{BlockNumber, StorageUnits, TapeNumber};
+    use tape_core::types::{StorageUnits, TapeNumber};
     use tape_crypto::Hash;
     use tape_crypto::tx::Txid;
 
@@ -96,13 +96,15 @@ mod tests {
         let delete = change(&record(ReplayableEvent::DeleteTrack { track, epoch: EpochNumber(2) }));
         let invalidate = change(&record(ReplayableEvent::InvalidateTrack { track, epoch: EpochNumber(2) }));
         let block = change(&record(ReplayableEvent::BlockProposed {
+            block_id: Hash::new_unique(),
             epoch: EpochNumber(2),
             group: tape_core::spooler::GroupIndex(0),
-            block_number: BlockNumber(1),
-            spool_index: 0,
+            turn: 1,
+            leader_spool: 0,
             node: Address::new_unique(),
-            bit_count: 1,
-            bitmap: vec![0b0000_0001],
+            receipts_root: Hash::new_unique(),
+            parents: vec![],
+            tracks: vec![],
         }));
 
         assert_eq!(write, Some(Change::Written { tape, track_number: TrackNumber(3) }));
