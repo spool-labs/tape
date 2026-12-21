@@ -39,6 +39,8 @@
 #   make moderation-linux - Same, for tape-moderation
 #   make linux-binaries - All six Linux deploy binaries
 #   make deploy-tools - All of the above plus the Solana programs
+#   make public-manifests - Generate Cargo.public.toml and Cargo.public.lock for public repo rollout
+#   make public-manifests-check - Generate public manifests and verify `cargo check --locked` on stripped public tree
 #   make install      - `cargo install` tape-node, tape-ctl, tape-admin,
 #                       tape-network, and tape into ~/.cargo/bin
 #   make uninstall    - Remove every installed tape binary
@@ -82,7 +84,7 @@ EXPLORER_RPC ?= http://$(CACHE_BIND)?api=$(CACHE_API_KEY)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer explorer-check explorer-dev cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network ctl tape tape-linux ctl-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools install uninstall
+.PHONY: programs node node-rocks migrate rocks-check privacy-check node-rocks-linux migrate-linux explorer explorer-check explorer-dev cache localnet reset run-solana run-localnet run-cache run-explorer run-localnet-samply run-localnet-upload-file run-devnet run-devnet-debug run-devnet-samply admin network ctl tape tape-linux ctl-linux node-linux cache-linux gateway-linux explorer-linux dashboard-linux dashboard-check dashboard-dev moderation-linux linux-binaries s3-bench deploy-tools public-manifests public-manifests-check install uninstall
 
 programs:
 	$(MAKE) -C $(PROGRAMS_DIR) build
@@ -412,6 +414,12 @@ s3-bench:
 		else echo "verify: MISMATCH" >&2; exit 1; fi
 
 deploy-tools: programs admin network ctl tape linux-binaries
+
+public-manifests:
+	python3 scripts/sync-public-manifests.py
+
+public-manifests-check:
+	python3 scripts/sync-public-manifests.py --check
 
 install:
 	cargo install --locked --force --features metrics --path network/node

@@ -1,10 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "explorer",
-  "explorer/api",
-  "dashboard",
-  "dashboard/api",
   "solana/api",
   "solana/tx-v2",
   "lib/core",
@@ -36,7 +32,6 @@ members = [
   "solana/rpc-client",
   "solana/rpc-litesvm",
   "solana/rpc-cache",
-  "solana/tx-v2",
   "lib/metrics",
   "network/observe-api",
   "network/gateway",
@@ -55,14 +50,6 @@ members = [
   "cli/common",
   "cli/ctl",
   "cli/tape",
-  "tools/tape-admin",
-  "tools/tape-grind",
-  "tools/tape-loadgen",
-  "tools/tape-network",
-  "tools/tape-recover-assignment",
-  "tools/tape-cue",
-  "tools/tape-measure",
-  "tools/tape-migrate",
 ]
 
 # store-rocks compiles RocksDB from scratch, about 20 minutes, and nothing in a
@@ -114,14 +101,6 @@ default-members = [
   "cli/common",
   "cli/ctl",
   "cli/tape",
-  "tools/tape-admin",
-  "tools/tape-grind",
-  "tools/tape-loadgen",
-  "tools/tape-network",
-  "tools/tape-recover-assignment",
-  "tools/tape-cue",
-  "tools/tape-measure",
-  "tools/tape-migrate",
 ]
 
 [workspace.package]
@@ -169,8 +148,6 @@ tape-test = { version = "0.7.0", path = "./test" }
 tape-chain-harness = { version = "0.7.0", path = "./test/harness" }
 tape-metrics = { version = "0.7.0", path = "./lib/metrics" }
 tape-observe-api = { version = "0.7.0", path = "./network/observe-api" }
-tape-dashboard-api = { version = "0.7.0", path = "./dashboard/api" }
-tape-explorer-api = { version = "0.7.0", path = "./explorer/api" }
 tape-gateway = { version = "0.7.0", path = "./network/gateway" }
 tape-node = { version = "0.7.0", path = "./network/node" }
 tape-peer-manager = { version = "0.7.0", path = "./network/peer-manager" }
