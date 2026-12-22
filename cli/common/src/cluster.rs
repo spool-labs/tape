@@ -18,7 +18,8 @@ pub const MAINNET_BETA: &str = "https://api.mainnet-beta.solana.com";
 pub const TAPEDRIVE_DEVNET: &str = "https://devnet.tape.network";
 pub const TAPEDRIVE_EDGENET: &str = "https://edgenet.tape.network";
 
-pub const SITE_DOMAIN: &str = "tape.site";
+pub const DEFAULT_SITE_DOMAIN: &str = "tape.site";
+pub const SITE_DOMAIN: &str = DEFAULT_SITE_DOMAIN;
 pub const EDGENET_SITE_DOMAIN: &str = "edgenet.tape.site";
 
 pub const EXPLORER_URL: &str = "https://explorer.tape.network";
@@ -54,9 +55,22 @@ pub fn user_endpoints(raw: &str) -> Vec<String> {
 
 /// Default hosted-site domain suffix for the selected cluster.
 pub fn site_domain(raw: &str) -> &'static str {
-    match raw {
+    match raw.trim().trim_end_matches('/') {
         "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => EDGENET_SITE_DOMAIN,
-        _ => SITE_DOMAIN,
+        _ => DEFAULT_SITE_DOMAIN,
+    }
+}
+
+/// Hosted-site domain for the configured RPC endpoints.
+/// Returns Edgenet's domain when any endpoint targets Edgenet, otherwise the default domain.
+pub fn site_domain_for_endpoints(endpoints: &[String]) -> &'static str {
+    if endpoints
+        .iter()
+        .any(|ep| site_domain(ep) == EDGENET_SITE_DOMAIN)
+    {
+        EDGENET_SITE_DOMAIN
+    } else {
+        DEFAULT_SITE_DOMAIN
     }
 }
 
@@ -161,12 +175,46 @@ mod tests {
 
     #[test]
     fn site_domain_matches_cluster() {
-        assert_eq!(site_domain("d"), SITE_DOMAIN);
-        assert_eq!(site_domain("devnet"), SITE_DOMAIN);
+        assert_eq!(site_domain("d"), DEFAULT_SITE_DOMAIN);
+        assert_eq!(site_domain("devnet"), DEFAULT_SITE_DOMAIN);
+        assert_eq!(site_domain("l"), DEFAULT_SITE_DOMAIN);
         assert_eq!(site_domain("e"), EDGENET_SITE_DOMAIN);
         assert_eq!(site_domain("edgenet"), EDGENET_SITE_DOMAIN);
         assert_eq!(site_domain(TAPEDRIVE_EDGENET), EDGENET_SITE_DOMAIN);
         assert_eq!(site_domain(EDGENET), EDGENET_SITE_DOMAIN);
+        assert_eq!(
+            site_domain("https://edgenet.tape.network/"),
+            EDGENET_SITE_DOMAIN
+        );
+        assert_eq!(
+            site_domain("https://edgenet.solana.com///"),
+            EDGENET_SITE_DOMAIN
+        );
+    }
+
+    #[test]
+    fn site_domain_for_endpoints_detects_edgenet() {
+        let edgenet = vec![
+            "https://edgenet.tape.network/".to_string(),
+            EDGENET.to_string(),
+        ];
+        assert_eq!(site_domain_for_endpoints(&edgenet), EDGENET_SITE_DOMAIN);
+
+        let custom_then_edgenet = vec![
+            "https://custom.rpc".to_string(),
+            "https://edgenet.solana.com/".to_string(),
+        ];
+        assert_eq!(
+            site_domain_for_endpoints(&custom_then_edgenet),
+            EDGENET_SITE_DOMAIN
+        );
+
+        let devnet = vec![TAPEDRIVE_DEVNET.to_string(), DEVNET.to_string()];
+        assert_eq!(site_domain_for_endpoints(&devnet), DEFAULT_SITE_DOMAIN);
+
+        let local = vec![LOCALHOST.to_string()];
+        assert_eq!(site_domain_for_endpoints(&local), DEFAULT_SITE_DOMAIN);
+        assert_eq!(site_domain_for_endpoints(&[]), DEFAULT_SITE_DOMAIN);
     }
 
     #[test]

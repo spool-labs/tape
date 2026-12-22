@@ -1,4 +1,4 @@
-//! `tape share` grants an on-chain share for a private file or folder; `tape unshare` revokes one or all shares.
+//! Grants or revokes on-chain shares for private files and folders.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -194,11 +194,13 @@ pub async fn unshare(
     }
 
     let path = path.ok_or_else(|| {
-        Error::Invalid("pass <PATH> --reader <KEY>, or pass --all to revoke every share".into())
+        Error::Invalid(
+            "pass <PATH> <READER_PUBKEY>, or pass --all to revoke every share".into(),
+        )
     })?;
     validate_share_path(path)?;
     let reader = reader.ok_or_else(|| {
-        Error::Invalid("pass --reader <KEY> alongside <PATH>, or pass --all".into())
+        Error::Invalid("pass <READER_PUBKEY> alongside <PATH>, or pass --all".into())
     })?;
     let reader_addr = parse_reader(reader)?;
 
@@ -223,7 +225,11 @@ fn validate_share_path(path: &str) -> Result<()> {
 }
 
 fn parse_reader(reader: &str) -> Result<Address> {
-    Address::from_str(reader).map_err(|e| Error::Invalid(format!("invalid reader key: {e}")))
+    Address::from_str(reader).map_err(|e| {
+        Error::Invalid(format!(
+            "invalid reader pubkey (use the key printed by `tape reader`): {e}"
+        ))
+    })
 }
 
 #[cfg(test)]

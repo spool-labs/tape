@@ -8,9 +8,14 @@ use serde::Serialize;
 
 use tape_sdk::config::WriteOptions;
 
+use crate::commands::share::{
+    ShareOutput, UnshareOutput, share as run_share, unshare as run_unshare,
+};
+use crate::commands::shares::{SharesOutput, run as run_shared};
 use crate::context::Context;
 use crate::error::Result;
 use crate::output::CliOutput;
+use crate::span::parse_span;
 use crate::ui::styled::Styled;
 use crate::ui::theme::Theme;
 use super::get::{run_get, GetOutput};
@@ -108,12 +113,8 @@ pub enum ObjectCommand {
         #[arg(long)]
         overwrite: bool,
 
-        /// Read from this bucket address instead of the active tape.
-        #[arg(long = "bucket")]
-        bucket: Option<String>,
-
-        /// Local tape keypair file, or remote tape address (base58). Falls back to the active tape.
-        #[arg(long = "tape")]
+        /// Local tape keypair file or remote tape address (base58). Falls back to the active tape.
+        #[arg(long = "tape", value_name = "ADDR_OR_PATH")]
         tape: Option<PathBuf>,
     },
 
@@ -122,12 +123,8 @@ pub enum ObjectCommand {
         /// Object name inside the bucket.
         name: String,
 
-        /// Read from this bucket address instead of the active tape.
-        #[arg(long = "bucket")]
-        bucket: Option<String>,
-
-        /// Local tape keypair file, or remote tape address (base58). Falls back to the active tape.
-        #[arg(long = "tape")]
+        /// Local tape keypair file or remote tape address (base58). Falls back to the active tape.
+        #[arg(long = "tape", value_name = "ADDR_OR_PATH")]
         tape: Option<PathBuf>,
     },
 
@@ -138,6 +135,7 @@ pub enum ObjectCommand {
     ///
     /// With --recursive it shows every object under the prefix, and no
     /// folder lines.
+    #[command(alias = "list")]
     Ls {
         /// Prefix to list. For a reader on a remote tape, omitting this lists all shared scopes.
         prefix: Option<String>,
@@ -154,16 +152,13 @@ pub enum ObjectCommand {
         #[arg(long = "cursor")]
         cursor: Option<String>,
 
-        /// Read from this bucket address instead of the active tape.
-        #[arg(long = "bucket")]
-        bucket: Option<String>,
-
-        /// Local tape keypair file, or remote tape address (base58). Falls back to the active tape.
-        #[arg(long = "tape")]
+        /// Local tape keypair file or remote tape address (base58). Falls back to the active tape.
+        #[arg(long = "tape", value_name = "ADDR_OR_PATH")]
         tape: Option<PathBuf>,
     },
 
     /// Remove a named object from a tape bucket.
+    #[command(alias = "remove")]
     Rm {
         /// Object name inside the bucket.
         name: String,
@@ -198,6 +193,58 @@ pub enum ObjectCommand {
         #[arg(long = "immutable")]
         is_immutable: bool,
     },
+
+    /// Share a private file or folder with one reader on-chain.
+    #[command(long_about = "Grant one reader on-chain access to a private file, or a folder and everything under it. A path that ends with `/` is a folder, and its share also covers files added to the folder later. Any other path is one file.\n\nThe share is created on-chain for the recipient's reader pubkey (printed by `tape reader`; the recipient must register once with `tape reader register`) and backed by an encrypted keyring track on the tape. The reader accesses shared files directly with `--tape <TAPE_ADDRESS>` with no share file. A share lasts one day unless `--duration` sets another lifetime (e.g. `12h`, `7d`, `4w`, `30d`), and `tape object unshare` revokes it.\n\nExamples:\n  tape object share notes.txt <READER_PUBKEY>\n  tape object share photos/ <READER_PUBKEY> --duration 7d")]
+    Share {
+        /// File or folder to share. A path that ends with `/` is a folder.
+        #[arg(value_name = "PATH")]
+        path: String,
+
+        /// Recipient's reader pubkey (base58), printed by `tape reader` (must be registered once with `tape reader register`).
+        #[arg(value_name = "READER_PUBKEY")]
+        reader: String,
+
+        /// Share lifetime (e.g. 12h, 7d, 4w, 30d). Defaults to 1 day.
+        #[arg(long = "duration", value_name = "SPAN")]
+        duration: Option<String>,
+
+        /// Target tape keypair. Falls back to the active tape set by `tape use`.
+        #[arg(long = "tape")]
+        tape: Option<PathBuf>,
+    },
+
+    /// Revoke one share or every share on the tape.
+    #[command(long_about = "Revoke a reader's on-chain share for a file or folder, or pass `--all` to revoke every share on the tape. Revoking rotates the tape's content key version so revoked readers cannot decrypt future uploads.\n\nExamples:\n  tape object unshare photos/ <READER_PUBKEY>\n  tape object unshare notes.txt <READER_PUBKEY>\n  tape object unshare --all")]
+    Unshare {
+        /// File or folder whose share to revoke. A path that ends with `/` is a folder.
+        #[arg(value_name = "PATH", required_unless_present = "is_all", conflicts_with = "is_all")]
+        path: Option<String>,
+
+        /// Recipient's reader pubkey (base58) to revoke.
+        #[arg(value_name = "READER_PUBKEY", required_unless_present = "is_all", conflicts_with = "is_all")]
+        reader: Option<String>,
+
+        /// Revoke every share on the tape.
+        #[arg(long = "all")]
+        is_all: bool,
+
+        /// Target tape keypair. Falls back to the active tape set by `tape use`.
+        #[arg(long = "tape")]
+        tape: Option<PathBuf>,
+    },
+
+    /// List active on-chain shares on a tape or incoming shares for this machine.
+    #[command(long_about = "List active on-chain shares for a tape, or pass `--incoming` to list shares granted to this machine's reader key.\n\nWhen listing a tape whose cassette is on this machine, the CLI decrypts each share's human-readable path from its keyring track.\n\nExamples:\n  tape object shared\n  tape object shared --tape <ADDR_OR_PATH>\n  tape object shared --incoming")]
+    Shared {
+        /// Target tape keypair path or tape address (base58). Falls back to the active tape.
+        #[arg(long = "tape", value_name = "ADDR_OR_PATH", conflicts_with = "incoming")]
+        tape: Option<String>,
+
+        /// List incoming shares granted to this machine's reader key.
+        #[arg(long = "incoming")]
+        incoming: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -210,6 +257,9 @@ pub enum ObjectOutput {
     List(ListObjectsOutput),
     Remove(RemoveOutput),
     Sync(SyncOutput),
+    Share(ShareOutput),
+    Unshare(UnshareOutput),
+    Shared(SharesOutput),
 }
 
 impl CliOutput for ObjectOutput {
@@ -222,6 +272,9 @@ impl CliOutput for ObjectOutput {
             Self::List(output) => output.print_text(),
             Self::Remove(output) => output.print_text(),
             Self::Sync(output) => output.print_text(),
+            Self::Share(output) => output.print_text(),
+            Self::Unshare(output) => output.print_text(),
+            Self::Shared(output) => output.print_text(),
         }
     }
 }
@@ -236,6 +289,9 @@ impl Styled for ObjectOutput {
             Self::List(output) => output.styled(theme),
             Self::Remove(output) => output.styled(theme),
             Self::Sync(output) => output.styled(theme),
+            Self::Share(output) => output.styled(theme),
+            Self::Unshare(output) => output.styled(theme),
+            Self::Shared(output) => output.styled(theme),
         }
     }
 }
@@ -291,7 +347,6 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
             name,
             file,
             overwrite,
-            bucket,
             tape,
         } => {
             Box::pin(run_get(
@@ -299,14 +354,13 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
                 name,
                 file.as_deref(),
                 overwrite,
-                bucket.as_deref(),
                 tape.as_deref(),
             ))
             .await
             .map(ObjectOutput::Get)
         }
-        ObjectCommand::Head { name, bucket, tape } => {
-            let work = run_head(ctx, name, bucket.as_deref(), tape.as_deref());
+        ObjectCommand::Head { name, tape } => {
+            let work = run_head(ctx, name, tape.as_deref());
             Box::pin(work).await.map(ObjectOutput::Head)
         }
         ObjectCommand::Ls {
@@ -314,7 +368,6 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
             is_recursive,
             limit,
             cursor,
-            bucket,
             tape,
         } => {
             Box::pin(run_list(
@@ -323,7 +376,6 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
                 is_recursive,
                 limit,
                 cursor,
-                bucket.as_deref(),
                 tape.as_deref(),
             ))
             .await
@@ -345,5 +397,59 @@ pub async fn run(ctx: &Context, action: ObjectCommand) -> Result<ObjectOutput> {
             let work = run_sync(ctx, &directory, prefix, force, false, tape, flags, is_public);
             Box::pin(work).await.map(ObjectOutput::Sync)
         }
+        ObjectCommand::Share {
+            path,
+            reader,
+            duration,
+            tape,
+        } => {
+            let ttl = parse_share_duration(duration.as_deref())?;
+            Box::pin(run_share(ctx, tape.as_deref(), &path, &reader, ttl))
+                .await
+                .map(ObjectOutput::Share)
+        }
+        ObjectCommand::Unshare {
+            path,
+            reader,
+            is_all,
+            tape,
+        } => Box::pin(run_unshare(
+            ctx,
+            tape.as_deref(),
+            path.as_deref(),
+            reader.as_deref(),
+            is_all,
+        ))
+        .await
+        .map(ObjectOutput::Unshare),
+        ObjectCommand::Shared { tape, incoming } => {
+            Box::pin(run_shared(ctx, tape.as_deref(), incoming))
+                .await
+                .map(ObjectOutput::Shared)
+        }
+    }
+}
+
+fn parse_share_duration(duration: Option<&str>) -> Result<Option<u64>> {
+    duration
+        .map(parse_span)
+        .transpose()
+        .map(|span| span.map(|d| d.as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // duration flags parse into whole seconds, and invalid spans fail cleanly
+    #[test]
+    fn share_duration_parsing() {
+        assert_eq!(parse_share_duration(None).expect("default"), None);
+        assert_eq!(parse_share_duration(Some("12h")).expect("12h"), Some(43_200));
+        assert_eq!(parse_share_duration(Some("7d")).expect("7d"), Some(604_800));
+        assert_eq!(parse_share_duration(Some("4w")).expect("4w"), Some(2_419_200));
+        assert_eq!(parse_share_duration(Some("30d")).expect("30d"), Some(2_592_000));
+        assert!(parse_share_duration(Some("3600")).is_err());
+        assert!(parse_share_duration(Some("0d")).is_err());
     }
 }

@@ -14,8 +14,8 @@ pub struct GlobalArgs {
     #[arg(short = 'u', long = "url", global = true, env = "TAPE_RPC_URL")]
     pub rpc_url: Option<String>,
 
-    /// Payer keypair. Defaults to `~/.config/solana/id.json` to match the
-    /// solana CLI.
+    /// Payer keypair. Defaults to `~/.config/solana/id.json`, falling back to
+    /// `~/.tape/wallet.json` if present.
     #[arg(short = 'k', long = "keypair", global = true, env = "TAPE_KEYPAIR")]
     pub keypair: Option<PathBuf>,
 

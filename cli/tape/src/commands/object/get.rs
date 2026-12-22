@@ -73,12 +73,11 @@ pub async fn run_get(
     name: String,
     file: Option<&Path>,
     overwrite: bool,
-    bucket_flag: Option<&str>,
     tape_flag: Option<&Path>,
 ) -> Result<GetOutput> {
     validate_name(&name)?;
     let destination = resolve_destination(file, &name)?;
-    let bucket = resolve_bucket_address(ctx, bucket_flag, tape_flag)?;
+    let bucket = resolve_bucket_address(ctx, tape_flag)?;
     let cassette = ctx.find_cassette(tape_flag, bucket)?;
     let started = Instant::now();
     let get = Get { bucket, cassette, name: name.to_string(), out: destination, overwrite };

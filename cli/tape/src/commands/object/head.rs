@@ -76,11 +76,10 @@ impl Styled for HeadOutput {
 pub async fn run_head(
     ctx: &Context,
     name: String,
-    bucket_flag: Option<&str>,
     tape_flag: Option<&Path>,
 ) -> Result<HeadOutput> {
     validate_name(&name)?;
-    let bucket = resolve_bucket_address(ctx, bucket_flag, tape_flag)?;
+    let bucket = resolve_bucket_address(ctx, tape_flag)?;
 
     if let Some(key) = ctx.find_cassette(tape_flag, bucket)? {
         let sdk = ctx.operator_sdk(&key)?;

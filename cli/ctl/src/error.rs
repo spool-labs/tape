@@ -22,7 +22,7 @@ pub enum Error {
     #[error("keypair: {0}")]
     Keypair(String),
 
-    #[error("no payer keypair loaded (expected {0}; pass -k/--keypair or --identity)")]
+    #[error("no payer keypair loaded (expected {0}; run `tape keygen` or pass -k/--keypair or --identity)")]
     MissingPayer(PathBuf),
 
     #[error("invalid network address: {0}")]

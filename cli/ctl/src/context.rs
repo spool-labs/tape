@@ -200,7 +200,7 @@ impl Context {
                 let candidate = cfg
                     .keypair
                     .clone()
-                    .unwrap_or_else(config::default_solana_keypair);
+                    .unwrap_or_else(config::default_keypair);
                 let expanded = config::expand(&candidate);
                 if expanded.exists() {
                     let key = load_signing_key(&expanded)?;
@@ -239,7 +239,7 @@ impl Context {
             Error::MissingPayer(
                 self.payer_path
                     .clone()
-                    .unwrap_or_else(config::default_solana_keypair),
+                    .unwrap_or_else(config::default_keypair),
             )
         })
     }

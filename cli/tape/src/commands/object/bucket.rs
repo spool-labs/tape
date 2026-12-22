@@ -25,16 +25,8 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the target bucket address from `--bucket <ADDR>`, `--tape <PATH_OR_ADDR>`, or the active tape.
-pub fn resolve_bucket_address(
-    ctx: &Context,
-    bucket_flag: Option<&str>,
-    tape_flag: Option<&Path>,
-) -> Result<Address> {
-    if let Some(bucket) = bucket_flag {
-        return Address::from_str(bucket)
-            .map_err(|e| Error::Invalid(format!("invalid --bucket address: {e}")));
-    }
+/// Resolve the target bucket address from `--tape <ADDR_OR_PATH>` or the active tape.
+pub fn resolve_bucket_address(ctx: &Context, tape_flag: Option<&Path>) -> Result<Address> {
     if let Some(tape) = tape_flag {
         let expanded = config::expand(tape);
         if !expanded.exists() {

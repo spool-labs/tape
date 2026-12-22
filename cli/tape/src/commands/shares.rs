@@ -1,4 +1,4 @@
-//! `tape shares` — list active on-chain shares on a tape or incoming shares granted to this machine's reader key.
+//! Lists active on-chain shares on a tape or incoming shares granted to this machine's reader key.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -241,7 +241,7 @@ async fn run_incoming(ctx: &Context) -> Result<SharesOutput> {
                     tape = %info.tape,
                     scope = %info.key_hash,
                     %error,
-                    "shares --incoming: could not decrypt share path"
+                    "object shared --incoming: could not decrypt share path"
                 );
                 None
             }

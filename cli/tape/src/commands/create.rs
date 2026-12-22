@@ -75,7 +75,7 @@ pub struct CreateArgs {
     pub create_only: bool,
 
     /// Replace an existing local keypair file at --out.
-    #[arg(long = "overwrite-key")]
+    #[arg(long = "overwrite", alias = "overwrite-key")]
     pub overwrite_key: bool,
 
     /// Signature scheme for the new tape keypair. Defaults to the payer wallet's scheme.
@@ -346,7 +346,7 @@ fn key_path(key: &TapeKey, out: Option<PathBuf>, overwrite_key: bool) -> Result<
     };
     if path.exists() && !overwrite_key {
         return Err(Error::Invalid(format!(
-            "{} already exists; pass --overwrite-key to replace it",
+            "{} already exists; pass --overwrite to replace it",
             path.display()
         )));
     }

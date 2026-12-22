@@ -137,7 +137,6 @@ pub async fn run_list(
     is_recursive: bool,
     limit: Option<u32>,
     cursor: Option<String>,
-    bucket_flag: Option<&str>,
     tape_flag: Option<&Path>,
 ) -> Result<ListObjectsOutput> {
     if limit == Some(0) {
@@ -148,7 +147,7 @@ pub async fn run_list(
         None => None,
     };
 
-    let bucket = resolve_bucket_address(ctx, bucket_flag, tape_flag)?;
+    let bucket = resolve_bucket_address(ctx, tape_flag)?;
 
     let (prefix_value, page) = if let Some(key) = ctx.find_cassette(tape_flag, bucket)? {
         let sdk = ctx.operator_sdk(&key)?;

@@ -1,5 +1,4 @@
-//! `tape reader` prints this machine's reader key, and `tape reader register` / `close`
-//! manage its on-chain hybrid post-quantum `Reader` PDA.
+//! Prints this machine's reader key and manages its on-chain hybrid post-quantum reader account.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +23,7 @@ const READER_ALGORITHM_NAME: &str = "mlkem768-x25519";
 
 #[derive(Subcommand)]
 pub enum ReaderCommand {
-    /// Publish this machine's hybrid post-quantum encryption key on-chain so tape owners can share with you.
+    /// Publish this machine's hybrid post-quantum encryption key on-chain so tape owners can share objects with your reader pubkey.
     Register,
 
     /// Close this machine's on-chain `Reader` PDA and refund its rent.

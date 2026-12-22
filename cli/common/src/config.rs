@@ -137,6 +137,29 @@ pub fn default_solana_keypair() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("~/.config/solana/id.json"))
 }
 
+/// Default tape CLI wallet keypair path (`~/.tape/wallet.json`).
+pub fn default_tape_wallet() -> PathBuf {
+    base_dir().join("wallet.json")
+}
+
+/// Default payer keypair path when none was set via CLI, env, or config.
+/// Prefers `~/.config/solana/id.json` if it exists, otherwise falls back to
+/// `~/.tape/wallet.json` when present.
+pub fn default_keypair() -> PathBuf {
+    resolve_default_keypair(default_solana_keypair(), default_tape_wallet())
+}
+
+/// Choose between the Solana CLI keypair path and the tape wallet fallback path.
+pub fn resolve_default_keypair(solana_path: PathBuf, tape_wallet_path: PathBuf) -> PathBuf {
+    if solana_path.exists() {
+        return solana_path;
+    }
+    if tape_wallet_path.exists() {
+        return tape_wallet_path;
+    }
+    solana_path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +172,39 @@ mod tests {
 
         let written = serde_yaml::to_string(&CliConfig::default()).expect("write config");
         assert!(!written.contains("plain"));
+    }
+
+    // Solana CLI keypair wins when present; tape wallet is used when only it exists
+    #[test]
+    fn default_keypair_fallback_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "tape-cli-common-default-kp-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let solana = dir.join("id.json");
+        let wallet = dir.join("wallet.json");
+
+        // Neither exists -> returns Solana path.
+        assert_eq!(
+            resolve_default_keypair(solana.clone(), wallet.clone()),
+            solana
+        );
+
+        // Only tape wallet exists -> falls back to tape wallet.
+        std::fs::write(&wallet, b"[]").expect("write wallet");
+        assert_eq!(
+            resolve_default_keypair(solana.clone(), wallet.clone()),
+            wallet
+        );
+
+        // Both exist -> Solana keypair wins.
+        std::fs::write(&solana, b"[]").expect("write solana keypair");
+        assert_eq!(
+            resolve_default_keypair(solana.clone(), wallet.clone()),
+            solana
+        );
+
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
     }
 }

@@ -12,9 +12,10 @@ use tape_crypto::address::Address;
 
 use crate::cassette;
 use crate::commands::create::flags_text;
+use crate::config;
 use crate::context::Context;
 use crate::epoch_clock::{EpochClock, Expiry};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::output::CliOutput;
 use crate::ui::format::format_count;
 use crate::ui::receipt::{Receipt, Row};
@@ -103,16 +104,8 @@ impl Styled for InfoOutput {
     }
 }
 
-pub async fn run(
-    ctx: &Context,
-    cassette_flag: Option<&Path>,
-    address: Option<&str>,
-) -> Result<InfoOutput> {
-    let address = match address {
-        Some(text) => Address::from_str(text)
-            .map_err(|e| Error::Invalid(format!("tape address: {e}")))?,
-        None => cassette::load(&ctx.require_cassette(cassette_flag)?)?.address(),
-    };
+pub async fn run(ctx: &Context, tape_flag: Option<&str>) -> Result<InfoOutput> {
+    let address = resolve_tape_address(ctx, tape_flag)?;
     let sdk = ctx.sdk()?;
 
     let tape = sdk.get_tape(&address).await?;
@@ -145,6 +138,22 @@ pub async fn run(
         expiry: clock.expiry(tape.expiry_epoch),
         explorer,
     })
+}
+
+/// Resolve `--tape <ADDR_OR_PATH>` or the active tape into a tape address.
+fn resolve_tape_address(ctx: &Context, tape_flag: Option<&str>) -> Result<Address> {
+    if let Some(raw) = tape_flag {
+        let expanded = config::expand(Path::new(raw));
+        if expanded.exists() {
+            return Ok(cassette::load(&expanded)?.address());
+        }
+        if let Ok(addr) = Address::from_str(raw) {
+            return Ok(addr);
+        }
+        // Not a valid base58 address and file does not exist: surface the cassette load error.
+        return Ok(cassette::load(&expanded)?.address());
+    }
+    Ok(cassette::load(&ctx.require_cassette(None)?)?.address())
 }
 
 #[cfg(test)]
@@ -204,5 +213,41 @@ mod tests {
             .map(|l| l.to_string())
             .collect();
         assert!(!styled_lines.iter().any(|l| l.contains("delegate")));
+    }
+
+    // resolve_tape_address accepts both a local cassette path and a base58 tape address
+    #[test]
+    fn resolve_tape_flag_path_or_address() {
+        let root = std::env::temp_dir().join(format!("tape-info-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create scratch");
+        let ctx = Context::load(
+            Some("l".to_string()),
+            None,
+            Some(root.join("missing-wallet.json")),
+            Some(root.join("missing-config.yaml")),
+            None,
+            crate::output::OutputFormat::Text,
+            crate::ui::console::Console::detect(true),
+            false,
+        )
+        .expect("load context");
+
+        let key = cassette::generate(tape_sdk::SignatureScheme::Ed25519).expect("generate");
+        let file = root.join("my.tape.json");
+        cassette::save(&key, &file).expect("save");
+
+        assert_eq!(
+            resolve_tape_address(&ctx, Some(file.to_str().unwrap())).expect("resolve file"),
+            key.address()
+        );
+
+        let remote = Address::new_unique();
+        assert_eq!(
+            resolve_tape_address(&ctx, Some(&remote.to_string())).expect("resolve addr"),
+            remote
+        );
+
+        assert!(resolve_tape_address(&ctx, Some("/no/such/cassette.json")).is_err());
+        std::fs::remove_dir_all(&root).expect("clean scratch");
     }
 }

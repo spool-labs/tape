@@ -18,7 +18,7 @@ use crate::ui::theme::Theme;
 
 /// Default wallet keypair path: `~/.tape/wallet.json`.
 pub fn default_wallet_path() -> PathBuf {
-    config::base_dir().join("wallet.json")
+    config::default_tape_wallet()
 }
 
 #[derive(Args)]

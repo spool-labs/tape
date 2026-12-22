@@ -27,13 +27,13 @@ use crate::output::OutputFormat;
 use crate::reader;
 use crate::ui::console::Console;
 
-/// Default public site domain, used unless the config or env names another.
-pub const DEFAULT_SITE_DOMAIN: &str = cluster::SITE_DOMAIN;
+/// Default public site domain, used unless the config, env, or cluster names another.
+pub const DEFAULT_SITE_DOMAIN: &str = cluster::DEFAULT_SITE_DOMAIN;
 
 /// The CLI uses this cluster when no flag, env or config sets one.
 const DEFAULT_CLUSTER: &str = "edgenet";
 
-/// A share lasts this long when `--ttl` is omitted.
+/// A share lasts this long when no duration is specified.
 pub const DEFAULT_SHARE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// SDK client type shared across CLI commands (direct `HttpApi` by default,
@@ -90,22 +90,30 @@ impl Context {
             .unwrap_or_else(|| DEFAULT_CLUSTER.to_string());
         let rpc_endpoints = cluster::user_endpoints(&rpc_url);
 
-        let keypair_path = cli_keypair
+        let explicit_keypair = cli_keypair
             .or_else(|| std::env::var("TAPE_KEYPAIR").ok().map(PathBuf::from))
-            .or_else(|| cfg.keypair.clone())
-            .unwrap_or_else(config::default_solana_keypair);
-        let keypair_path = config::expand(&keypair_path);
-
-        // a command that only reads starts without a wallet, so a failed load waits for `payer()`
-        let payer = load_signing_key(&keypair_path).map_err(|error| error.to_string());
+            .or_else(|| cfg.keypair.clone());
+        let (keypair_path, payer) = match explicit_keypair {
+            Some(path) => {
+                let expanded = config::expand(&path);
+                // a command that only reads starts without a wallet, so a failed load waits for `payer()`
+                let payer = load_signing_key(&expanded).map_err(|error| error.to_string());
+                (expanded, payer)
+            }
+            None => resolve_default_payer(
+                &config::default_solana_keypair(),
+                &config::default_tape_wallet(),
+            ),
+        };
 
         let active_cassette = cfg.active_cassette.clone().map(|p| config::expand(&p));
         let encryption_key_path = cli_encryption_key.map(|path| config::expand(&path));
 
-        let site_domain = std::env::var("TAPE_SITE_DOMAIN")
-            .ok()
-            .or_else(|| cfg.site_domain.clone())
-            .unwrap_or_else(|| cluster::site_domain(&rpc_url).to_string());
+        let site_domain = resolve_site_domain(
+            std::env::var("TAPE_SITE_DOMAIN").ok().as_deref(),
+            cfg.site_domain.as_deref(),
+            &rpc_endpoints,
+        );
 
         let explorer_url = cluster::resolve_explorer_url(&rpc_url, cfg.explorer_url.as_deref());
 
@@ -290,6 +298,42 @@ impl Context {
     }
 }
 
+/// Load the default payer keypair, preferring the Solana CLI keypair and
+/// falling back to `~/.tape/wallet.json` when present.
+fn resolve_default_payer(
+    solana_path: &Path,
+    tape_wallet_path: &Path,
+) -> (PathBuf, std::result::Result<SigningKey, String>) {
+    let chosen = config::resolve_default_keypair(
+        solana_path.to_path_buf(),
+        tape_wallet_path.to_path_buf(),
+    );
+    if chosen.exists() {
+        let payer = load_signing_key(&chosen).map_err(|error| error.to_string());
+        return (chosen, payer);
+    }
+    let message = format!(
+        "no wallet keypair found at {} or {}; run `tape keygen` to create one or pass `-k <PATH>`",
+        solana_path.display(),
+        tape_wallet_path.display(),
+    );
+    (chosen, Err(message))
+}
+
+/// Resolve the hosted-site domain with precedence: env -> config -> cluster endpoints.
+fn resolve_site_domain(
+    env_domain: Option<&str>,
+    config_domain: Option<&str>,
+    rpc_endpoints: &[String],
+) -> String {
+    env_domain
+        .or(config_domain)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| cluster::site_domain_for_endpoints(rpc_endpoints).to_string())
+}
+
 /// The erasure code of the network this client talks to, read from the chain
 pub async fn network_profile(sdk: &CliSdk) -> Result<ErasureCode> {
     let params = sdk.params().await?;
@@ -421,6 +465,105 @@ mod tests {
             Some(operator.authority())
         );
         assert!(sdk.payer().is_ok());
+        fs::remove_dir_all(&root).expect("clean scratch");
+    }
+
+    // default wallet prefers solana id.json, falls back to ~/.tape/wallet.json, and suggests tape keygen when neither exists
+    #[test]
+    fn default_payer_fallback() {
+        let root = scratch("default-payer");
+        let solana_path = root.join("id.json");
+        let wallet_path = root.join("wallet.json");
+
+        let (chosen, result) = resolve_default_payer(&solana_path, &wallet_path);
+        assert_eq!(chosen, solana_path);
+        let err = result.expect_err("missing both wallets");
+        assert!(err.contains("tape keygen"), "{err}");
+        assert!(err.contains(&solana_path.display().to_string()), "{err}");
+        assert!(err.contains(&wallet_path.display().to_string()), "{err}");
+
+        let wallet_key = SigningKey::generate(SignatureScheme::MlDsa44).expect("generate wallet");
+        wallet_key.write_keypair_file(&wallet_path).expect("save wallet");
+        let (chosen, result) = resolve_default_payer(&solana_path, &wallet_path);
+        assert_eq!(chosen, wallet_path);
+        assert_eq!(result.expect("fallback wallet").address(), wallet_key.address());
+
+        let solana_key = SigningKey::generate(SignatureScheme::Ed25519).expect("generate solana");
+        solana_key.write_keypair_file(&solana_path).expect("save solana");
+        let (chosen, result) = resolve_default_payer(&solana_path, &wallet_path);
+        assert_eq!(chosen, solana_path);
+        assert_eq!(result.expect("solana wallet").address(), solana_key.address());
+
+        fs::remove_dir_all(&root).expect("clean scratch");
+    }
+
+    // site domain auto-infers edgenet.tape.site on edgenet and respects env/config overrides
+    #[test]
+    fn site_domain_inference_and_overrides() {
+        let edgenet = cluster::user_endpoints("e");
+        let devnet = cluster::user_endpoints("d");
+        let local = cluster::user_endpoints("l");
+
+        assert_eq!(
+            resolve_site_domain(None, None, &edgenet),
+            cluster::EDGENET_SITE_DOMAIN
+        );
+        assert_eq!(
+            resolve_site_domain(None, None, &devnet),
+            cluster::DEFAULT_SITE_DOMAIN
+        );
+        assert_eq!(
+            resolve_site_domain(None, None, &local),
+            cluster::DEFAULT_SITE_DOMAIN
+        );
+        assert_eq!(
+            resolve_site_domain(None, Some("custom.example"), &edgenet),
+            "custom.example"
+        );
+        assert_eq!(
+            resolve_site_domain(Some("env.example"), Some("custom.example"), &edgenet),
+            "env.example"
+        );
+        assert_eq!(
+            resolve_site_domain(Some("   "), None, &edgenet),
+            cluster::EDGENET_SITE_DOMAIN
+        );
+
+        let root = scratch("site-domain");
+        let ctx_edgenet = Context::load(
+            Some("e".to_string()),
+            None,
+            Some(root.join(WALLET_FILE)),
+            Some(root.join(CONFIG_FILE)),
+            None,
+            OutputFormat::Text,
+            Console::detect(true),
+            false,
+        )
+        .expect("edgenet context");
+        let tape = Address::new_unique();
+        assert_eq!(
+            ctx_edgenet.site_url(tape, ""),
+            format!("https://{}.edgenet.tape.site/", tape.to_subdomain_label())
+        );
+
+        let cfg_path = root.join("override.yaml");
+        fs::write(&cfg_path, "site_domain: my.gateway.test\n").expect("write config");
+        let ctx_override = Context::load(
+            Some("e".to_string()),
+            None,
+            Some(root.join(WALLET_FILE)),
+            Some(cfg_path),
+            None,
+            OutputFormat::Text,
+            Console::detect(true),
+            false,
+        )
+        .expect("override context");
+        assert_eq!(
+            ctx_override.site_url(tape, ""),
+            format!("https://{}.my.gateway.test/", tape.to_subdomain_label())
+        );
         fs::remove_dir_all(&root).expect("clean scratch");
     }
 }
