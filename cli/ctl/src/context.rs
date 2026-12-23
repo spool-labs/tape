@@ -185,7 +185,7 @@ impl Context {
             let url = cfg
                 .rpc_url
                 .clone()
-                .unwrap_or_else(|| "edgenet".to_string());
+                .unwrap_or_else(|| "devnet".to_string());
             let endpoints = cluster::user_endpoints(&url);
             (url, endpoints, EndpointStrategy::default())
         };
@@ -375,11 +375,11 @@ solana:
             Some(missing_cfg.clone()),
             OutputFormat::Text,
         )
-        .expect("default edgenet context");
-        assert_eq!(default_ctx.rpc_url, cluster::TAPEDRIVE_EDGENET);
+        .expect("default devnet context");
+        assert_eq!(default_ctx.rpc_url, cluster::TAPEDRIVE_DEVNET);
         assert_eq!(
             default_ctx.rpc_endpoints,
-            vec![cluster::TAPEDRIVE_EDGENET, cluster::EDGENET]
+            vec![cluster::TAPEDRIVE_DEVNET, cluster::DEVNET]
         );
 
         let devnet_ctx = Context::from_global_args(
@@ -408,7 +408,7 @@ solana:
         );
         assert_eq!(
             default_ctx.explorer_account_url("Node111").as_deref(),
-            Some("https://explorer.edgenet.tape.network/account/Node111")
+            Some("https://explorer.tape.network/account/Node111")
         );
         assert_eq!(
             devnet_ctx.explorer_account_url("Node111").as_deref(),

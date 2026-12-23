@@ -53,6 +53,12 @@ pub struct KeygenArgs {
     /// the starter YAML.
     #[arg(long)]
     pub delegate_key: bool,
+
+    /// Only generate missing key files (for example, adding `vote.json` to an
+    /// existing node directory) without overwriting existing keys or `node.yaml`.
+    /// Missing signing keys match the existing `identity.json` scheme when present.
+    #[arg(long)]
+    pub missing_only: bool,
 }
 
 /// Addresses of the keys written by a storage-node keygen run.
@@ -188,7 +194,20 @@ pub fn generate_bundle_with_scheme(
     seed: Option<&str>,
     scheme: SignatureScheme,
 ) -> Result<KeyBundle, KeygenError> {
-    let generated = generate_bundle_inner(out, name, seed, scheme, false, false)?;
+    let generated = generate_bundle_inner(out, name, seed, scheme, false, false, false)?;
+    Ok(generated.bundle)
+}
+
+/// Ensure a per-node key bundle (`identity.json`, `vote.json`, `tls.json`) exists
+/// in `out` without overwriting any existing key files or `node.yaml`. Missing
+/// signing keys match the existing `identity.json` scheme when present.
+pub fn ensure_bundle_with_scheme(
+    out: &Path,
+    name: &str,
+    seed: Option<&str>,
+    scheme: SignatureScheme,
+) -> Result<KeyBundle, KeygenError> {
+    let generated = generate_bundle_inner(out, name, seed, scheme, false, false, true)?;
     Ok(generated.bundle)
 }
 
@@ -202,7 +221,19 @@ pub fn generate_gateway_bundle(
     scheme: SignatureScheme,
     include_delegate_key: bool,
 ) -> Result<GatewayKeyBundle, KeygenError> {
-    generate_bundle_inner(out, name, seed, scheme, true, include_delegate_key)
+    generate_bundle_inner(out, name, seed, scheme, true, include_delegate_key, false)
+}
+
+/// Ensure a gateway key bundle (`identity.json`, `vote.json`, `tls.json`, and
+/// optional `delegate.json`) exists in `out` without overwriting existing files.
+pub fn ensure_gateway_bundle(
+    out: &Path,
+    name: &str,
+    seed: Option<&str>,
+    scheme: SignatureScheme,
+    include_delegate_key: bool,
+) -> Result<GatewayKeyBundle, KeygenError> {
+    generate_bundle_inner(out, name, seed, scheme, true, include_delegate_key, true)
 }
 
 fn generate_bundle_inner(
@@ -212,6 +243,7 @@ fn generate_bundle_inner(
     scheme: SignatureScheme,
     gateway: bool,
     include_delegate_key: bool,
+    missing_only: bool,
 ) -> Result<GatewayKeyBundle, KeygenError> {
     validate_name(name)?;
 
@@ -220,84 +252,118 @@ fn generate_bundle_inner(
         source,
     })?;
 
-    let (identity, vote, tls, delegate) = match seed {
-        Some(hex_seed) => {
-            let mut rng = seeded_rng(hex_seed)?;
-            let mut identity_seed = [0u8; 32];
-            let mut vote_seed = [0u8; 32];
-            let mut tls_seed = [0u8; 32];
-            rng.fill_bytes(&mut identity_seed);
-            rng.fill_bytes(&mut vote_seed);
-            rng.fill_bytes(&mut tls_seed);
-
-            let identity = SigningKey::from_seed(scheme, identity_seed)?;
-            let vote = SigningKey::from_seed(scheme, vote_seed)?;
-            let tls = Ed25519Keypair::from_secret(Ed25519SecretKey::from_bytes(tls_seed));
-
-            let delegate = if include_delegate_key {
-                let mut delegate_seed = [0u8; 32];
-                rng.fill_bytes(&mut delegate_seed);
-                Some(SigningKey::from_seed(scheme, delegate_seed)?)
-            } else {
-                None
-            };
-
-            (identity, vote, tls, delegate)
-        }
-        None => {
-            let identity = SigningKey::generate(scheme)?;
-            let vote = SigningKey::generate(scheme)?;
-            let tls = Ed25519Keypair::new(&mut OsRng);
-            let delegate = if include_delegate_key {
-                Some(SigningKey::generate(scheme)?)
-            } else {
-                None
-            };
-            (identity, vote, tls, delegate)
-        }
-    };
-
     let identity_path = out.join("identity.json");
     let vote_path = out.join("vote.json");
     let tls_path = out.join("tls.json");
     let delegate_path = out.join("delegate.json");
     let yaml_path = out.join("node.yaml");
 
-    identity.write_keypair_file(&identity_path)?;
-    vote.write_keypair_file(&vote_path)?;
+    let existing_identity = if missing_only && identity_path.exists() {
+        Some(SigningKey::try_load_json_file(&identity_path)?)
+    } else {
+        None
+    };
+    let effective_scheme = existing_identity
+        .as_ref()
+        .map(SigningKey::scheme)
+        .unwrap_or(scheme);
+
+    let mut seeded = match seed {
+        Some(hex_seed) => Some(seeded_rng(hex_seed)?),
+        None => None,
+    };
+
+    let identity = match existing_identity {
+        Some(existing) => existing,
+        None => {
+            let generated = match seeded.as_mut() {
+                Some(rng) => {
+                    let mut bytes = [0u8; 32];
+                    rng.fill_bytes(&mut bytes);
+                    SigningKey::from_seed(effective_scheme, bytes)?
+                }
+                None => SigningKey::generate(effective_scheme)?,
+            };
+            generated.write_keypair_file(&identity_path)?;
+            generated
+        }
+    };
+
+    let vote = if missing_only && vote_path.exists() {
+        SigningKey::try_load_json_file(&vote_path)?
+    } else {
+        let generated = match seeded.as_mut() {
+            Some(rng) => {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                SigningKey::from_seed(effective_scheme, bytes)?
+            }
+            None => SigningKey::generate(effective_scheme)?,
+        };
+        generated.write_keypair_file(&vote_path)?;
+        generated
+    };
 
     // TLS certificates always use Ed25519.
-    let tls_pubkey = NetworkTlsPubkey::new(tls.pubkey().to_bytes());
-    SigningKey::Ed25519(tls).write_keypair_file(&tls_path)?;
+    let tls_pubkey = if missing_only && tls_path.exists() {
+        let existing = SigningKey::try_load_json_file(&tls_path)?;
+        NetworkTlsPubkey::new(existing.address().to_bytes())
+    } else {
+        let generated = match seeded.as_mut() {
+            Some(rng) => {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                Ed25519Keypair::from_secret(Ed25519SecretKey::from_bytes(bytes))
+            }
+            None => Ed25519Keypair::new(&mut OsRng),
+        };
+        let pubkey = NetworkTlsPubkey::new(generated.pubkey().to_bytes());
+        SigningKey::Ed25519(generated).write_keypair_file(&tls_path)?;
+        pubkey
+    };
 
-    let delegate_address = if let Some(delegate_kp) = delegate {
-        let addr = delegate_kp.address();
-        delegate_kp.write_keypair_file(&delegate_path)?;
-        Some(addr)
+    let delegate_address = if include_delegate_key {
+        let delegate_kp = if missing_only && delegate_path.exists() {
+            SigningKey::try_load_json_file(&delegate_path)?
+        } else {
+            let generated = match seeded.as_mut() {
+                Some(rng) => {
+                    let mut bytes = [0u8; 32];
+                    rng.fill_bytes(&mut bytes);
+                    SigningKey::from_seed(effective_scheme, bytes)?
+                }
+                None => SigningKey::generate(effective_scheme)?,
+            };
+            generated.write_keypair_file(&delegate_path)?;
+            generated
+        };
+        Some(delegate_kp.address())
     } else {
         None
     };
 
-    if gateway {
-        write_gateway_yaml(
-            &yaml_path,
-            name,
-            &identity_path,
-            &vote_path,
-            &tls_path,
-            delegate_address.as_ref().map(|_| delegate_path.as_path()),
-        )?;
-    } else if delegate_address.is_some() {
-        write_node_yaml_with_delegate(
-            &yaml_path,
-            name,
-            &identity_path,
-            &vote_path,
-            &tls_path,
-            &delegate_path,
-        )?;
-    } else {
-        write_node_yaml(&yaml_path, name, &identity_path, &vote_path, &tls_path)?;
+    if !(missing_only && yaml_path.exists()) {
+        if gateway {
+            write_gateway_yaml(
+                &yaml_path,
+                name,
+                &identity_path,
+                &vote_path,
+                &tls_path,
+                delegate_address.as_ref().map(|_| delegate_path.as_path()),
+            )?;
+        } else if delegate_address.is_some() {
+            write_node_yaml_with_delegate(
+                &yaml_path,
+                name,
+                &identity_path,
+                &vote_path,
+                &tls_path,
+                &delegate_path,
+            )?;
+        } else {
+            write_node_yaml(&yaml_path, name, &identity_path, &vote_path, &tls_path)?;
+        }
     }
 
     Ok(GatewayKeyBundle {
@@ -305,7 +371,7 @@ fn generate_bundle_inner(
             identity: identity.address(),
             vote: vote.address(),
             tls: tls_pubkey,
-            scheme,
+            scheme: effective_scheme,
         },
         delegate: delegate_address,
     })
@@ -320,6 +386,7 @@ pub fn run_output(args: &KeygenArgs) -> Result<KeygenOutput, KeygenError> {
         args.key_scheme,
         args.gateway,
         args.delegate_key,
+        args.missing_only,
     )?;
 
     Ok(KeygenOutput {
@@ -724,5 +791,54 @@ mod tests {
                 "    path     /etc/tape/keys/identity.json",
             ]
         );
+    }
+
+    #[test]
+    fn missing_only_backfills_vote_without_clobbering_existing_keys_or_yaml() {
+        let dir = TempDir::new().unwrap();
+        let initial = generate_bundle_with_scheme(
+            dir.path(),
+            "existing-node",
+            None,
+            SignatureScheme::MlDsa44,
+        )
+        .unwrap();
+
+        // Simulate a pre-v0.7 host: identity.json, tls.json, and customized node.yaml exist,
+        // while vote.json is missing.
+        fs::remove_file(dir.path().join("vote.json")).unwrap();
+        fs::write(dir.path().join("node.yaml"), "# custom ansible config\n").unwrap();
+
+        // Even if caller passes Ed25519, missing_only matches existing identity.json's scheme.
+        let migrated = ensure_bundle_with_scheme(
+            dir.path(),
+            "existing-node",
+            None,
+            SignatureScheme::Ed25519,
+        )
+        .unwrap();
+
+        assert_eq!(migrated.identity, initial.identity);
+        assert_eq!(migrated.tls, initial.tls);
+        assert_ne!(migrated.vote, initial.vote);
+        assert_eq!(migrated.scheme, SignatureScheme::MlDsa44);
+        assert_eq!(
+            inspect_key(&dir.path().join("vote.json")).unwrap().scheme,
+            "ml-dsa-44"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("node.yaml")).unwrap(),
+            "# custom ansible config\n"
+        );
+
+        // Second run is a no-op and preserves vote.json too.
+        let second = ensure_bundle_with_scheme(
+            dir.path(),
+            "existing-node",
+            None,
+            SignatureScheme::Ed25519,
+        )
+        .unwrap();
+        assert_eq!(second, migrated);
     }
 }

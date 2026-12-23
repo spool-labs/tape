@@ -37,7 +37,7 @@
 #   make explorer-linux - The live explorer: server and browser app, by dx
 #   make dashboard-linux - The live dashboard: server and browser app, by dx
 #   make moderation-linux - Same, for tape-moderation
-#   make linux-binaries - All six Linux deploy binaries
+#   make linux-binaries - All seven Linux deploy binaries (RocksDB node, ctl, cache, gateway, explorer, dashboard, moderation)
 #   make deploy-tools - All of the above plus the Solana programs
 #   make public-manifests - Generate Cargo.public.toml and Cargo.public.lock for public repo rollout
 #   make public-manifests-check - Generate public manifests and verify `cargo check --locked` on stripped public tree
@@ -378,7 +378,7 @@ dashboard-dev:
 moderation-linux:
 	$(call linux-cargo,.,-p tape-moderation,tape-moderation)
 
-linux-binaries: node-linux ctl-linux cache-linux gateway-linux explorer-linux moderation-linux
+linux-binaries: node-rocks-linux ctl-linux cache-linux gateway-linux explorer-linux dashboard-linux moderation-linux
 
 # Timed S3 upload plus read-after-write against a live gateway: PUT, wait for
 # the gateway to serve the uploaded version (etag match), GET it back and

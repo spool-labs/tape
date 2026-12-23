@@ -189,6 +189,7 @@ pub struct NodeStats {
     #[serde(default)] pub bootstrap_ready: bool,
     #[serde(default)] pub bootstrap_behind_slots: u64,
     #[serde(default)] pub fee_payer_lamports: Option<u64>,
+    #[serde(default)] pub vote_payer_lamports: Option<u64>,
     #[serde(default)] pub sync_bytes: u64,
     #[serde(default)] pub repair_bytes: u64,
     #[serde(default)] pub recover_bytes: u64,

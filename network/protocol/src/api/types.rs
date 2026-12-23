@@ -125,6 +125,8 @@ pub struct NodeStats {
     #[serde(default)]
     pub fee_payer_lamports: Option<u64>,
     #[serde(default)]
+    pub vote_payer_lamports: Option<u64>,
+    #[serde(default)]
     pub restarts: u64,
     #[serde(default)]
     pub missing_tracks: Option<u64>,
@@ -163,6 +165,7 @@ impl From<&NodeStats> for tape_observe_api::NodeStats {
                 s.bootstrap_target_slot.saturating_sub(s.bootstrap_current_slot)
             },
             fee_payer_lamports: s.fee_payer_lamports,
+            vote_payer_lamports: s.vote_payer_lamports,
             sync_bytes: s.sync_bytes_fetched,
             repair_bytes: s.repair_bytes_fetched,
             recover_bytes: s.recover_bytes_fetched,

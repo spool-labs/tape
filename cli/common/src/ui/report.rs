@@ -204,6 +204,18 @@ fn translate_rpc(rpc: &RpcError, ctx: &ErrorReportContext<'_>) -> (Option<String
             };
             (None, Some(hint))
         }
+        RpcError::Request(msg)
+            if !cluster::is_edgenet_endpoints(ctx.rpc_endpoints)
+                && is_unsupported_v2_tx_error(msg) =>
+        {
+            (
+                None,
+                Some(
+                    "V2 transactions (ML-DSA-44 keys) are currently only supported on Edgenet; pass -u e for Edgenet or use an Ed25519 keypair on Devnet (`tape keygen`)"
+                        .to_string(),
+                ),
+            )
+        }
         RpcError::Timeout(_) | RpcError::Request(_) | RpcError::AllEndpointsFailed { .. } => {
             let hint = endpoints.map(|ep| {
                 format!(
@@ -265,6 +277,16 @@ fn format_endpoints(endpoints: &[String]) -> Option<String> {
     } else {
         Some(endpoints.join(", "))
     }
+}
+
+/// True when an `RpcError::Request` message looks like an RPC rejecting a V2
+/// (ML-DSA-44) wire transaction on a cluster that only supports legacy/V0/V1.
+fn is_unsupported_v2_tx_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unsupported transaction version")
+        || lower.contains("invalid transaction version")
+        || (lower.contains("transaction") && lower.contains("failed to deserialize"))
+        || (lower.contains("version 2") && lower.contains("not supported"))
 }
 
 /// True when an `RpcError::Request` message indicates HTTP 429 / RPC rate limiting.
@@ -596,5 +618,43 @@ mod tests {
             Some("fund the wallet at https://docs.tape.network/tapenet/access#get-tape and run again")
         );
         assert_eq!(present_error(&insufficient_lamports, &local_ctx).hint, None);
+    }
+
+    #[test]
+    fn unsupported_v2_tx_error_hints_edgenet_on_non_edgenet_clusters() {
+        let devnet_endpoints = vec![
+            cluster::TAPEDRIVE_DEVNET.to_string(),
+            cluster::DEVNET.to_string(),
+        ];
+        let devnet_ctx = ErrorReportContext {
+            rpc_endpoints: &devnet_endpoints,
+            gateway_url: None,
+            verbose: false,
+        };
+        let edgenet_endpoints = vec![
+            cluster::TAPEDRIVE_EDGENET.to_string(),
+            cluster::EDGENET.to_string(),
+        ];
+        let edgenet_ctx = ErrorReportContext {
+            rpc_endpoints: &edgenet_endpoints,
+            gateway_url: None,
+            verbose: false,
+        };
+
+        let err = WrapperError::Rpc(RpcError::Request(
+            "invalid transaction: failed to deserialize".to_string(),
+        ));
+        let dev_hint = present_error(&err, &devnet_ctx)
+            .hint
+            .expect("v2 hint on devnet");
+        assert!(dev_hint.contains("ML-DSA-44"), "{dev_hint}");
+        assert!(dev_hint.contains("-u e"), "{dev_hint}");
+        assert!(dev_hint.contains("Ed25519"), "{dev_hint}");
+
+        // On Edgenet, do not claim V2 transactions are unsupported.
+        let edge_hint = present_error(&err, &edgenet_ctx)
+            .hint
+            .expect("generic rpc hint on edgenet");
+        assert!(!edge_hint.contains("ML-DSA-44"), "{edge_hint}");
     }
 }

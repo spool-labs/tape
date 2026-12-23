@@ -17,7 +17,7 @@ use reqwest::Client;
 use serde::Serialize;
 use tape_api::program::tapedrive::node_pda;
 use tape_api::state::{Epoch, Node, System};
-use tape_cli_common::CliOutput;
+use tape_cli_common::{CliOutput, cluster};
 use tape_cli_common::ui::format::{format_count, format_size, format_span, group_amount, shorten};
 use tape_cli_common::ui::receipt::{Receipt, Row};
 use tape_cli_common::ui::styled::Styled;
@@ -546,14 +546,28 @@ async fn discover_nodes_via_replay(
     state: &tape_protocol::ProtocolState,
     catalog: &mut AddressCatalog,
 ) -> std::result::Result<(), BootstrapError> {
+    // At Epoch 0 (pre-genesis, before `StartNetwork`), `start_slot` is 0 and no
+    // epoch blocks exist yet — replaying from `get_first_available_block()` would
+    // scan unrelated cluster history.
+    if state.epoch() == EpochNumber(0) || state.current.epoch.start_slot == SlotNumber(0) {
+        return Ok(());
+    }
+
     let profile = match state.system.params() {
         Ok(params) => params.profile,
         Err(_) => return Ok(()),
     };
     let cancel = CancellationToken::new();
 
+    // Tapedrive's public CLI RPC endpoints (`devnet.tape.network`,
+    // `edgenet.tape.network`) intentionally refuse raw block-scanning methods
+    // (`getSlot`, `getBlocks`, `getBlock`). When the context also carries a
+    // full Solana RPC fallback, run replay against the full endpoints directly.
+    let replay_client = replay_rpc_client(ctx);
+    let rpc = replay_client.as_ref().unwrap_or(&ctx.rpc);
+
     let epochs = discover_missing_snapshot_epochs(
-        &ctx.rpc,
+        rpc,
         state.epoch(),
         None,
         CommitmentLevel::Finalized,
@@ -568,7 +582,7 @@ async fn discover_nodes_via_replay(
         let mut scores = ReaderScores::default();
 
         last_snapshot = replay_snapshot_epochs(
-            &ctx.rpc,
+            rpc,
             &api,
             state,
             &epochs,
@@ -586,7 +600,7 @@ async fn discover_nodes_via_replay(
     let (snapshot_epoch, snapshot_end, handoff, mut block_epoch) = match last_snapshot {
         Some((epoch, end_slot)) => {
             let start = post_snapshot_start_slot(
-                &ctx.rpc,
+                rpc,
                 state,
                 epoch,
                 end_slot,
@@ -598,13 +612,13 @@ async fn discover_nodes_via_replay(
         None => (None, None, state.current.epoch.start_slot, state.epoch()),
     };
 
-    let start = match ctx.rpc.get_first_available_block().await {
+    let start = match rpc.get_first_available_block().await {
         Ok(first) if first > handoff.0 => SlotNumber(first),
         _ => handoff,
     };
-    let tip = SlotNumber(ctx.rpc.get_slot().await?);
+    let tip = SlotNumber(rpc.get_slot().await?);
 
-    replay_block_range(&ctx.rpc, start, tip, &cancel, |slot, block| {
+    replay_block_range(rpc, start, tip, &cancel, |slot, block| {
         let filter = snapshot_filter_epoch(snapshot_epoch, snapshot_end, slot);
         let outcome = parse_and_merge_with_sources(&block, profile)
             .and_then(|sourced| capture_sourced(block_epoch, filter, &sourced, profile))
@@ -620,6 +634,29 @@ async fn discover_nodes_via_replay(
     .await?;
 
     Ok(())
+}
+
+/// Build an RPC client excluding Tapedrive's public CLI RPC endpoints when
+/// full Solana RPC endpoints are also configured, since public CLI RPCs do not
+/// serve `getSlot`/`getBlocks`/`getBlock`.
+fn replay_rpc_client(ctx: &Context) -> Option<tape_rpc_client::RpcClient<tape_rpc_solana::SolanaRpc>> {
+    let filtered: Vec<String> = ctx
+        .rpc_endpoints
+        .iter()
+        .filter(|ep| {
+            let trimmed = ep.trim().trim_end_matches('/');
+            trimmed != cluster::TAPEDRIVE_DEVNET && trimmed != cluster::TAPEDRIVE_EDGENET
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() || filtered.len() == ctx.rpc_endpoints.len() {
+        return None;
+    }
+    let config = tape_rpc_solana::RpcConfig {
+        endpoints: filtered,
+        ..Default::default()
+    };
+    tape_rpc_client::RpcClient::new(config).ok()
 }
 
 /// Optional live runtime stats fetched from a node's HTTP `/v1/stats` endpoint.

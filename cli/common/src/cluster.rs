@@ -74,10 +74,15 @@ pub fn site_domain_for_endpoints(endpoints: &[String]) -> &'static str {
     }
 }
 
+/// Whether any configured RPC endpoint targets Edgenet.
+pub fn is_edgenet_endpoints(endpoints: &[String]) -> bool {
+    site_domain_for_endpoints(endpoints) == EDGENET_SITE_DOMAIN
+}
+
 /// Default Explorer base URL for the selected cluster, or `None` for
 /// localhost and unrecognized custom RPCs.
 pub fn explorer_url(raw: &str) -> Option<&'static str> {
-    match raw {
+    match raw.trim().trim_end_matches('/') {
         "d" | "devnet" | DEVNET | TAPEDRIVE_DEVNET => Some(EXPLORER_URL),
         "e" | "edgenet" | EDGENET | TAPEDRIVE_EDGENET => Some(EDGENET_EXPLORER_URL),
         _ => None,
@@ -223,11 +228,19 @@ mod tests {
         assert_eq!(explorer_url("devnet"), Some(EXPLORER_URL));
         assert_eq!(explorer_url(DEVNET), Some(EXPLORER_URL));
         assert_eq!(explorer_url(TAPEDRIVE_DEVNET), Some(EXPLORER_URL));
+        assert_eq!(
+            explorer_url(" https://devnet.tape.network/// "),
+            Some(EXPLORER_URL)
+        );
 
         assert_eq!(explorer_url("e"), Some(EDGENET_EXPLORER_URL));
         assert_eq!(explorer_url("edgenet"), Some(EDGENET_EXPLORER_URL));
         assert_eq!(explorer_url(EDGENET), Some(EDGENET_EXPLORER_URL));
         assert_eq!(explorer_url(TAPEDRIVE_EDGENET), Some(EDGENET_EXPLORER_URL));
+        assert_eq!(
+            explorer_url("https://edgenet.tape.network/"),
+            Some(EDGENET_EXPLORER_URL)
+        );
 
         assert_eq!(explorer_url("l"), None);
         assert_eq!(explorer_url("localhost"), None);

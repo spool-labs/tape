@@ -434,6 +434,7 @@ where
             bootstrap.target_slot.saturating_sub(bootstrap.current_slot)
         },
         fee_payer_lamports: context.fee_payer_balance().map(|b| b.0),
+        vote_payer_lamports: context.vote_payer_balance().map(|b| b.0),
         sync_bytes: metrics.sync_bytes_fetched,
         repair_bytes: metrics.repair_bytes_fetched,
         recover_bytes: metrics.recover_bytes_fetched,
