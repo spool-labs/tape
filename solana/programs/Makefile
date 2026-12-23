@@ -51,7 +51,7 @@ test: $(PROGRAMS)
 local:
 	solana-test-validator \
 		--limit-ledger-size $(LEDGER_SHREDS) \
-		--bpf-program AD9moLNqUE2f1UAHuC6X9Vrdgd92FRvUVHQKfqau5fn2 $(ROOT_TARGET_DEPLOY)/tapedrive.so \
+		--bpf-program tapeZHK43EU9LALqvo1EY5VrRuNogbxzS4LdP613psJ $(ROOT_TARGET_DEPLOY)/tapedrive.so \
 		--bpf-program CSQxrzRePVGfqwj2GHUPG47UdWCU5mVzFwMQGsWLH5Pm $(ROOT_TARGET_DEPLOY)/token.so \
 		--bpf-program 9SMPv4bwWquo7yKKoRV6cKNqPkD3D985tMYMH2MGRw6m $(ROOT_TARGET_DEPLOY)/exchange.so \
 		--bpf-program 8d13R8XRXPS2xLUDxngSPrPDWRyM12LRrKMJES46d6iH $(ROOT_TARGET_DEPLOY)/staking.so \

@@ -10,7 +10,7 @@ pub const PROGRAM_ID: [u8; 32] =
 pub const METADATA_PROGRAM_ID: [u8; 32] = metaplex::PROGRAM_ID;
 
 pub const MINT:      &[u8] = b"mint";
-pub const MINT_SEED: &[u8] = &[152, 68, 212, 200, 25, 113, 221, 71];
+pub const MINT_SEED: &[u8] = &[55, 254, 33, 34, 0, 0, 0, 0];
 pub const METADATA:  &[u8] = b"metadata";
 pub const TREASURY:  &[u8] = b"treasury";
 
